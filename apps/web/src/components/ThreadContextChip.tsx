@@ -5,8 +5,10 @@ import type { ThreadContextRecord, ProjectId } from "@t3tools/contracts";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { MessagesSquareIcon } from "lucide-react";
 import { useGT } from "gt-react";
+import { use } from "react";
 
 import { useOwnerWindow } from "~/lib/ownerWindow";
+import { SideThreadsOpenContext } from "~/hooks/useSideThreadTrigger";
 import { resolveThreadOpenRoute } from "~/lib/sideChatPane";
 import { textDirection } from "~/textDirection";
 import { buildThreadRouteParams } from "~/threadRoutes";
@@ -51,6 +53,8 @@ export function ThreadContextChip(props: {
   const title = shellTitle || metadata?.title.trim() || props.record.title;
   const navigate = useNavigate();
   const view = useOwnerWindow();
+  // Read-only timelines (guest page, linked pane) cannot open another thread.
+  const canOpen = use(SideThreadsOpenContext);
   return (
     <Tooltip>
       <TooltipTrigger
@@ -59,24 +63,28 @@ export function ThreadContextChip(props: {
             kind="thread"
             {...(props.unreadable ? { state: "invalid" as const } : {})}
             render={
-              <Link
-                to="/$environmentId/$threadId"
-                params={{ environmentId, threadId }}
-                onClick={(event) => {
-                  const shell = readThreadShell(threadRef);
-                  if (shell?.lineage.sideChat !== true || event.button !== 0) return;
-                  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-                  // A side chat opens as a tab beside its parent, not as its own page.
-                  event.preventDefault();
-                  void navigate({
-                    to: "/$environmentId/$threadId",
-                    params: buildThreadRouteParams(
-                      resolveThreadOpenRoute(threadRef, shell, view !== window),
-                    ),
-                  });
-                }}
-                draggable={false}
-              />
+              !canOpen ? (
+                <span />
+              ) : (
+                <Link
+                  to="/$environmentId/$threadId"
+                  params={{ environmentId, threadId }}
+                  onClick={(event) => {
+                    const shell = readThreadShell(threadRef);
+                    if (shell?.lineage.sideChat !== true || event.button !== 0) return;
+                    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    // A side chat opens as a tab beside its parent, not as its own page.
+                    event.preventDefault();
+                    void navigate({
+                      to: "/$environmentId/$threadId",
+                      params: buildThreadRouteParams(
+                        resolveThreadOpenRoute(threadRef, shell, view !== window),
+                      ),
+                    });
+                  }}
+                  draggable={false}
+                />
+              )
             }
             aria-label={gt`Thread, ${{ title }}`}
             data-markdown-copy={props.copyMarkdown}

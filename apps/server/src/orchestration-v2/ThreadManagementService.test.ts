@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
+  canonicalJsonDigest,
   CommandId,
   EnvironmentId,
   EventId,
@@ -10,8 +11,10 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -471,6 +474,96 @@ it.effect(
       expect(waited.run?.id).toBe(firstRun.id);
       expect(waited.run?.status).toBe("completed");
     }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "waitForThread with a question cursor ends when the run's blocking questions change",
+  () => {
+    const projectId = ProjectId.make("project:thread-management:question");
+    const threadId = ThreadId.make("thread:thread-management:question");
+    const requestId = RuntimeRequestId.make("request:thread-management:question");
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const now = yield* DateTime.now;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("question:create"),
+        threadId,
+        projectId,
+        title: "Linked task",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("question:send"),
+        threadId,
+        messageId: MessageId.make("question:send"),
+        text: "Work",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const question = (status: "pending" | "resolved") => ({
+        id: EventId.make(`question:${status}`),
+        type: "runtime-request.updated" as const,
+        threadId,
+        runId: run.id,
+        occurredAt: now,
+        payload: {
+          id: requestId,
+          nodeId: run.rootNodeId!,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input" as const,
+          status,
+          responseCapability: {
+            type: "live" as const,
+            providerSessionId: ProviderSessionId.make("session:question"),
+          },
+          createdAt: now,
+          resolvedAt: status === "pending" ? null : now,
+        },
+      });
+      const wait = (known: ReadonlyArray<RuntimeRequestId>) =>
+        threads.waitForThread({
+          projectId,
+          threadId,
+          runId: run.id,
+          untilDelegatedWorkSettled: true,
+          timeoutMs: 60_000,
+          questionCursor: canonicalJsonDigest(known),
+        });
+
+      const asking = yield* wait([]).pipe(Effect.forkChild);
+      yield* TestClock.adjust("50 millis");
+      expect(asking.pollUnsafe()).toBeUndefined();
+      yield* eventSink.write({ events: [question("pending")] });
+      expect(yield* Fiber.join(asking)).toMatchObject({
+        timedOut: false,
+        pendingQuestionRequestIds: [requestId],
+      });
+
+      const answered = yield* wait([requestId]).pipe(Effect.forkChild);
+      yield* TestClock.adjust("50 millis");
+      expect(answered.pollUnsafe()).toBeUndefined();
+      yield* eventSink.write({ events: [question("resolved")] });
+      expect(yield* Fiber.join(answered)).toMatchObject({
+        timedOut: false,
+        pendingQuestionRequestIds: [],
+      });
+    }).pipe(Effect.provide(makeLayer()));
   },
 );
 

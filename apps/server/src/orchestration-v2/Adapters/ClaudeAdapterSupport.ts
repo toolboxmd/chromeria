@@ -49,6 +49,13 @@ export const CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL =
 export const CLAUDE_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(CLAUDE_PROVIDER);
 
 export const ClaudeProviderCapabilities = {
+  purposeEvidence: {
+    version: 1,
+    nativeInputs: "input_echo",
+    childSegments: "causes_only",
+    backgroundInventory: "observed_causes",
+    nativeUsageFinality: "main_agent_only",
+  },
   sessions: {
     supportsMultipleProviderThreadsPerSession: false,
     supportsModelSwitchInSession: true,
@@ -73,10 +80,11 @@ export const ClaudeProviderCapabilities = {
     supportsInterrupt: true,
     supportsNativeResume: true,
     supportsActiveSteering: true,
-    activeSteeringInterruptsTools: false,
+    activeSteeringInterruptsTools: true,
+    steeringCancelReadsAsRefusal: true,
     // A "next" steer waits in Claude Code until the compaction ends, then joins the same turn.
     activeSteeringDuringCompaction: true,
-    supportsSteeringByInterruptRestart: false,
+    supportsSteeringByInterruptRestart: true,
     supportsQueuedMessages: true,
     terminalStatusQuality: "strong",
   },

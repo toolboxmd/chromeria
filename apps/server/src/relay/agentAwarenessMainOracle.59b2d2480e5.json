@@ -1,0 +1,1336 @@
+{
+  "mainCommit": "59b2d2480e5",
+  "matrix": {
+    "none/none": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "none/live-approval": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T11:50:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T11:50:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "none/expired-approval": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "none/undated-background": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "live-approval/none": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T11:50:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "live-approval/live-approval": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T11:50:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "live-approval/expired-approval": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T11:50:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "live-approval/undated-background": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T11:50:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "expired-approval/none": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "expired-approval/live-approval": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "expired-approval/expired-approval": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "expired-approval/undated-background": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "expired-input/none": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "expired-input/live-approval": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "expired-input/expired-approval": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "expired-input/undated-background": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "undated-background/none": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "undated-background/live-approval": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "undated-background/expired-approval": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "undated-background/undated-background": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "undated-secret/none": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "undated-secret/live-approval": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "undated-secret/expired-approval": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    },
+    "undated-secret/undated-background": {
+      "live": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Parent thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-02T12:00:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        },
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ],
+      "restart": [
+        {
+          "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+          "authorization": "Bearer credential-1",
+          "state": {
+            "environmentId": "relay-environment",
+            "threadId": "relay-thread",
+            "projectTitle": "Project",
+            "threadTitle": "Renamed parent",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "test-model",
+            "updatedAt": "2026-09-04T12:02:00.000Z",
+            "deepLink": "/threads/relay-environment/relay-thread"
+          }
+        }
+      ]
+    }
+  },
+  "malformedSecondary": [
+    {
+      "url": "https://relay.example.test/v1/environments/relay-environment/threads/relay-thread/agent-activity",
+      "authorization": "Bearer credential-1",
+      "state": {
+        "environmentId": "relay-environment",
+        "threadId": "relay-thread",
+        "projectTitle": "Project",
+        "threadTitle": "Parent thread",
+        "phase": "waiting_for_approval",
+        "headline": "Approval needed",
+        "modelTitle": "test-model",
+        "updatedAt": "2026-09-02T12:00:00.000Z",
+        "deepLink": "/threads/relay-environment/relay-thread"
+      }
+    }
+  ]
+}

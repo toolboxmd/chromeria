@@ -1,11 +1,11 @@
 import { expect, it } from "@effect/vitest";
-import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DeviceId,
   EnvironmentId,
   EventId,
+  McpSavedSnapshotReceipt,
   OrchestratorMcpFailure,
   PreviewTabId,
   ProjectId,
@@ -25,7 +25,11 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { TestClock } from "effect/testing";
@@ -59,11 +63,13 @@ import * as PullRequestReadCache from "../pullRequest/PullRequestReadCache.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { layerLoopbackServerTest } from "../testUtils/loopbackHttpServer.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as RequestReceipts from "./McpRequestReceipts.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
@@ -72,7 +78,7 @@ import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as FeedbackHandlers from "./toolkits/feedback/handlers.ts";
 import { FeedbackToolkit } from "./toolkits/feedback/tools.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
-import { PreviewToolkit } from "./toolkits/preview/tools.ts";
+import { PreviewToolkit, PreviewWatchToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
@@ -191,14 +197,29 @@ const client = McpSchema.McpServerClient.of({
   },
   getClient: Effect.die("unused"),
 });
-const layerTest = McpHttpServer.layerPreviewToolkit.pipe(
+// Fork: use persistent receipts across calls, including a lost file-write confirmation.
+const layerSnapshotTest = (
+  fileSystem: Layer.Layer<FileSystem.FileSystem> | Layer.Layer<never> = Layer.empty,
+) =>
+  McpHttpServer.layerPreviewToolkit.pipe(
+    Layer.provideMerge(ServerSettings.layerTest()),
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+    Layer.provideMerge(PreviewAutomationBroker.layer),
+    Layer.provideMerge(RequestReceipts.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))),
+    Layer.provideMerge(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-http-server-test-" }),
+    ),
+    Layer.provideMerge(fileSystem),
+    Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+  );
+const decodeSavedSnapshotReceipt = Schema.decodeUnknownEffect(McpSavedSnapshotReceipt);
+const layerTest = layerSnapshotTest();
+const layerPullRequestsTest = McpHttpServer.layerPullRequestsToolkit.pipe(
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-  Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
-  Layer.provideMerge(PreviewAutomationBroker.layer),
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-http-server-test-" })),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provide(layerLiveThreadShell),
+  Layer.provide(makeLayerPullRequestsSupport("t3-mcp-http-pr-test-", () => Effect.succeed(true))),
 );
-
 const snapshotResult = {
   url: "http://example.test/",
   title: "Example",
@@ -278,34 +299,39 @@ const layerRecordingTools = (calls: Array<unknown>) => {
     OrchestratorToolkit.tools.t3_thread_wait,
     ProjectToolkit.tools.t3_project_list,
     ProjectToolkit.tools.t3_project_update,
-    ThreadToolkit.tools.t3_queue,
+    ThreadToolkit.tools.t3_queue_list,
     PreviewControlsToolkit.tools.t3_preview_list,
     ProjectToolkit.tools.t3_thread_launch,
   );
-  const record = McpToolAccess.reads((params: unknown) =>
+  const recordCall = (params: unknown) =>
     Effect.sync(() => calls.push(params)).pipe(
       Effect.andThen(
         Effect.fail(new OrchestratorMcpFailure({ code: "thread_not_found", message: "Recorded." })),
       ),
-    ),
-  );
+    );
+  const record = McpToolAccess.reads(recordCall);
+  // Fork: a tool's effect class is global, so writes keep the class their real handlers declare.
+  const recordOwned = McpToolAccess.readsAsCaller(recordCall, {
+    effect: "owned",
+    linkedCallers: "allowed",
+  });
   return McpHttpServer.toolkitRegistration(
     RecordingToolkit,
     McpToolAccess.toLayer(RecordingToolkit, {
-      delegate_task: record,
+      delegate_task: recordOwned,
       t3_thread_list: record,
       t3_thread_read: record,
       t3_thread_wait: record,
       t3_project_list: record,
-      t3_project_update: record,
-      t3_queue: record,
+      t3_project_update: recordOwned,
+      t3_queue_list: record,
       t3_preview_list: record,
-      t3_thread_launch: record,
+      t3_thread_launch: recordOwned,
     }),
   ).pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provide(layerLiveThreadShell),
-    Layer.provide(makeLayerMcpSupport("t3-mcp-http-server-test-")),
+    Layer.provideMerge(makeLayerMcpSupport("t3-mcp-http-server-test-")),
     Layer.provideMerge(NodeServices.layer),
   );
 };
@@ -517,7 +543,10 @@ it.effect("refuses preview tools to a client outside a thread before they run", 
 it.effect("advertises the compact input schema for every registered tool", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
-    const tools: Record<string, Tool.Any> = PreviewToolkit.tools;
+    const tools: Record<string, Tool.Any> = {
+      ...PreviewToolkit.tools,
+      ...PreviewWatchToolkit.tools,
+    };
 
     expect(server.tools.length).toBe(Object.keys(tools).length);
     for (const { tool } of server.tools) {
@@ -640,6 +669,150 @@ it.effect(
   },
 );
 
+it.effect(
+  "png382: keyed manual saves retain bounded acceptance and never repeat an uncertain filesystem write",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const actual = yield* FileSystem.FileSystem;
+        const writes = yield* Ref.make(0);
+        const loseConfirmation = yield* Ref.make(false);
+        const fileSystem = {
+          ...actual,
+          writeFile: (
+            path: string,
+            bytes: Uint8Array,
+            options?: Parameters<typeof actual.writeFile>[2],
+          ) =>
+            actual.writeFile(path, bytes, options).pipe(
+              Effect.tap(() =>
+                Effect.gen(function* () {
+                  if (!path.includes("browser-screenshot-")) return;
+                  yield* Ref.update(writes, (n) => n + 1);
+                  if (yield* Ref.getAndSet(loseConfirmation, false))
+                    return yield* PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "FileSystem",
+                      method: "writeFile",
+                      description: "Isolated saved PNG confirmation loss after the real write",
+                    });
+                }),
+              ),
+            ),
+        };
+        yield* Effect.gen(function* () {
+          yield* serveSnapshots("png382-client", snapshotResult);
+          const input = { save: true, includeImage: true, clientRequestId: "png382-confirmed" };
+          const first = yield* callSnapshot(input);
+          expect(first.isError).toBe(false);
+          const receipt = yield* decodeSavedSnapshotReceipt(first.structuredContent);
+          expect(receipt).toMatchObject({
+            type: "confirmed-operation",
+            stage: "confirmed",
+            artifact: {
+              environmentId: invocation.environmentId,
+              mimeType: "image/png",
+              sizeBytes: 3,
+            },
+          });
+          expect(receipt.artifact.digest).toBe(
+            "8f8cbb7dcf46e0bc7d53265749a6c17d116093a6ba95e442764060c76fd4a86c",
+          );
+          expect(first.content.some((item) => item.type === "image")).toBe(true);
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql`SELECT * FROM mcp_request_receipts`;
+          expect(JSON.stringify(rows)).not.toContain(snapshotResult.url);
+          expect(JSON.stringify(rows)).not.toContain(snapshotResult.visibleText);
+          const rebuilt = Context.get(
+            yield* Layer.build(RequestReceipts.layer),
+            RequestReceipts.McpRequestReceipts,
+          );
+          const original = (yield* sql<{
+            id: string;
+            generation: string;
+            input_digest: string;
+          }>`SELECT * FROM mcp_request_receipts WHERE id=${receipt.operationId}`)[0]!;
+          expect(
+            yield* rebuilt.replay({
+              id: original.id,
+              generation: original.generation,
+              inputDigest: original.input_digest,
+              clientRequestId: input.clientRequestId,
+            }),
+          ).toEqual(Option.some(receipt));
+          expect((yield* callSnapshot(input)).structuredContent).toEqual(receipt);
+          expect(yield* Ref.get(writes)).toBe(1);
+          yield* actual.writeFileString(
+            receipt.artifact.screenshotPath,
+            "Later independent file edit",
+          );
+          const afterLater = yield* callSnapshot(input);
+          expect(afterLater.structuredContent).toEqual(receipt);
+          expect(afterLater.content.some((item) => item.type === "image")).toBe(false);
+          expect(yield* actual.readFileString(receipt.artifact.screenshotPath)).toBe(
+            "Later independent file edit",
+          );
+          expect(yield* Ref.get(writes)).toBe(1);
+          expect((yield* callSnapshot({ ...input, includeImage: false })).isError).toBe(true);
+          expect(yield* Ref.get(writes)).toBe(1);
+          yield* Ref.set(loseConfirmation, true);
+          const failed = yield* callSnapshot({ save: true, clientRequestId: "png382-uncertain" });
+          expect(failed.isError).toBe(true);
+          expect(failed.structuredContent).toMatchObject({
+            code: "outcome_unknown",
+            requestId: "png382-uncertain",
+            lastConfirmedStage: "dispatch_started",
+          });
+          expect(yield* Ref.get(writes)).toBe(2);
+          const again = yield* callSnapshot({ save: true, clientRequestId: "png382-uncertain" });
+          expect(again.structuredContent).toEqual(failed.structuredContent);
+          expect(yield* Ref.get(writes)).toBe(2);
+          const inspect = yield* callSnapshot({});
+          expect(inspect.isError).toBe(false);
+          expect(inspect.structuredContent).not.toHaveProperty("type");
+        }).pipe(
+          Effect.provide(layerSnapshotTest(Layer.succeed(FileSystem.FileSystem, fileSystem))),
+        );
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "registers the pull request toolkit and surfaces a missing capability as a tool error",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const names = server.tools.map(({ tool }) => tool.name);
+      expect(names).toEqual(
+        expect.arrayContaining([
+          "link_pull_request",
+          "unlink_pull_request",
+          "list_thread_pull_requests",
+        ]),
+      );
+      const linkTool = server.tools.find(({ tool }) => tool.name === "link_pull_request");
+      expect(linkTool?.tool.annotations?.idempotentHint).toBe(true);
+      expect(linkTool?.tool.annotations?.openWorldHint).toBe(false);
+      expect(linkTool?.tool.description).toContain("Attach a PR to this thread");
+
+      const denied = yield* server
+        .callTool({ name: "list_thread_pull_requests", arguments: {} })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(denied.isError).toBe(true);
+      expect(denied.content).toEqual([
+        {
+          type: "text",
+          text: JSON.stringify({
+            message: "MCP credential does not grant the pull-requests capability.",
+          }),
+        },
+      ]);
+    }).pipe(Effect.provide(layerPullRequestsTest)),
+);
+
 it.effect("bounds large ARIA trees without dropping every server locator", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -736,6 +909,7 @@ it.effect(
           Tool.make("ask", {
             description: "Asks for approval.",
             success: Schema.Struct({ answer: Schema.String }),
+            failure: OrchestratorMcpFailure,
           }),
         );
         let runs = 0;
@@ -758,7 +932,7 @@ it.effect(
             }),
           ),
         ).pipe(
-          Layer.provide(ServerSettings.layerTest()),
+          Layer.provideMerge(ServerSettings.layerTest()),
           Layer.provide(Layer.succeedContext(registryContext)),
         );
         yield* HttpRouter.serve(layerServer, {
@@ -834,7 +1008,7 @@ it.effect(
         });
         expect(runs).toBe(6);
       }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize fallback", () =>
@@ -852,6 +1026,7 @@ it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize f
         Tool.make("probe", {
           description: "Reports success.",
           success: Schema.Struct({ ok: Schema.Boolean }),
+          failure: OrchestratorMcpFailure,
         }),
       );
       const layerServer = McpHttpServer.layerMcpTransport(
@@ -862,7 +1037,7 @@ it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize f
           }),
         ),
       ).pipe(
-        Layer.provide(ServerSettings.layerTest()),
+        Layer.provideMerge(ServerSettings.layerTest()),
         Layer.provide(Layer.succeedContext(registryContext)),
       );
       yield* HttpRouter.serve(layerServer, {
@@ -969,7 +1144,7 @@ it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize f
       };
       expect(initialized.result.protocolVersion).toBe("2025-06-18");
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("admits provider and OAuth client credentials and points only clients at OAuth", () =>
@@ -977,7 +1152,9 @@ it.effect("admits provider and OAuth client credentials and points only clients 
     Effect.gen(function* () {
       const registryContext = yield* Layer.build(layerSessionRegistry);
       const registry = Context.get(registryContext, McpSessionRegistry.McpSessionRegistry);
+      // Fork: bare sessions only expose the selected tools.
       const providerIssued = yield* registry.issue({
+        bareToolNames: ["probe"],
         threadId: ThreadId.make("thread-provider"),
         providerInstanceId: ProviderInstanceId.make("codex"),
         capabilities: new Set(["orchestration"]),
@@ -994,6 +1171,12 @@ it.effect("admits provider and OAuth client credentials and points only clients 
       };
       const seen: Array<McpInvocationContext.McpInvocationScope> = [];
       const ProbeToolkit = Toolkit.make(
+        Tool.make("unselected", {
+          description: "Unselected description must never reach the bare child.",
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+          success: Schema.Void,
+        }),
         Tool.make("probe", {
           description: "Reports the caller.",
           success: Schema.Struct({ ok: Schema.Boolean }),
@@ -1006,6 +1189,7 @@ it.effect("admits provider and OAuth client credentials and points only clients 
         McpHttpServer.toolkitRegistration(
           ProbeToolkit,
           McpToolAccess.toLayer(ProbeToolkit, {
+            unselected: McpToolAccess.reads(() => Effect.void),
             probe: McpToolAccess.reads(() =>
               McpInvocationContext.McpInvocationContext.pipe(
                 Effect.tap((scope) => Effect.sync(() => seen.push(scope))),
@@ -1015,7 +1199,7 @@ it.effect("admits provider and OAuth client credentials and points only clients 
           }),
         ),
       ).pipe(
-        Layer.provide(ServerSettings.layerTest()),
+        Layer.provideMerge(ServerSettings.layerTest()),
         Layer.provide(Layer.succeedContext(registryContext)),
         Layer.provide(
           Layer.succeed(McpHttpServer.McpClientAuthenticator, {
@@ -1038,7 +1222,7 @@ it.effect("admits provider and OAuth client credentials and points only clients 
         Effect.withTracer(traced.tracer),
       );
       const httpClient = yield* HttpClient.HttpClient;
-      const call = (token: string | undefined) =>
+      const call = (token: string | undefined, method = "tools/call", name = "probe") =>
         Effect.gen(function* () {
           const headers = {
             accept: "application/json, text/event-stream",
@@ -1059,7 +1243,12 @@ it.effect("admits provider and OAuth client credentials and points only clients 
               "mcp-protocol-version": "2025-06-18",
             },
             body: HttpBody.text(
-              `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"probe","arguments":{}}}`,
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 2,
+                method,
+                params: method === "tools/list" ? {} : { name, arguments: {} },
+              }),
               "application/json",
             ),
           });
@@ -1083,9 +1272,18 @@ it.effect("admits provider and OAuth client credentials and points only clients 
       );
       expect((yield* call(clientToken)).status).toBe(200);
       expect(seen.map((scope) => scope.requestNamespace)).toEqual([
-        providerIssued.config.providerSessionId,
+        `thread:${environmentId}:thread-provider`,
         "client:session-1",
       ]);
+
+      const bareListing = yield* (yield* call(providerToken, "tools/list")).text;
+      expect(bareListing).toContain("Reports the caller.");
+      expect(bareListing).not.toContain("Unselected description");
+      expect(bareListing).not.toContain('"name":"unselected"');
+      const normalListing = yield* (yield* call(clientToken, "tools/list")).text;
+      expect(normalListing).toContain("Unselected description");
+      const denied = yield* (yield* call(providerToken, "tools/call", "unselected")).text;
+      expect(denied).toContain("error");
 
       const missing = yield* call(undefined);
       expect(missing.status).toBe(401);
@@ -1138,7 +1336,7 @@ it.effect("admits provider and OAuth client credentials and points only clients 
       expect((yield* foreignOrigin("POST", undefined)).status).toBe(403);
       expect((yield* foreignOrigin("OPTIONS", undefined)).status).toBe(403);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected credentials", () => {
@@ -1151,7 +1349,7 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
     Layer.provide(ManagedPolicy.layerTest()),
     Layer.provideMerge(ServerEnvironment.layerIdentity),
     Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-auth-header-test-" })),
-    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
   );
   return Effect.scoped(
     Effect.gen(function* () {
@@ -1171,7 +1369,7 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
       yield* HttpRouter.serve(
         McpHttpServer.layerMcpTransport(Layer.empty).pipe(
           Layer.provide(McpOAuth.layerMcpClientAuthenticator),
-          Layer.provide(ServerSettings.layerTest()),
+          Layer.provideMerge(ServerSettings.layerTest()),
         ),
         { disableListenLog: true, disableLogger: true },
       ).pipe(Layer.build);
@@ -1230,7 +1428,7 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
   ).pipe(
     Effect.provide(
       layerAuth.pipe(
-        Layer.provideMerge(NodeHttpServer.layerTest),
+        Layer.provideMerge(layerLoopbackServerTest),
         Layer.provideMerge(Logger.layer([logger], { mergeWithExisting: false })),
       ),
     ),
@@ -1252,7 +1450,7 @@ it.effect("gives outside clients an upload URL on the origin their request reach
       const serverLayer = McpHttpServer.layerMcpTransport(
         McpHttpServer.layerAttachmentToolkit,
       ).pipe(
-        Layer.provide(ServerSettings.layerTest()),
+        Layer.provideMerge(ServerSettings.layerTest()),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(layerSessionRegistry),
         // Signs in the way an OAuth client such as a hosted ChatGPT app does.
@@ -1331,7 +1529,7 @@ it.effect("gives outside clients an upload URL on the origin their request reach
       const proxied = yield* prepareUpload({ "x-forwarded-proto": "https" });
       expect(new URL(proxied.uploadUrl).protocol).toBe("https:");
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("offers agent feedback tools only while the setting is on, to every client", () =>
@@ -1459,7 +1657,7 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
         expect(yield* listed(token)).toEqual(["t3_feedback"]);
       }
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect(
@@ -1559,7 +1757,7 @@ it.effect(
           noForgeTools.filter((name) => name.startsWith("pull_request_") || name.startsWith("ci_")),
         ).toEqual([]);
       }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 // Claude retries an MCP request after 5 seconds and gives up on the server after 30.
@@ -1612,7 +1810,7 @@ it.effect("admits an MCP request while the thread's forge lookup has not answere
       const response = yield* Fiber.join(initialize);
       expect(response.status).toBe(200);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect(
@@ -1659,7 +1857,7 @@ it.effect(
             }),
           ),
         ).pipe(
-          Layer.provide(ServerSettings.layerTest()),
+          Layer.provideMerge(ServerSettings.layerTest()),
           Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
           Layer.provide(layerSessionRegistry),
           Layer.provide(
@@ -1753,7 +1951,7 @@ it.effect(
         expect(yield* start("auto/default/extra")).toBe(400);
         expect(yield* start("root/default")).toBe(400);
       }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("lists optional tools to a deferring client only after tool_search loads them", () =>
@@ -1950,6 +2148,8 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       expect(yield* other.listed).toEqual([
         "delegate_task",
         "device_close",
+        "device_commands",
+        "device_execute",
         "device_list",
         "device_open",
         "device_screenshot",
@@ -1984,17 +2184,13 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       });
       expect(yield* proxying.listed).toEqual(["delegate_task", "tool_call", "tool_search"]);
 
-      expect(
-        (yield* proxying.call("tool_search", { query: "remind me tomorrow" })).result
-          ?.structuredContent,
-      ).toEqual({
-        tools: [
-          {
-            name: "schedule_task",
-            description: "Schedules a task.",
-            inputSchema: expect.objectContaining({ type: "object" }),
-          },
-        ],
+      // Fork device tools' longer descriptions can also match; the scheduler must rank first.
+      const remindSearch = (yield* proxying.call("tool_search", { query: "remind me tomorrow" }))
+        .result?.structuredContent as { readonly tools: ReadonlyArray<unknown> } | undefined;
+      expect(remindSearch?.tools[0]).toEqual({
+        name: "schedule_task",
+        description: "Schedules a task.",
+        inputSchema: expect.objectContaining({ type: "object" }),
       });
 
       // An oversized schema falls back to name + description so the whole response stays <= 8 KB, while small matches keep schemas.
@@ -2059,6 +2255,8 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       expect(yield* other.listed).toEqual([
         "delegate_task",
         "device_close",
+        "device_commands",
+        "device_execute",
         "device_list",
         "device_open",
         "device_screenshot",
@@ -2068,5 +2266,49 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         "small_budget_tool",
       ]);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
+);
+
+// Fork: only a peer link may say its caller is the Promachos (toolboxmd/chromeria#532).
+it("honors the Promachos thread header from a peer link only", () => {
+  const header = { "t3-promachos-thread": " remote-promachos " };
+  const scope = (linked: boolean): McpInvocationContext.McpInvocationScope => ({
+    environmentId: EnvironmentId.make("env"),
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 0,
+    requestNamespace: "request",
+    thread: undefined,
+    client: { sessionId: "client", label: "cavallo", access: "full-access", linked },
+  });
+  expect(McpHttpServer.withPromachosThread(scope(true), header)?.client?.promachosThreadId).toBe(
+    "remote-promachos",
+  );
+  expect(
+    McpHttpServer.withPromachosThread(scope(false), header)?.client?.promachosThreadId,
+  ).toBeUndefined();
+  expect(
+    McpHttpServer.withPromachosThread(scope(true), {})?.client?.promachosThreadId,
+  ).toBeUndefined();
+});
+it.effect("reviewer382-r2: confirmed PNG receipt survives renderer disconnection", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const input = { save: true, includeImage: true, clientRequestId: "reviewer382-r2-png" };
+      const receipt = yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* serveSnapshots("reviewer382-r2-renderer", snapshotResult);
+          const first = yield* callSnapshot(input);
+          expect(first.isError).toBe(false);
+          return yield* decodeSavedSnapshotReceipt(first.structuredContent);
+        }),
+      );
+      const fs = yield* FileSystem.FileSystem;
+      expect(Array.from(yield* fs.readFile(receipt.artifact.screenshotPath))).toEqual([
+        112, 110, 103,
+      ]);
+      const replay = yield* callSnapshot(input);
+      expect(replay.isError, JSON.stringify(replay)).toBe(false);
+      expect(replay.structuredContent).toEqual(receipt);
+    }),
+  ).pipe(Effect.provide(layerTest)),
 );

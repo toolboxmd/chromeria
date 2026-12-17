@@ -279,6 +279,16 @@ const ProbeToolkit = Toolkit.make(
     McpSchema.EnabledWhen,
     McpInvocationContext.hiddenFromOutsideClients,
   ),
+  // Fork: resource actions and attachment staging.
+  Tool.make("acts_on_resource", probe).annotate(
+    McpSchema.EnabledWhen,
+    McpInvocationContext.hiddenFromOutsideClients,
+  ),
+  Tool.make("stages_attachments", probe),
+  Tool.make("inspects_attachments", probe).annotate(
+    McpSchema.EnabledWhen,
+    McpInvocationContext.hiddenFromOutsideClients,
+  ),
   Tool.make("writes", probe),
   Tool.make("writes_with_capability", probe),
   Tool.make("writes_threads", {
@@ -300,6 +310,12 @@ const probeHandlers: McpToolAccess.Handlers<typeof ProbeToolkit.tools> = {
   reads: McpToolAccess.reads(() => ran),
   reads_as_caller: McpToolAccess.readsAsCaller(() => ran),
   acts_as_caller: McpToolAccess.actsAsCaller(() => ran),
+  // Fork: resource actions and attachment staging.
+  acts_on_resource: McpToolAccess.actsOnResource("preview", () => ran),
+  stages_attachments: McpToolAccess.stagesAttachments(() => ran),
+  inspects_attachments: McpToolAccess.readsAsCaller(() =>
+    McpToolAccess.recheckAttachmentStaging.pipe(Effect.as({ ran: "ran" })),
+  ),
   writes: McpToolAccess.writes(() => ran, { linkedCallers: { refused: "drive the probe" } }),
   writes_with_capability: McpToolAccess.writesWithCapability(() => ran),
   writes_threads: McpToolAccess.writesThreads(
@@ -347,6 +363,9 @@ export const refusedAtCompileTime = () => {
       reads: unchecked,
       reads_as_caller: unchecked,
       acts_as_caller: unchecked,
+      acts_on_resource: unchecked,
+      stages_attachments: unchecked,
+      inspects_attachments: unchecked,
       writes: unchecked,
       writes_with_capability: unchecked,
       writes_threads: unchecked,
@@ -424,12 +443,71 @@ it.layer(probeServer())("local tool access", (it) => {
     ["reads", ended, {}, "ran"],
     ["reads", readOnlyClient, {}, "ran"],
 
+    // Fork: attachment staging.
+    ["inspects_attachments", fullAccess, {}, "ran"],
+    ["inspects_attachments", background, {}, "ran"],
+    ["inspects_attachments", ended, {}, "parent_not_active"],
+    ["inspects_attachments", { ...supervised, client: readOnlyClient.client }, {}, "ran"],
+    [
+      "inspects_attachments",
+      { ...fullAccess, client: { ...fullAccessClient.client!, linked: true } },
+      {},
+      "ran",
+    ],
+    [
+      "inspects_attachments",
+      { ...ended, client: { ...fullAccessClient.client!, linked: true } },
+      {},
+      "parent_not_active",
+    ],
+    ["stages_attachments", fullAccess, {}, "ran"],
+    ["stages_attachments", background, {}, "ran"],
+    ["stages_attachments", ended, {}, "parent_not_active"],
+    ["stages_attachments", mismatchedProvider, {}, "parent_not_active"],
+    ["stages_attachments", archivedBackground, {}, "parent_not_active"],
+    ["stages_attachments", readOnlyClient, {}, "capability_denied"],
+    ["stages_attachments", fullAccessClient, {}, "ran"],
+    [
+      "stages_attachments",
+      { ...fullAccessClient, client: { ...fullAccessClient.client!, linked: true } },
+      {},
+      "ran",
+    ],
+    [
+      "stages_attachments",
+      { ...ended, client: { ...fullAccessClient.client!, linked: true } },
+      {},
+      "parent_not_active",
+    ],
+    ["stages_attachments", previewOnly, {}, "capability_denied"],
     ["writes", readOnlyClient, {}, "capability_denied"],
     ["writes_threads", readOnlyClient, { threadId: supervisedThreadId }, "capability_denied"],
     ["starts_threads", readOnlyClient, {}, "capability_denied"],
     ["writes_environment", readOnlyClient, {}, "capability_denied"],
 
     ["reads_as_caller", ended, {}, "ran"],
+    // Fork: resource actions.
+    ["acts_on_resource", supervised, {}, "ran"],
+    ["acts_on_resource", previewOnly, {}, "ran"],
+    ["acts_on_resource", ended, {}, "parent_not_active"],
+    ["acts_on_resource", background, {}, "ran"],
+    [
+      "acts_on_resource",
+      { ...background, client: { ...fullAccessClient.client!, linked: true } },
+      {},
+      "ran",
+    ],
+    [
+      "acts_on_resource",
+      { ...ended, client: { ...fullAccessClient.client!, linked: true } },
+      {},
+      "parent_not_active",
+    ],
+    ["acts_on_resource", oldProviderBackground, {}, "parent_not_active"],
+    ["acts_on_resource", mismatchedProvider, {}, "parent_not_active"],
+    ["acts_on_resource", archivedBackground, {}, "parent_not_active"],
+    ["acts_on_resource", unknownOwnerBackground, {}, "parent_not_active"],
+    ["acts_on_resource", { ...fullAccess, client: readOnlyClient.client }, {}, "capability_denied"],
     ["acts_as_caller", supervised, {}, "ran"],
     ["acts_as_caller", ended, {}, "parent_not_active"],
     ["acts_as_caller", background, {}, "ran"],
@@ -490,6 +568,8 @@ it.layer(probeServer())("local tool access", (it) => {
     ["writes_environment", fullAccess, {}, "ran"],
     ["writes_environment", supervised, {}, "capability_denied"],
     ["writes_environment", fullAccessClient, {}, "ran"],
+    // Fork: a full-access link may change this environment.
+    ["writes_environment", fullAccessLinkedClient, {}, "ran"],
 
     ["writes_owner_work", fullAccess, {}, "ran"],
     ["writes_owner_work", supervised, {}, "capability_denied"],
@@ -539,7 +619,8 @@ it.layer(probeServer())("local tool access", (it) => {
       Effect.flatMap((server) => server.callTool({ name: "writes", arguments: {} })),
       Effect.map(({ content }) =>
         expect(content.map((part) => (part.type === "text" ? part.text : "")).join("")).toContain(
-          "it cannot drive the probe.",
+          // Fork: the refusal names the caller's authority.
+          "cannot drive the probe.",
         ),
       ),
       Effect.provideService(McpInvocationContext.McpInvocationContext, linkedClient),
@@ -579,7 +660,8 @@ it.layer(probeServer())("local tool access", (it) => {
   );
 
   // Discovery hides these tools. The handler must refuse on its own if that ever changes.
-  it.effect.each(["reads_as_caller", "acts_as_caller"] as const)(
+  // Fork: acts_on_resource is hidden too.
+  it.effect.each(["reads_as_caller", "acts_as_caller", "acts_on_resource"] as const)(
     "%s refuses an outside client behind discovery",
     (tool) =>
       Effect.gen(function* () {
@@ -606,12 +688,19 @@ const linkedProbe = {
   }),
 };
 const LinkedProbeToolkit = Toolkit.make(
+  // Fork: acts_as_caller and the environment link tools.
+  Tool.make("acts_as_caller", linkedProbe).annotate(
+    McpSchema.EnabledWhen,
+    McpInvocationContext.hiddenFromOutsideClients,
+  ),
   Tool.make("reads", linkedProbe),
   Tool.make("writes", linkedProbe),
   Tool.make("writes_with_capability", linkedProbe),
   Tool.make("writes_threads", linkedProbe),
   Tool.make("starts_threads", linkedProbe),
   Tool.make("writes_environment", linkedProbe),
+  Tool.make("t3_environment_link", linkedProbe),
+  Tool.make("t3_environment_unlink", linkedProbe),
 );
 /** Runs here, and tells whether `environmentId` reached the handler. */
 const ranHere = <P extends object>(params: P) =>
@@ -623,6 +712,9 @@ const makeLinkedProbeServer = () => {
   const layerPeerClient = Layer.succeed(
     PeerMcpClient.PeerMcpClient,
     PeerMcpClient.PeerMcpClient.of({
+      // Fork: the fork's peer client also uploads attachments and starts runs.
+      uploadAttachment: () => Effect.die("unused peer upload"),
+      start: Effect.void,
       call: (input) =>
         // oxlint-disable-next-line t3code/no-inline-schema-compile -- each tool call carries its own response schema
         Schema.decodeEffect(input.success)({
@@ -637,17 +729,22 @@ const makeLinkedProbeServer = () => {
   return McpHttpServer.toolkitRegistration(
     LinkedProbeToolkit,
     McpToolAccess.toLayer(LinkedProbeToolkit, {
+      acts_as_caller: McpToolAccess.actsAsCaller(ranHere),
       reads: McpToolAccess.reads(ranHere),
       writes: McpToolAccess.writes(ranHere),
       writes_with_capability: McpToolAccess.writesWithCapability(ranHere),
       writes_threads: McpToolAccess.writesThreads((input) => [input.threadId], ranHere),
       starts_threads: McpToolAccess.startsThreads((input) => input, ranHere, "stamped"),
       writes_environment: McpToolAccess.writesEnvironment(ranHere),
+      t3_environment_link: McpToolAccess.writesEnvironment(ranHere),
+      t3_environment_unlink: McpToolAccess.writesEnvironment(ranHere),
     }),
   ).pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provide(layerPeerForwarding),
     Layer.provideMerge(layerThreads),
+    // Fork: linked calls read PeerForwarding when they run, so the stand-in replaces the base one.
+    Layer.merge(layerPeerForwarding),
   );
 };
 
@@ -675,6 +772,19 @@ it.layer(makeLinkedProbeServer())("linked tool access", (it) => {
       { environmentId: box },
       "writes_environment in environment-box",
     ],
+    // Fork: environment links are changed only by this environment's own full-access callers.
+    ["t3_environment_link", fullAccess, { environmentId: box }, "saw environmentId"],
+    ["t3_environment_link", fullAccess, { environmentId: here }, "saw environmentId"],
+    ["t3_environment_unlink", fullAccess, { environmentId: box }, "saw environmentId"],
+    ["t3_environment_unlink", fullAccess, { environmentId: here }, "saw environmentId"],
+    ["t3_environment_link", supervised, { environmentId: box }, "capability_denied"],
+    ["t3_environment_unlink", supervised, { environmentId: box }, "capability_denied"],
+    ["t3_environment_link", linkedClient, { environmentId: box }, "capability_denied"],
+    ["t3_environment_unlink", linkedClient, { environmentId: box }, "capability_denied"],
+    ["t3_environment_link", fullAccessLinkedClient, { environmentId: box }, "capability_denied"],
+    ["t3_environment_link", fullAccessLinkedClient, { environmentId: here }, "capability_denied"],
+    ["t3_environment_unlink", fullAccessLinkedClient, { environmentId: box }, "capability_denied"],
+    ["t3_environment_unlink", fullAccessLinkedClient, { environmentId: here }, "capability_denied"],
 
     // A thread id names a thread where the call runs, and is checked there.
     [
@@ -691,6 +801,17 @@ it.layer(makeLinkedProbeServer())("linked tool access", (it) => {
     ],
   ] as const)("a linked %s from %o with %o: %s", ([tool, scope, args, expected]) =>
     call(tool, scope, args).pipe(Effect.map((outcome) => expect(outcome).toBe(expected))),
+  );
+
+  // Fork: a linked environment never acts as a thread here.
+  it.effect("refuses a linked environment to a tool that acts as its calling thread", () =>
+    Effect.gen(function* () {
+      for (const scope of [linkedClient, fullAccessLinkedClient]) {
+        expect(
+          yield* call("acts_as_caller", scope, { environmentId: EnvironmentId.make("other") }),
+        ).toBe("thread_credential_required");
+      }
+    }),
   );
 });
 
