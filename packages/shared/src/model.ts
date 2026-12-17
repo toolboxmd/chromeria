@@ -295,17 +295,16 @@ export function getProviderOptionCurrentValue(
   // Reported values are display-only; callers that build dispatch options omit this context.
   const reportedValue = getReportedOptionValue(descriptor.id, selection, reportedSelection);
   if (reportedValue !== undefined) return reportedValue;
-  // Without an explicit variant none is sent, which is exactly the catalog's Default choice.
   if (
     descriptor.type === "select" &&
     descriptor.id === "variant" &&
     selection &&
-    !hasExplicitOption &&
-    descriptor.options.some((option) => option.id === DEFAULT_VARIANT_CHOICE_ID)
+    (!hasExplicitOption || descriptor.currentValue === DEFAULT_VARIANT_CHOICE_ID)
   ) {
-    return DEFAULT_VARIANT_CHOICE_ID;
+    if (descriptor.options.some((option) => option.id === DEFAULT_VARIANT_CHOICE_ID))
+      return DEFAULT_VARIANT_CHOICE_ID;
+    return descriptor.options.find((option) => option.isDefault)?.id;
   }
-  if (descriptor.id === "variant" && selection && !hasExplicitOption) return undefined;
   if (descriptor.type === "boolean") {
     return descriptor.currentValue;
   }
@@ -364,12 +363,18 @@ export function buildExplicitProviderOptionSelectionsFromDescriptors(
   descriptors: ReadonlyArray<ProviderOptionDescriptor> | null | undefined,
   selections: ReadonlyArray<ProviderOptionSelection> | null | undefined,
 ): Array<ProviderOptionSelection> | undefined {
-  if (!selections || selections.length === 0) {
-    return undefined;
-  }
   const explicitIds = new Set(
-    withLegacyUltracodeEffort(descriptors, selections).map(({ id }) => id),
+    withLegacyUltracodeEffort(descriptors, selections ?? []).map(({ id }) => id),
   );
+  for (const descriptor of descriptors ?? []) {
+    if (
+      descriptor.id === "variant" &&
+      descriptor.type === "select" &&
+      descriptor.options.some((option) => option.isDefault)
+    ) {
+      explicitIds.add(descriptor.id);
+    }
+  }
   const normalized = buildProviderOptionSelectionsFromDescriptors(descriptors)?.filter(
     (selection) => explicitIds.has(selection.id),
   );
@@ -568,8 +573,13 @@ export function normalizeSelectionOptions(
   driver: string | undefined,
   capabilities: ModelCapabilities | null | undefined,
 ): ModelSelection {
-  if (!capabilities || !selection.options?.length || driver === "antigravity") return selection;
-  let selections = selection.options;
+  if (
+    !capabilities ||
+    driver === "antigravity" ||
+    (!selection.options?.length && driver !== "opencode")
+  )
+    return selection;
+  let selections = selection.options ?? [];
   if (driver === "codex") {
     const saved = getModelSelectionStringOptionValue(selection, "serviceTier");
     const tier = capabilities.optionDescriptors?.find(({ id }) => id === "serviceTier");
