@@ -88,6 +88,7 @@ vi.mock(import("../../speech/browserVoiceInput"), () => ({
       }),
     },
     cancelRecording() {},
+    dispose() {},
     deleteRecording() {},
   })) as never,
 }));
