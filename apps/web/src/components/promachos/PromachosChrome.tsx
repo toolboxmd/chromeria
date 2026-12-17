@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   findPromachosNoticeSubagent,
+  PROMACHOS_AGENT_ICON as AGENT,
   type PromachosNotice,
   type PromachosNoticeTone,
 } from "@t3tools/client-runtime/promachos/items";
@@ -120,8 +121,69 @@ export function PromachosLine(
   );
 }
 
-function PromachosNoticeIndicator({ tone }: { tone: PromachosNoticeTone }) {
+function PromachosAgentBadgeMark({ tone }: { tone: PromachosNoticeTone }) {
+  const { cx, cy, r } = AGENT.badge;
   switch (tone) {
+    case "running":
+      return (
+        <>
+          <circle cx={cx} cy={cy} r={r} fill={AGENT.running.fill} />
+          {AGENT.running.dotsX.map((x) => (
+            <circle key={x} cx={x} cy={cy} r={AGENT.running.dotR} fill={AGENT.running.dot} />
+          ))}
+        </>
+      );
+    case "completed":
+    case "warning":
+      return (
+        <>
+          <circle cx={cx} cy={cy} r={r} fill={AGENT[tone].fill} />
+          <path d={AGENT[tone].path} stroke={AGENT.badgeMark} />
+        </>
+      );
+    case "failed":
+      return (
+        <>
+          <circle cx={cx} cy={cy} r={r} fill={AGENT.failed.fill} />
+          <path d={AGENT.failed.path} stroke={AGENT.badgeMark} />
+          <circle cx={cx} cy={AGENT.failed.dotY} r={1} fill={AGENT.badgeMark} />
+        </>
+      );
+    case "neutral":
+      return null;
+  }
+}
+
+/** The robot head that marks another agent's work, badged with how that work stands. */
+function PromachosAgentIndicator({ tone }: { tone: PromachosNoticeTone }) {
+  return (
+    <svg
+      aria-hidden="true"
+      data-promachos-agent-icon={tone}
+      width={AGENT.size}
+      height={AGENT.size}
+      viewBox={AGENT.viewBox}
+      fill="none"
+      strokeWidth={AGENT.strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      overflow="visible"
+      className="shrink-0 text-muted-foreground"
+    >
+      <rect {...AGENT.head} stroke="currentColor" />
+      <path d={AGENT.ears} stroke="currentColor" />
+      <path d={AGENT.eyes} stroke="currentColor" />
+      {tone === "neutral" ? null : (
+        <circle {...AGENT.badge} stroke="var(--background)" strokeWidth={3} />
+      )}
+      <PromachosAgentBadgeMark tone={tone} />
+    </svg>
+  );
+}
+
+function PromachosNoticeIndicator({ notice }: { notice: PromachosNotice }) {
+  if (notice.agent) return <PromachosAgentIndicator tone={notice.tone} />;
+  switch (notice.tone) {
     case "completed":
       return (
         <CheckIcon aria-hidden="true" className="size-3 shrink-0 text-success-foreground/80" />
@@ -158,13 +220,13 @@ function PromachosNoticeRowContent({
           onClick={onOpen}
           className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full px-3 py-0.5 text-muted-foreground/85 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
-          <PromachosNoticeIndicator tone={notice.tone} />
+          <PromachosNoticeIndicator notice={notice} />
           <span className="min-w-0 truncate">{notice.label}</span>
           <ChevronRightIcon aria-hidden="true" className="size-3 shrink-0 opacity-60" />
         </button>
       ) : (
         <div className="inline-flex min-w-0 max-w-full items-center gap-1.5 px-3 py-0.5">
-          <PromachosNoticeIndicator tone={notice.tone} />
+          <PromachosNoticeIndicator notice={notice} />
           <span className="min-w-0 truncate">{notice.label}</span>
         </div>
       )}

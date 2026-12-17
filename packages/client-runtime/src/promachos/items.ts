@@ -31,9 +31,27 @@ export interface PromachosNoticeTarget {
 export interface PromachosNotice {
   readonly label: string;
   readonly tone: PromachosNoticeTone;
+  /** Set when the notice reports work another agent does, so it shows that agent. */
+  readonly agent?: true | undefined;
   readonly target?: PromachosNoticeTarget | undefined;
   readonly voiceCallReceipt?: VoiceCallReceipt | undefined;
 }
+
+/** The approved agent mark: a line robot head with a status badge at its lower right. */
+export const PROMACHOS_AGENT_ICON = {
+  size: 22,
+  viewBox: "0 0 26 26",
+  strokeWidth: 1.75,
+  head: { x: 3, y: 7, width: 18, height: 13, rx: 4 },
+  ears: "M11 7V3H8M3 12H1m20 0h2",
+  eyes: "M9 12v2m6-2v2",
+  badge: { cx: 20, cy: 19, r: 6.5 },
+  badgeMark: "#18181b",
+  running: { fill: "#2f3033", dot: "#f4f4f5", dotsX: [17, 20, 23], dotR: 1 },
+  completed: { fill: "#47dbab", path: "M17 19l2 2 4-4" },
+  failed: { fill: "#ff7169", path: "M20 15.5v4", dotY: 22.2 },
+  warning: { fill: "#f5b94a", path: "M17 19h6" },
+} as const;
 
 /**
  * Exhaustive classification of every V2 turn item for Promachos mode.
@@ -61,10 +79,12 @@ export function promachosTurnItemDisposition(
       return item.level === "warning" || item.level === "error" ? "notice" : "hide";
     case "compaction":
       return item.status === "failed" ? "keep" : "hide";
+    case "notification":
+      // A shell command's exit is technical detail, like the command row itself.
+      return item.source.kind === "command" ? "hide" : "notice";
     case "handoff":
     case "fork":
     case "subagent":
-    case "notification":
       return "notice";
     case "reasoning":
     case "todo_list":
@@ -115,9 +135,13 @@ export function promachosNoticeForTurnItem(
             : item.outcome === "cancelled"
               ? "warning"
               : "neutral";
+      const agent =
+        item.source.kind === "subagent" || item.source.kind === "delegated_task"
+          ? { agent: true as const }
+          : {};
       // Multi-task Run group / aggregate notices must not link to one arbitrary member.
       if (item.source.kind === "delegated_task" && item.source.taskIds.length > 1) {
-        return { label, tone };
+        return { label, tone, ...agent };
       }
       const childThreadId = notificationChildThreadId(item.source);
       const subagentId = notificationSubagentId(item.source);
@@ -133,7 +157,7 @@ export function promachosNoticeForTurnItem(
               ...(taskIds !== undefined ? { taskIds } : {}),
             }
           : undefined;
-      return target === undefined ? { label, tone } : { label, tone, target };
+      return target === undefined ? { label, tone, ...agent } : { label, tone, ...agent, target };
     }
     case "subagent": {
       const label = cleanPromachosNoticeLabel(item.title || fallbackLabel || "");
@@ -154,7 +178,7 @@ export function promachosNoticeForTurnItem(
         subagentId: item.subagentId,
         ...(item.remoteChild !== undefined ? { remoteChild: item.remoteChild } : {}),
       };
-      return { label, tone, target };
+      return { label, tone, agent: true, target };
     }
     case "system_notice": {
       if (item.voiceCallReceipt !== undefined) {
@@ -238,7 +262,7 @@ export function isPromachosNoticeEqual(
 ): boolean {
   if (a === b) return true;
   if (a === undefined || b === undefined) return false;
-  if (a.label !== b.label || a.tone !== b.tone) return false;
+  if (a.label !== b.label || a.tone !== b.tone || a.agent !== b.agent) return false;
   if (a.voiceCallReceipt !== b.voiceCallReceipt) {
     if (
       a.voiceCallReceipt === undefined ||
