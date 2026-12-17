@@ -5,6 +5,7 @@ import {
   type McpServerProjectOverrides,
   type McpServers,
   type ModelSelection,
+  overlayPrismRoleKits,
   PROJECT_FILE_BACKED_SETTINGS,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   type ProjectFileBackedSettingKey,
@@ -185,7 +186,15 @@ function resolveProjectOverrides(
         continue;
       }
     }
-    effective[key] = value;
+    effective[key] =
+      key === "prismRoles"
+        ? overlayPrismRoleKits(
+            settings.prismRoles,
+            value as NonNullable<typeof overrides.prismRoles>,
+          )
+        : key === "spectrum"
+          ? { ...settings.spectrum, ...overrides.spectrum }
+          : value;
     sources[key] = "project";
   }
   const textGeneration = effective.textGenerationModelSelection as ModelSelection;
@@ -289,15 +298,32 @@ export function clearProjectSettingsOverrides(
   return Object.keys(next).length === 0 ? null : next;
 }
 
+function mergeRegenerableIgnoredPaths(
+  machine: ReadonlyArray<string>,
+  project: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  if (project.length === 0) return machine;
+  if (machine.length === 0) return project;
+  return [...new Set([...machine, ...project])];
+}
+
 export function resolveWorktreeCleanup(
   settings: ServerSettings,
   projectId: ProjectId | null,
 ): WorktreeCleanupRules {
   const policy = resolveProjectSettings(settings, projectId).settings.worktreeCleanup;
-  if (policy?.mode === "custom") return policy.rules;
+  if (policy?.mode === "custom")
+    return {
+      ...policy.rules,
+      regenerableIgnoredPaths: mergeRegenerableIgnoredPaths(
+        settings.storageCleanup.regenerableIgnoredPaths,
+        policy.rules.regenerableIgnoredPaths,
+      ),
+    };
   if (policy?.mode === "off")
     return {
       worktreeKeepWhen: settings.storageCleanup.worktreeKeepWhen,
+      regenerableIgnoredPaths: settings.storageCleanup.regenerableIgnoredPaths,
       worktreeAfterDays: null,
       worktreeSettledAfterDays: null,
       worktreeOnMerge: false,
@@ -306,6 +332,7 @@ export function resolveWorktreeCleanup(
     };
   const {
     worktreeKeepWhen,
+    regenerableIgnoredPaths,
     worktreeAfterDays,
     worktreeSettledAfterDays,
     worktreeOnMerge,
@@ -314,6 +341,7 @@ export function resolveWorktreeCleanup(
   } = settings.storageCleanup;
   return {
     worktreeKeepWhen,
+    regenerableIgnoredPaths,
     worktreeAfterDays,
     worktreeSettledAfterDays,
     worktreeOnMerge,
