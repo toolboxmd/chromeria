@@ -390,6 +390,54 @@ describe("ScheduledTasksSettings", () => {
     await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
   });
 
+  it("opens a command task as its command and saves only an edited command", async () => {
+    setup();
+    const commandTask: ScheduledTask = {
+      ...task,
+      threadId: null,
+      purposeIntent: { version: 1, intent: { type: "unscoped" } },
+      command: {
+        command: "/usr/local/bin/sweep",
+        run: null,
+        failureStreak: 0,
+        lastSuccessfulRunId: null,
+      },
+    };
+    state.tasks = [commandTask];
+    state.upsert.mockReturnValue(
+      Effect.succeed({
+        task: { ...commandTask, command: { ...commandTask.command!, command: "sweep --all" } },
+      }),
+    );
+    await using _screen = await render(<ScheduledTasksSettings taskId={task.id} />);
+    const dialog = page.getByRole("dialog");
+    const command = dialog.getByRole("textbox", { name: "Shell command" });
+    await expect.element(command).toHaveValue("/usr/local/bin/sweep");
+    expect(dialog.getByRole("textbox", { name: "Prompt", exact: true }).query()).toBeNull();
+    expect(dialog.getByText("Model", { exact: true }).query()).toBeNull();
+    expect(dialog.getByText("Destination", { exact: true }).query()).toBeNull();
+
+    await dialog.getByRole("button", { name: "Save task" }).click();
+    await vi.waitFor(() => expect(state.upsert).toHaveBeenCalledTimes(1));
+    const unchanged = state.upsert.mock.lastCall?.[1];
+    expect(unchanged.input).not.toHaveProperty("shellCommand");
+    expect(unchanged.input).toMatchObject({
+      prompt: task.prompt,
+      modelSelection: task.modelSelection,
+    });
+
+    await _screen.rerender(<ScheduledTasksSettings />);
+    await _screen.rerender(<ScheduledTasksSettings taskId={task.id} />);
+    await userEvent.fill(page.getByRole("textbox", { name: "Shell command" }), " sweep --all ");
+    await page.getByRole("button", { name: "Save task" }).click();
+    await vi.waitFor(() =>
+      expect(state.upsert).toHaveBeenLastCalledWith(expect.anything(), {
+        environmentId,
+        input: expect.objectContaining({ shellCommand: "sweep --all", prompt: task.prompt }),
+      }),
+    );
+  });
+
   it("blocks saving while the task subscription is failed and keeps the draft", async () => {
     setup();
     const registry = AtomRegistry.make();

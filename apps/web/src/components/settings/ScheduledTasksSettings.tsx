@@ -208,6 +208,7 @@ const EMPTY_DRAFT: DraftState = {
   runtimeMode: "full-access",
   interactionMode: "default",
   gateScript: "",
+  command: null,
   signatureEnabled: false,
   ...WEBHOOK_SIGNATURE_DEFAULTS,
   signatureSecret: "",
@@ -1451,14 +1452,22 @@ function ScheduledTaskEditorForm({
       );
       return;
     }
-    const selection = activeSelection;
+    // A command task runs no agent, so it saves its stored prompt and model back unchanged.
+    const command = draft.command?.trim() ?? null;
+    const selection = command === null ? activeSelection : draft.modelSelection;
     if (
       !draft.title.trim() ||
       !draft.prompt.trim() ||
+      command === "" ||
       !projects.some((project) => project.id === selectedProjectId) ||
       selection === null
     ) {
-      reportFailure(gt`Scheduled task is incomplete`, gt`Add a title, prompt, project, and model.`);
+      reportFailure(
+        gt`Scheduled task is incomplete`,
+        command === null
+          ? gt`Add a title, prompt, project, and model.`
+          : gt`Add a title, command, and project.`,
+      );
       return;
     }
     const parsedFilters = parseWebhookFilterDrafts(draft.filters, messages);
@@ -1533,6 +1542,7 @@ function ScheduledTaskEditorForm({
         draft.runtimeMode,
       interactionMode: draft.interactionMode,
       ...(offersGateScripts ? { gateScript: draft.gateScript.trim() || null } : {}),
+      ...(command === null || command === task?.command?.command ? {} : { shellCommand: command }),
       creationSource: "web",
     };
     // Lock before React renders, and keep successful creates locked until the form closes.
@@ -1547,18 +1557,36 @@ function ScheduledTaskEditorForm({
       }
       return;
     }
+    // Servers before command edits drop the field and save the rest.
+    if (
+      input.shellCommand !== undefined &&
+      result.value.task.command?.command !== input.shellCommand
+    ) {
+      submissionPending.current = false;
+      reportFailure(
+        gt`Command not changed`,
+        gt`This environment runs an older Chromeria. Update it to change a task's command.`,
+      );
+      return;
+    }
     onClose();
   };
+
+  const commandTask = draft.command !== null;
 
   return (
     <>
       <DialogHeader>
         <DialogTitle>{draft.editingId ? gt`Edit task` : gt`New task`}</DialogTitle>
         <DialogDescription>
-          <T>
-            Run a prompt automatically on an interval, at a fixed time, once at a set date, or when
-            a webhook is called.
-          </T>
+          {commandTask ? (
+            <T>Runs a shell command in the project checkout on a schedule. No agent starts.</T>
+          ) : (
+            <T>
+              Run a prompt automatically on an interval, at a fixed time, once at a set date, or
+              when a webhook is called.
+            </T>
+          )}
         </DialogDescription>
       </DialogHeader>
 
@@ -1657,26 +1685,41 @@ function ScheduledTaskEditorForm({
             />
           </Field>
 
-          <ScheduledTaskDestination
-            environmentId={environmentId}
-            projectId={selectedProjectId}
-            threadId={draft.threadId ? (draft.threadId as ThreadId) : null}
-            threadMode={draft.threadMode}
-            // Without thread modes there is no way back to a new thread each run, so stay read-only.
-            disabled={saving || !connected || !offersThreadModes}
-            onSelect={(threadId) => setDraft((current) => ({ ...current, threadId }))}
-            onThreadModeChange={
-              offersThreadModes
-                ? (threadMode) =>
-                    setDraft((current) => ({
-                      ...(threadMode === "new_thread" ? unbindDraftFromThread(current) : current),
-                      threadMode,
-                    }))
-                : undefined
-            }
-          />
+          {commandTask ? (
+            <Field label={gt`Shell command`} htmlFor="scheduled-task-command">
+              <Textarea
+                id="scheduled-task-command"
+                className="max-h-64 overflow-y-auto"
+                dir="ltr"
+                value={draft.command ?? ""}
+                onChange={(event) =>
+                  setDraft((current) => ({ ...current, command: event.target.value }))
+                }
+              />
+            </Field>
+          ) : (
+            <ScheduledTaskDestination
+              environmentId={environmentId}
+              projectId={selectedProjectId}
+              threadId={draft.threadId ? (draft.threadId as ThreadId) : null}
+              threadMode={draft.threadMode}
+              // Without thread modes there is no way back to a new thread each run, so stay read-only.
+              disabled={saving || !connected || !offersThreadModes}
+              onSelect={(threadId) => setDraft((current) => ({ ...current, threadId }))}
+              onThreadModeChange={
+                offersThreadModes
+                  ? (threadMode) =>
+                      setDraft((current) => ({
+                        ...(threadMode === "new_thread" ? unbindDraftFromThread(current) : current),
+                        threadMode,
+                      }))
+                  : undefined
+              }
+            />
+          )}
 
-          {draft.threadMode === "continue" &&
+          {!commandTask &&
+          draft.threadMode === "continue" &&
           environment?.serverConfig?.environment.capabilities.scheduledTaskSendMode === true ? (
             <Field
               label={gt({ context: "how a scheduled task sends its prompt" })`Delivery`}
@@ -1749,32 +1792,36 @@ function ScheduledTaskEditorForm({
               </Select>
             </Field>
 
-            <Field label={gt`Workspace`} htmlFor="scheduled-task-workspace">
-              <Select
-                value={draft.workspaceMode}
-                onValueChange={(value) =>
-                  setDraft((current) => ({ ...current, workspaceMode: value as WorkspaceMode }))
-                }
-              >
-                <SelectTrigger size="sm" id="scheduled-task-workspace">
-                  <SelectValue>{messages(WORKSPACE_MODE_LABELS[draft.workspaceMode])}</SelectValue>
-                </SelectTrigger>
-                <SelectPopup>
-                  <SelectItem value="worktree">
-                    <T>Create a new worktree</T>
-                  </SelectItem>
-                  <SelectItem value="root">
-                    <T>Use the project checkout</T>
-                  </SelectItem>
-                  <SelectItem value="existing_worktree">
-                    <T>Use a specific checkout</T>
-                  </SelectItem>
-                </SelectPopup>
-              </Select>
-            </Field>
+            {commandTask ? null : (
+              <Field label={gt`Workspace`} htmlFor="scheduled-task-workspace">
+                <Select
+                  value={draft.workspaceMode}
+                  onValueChange={(value) =>
+                    setDraft((current) => ({ ...current, workspaceMode: value as WorkspaceMode }))
+                  }
+                >
+                  <SelectTrigger size="sm" id="scheduled-task-workspace">
+                    <SelectValue>
+                      {messages(WORKSPACE_MODE_LABELS[draft.workspaceMode])}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="worktree">
+                      <T>Create a new worktree</T>
+                    </SelectItem>
+                    <SelectItem value="root">
+                      <T>Use the project checkout</T>
+                    </SelectItem>
+                    <SelectItem value="existing_worktree">
+                      <T>Use a specific checkout</T>
+                    </SelectItem>
+                  </SelectPopup>
+                </Select>
+              </Field>
+            )}
           </div>
 
-          {draft.workspaceMode === "worktree" ? (
+          {!commandTask && draft.workspaceMode === "worktree" ? (
             <Field label={gt`Base branch`} htmlFor="scheduled-task-base-ref">
               <WorktreeBaseBranchPicker
                 key={`${environmentId}:${selectedProjectId}`}
@@ -1791,7 +1838,7 @@ function ScheduledTaskEditorForm({
               />
             </Field>
           ) : null}
-          {draft.workspaceMode === "existing_worktree" ? (
+          {!commandTask && draft.workspaceMode === "existing_worktree" ? (
             <Field label={gt`Checkout path`} htmlFor="scheduled-task-checkout">
               <Input
                 id="scheduled-task-checkout"
@@ -1826,61 +1873,72 @@ function ScheduledTaskEditorForm({
               <ChromeriaFeatureMark />
             </span>
           </div>
-          <Field label={gt`Prompt`} htmlFor="scheduled-task-prompt">
-            <Textarea
-              id="scheduled-task-prompt"
-              className="max-h-64 overflow-y-auto"
-              placeholder={gt`What should the agent do each time this runs?`}
-              dir={markdownProseDirection(draft.prompt)}
-              value={draft.prompt}
-              onChange={(event) =>
-                setDraft((current) => ({ ...current, prompt: event.target.value }))
-              }
-            />
-          </Field>
-
-          <Field label={gt`Model`}>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <ProviderModelPicker
-                environmentId={environmentId}
-                // The saved selection only seeds new threads; bound runs ignore it.
-                disabled={saving || !connected || draft.threadId !== ""}
-                activeInstanceId={shownInstanceId}
-                model={shownModel}
-                lockedProvider={null}
-                instanceEntries={instanceEntries}
-                modelOptionsByInstance={modelOptionsByInstance}
-                isComposerOwned={false}
-                triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                onInstanceModelChange={(instanceId, model) => {
-                  if (instanceId === activeSelection?.instanceId && model === activeSelection.model)
-                    return;
-                  setDraft((current) => ({
-                    ...current,
-                    modelSelection: createModelSelection(instanceId, model),
-                  }));
-                }}
-              />
-              {!draft.threadId && activeSelection && activeEntry ? (
-                <TraitsPicker
-                  provider={activeEntry.driverKind}
-                  models={activeEntry.models}
-                  model={activeModel}
-                  modelOptions={activeSelection.options ?? []}
-                  allowPromptInjectedEffort={false}
-                  includePlanAgent={selectsPlanAgent(activeSelection.options)}
-                  disabled={saving || !connected}
-                  triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                  onModelOptionsChange={(options) =>
-                    setDraft((current) => ({
-                      ...current,
-                      modelSelection: createModelSelection(activeInstanceId, activeModel, options),
-                    }))
+          {commandTask ? null : (
+            <>
+              <Field label={gt`Prompt`} htmlFor="scheduled-task-prompt">
+                <Textarea
+                  id="scheduled-task-prompt"
+                  className="max-h-64 overflow-y-auto"
+                  placeholder={gt`What should the agent do each time this runs?`}
+                  dir={markdownProseDirection(draft.prompt)}
+                  value={draft.prompt}
+                  onChange={(event) =>
+                    setDraft((current) => ({ ...current, prompt: event.target.value }))
                   }
                 />
-              ) : null}
-            </div>
-          </Field>
+              </Field>
+
+              <Field label={gt`Model`}>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <ProviderModelPicker
+                    environmentId={environmentId}
+                    // The saved selection only seeds new threads; bound runs ignore it.
+                    disabled={saving || !connected || draft.threadId !== ""}
+                    activeInstanceId={shownInstanceId}
+                    model={shownModel}
+                    lockedProvider={null}
+                    instanceEntries={instanceEntries}
+                    modelOptionsByInstance={modelOptionsByInstance}
+                    isComposerOwned={false}
+                    triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                    onInstanceModelChange={(instanceId, model) => {
+                      if (
+                        instanceId === activeSelection?.instanceId &&
+                        model === activeSelection.model
+                      )
+                        return;
+                      setDraft((current) => ({
+                        ...current,
+                        modelSelection: createModelSelection(instanceId, model),
+                      }));
+                    }}
+                  />
+                  {!draft.threadId && activeSelection && activeEntry ? (
+                    <TraitsPicker
+                      provider={activeEntry.driverKind}
+                      models={activeEntry.models}
+                      model={activeModel}
+                      modelOptions={activeSelection.options ?? []}
+                      allowPromptInjectedEffort={false}
+                      includePlanAgent={selectsPlanAgent(activeSelection.options)}
+                      disabled={saving || !connected}
+                      triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                      onModelOptionsChange={(options) =>
+                        setDraft((current) => ({
+                          ...current,
+                          modelSelection: createModelSelection(
+                            activeInstanceId,
+                            activeModel,
+                            options,
+                          ),
+                        }))
+                      }
+                    />
+                  ) : null}
+                </div>
+              </Field>
+            </>
+          )}
 
           <div className="space-y-3">
             {task?.schedule.type === "interval" &&

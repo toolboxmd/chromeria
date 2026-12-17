@@ -231,5 +231,14 @@ export const ScheduledTaskOutcomeCheckUpdateFields = {
   ),
 };
 
+/** Fork fields spread into upstream's `ScheduledTaskUpsertInput`, which Settings saves through. */
+export const ScheduledTaskUpsertForkFields = {
+  /**
+   * A command task's new shell command; omitted keeps it. Named apart from the read model's
+   * `command` so a task spread into an upsert never sends it. A task's kind never changes.
+   */
+  shellCommand: Schema.optional(ShellCommand),
+};
+
 const OutcomeCheckUpdate = Schema.Struct(ScheduledTaskOutcomeCheckUpdateFields);
 export type ScheduledTaskOutcomeCheckUpdate = typeof OutcomeCheckUpdate.Type;

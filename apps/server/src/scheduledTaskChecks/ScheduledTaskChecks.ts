@@ -793,6 +793,128 @@ const decoratedLayer = Layer.effect(
         : inner.runNow(input, options);
     }
 
+    const upsertTask = Effect.fn("ScheduledTaskChecks.upsertTask")(
+      function* (
+        input: ScheduledTaskUpsertInput,
+        options?: Parameters<ScheduledTaskService.ScheduledTaskService["Service"]["upsert"]>[1],
+      ) {
+        const mutation = yield* MutationReceipts.CurrentMutation;
+        if (
+          mutation !== undefined &&
+          Option.isSome(
+            yield* MutationReceipts.confirmed(mutation.request).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            ),
+          )
+        )
+          return yield* inner.upsert(input, options);
+        const now = yield* Clock.currentTimeMillis;
+        // Read before the task: a save landing after this read fails the guard below.
+        const before = input.id === undefined ? null : yield* storedScheduleJson(input.id);
+        const { tasks } = yield* inner.list();
+        const existing =
+          input.id === undefined ? undefined : tasks.find((task) => task.id === input.id);
+        const state =
+          input.id === undefined
+            ? undefined
+            : (yield* states.pipe(Effect.mapError(toTaskError(input.id)))).get(input.id);
+        if (state !== undefined && input.schedule.type === "webhook")
+          return yield* refused(
+            "Webhook tasks cannot have an outcome check, a Prism role or a shell command.",
+            input.id,
+          );
+        // A first run can bind a restricted task to the thread Prism launched for it.
+        if (
+          (state?.lane === "ui" || state?.role === "writer") &&
+          (input.threadId ?? null) !== null &&
+          input.threadId !== existing?.threadId
+        )
+          return yield* refused(
+            state.role === "writer"
+              ? "A writer task must launch on a writing Color, so it cannot be bound to a thread."
+              : "A ui lane task must launch its own thread on the ui lane's Colors, so it cannot be bound to a thread.",
+            input.id,
+          );
+        let schedule = input.schedule;
+        if (schedule.type === "fixed_time") {
+          const effective = effectiveFixedTime(
+            schedule,
+            existing?.schedule,
+            DateTime.zoneToString(DateTime.zoneMakeLocal()),
+          );
+          if ("error" in effective) return yield* refused(effective.error, input.id);
+          schedule = effective.schedule;
+        }
+        // Only fork triggers need this; upstream handles its own schedule changes.
+        const changed =
+          existing === undefined ||
+          !isForkScheduledTaskSchedule(schedule) ||
+          !forkSameSchedule(existing.schedule, schedule);
+        if (
+          input.enabled &&
+          schedule.type === "once" &&
+          "at" in schedule &&
+          (changed || existing?.enabled !== input.enabled) &&
+          Date.parse(schedule.at) <= now
+        )
+          return yield* refused("The one-shot time is in the past.", input.id);
+        if (schedule.type === "fixed_time" && isForkScheduledTaskSchedule(schedule)) {
+          // The server places each time; an unchanged schedule keeps its earlier picks.
+          const previous =
+            existing !== undefined &&
+            existing.schedule.type === "fixed_time" &&
+            isForkScheduledTaskSchedule(existing.schedule)
+              ? existing.schedule.chosen
+              : undefined;
+          const { chosen: _ignored, ...requested } = schedule;
+          const chosen =
+            (schedule.windowMinutes ?? 0) === 0
+              ? undefined
+              : !changed && previous !== undefined
+                ? previous
+                : chooseMinutes(schedule, busyMinutes(tasks, input.id, now), now);
+          schedule = chosen === undefined ? requested : { ...requested, chosen };
+        }
+        const save = inner
+          .upsert({ ...input, schedule }, options)
+          .pipe(
+            Effect.tap(() =>
+              existing?.enabled === false && input.enabled
+                ? PubSub.publish(changes, undefined).pipe(Effect.asVoid)
+                : Effect.void,
+            ),
+          );
+        if (input.id === undefined || input.schedule.type !== "fixed_time")
+          return { task: yield* attach((yield* save).task) };
+        // The merge read the stored task outside upstream's transaction; inside it, a newer
+        // save refuses this one instead of overwriting fields it left out.
+        const taskId = input.id;
+        const unchanged = storedScheduleJson(taskId).pipe(
+          Effect.flatMap((current) =>
+            current === before
+              ? Effect.void
+              : Effect.fail(refused("The task changed while saving; try again.", taskId)),
+          ),
+        );
+        const outer = yield* MutationReceipts.DefinitionExtension;
+        const result = yield* save.pipe(
+          Effect.provideService(MutationReceipts.DefinitionExtension, {
+            definition: outer?.definition,
+            prepare:
+              outer === undefined
+                ? Effect.succeed(unchanged)
+                : outer.prepare.pipe(Effect.map((commit) => Effect.andThen(unchanged, commit))),
+            ...(outer?.accepted === undefined ? {} : { accepted: outer.accepted }),
+          }),
+        );
+        return { task: yield* attach(result.task) };
+      },
+      Effect.catchTags({
+        OrchestratorMcpFailure: (cause) =>
+          Effect.fail(new ScheduledTaskError({ message: cause.message, cause })),
+      }),
+    );
+
     return ScheduledTaskService.ScheduledTaskService.of({
       ...inner,
       awaitCheckedRunPass,
@@ -808,124 +930,45 @@ const decoratedLayer = Layer.effect(
           Stream.map((result) => ({ ...result, tasks: result.tasks.map(withoutCommandOutput) })),
         ),
       streamChanges: Stream.merge(inner.streamChanges ?? Stream.empty, Stream.fromPubSub(changes)),
-      upsert: Effect.fn("ScheduledTaskChecks.upsert")(
-        function* (input, options) {
-          const mutation = yield* MutationReceipts.CurrentMutation;
-          if (
-            mutation !== undefined &&
-            Option.isSome(
-              yield* MutationReceipts.confirmed(mutation.request).pipe(
-                Effect.provideService(SqlClient.SqlClient, sql),
-              ),
-            )
-          )
-            return yield* inner.upsert(input, options);
-          const now = yield* Clock.currentTimeMillis;
-          // Read before the task: a save landing after this read fails the guard below.
-          const before = input.id === undefined ? null : yield* storedScheduleJson(input.id);
-          const { tasks } = yield* inner.list();
-          const existing =
-            input.id === undefined ? undefined : tasks.find((task) => task.id === input.id);
-          const state =
-            input.id === undefined
-              ? undefined
-              : (yield* states.pipe(Effect.mapError(toTaskError(input.id)))).get(input.id);
-          if (state !== undefined && input.schedule.type === "webhook")
-            return yield* refused(
-              "Webhook tasks cannot have an outcome check, a Prism role or a shell command.",
-              input.id,
-            );
-          // A first run can bind a restricted task to the thread Prism launched for it.
-          if (
-            (state?.lane === "ui" || state?.role === "writer") &&
-            (input.threadId ?? null) !== null &&
-            input.threadId !== existing?.threadId
-          )
-            return yield* refused(
-              state.role === "writer"
-                ? "A writer task must launch on a writing Color, so it cannot be bound to a thread."
-                : "A ui lane task must launch its own thread on the ui lane's Colors, so it cannot be bound to a thread.",
-              input.id,
-            );
-          let schedule = input.schedule;
-          if (schedule.type === "fixed_time") {
-            const effective = effectiveFixedTime(
-              schedule,
-              existing?.schedule,
-              DateTime.zoneToString(DateTime.zoneMakeLocal()),
-            );
-            if ("error" in effective) return yield* refused(effective.error, input.id);
-            schedule = effective.schedule;
-          }
-          // Only fork triggers need this; upstream handles its own schedule changes.
-          const changed =
-            existing === undefined ||
-            !isForkScheduledTaskSchedule(schedule) ||
-            !forkSameSchedule(existing.schedule, schedule);
-          if (
-            input.enabled &&
-            schedule.type === "once" &&
-            "at" in schedule &&
-            (changed || existing?.enabled !== input.enabled) &&
-            Date.parse(schedule.at) <= now
-          )
-            return yield* refused("The one-shot time is in the past.", input.id);
-          if (schedule.type === "fixed_time" && isForkScheduledTaskSchedule(schedule)) {
-            // The server places each time; an unchanged schedule keeps its earlier picks.
-            const previous =
-              existing !== undefined &&
-              existing.schedule.type === "fixed_time" &&
-              isForkScheduledTaskSchedule(existing.schedule)
-                ? existing.schedule.chosen
-                : undefined;
-            const { chosen: _ignored, ...requested } = schedule;
-            const chosen =
-              (schedule.windowMinutes ?? 0) === 0
-                ? undefined
-                : !changed && previous !== undefined
-                  ? previous
-                  : chooseMinutes(schedule, busyMinutes(tasks, input.id, now), now);
-            schedule = chosen === undefined ? requested : { ...requested, chosen };
-          }
-          const save = inner
-            .upsert({ ...input, schedule }, options)
-            .pipe(
-              Effect.tap(() =>
-                existing?.enabled === false && input.enabled
-                  ? PubSub.publish(changes, undefined).pipe(Effect.asVoid)
-                  : Effect.void,
-              ),
-            );
-          if (input.id === undefined || input.schedule.type !== "fixed_time")
-            return { task: yield* attach((yield* save).task) };
-          // The merge read the stored task outside upstream's transaction; inside it, a newer
-          // save refuses this one instead of overwriting fields it left out.
+      upsert: Effect.fn("ScheduledTaskChecks.upsert")(function* (request, options) {
+        const { shellCommand: command, ...input } = request;
+        if (command !== undefined) {
+          // Settings edits the command of an existing command task; agents use their tools.
           const taskId = input.id;
-          const unchanged = storedScheduleJson(taskId).pipe(
-            Effect.flatMap((current) =>
-              current === before
-                ? Effect.void
-                : Effect.fail(refused("The task changed while saving; try again.", taskId)),
+          const state =
+            taskId === undefined
+              ? undefined
+              : (yield* states.pipe(Effect.mapError(toTaskError(taskId)))).get(taskId);
+          if (taskId === undefined || state?.kind !== "command")
+            return yield* refused("Only a command task has a shell command.", taskId);
+          const prepare = withSql(
+            runs.prepareSave({
+              taskId,
+              projectId: input.projectId,
+              threadId: null,
+              schedule: input.schedule,
+              fields: { command },
+              actor: "user",
+              actorThreadId: null,
+            }),
+          ).pipe(
+            Effect.map((commit) =>
+              withSql(commit).pipe(Effect.asVoid, Effect.mapError(toTaskError(taskId))),
+            ),
+            Effect.mapError(toTaskError(taskId)),
+          );
+          return yield* runs.withTaskLock(
+            taskId,
+            upsertTask(input, options).pipe(
+              Effect.provideService(MutationReceipts.DefinitionExtension, {
+                definition: { command },
+                prepare,
+              }),
             ),
           );
-          const outer = yield* MutationReceipts.DefinitionExtension;
-          const result = yield* save.pipe(
-            Effect.provideService(MutationReceipts.DefinitionExtension, {
-              definition: outer?.definition,
-              prepare:
-                outer === undefined
-                  ? Effect.succeed(unchanged)
-                  : outer.prepare.pipe(Effect.map((commit) => Effect.andThen(unchanged, commit))),
-              ...(outer?.accepted === undefined ? {} : { accepted: outer.accepted }),
-            }),
-          );
-          return { task: yield* attach(result.task) };
-        },
-        Effect.catchTags({
-          OrchestratorMcpFailure: (cause) =>
-            Effect.fail(new ScheduledTaskError({ message: cause.message, cause })),
-        }),
-      ),
+        }
+        return yield* upsertTask(input, options);
+      }),
       setEnabled: Effect.fn("ScheduledTaskService.ScheduledTaskService.setEnabled")((input) =>
         inner.setEnabled(input).pipe(
           Effect.tap(() =>
