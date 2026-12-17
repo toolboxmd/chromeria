@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  PROMACHOS_AGENT_ICON as AGENT,
   resolvePromachosNoticeTarget,
   type PromachosNotice,
   type PromachosNoticeTone,
@@ -10,6 +11,8 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useGT, useLocale } from "gt-react-native";
 import { use } from "react";
 import { Pressable, View, type ColorValue } from "react-native";
+import Svg, { Circle, Path, Rect } from "react-native-svg";
+import { useResolveClassNames, withUniwind } from "uniwind";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -95,8 +98,74 @@ export function PromachosLine(
   );
 }
 
-function PromachosNoticeIndicator({ tone }: { readonly tone: PromachosNoticeTone }) {
+const ThemedSvg = withUniwind(Svg);
+
+function PromachosAgentBadgeMark({ tone }: { readonly tone: PromachosNoticeTone }) {
+  const { cx, cy, r } = AGENT.badge;
   switch (tone) {
+    case "running":
+      return (
+        <>
+          <Circle cx={cx} cy={cy} r={r} fill={AGENT.running.fill} />
+          {AGENT.running.dotsX.map((x) => (
+            <Circle key={x} cx={x} cy={cy} r={AGENT.running.dotR} fill={AGENT.running.dot} />
+          ))}
+        </>
+      );
+    case "completed":
+    case "warning":
+      return (
+        <>
+          <Circle cx={cx} cy={cy} r={r} fill={AGENT[tone].fill} />
+          <Path d={AGENT[tone].path} stroke={AGENT.badgeMark} />
+        </>
+      );
+    case "failed":
+      return (
+        <>
+          <Circle cx={cx} cy={cy} r={r} fill={AGENT.failed.fill} />
+          <Path d={AGENT.failed.path} stroke={AGENT.badgeMark} />
+          <Circle cx={cx} cy={AGENT.failed.dotY} r={1} fill={AGENT.badgeMark} />
+        </>
+      );
+    case "neutral":
+      return null;
+  }
+}
+
+/** The robot head that marks another agent's work, badged with how that work stands. */
+function PromachosAgentIndicator({ tone }: { readonly tone: PromachosNoticeTone }) {
+  const page = useResolveClassNames("bg-screen").backgroundColor;
+  return (
+    <ThemedSvg
+      width={AGENT.size}
+      height={AGENT.size}
+      viewBox={AGENT.viewBox}
+      fill="none"
+      strokeWidth={AGENT.strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      style={{ overflow: "visible" }}
+      colorClassName="accent-foreground-tertiary"
+    >
+      <Rect {...AGENT.head} stroke="currentColor" />
+      <Path d={AGENT.ears} stroke="currentColor" />
+      <Path d={AGENT.eyes} stroke="currentColor" />
+      {tone === "neutral" ? null : (
+        <Circle
+          {...AGENT.badge}
+          stroke={page === undefined ? undefined : String(page)}
+          strokeWidth={3}
+        />
+      )}
+      <PromachosAgentBadgeMark tone={tone} />
+    </ThemedSvg>
+  );
+}
+
+function PromachosNoticeIndicator({ notice }: { readonly notice: PromachosNotice }) {
+  if (notice.agent) return <PromachosAgentIndicator tone={notice.tone} />;
+  switch (notice.tone) {
     case "completed":
       return <SymbolView name="checkmark" size={12} tintColorClassName="accent-emerald-500" />;
     case "failed":
@@ -117,7 +186,7 @@ function PromachosNoticeRowContent(props: {
   const promachos = use(PromachosChatContext);
   const content = (
     <>
-      <PromachosNoticeIndicator tone={props.notice.tone} />
+      <PromachosNoticeIndicator notice={props.notice} />
       <Text
         numberOfLines={1}
         ellipsizeMode="tail"

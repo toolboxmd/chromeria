@@ -591,6 +591,7 @@ describe("Promachos V2 timeline", () => {
         promachosNotice: {
           label: "Drafter: fix build",
           tone: "completed",
+          agent: true,
           target: {
             threadId: ThreadId.make("child-sub-1"),
             environmentId: null,
@@ -605,6 +606,7 @@ describe("Promachos V2 timeline", () => {
         promachosNotice: {
           label: "Drafter: run tests",
           tone: "completed",
+          agent: true,
           target: {
             threadId: ThreadId.make("child-sub-2"),
             environmentId: null,
@@ -667,6 +669,7 @@ describe("Promachos V2 timeline", () => {
         promachosNotice: {
           label: "Subagent",
           tone: "completed",
+          agent: true,
           target: {
             threadId: ThreadId.make("child-native"),
             environmentId: null,
