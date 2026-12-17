@@ -1,12 +1,11 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as SqlClient from "effect/sql/SqlClient";
 
 import * as KeepAwake from "../background/KeepAwake.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as Settings from "../serverSettings.ts";
-import { machineHasWork, workLease } from "./providerMaintenanceCommandCoordinator.ts";
+import { workLease } from "./providerMaintenanceCommandCoordinator.ts";
 import * as ProviderMaintenanceRunner from "./providerMaintenanceRunner.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 
@@ -15,23 +14,12 @@ const DAY_MS = 86_400_000;
 /** Per installation: its latest release, when it may next be installed, and attempts so far. */
 export type SeenReleases = Map<string, { version: string; installAt: number; attempts: number }>;
 
-export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (
-  machineBusy: Effect.Effect<boolean>,
-  seen: SeenReleases,
-) {
+export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (seen: SeenReleases) {
   const settings = yield* Settings.ServerSettingsService;
-  const sql = yield* SqlClient.SqlClient;
-  const isEligible = Effect.gen(function* () {
-    const current = yield* settings.getSettings;
-    return (
-      current.autoUpdateProviders &&
-      current.enableProviderUpdateChecks &&
-      !(yield* KeepAwake.hasProviderWork) &&
-      // Other T3 servers on this machine run the same CLIs and publish their work as a lease.
-      !(yield* machineBusy)
-    );
-  }).pipe(
-    Effect.provideService(SqlClient.SqlClient, sql),
+  // Fork: provider work here or on another server never defers an automatic update; it runs
+  // like the Update button (toolboxmd/chromeria#638).
+  const isEligible = settings.getSettings.pipe(
+    Effect.map((current) => current.autoUpdateProviders && current.enableProviderUpdateChecks),
     Effect.orElseSucceed(() => false),
   );
   if (!(yield* isEligible)) return;
@@ -60,12 +48,11 @@ export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (
       seen.delete(installation);
       continue;
     }
-    // Compatibility ranges are open-ended, so a release must stay the latest for a day before it
-    // is installed: one pulled or marked broken in that time never is. Whenever the latest release
-    // changes, or comes back, its day starts again. A failed install is retried once, a day later.
+    // Fork: a newly seen latest release installs at once, not after a day (toolboxmd/chromeria#638).
+    // A failed install is retried once, a day later.
     let release = seen.get(installation);
     if (release?.version !== latest) {
-      release = { version: latest, installAt: now + DAY_MS, attempts: 0 };
+      release = { version: latest, installAt: now, attempts: 0 };
       seen.set(installation, release);
     }
     if (now < release.installAt || release.attempts >= 2) continue;
@@ -75,8 +62,8 @@ export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (
       .updateProvider({
         provider: next.driver,
         instanceId,
-        // Only the release that waited out its day. An installer that names no version before
-        // installing is trusted with the one checked here.
+        // Only the release checked here. An installer that names no version before installing is
+        // trusted with it.
         canStart: (version) =>
           version === null || version.replace(/^v/, "") === latest.replace(/^v/, "")
             ? isEligible
@@ -111,7 +98,7 @@ export const layer = Layer.effectDiscard(
     // The first pass waits out startup's provider probes; later ones run every 30 minutes.
     yield* Effect.sleep("5 minutes").pipe(
       Effect.andThen(
-        sweep(machineHasWork(), seen).pipe(
+        sweep(seen).pipe(
           Effect.catchCause((cause) => Effect.logWarning("Provider auto-update failed", { cause })),
           Effect.andThen(Effect.sleep("30 minutes")),
           Effect.forever,
