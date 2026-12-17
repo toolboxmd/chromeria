@@ -70,7 +70,7 @@ export function useThreadListSearchMatches(input: {
   const rankedKeys = useMemo(() => {
     if (search.matches.length === 0) return [];
     const subjectByKey = new Map(
-      filterSearchableThreads(input.threads).map((thread) => [
+      filterSearchableThreads(input.threads, { keepDelegated: true }).map((thread) => [
         threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
         threadSearchSubject(
           thread,

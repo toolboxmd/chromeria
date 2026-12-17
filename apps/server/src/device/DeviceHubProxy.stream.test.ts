@@ -11,7 +11,11 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { HttpRouter, HttpServer } from "effect/http";
 import * as Socket from "effect/socket/Socket";
-import { AuthOrchestrationOperateScope, LOCAL_DEVICE_HOST_ID } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthSessionId,
+  LOCAL_DEVICE_HOST_ID,
+} from "@t3tools/contracts";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -75,7 +79,7 @@ const layerAuth = EnvironmentAuth.layer.pipe(
 it.effect("preserves binary input and admission frames through the real socket proxy", () =>
   Effect.gen(function* () {
     const hub = yield* Effect.acquireRelease(
-      Effect.sync(() => new NodeWS.WebSocketServer({ port: 0 })),
+      Effect.sync(() => new NodeWS.WebSocketServer({ host: "127.0.0.1", port: 0 })),
       (server) =>
         Effect.promise(
           () =>
@@ -148,6 +152,87 @@ it.effect("preserves binary input and admission frames through the real socket p
     );
     yield* sessions.revoke(session.sessionId);
     yield* Effect.promise(() => Promise.all([closed, upstreamClosed.promise]));
+  }),
+);
+
+it.effect("forwards upstream handshake headers on WebSocket upgrades", () =>
+  Effect.gen(function* () {
+    const hub = yield* Effect.acquireRelease(
+      Effect.sync(() => new NodeWS.WebSocketServer({ host: "127.0.0.1", port: 0 })),
+      (server) =>
+        Effect.promise(
+          () =>
+            new Promise<void>((resolve) => {
+              for (const client of server.clients) client.terminate();
+              server.close(() => resolve());
+            }),
+        ),
+    );
+    if (!hub.address())
+      yield* Effect.promise(() => new Promise<void>((resolve) => hub.once("listening", resolve)));
+    const address = hub.address();
+    if (typeof address !== "object" || !address) throw new Error("Missing hub port");
+    const receivedAuthorization = Promise.withResolvers<string | undefined>();
+    hub.on("connection", (socket, request) => {
+      receivedAuthorization.resolve(request.headers.authorization);
+      socket.close();
+    });
+    const services = yield* Layer.build(
+      HttpRouter.serve(DeviceHubProxy.layer, { disableListenLog: true }).pipe(
+        Layer.provideMerge(NodeHttpServer.layerTest),
+        Layer.provide(
+          Layer.mock(SessionStore.SessionStore, {
+            cookieName: "test",
+            legacyCookieName: undefined,
+            awaitInvalidation: () => Effect.never,
+          }),
+        ),
+        Layer.provide(
+          Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
+            authenticateWebSocketUpgrade: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("test"),
+                subject: "test",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationOperateScope],
+              }),
+          } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]),
+        ),
+        Layer.provide(
+          Layer.succeed(DeviceService.DeviceService, {
+            currentReadiness: () =>
+              Effect.succeed({
+                hostId: LOCAL_DEVICE_HOST_ID,
+                hub: { origin: "http://127.0.0.1:1" },
+                upstream: () =>
+                  Effect.succeed({
+                    url: `http://127.0.0.1:${address.port}/v1/leases/lease-1/input`,
+                    headers: { authorization: "Bearer simlock-lease-token" },
+                    protocols: [],
+                  }),
+              }),
+          } as unknown as DeviceService.DeviceService["Service"]),
+        ),
+      ),
+    );
+    const origin = HttpServer.formatAddress(
+      Context.get(services, HttpServer.HttpServer).address,
+    ).replace(/^http/, "ws");
+    const client = yield* Effect.acquireRelease(
+      Effect.sync(
+        () =>
+          new WebSocket(
+            `${origin}/api/device-hub/vendor/serve-sim/helper/ws?device=test&wsTicket=test`,
+          ),
+      ),
+      (socket) => Effect.sync(() => socket.close()),
+    );
+    const closed = new Promise<void>((resolve) =>
+      client.addEventListener("close", () => resolve(), { once: true }),
+    );
+    const authorization = yield* Effect.promise(() => receivedAuthorization.promise);
+    yield* Effect.promise(() => closed);
+    expect(authorization).toBe("Bearer simlock-lease-token");
   }),
 );
 

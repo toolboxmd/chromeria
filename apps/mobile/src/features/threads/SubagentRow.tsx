@@ -5,7 +5,9 @@ import {
   shouldShowInstanceBadge,
 } from "@t3tools/client-runtime/state/provider-instance-display";
 import { resolveSubagentMetadata } from "@t3tools/client-runtime/state/subagent-display";
+import { subagentIconDriver } from "@t3tools/client-runtime/state/subagentRuntime";
 import { formatSubagentEffort } from "@t3tools/client-runtime/state/thread-execution";
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import type {
   EnvironmentId,
   OrchestrationProjectShell,
@@ -31,6 +33,7 @@ type SubagentRowSubagent = Pick<
   OrchestrationV2Subagent,
   | "threadId"
   | "childThreadId"
+  | "remoteChild"
   | "model"
   | "modelSelection"
   | "providerInstanceId"
@@ -52,9 +55,16 @@ export function SubagentRow(props: {
   readonly canOpenRemote?: boolean;
 }) {
   const messages = useMessages();
+  const childTarget = subagentChildTarget(props.subagent);
+  const child = useQuietThreadShell(
+    childTarget === null
+      ? null
+      : scopeThreadRef(childTarget.environmentId ?? props.environmentId, childTarget.threadId),
+  )?.source;
   const presentation = resolveSubagentRowPresentation(
     props.subagent,
     props.canOpenRemote,
+    child,
     messages,
   );
   const detail = presentation.detail;
@@ -202,7 +212,11 @@ export function useSubagentProvider(
   return {
     provider,
     showBadge: provider !== undefined && shouldShowInstanceBadge(provider, providers),
-    driver: provider?.driver ?? (subagent.remoteChild === undefined ? subagent.driver : undefined),
+    driver: subagentIconDriver({
+      remote: subagent.remoteChild,
+      driver: subagent.driver,
+      resolvedDriver: provider?.driver,
+    }),
   };
 }
 
@@ -308,13 +322,17 @@ function SubscribedSubagentMetadataSegments(props: {
   const { environmentId, subagent } = props;
   const subagentProvider = useSubagentProvider(environmentId, subagent);
   const parent = useQuietThreadShell(scopeThreadRef(environmentId, subagent.threadId))?.source;
+  const childTarget = subagentChildTarget(subagent);
+  const childEnvironmentId = childTarget?.environmentId ?? environmentId;
   const child = useQuietThreadShell(
-    subagent.childThreadId === null ? null : scopeThreadRef(environmentId, subagent.childThreadId),
+    childTarget === null ? null : scopeThreadRef(childEnvironmentId, childTarget.threadId),
   )?.source;
   const parentProject = useProject(
     parent ? scopeProjectRef(environmentId, parent.projectId) : null,
   );
-  const childProject = useProject(child ? scopeProjectRef(environmentId, child.projectId) : null);
+  const childProject = useProject(
+    child ? scopeProjectRef(childEnvironmentId, child.projectId) : null,
+  );
   return (
     <ResolvedSubagentMetadataSegments
       subagent={subagent}
