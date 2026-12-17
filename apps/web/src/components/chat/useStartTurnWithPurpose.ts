@@ -37,8 +37,10 @@ export function purposeIntentForTurn(
 }
 
 /** Starts a turn, recording the destination thread's purpose when the caller did not choose one. */
-export function useStartTurnWithPurpose() {
-  const dispatchThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
+export function useStartTurnWithPurpose(
+  command: typeof threadEnvironment.startTurn = threadEnvironment.startTurn,
+) {
+  const dispatchThreadTurn = useOrchestrationCommand(command, {
     reportFailure: false,
   });
   return (request: Parameters<typeof dispatchThreadTurn>[0]) => {

@@ -12,8 +12,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import * as Clipboard from "expo-clipboard";
 import { useMessages, T, useGT } from "gt-react-native";
-
-import { useState } from "react";
+import { use, useState } from "react";
 import { Pressable, View } from "react-native";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -22,6 +21,7 @@ import { useDeadlinePassed } from "../../lib/clock";
 import { notifyClipboardWriteStart } from "../../lib/clipboardWriteObserver";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { PromachosChatContext } from "../promachos/PromachosChatContext";
 
 export function UsageLimitRecoveryCard({
   thread,
@@ -233,6 +233,7 @@ function RecoveryAction(props: {
   readonly disabled: boolean;
   readonly onPress: () => void;
 }) {
+  const promachos = use(PromachosChatContext);
   return (
     <Pressable
       accessibilityRole={props.role ?? "button"}
@@ -246,7 +247,9 @@ function RecoveryAction(props: {
         className={
           props.disabled
             ? "text-sm font-t3-medium text-foreground-muted"
-            : "text-sm font-t3-medium text-primary"
+            : promachos && props.role === "link"
+              ? "text-sm font-t3-medium text-md-link"
+              : "text-sm font-t3-medium text-primary"
         }
       >
         {props.label}
