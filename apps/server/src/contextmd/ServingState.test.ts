@@ -11,6 +11,7 @@ import type { Candidate, MomentKind, Profile, Selection } from "./Selection.ts";
 import type { CueReply } from "./Cue.ts";
 import {
   DENY_BUDGET_BYTES,
+  PRUNE_OLD_SQL,
   SERVE_BUDGET_BYTES,
   ServingState,
   isHoldout,
@@ -1691,6 +1692,18 @@ describe("ServingState shown evidence", () => {
       ).n,
       0,
     );
+    h.db.close();
+  });
+
+  it("finds every pruned row through an index, never a table scan (#1388)", () => {
+    const h = makeHarness();
+    for (const [table, sql] of Object.entries(PRUNE_OLD_SQL)) {
+      const plan = h.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(0, 2000) as Array<{
+        detail: string;
+      }>;
+      const scans = plan.map((row) => row.detail).filter((detail) => detail.startsWith("SCAN"));
+      assert.deepStrictEqual(scans, [], table);
+    }
     h.db.close();
   });
 
