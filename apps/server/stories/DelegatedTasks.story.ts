@@ -26,9 +26,10 @@ describe("Spec: Delegated Completion Delivery", () => {
       Story.emit(Provider.steerUpdated(child, { status: "pending" })),
       Story.emit(Provider.turnCompleted(child)),
       Story.turnStarts(child, "check the tests too"),
+      // Fork: a follow-up stays on the original task, so the parent has only its first wake.
       Story.projection(parent, (p) => {
-        assert.lengthOf(p.subagents, 2);
-        assert.isNull(p.subagents[1]?.result);
+        assert.lengthOf(p.subagents, 1);
+        assert.lengthOf(p.runs, 2);
       }),
       Story.emit(Provider.assistantMessage(child, "TESTS_REVIEWED")),
       Story.emit(Provider.turnCompleted(child)),

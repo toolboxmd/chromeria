@@ -10,7 +10,6 @@ import {
   OrchestratorMcpFailure,
   orchestratorMcpReadOnlySubagentSend,
   type ProjectId,
-  type ProviderInstanceId,
   type ProviderInteractionMode,
   type RuntimeMode,
   ThreadId,
@@ -22,7 +21,6 @@ import {
   threadLinkCandidates,
   threadLinkRefs,
 } from "@t3tools/shared/threadLinks";
-import { hasPendingBackgroundSubagent } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -33,6 +31,8 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
 import { fencingLinkOrigin } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { CurrentRequest, CommandIndex } from "./McpRequestReceipts.ts";
+import * as Ref from "effect/Ref";
 
 const delegatedTaskPrefix = "thread:delegated-task:";
 
@@ -205,7 +205,10 @@ export const loadCaller = Effect.fn("mcp.loadCaller")(function* () {
       scope,
       threads,
       caller: undefined,
-      limits: McpInvocationContext.clientModeCeiling(scope.client),
+      limits: McpInvocationContext.applyRuntimeModeCeiling(
+        scope.authority?.ceiling ?? McpInvocationContext.clientModeCeiling(scope.client),
+        scope.runtimeModeCeiling,
+      ),
     } satisfies Caller;
   }
   const caller = yield* threads
@@ -217,11 +220,22 @@ export const loadCaller = Effect.fn("mcp.loadCaller")(function* () {
       message: "The calling thread was not found.",
     });
   }
+  if (
+    scope.client !== undefined &&
+    !(scope.thread?.voiceCall === true && scope.client.access === "read-only")
+  )
+    yield* assertTargetWithinLimits(McpInvocationContext.clientModeCeiling(scope.client), caller);
   return {
     scope,
     threads,
     caller,
-    limits: { runtimeMode: caller.runtimeMode, interactionMode: caller.interactionMode },
+    limits: McpInvocationContext.applyRuntimeModeCeiling(
+      McpInvocationContext.intersectModes(
+        { runtimeMode: caller.runtimeMode, interactionMode: caller.interactionMode },
+        scope.authority?.ceiling ?? scope.legacyPeerCeiling,
+      ),
+      scope.runtimeModeCeiling,
+    ),
   } satisfies Caller;
 });
 
@@ -273,24 +287,11 @@ export const assertSendableThread = (
       )
     : Effect.void;
 
-/** Background subagents retain credentials until provider exit; archived threads and other instances cannot act. */
-export const isLiveCallerShell = (
-  shell: Pick<
-    OrchestrationV2ThreadShell,
-    "archivedAt" | "activeRunId" | "providerInstanceId" | "pendingBackgroundTasks"
-  > | null,
-  providerInstanceId: ProviderInstanceId | undefined,
-) =>
-  shell !== null &&
-  shell.archivedAt === null &&
-  shell.providerInstanceId === providerInstanceId &&
-  (shell.activeRunId !== null ||
-    hasPendingBackgroundSubagent(shell.pendingBackgroundTasks, providerInstanceId));
-
 /** Thread callers need a live run or its background subagent in an unarchived thread. OAuth clients rely on their session and ceiling. */
 export function assertLiveCaller({ caller, scope }: Caller) {
   if (caller === undefined) return Effect.void;
-  return isLiveCallerShell(caller, scope.thread?.providerInstanceId)
+  if (scope.thread?.voiceCall === true && caller.archivedAt === null) return Effect.void;
+  return McpInvocationContext.isLiveCallerShell(caller, scope.thread?.providerInstanceId)
     ? Effect.void
     : Effect.fail(
         new OrchestratorMcpFailure({
@@ -362,7 +363,7 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
   }
   const projection = yield* context.threads
     .getProjectThreadRecords({ projectId: shell.projectId, threadId: targetId }, fields, {
-      turnItemTypes: ["user_input_request"],
+      turnItemTypes: ["user_input_request", "approval_request"],
       ...filter,
     })
     .pipe(
@@ -378,34 +379,13 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
   return { ...context, projection };
 });
 
-// Return recoverable handles before common MCP client timeouts and T3 Connect's ~100 s idle drop.
-export const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
-export const MAX_WAIT_TIMEOUT_MS = 45_000;
-
-export const validateThreadWaitTimeoutMs = (
-  timeoutMs: number | undefined,
-): Effect.Effect<number, OrchestratorMcpFailure> => {
-  if (timeoutMs === undefined) return Effect.succeed(DEFAULT_WAIT_TIMEOUT_MS);
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 1) {
-    return Effect.fail(
-      new OrchestratorMcpFailure({
-        code: "invalid_request",
-        message: `timeoutMs (${timeoutMs}) must be between 1 and ${MAX_WAIT_TIMEOUT_MS} ms for t3_thread_wait (default ${DEFAULT_WAIT_TIMEOUT_MS}).`,
-      }),
-    );
-  }
-  if (timeoutMs > MAX_WAIT_TIMEOUT_MS) {
-    return Effect.fail(
-      new OrchestratorMcpFailure({
-        code: "invalid_request",
-        message: `timeoutMs (${timeoutMs}) exceeds the ${MAX_WAIT_TIMEOUT_MS} ms maximum for t3_thread_wait. Pass timeoutMs <= ${MAX_WAIT_TIMEOUT_MS} (default ${DEFAULT_WAIT_TIMEOUT_MS}) and call again on timeout.`,
-      }),
-    );
-  }
-  return Effect.succeed(timeoutMs);
-};
-
 export const newCommandId = Effect.fn("mcp.newCommandId")(function* () {
+  const identity = yield* CurrentRequest;
+  const counter = yield* CommandIndex;
+  if (identity !== undefined && counter !== undefined)
+    return CommandId.make(
+      `mcp:request:${identity.id}:${yield* Ref.getAndUpdate(counter, (index) => index + 1)}`,
+    );
   const random = yield* SecureRandom.SecureRandom;
   return CommandId.make(`mcp:${yield* random.uuidV4()}`);
 });
