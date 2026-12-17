@@ -1,3 +1,4 @@
+import { PromachosVoiceSettingsSection } from "./PromachosVoiceSettingsSection";
 import { ReadAloudSettingsSection } from "./ReadAloudSettingsSection";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
@@ -2061,6 +2062,7 @@ export function VoiceSettingsPanel() {
         </AdvancedSettings>
       </SettingsSection>
       <ReadAloudSettingsSection />
+      <PromachosVoiceSettingsSection />
     </SettingsPageContainer>
   );
 }

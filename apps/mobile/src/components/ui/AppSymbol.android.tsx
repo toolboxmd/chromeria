@@ -102,7 +102,9 @@ import IconListTree from "@tabler/icons-react-native/IconListTree";
 import IconMenu2 from "@tabler/icons-react-native/IconMenu2";
 import IconMessageCircleQuestion from "@tabler/icons-react-native/IconMessageCircleQuestion";
 import IconMessage from "@tabler/icons-react-native/IconMessage";
+import IconMessages from "@tabler/icons-react-native/IconMessages";
 import IconMail from "@tabler/icons-react-native/IconMail";
+import IconPaperclip from "@tabler/icons-react-native/IconPaperclip";
 import IconMessageDots from "@tabler/icons-react-native/IconMessageDots";
 import IconMessagePlus from "@tabler/icons-react-native/IconMessagePlus";
 import IconMinus from "@tabler/icons-react-native/IconMinus";
@@ -132,6 +134,8 @@ import IconShare from "@tabler/icons-react-native/IconShare";
 import IconServer from "@tabler/icons-react-native/IconServer";
 import IconSettings from "@tabler/icons-react-native/IconSettings";
 import IconStack2 from "@tabler/icons-react-native/IconStack2";
+// oxlint-disable-next-line t3code/no-sparkles-icon -- Android equivalent of the user-selected Promachos symbol.
+import IconSparkles from "@tabler/icons-react-native/IconSparkles";
 import IconStar from "@tabler/icons-react-native/IconStar";
 import IconStarFilled from "@tabler/icons-react-native/IconStarFilled";
 import IconStethoscope from "@tabler/icons-react-native/IconStethoscope";
@@ -234,6 +238,7 @@ const ANDROID_ICON_BY_SF_SYMBOL = {
   moon: IconMoon,
   "ellipsis.circle": IconDotsCircleHorizontal,
   "envelope.badge": IconMail,
+  "envelope.fill": IconMail,
   "exclamationmark.triangle": IconAlertTriangle,
   "exclamationmark.circle": IconAlertCircle,
   "exclamationmark.circle.fill": IconAlertCircleFilled,
@@ -266,6 +271,7 @@ const ANDROID_ICON_BY_SF_SYMBOL = {
   mic: IconMicrophone,
   paintbrush: IconPalette,
   pencil: IconPencil,
+  paperclip: IconPaperclip,
   "pencil.circle": IconPencil,
   "person.crop.circle": IconUserCircle,
   "person.crop.circle.badge.exclamationmark.fill": IconUserExclamation,
@@ -301,6 +307,7 @@ const ANDROID_ICON_BY_SF_SYMBOL = {
   "square.grid.2x2": IconApps,
   "square.split.2x1": IconLayoutColumns,
   star: IconStar,
+  sparkles: IconSparkles,
   "star.fill": IconStarFilled,
   "sun.max": IconSun,
   "stop.fill": IconPlayerStopFilled,
@@ -315,7 +322,7 @@ const ANDROID_ICON_BY_SF_SYMBOL = {
   "questionmark.circle.fill": IconHelpCircleFilled,
   "exclamationmark.shield": IconShieldQuestion,
   "exclamationmark.shield.fill": IconShieldExclamation,
-  "bubble.left.and.bubble.right": IconMessage,
+  "bubble.left.and.bubble.right": IconMessages,
   "bubble.left": IconMessage,
   "plus.bubble": IconMessagePlus,
   "ellipsis.bubble": IconMessageDots,
