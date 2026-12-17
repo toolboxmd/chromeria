@@ -332,6 +332,53 @@ interface Claim {
   readonly probe?: string;
 }
 
+/** Batched deletes `pruneOld` runs on the event loop; each must find its rows through an index. */
+export const PRUNE_OLD_SQL = {
+  candidates: `DELETE FROM candidates
+   WHERE id IN (
+     SELECT c.id FROM candidates c
+     JOIN moments m ON m.id = c.moment_id
+     WHERE m.received_at < ?
+       AND c.matcher != 'great_library'
+       AND (c.stage IS NULL OR c.stage NOT IN ('reserved', 'applying'))
+     LIMIT ?
+   )`,
+  claims: `DELETE FROM claims
+   WHERE delivery IN (
+     SELECT d.delivery FROM deliveries d
+     WHERE d.created_at < ?
+       AND d.stage NOT IN ('reserved', 'applying')
+       AND NOT EXISTS (
+         SELECT 1 FROM claims c JOIN candidates k ON k.id = c.candidate_id
+         WHERE c.delivery = d.delivery AND k.matcher = 'great_library'
+       )
+     LIMIT ?
+   )`,
+  deliveries: `DELETE FROM deliveries
+   WHERE rowid IN (
+     SELECT d.rowid FROM deliveries d
+     WHERE d.created_at < ?
+       AND d.stage NOT IN ('reserved', 'applying')
+       AND NOT EXISTS (
+         SELECT 1 FROM claims c JOIN candidates k ON k.id = c.candidate_id
+         WHERE c.delivery = d.delivery AND k.matcher = 'great_library'
+       )
+     LIMIT ?
+   )`,
+  moments: `DELETE FROM moments
+   WHERE id IN (
+     SELECT m.id FROM moments m
+     WHERE m.received_at < ?
+       AND NOT EXISTS (SELECT 1 FROM candidates c WHERE c.moment_id = m.id)
+       AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.moment_id = m.id)
+     LIMIT ?
+   )`,
+  reads: `DELETE FROM reads
+   WHERE rowid IN (
+     SELECT rowid FROM reads WHERE read_at < ? AND pending_tool_use_id IS NULL LIMIT ?
+   )`,
+} as const;
+
 export class ServingState {
   private readonly db: NodeSqlite.DatabaseSync;
   private readonly stmts = new Map<string, NodeSqlite.StatementSync>();
@@ -364,6 +411,11 @@ export class ServingState {
       ON claims(harness, session) WHERE kind = 'deny' AND settled = 1 AND evidence = 'projection' AND checked IS NULL`);
     db.exec(`CREATE INDEX IF NOT EXISTS moments_received_at
       ON moments(received_at)`);
+    // pruneOld runs on the event loop; without these it scans deliveries once per old moment.
+    db.exec("CREATE INDEX IF NOT EXISTS deliveries_moment ON deliveries(moment_id)");
+    db.exec("CREATE INDEX IF NOT EXISTS deliveries_created ON deliveries(created_at)");
+    db.exec(`CREATE INDEX IF NOT EXISTS reads_settled_at
+      ON reads(read_at) WHERE pending_tool_use_id IS NULL`);
     // Before user_version 1, moments.server_ms held seconds; convert those rows once.
     this.tx(() => {
       const { user_version } = this.get<{ user_version: number }>("PRAGMA user_version")!;
@@ -466,79 +518,9 @@ export class ServingState {
     const cutoff = now - retentionDays * 86_400;
     return this.tx(() => {
       let deleted = 0;
-      deleted += Number(
-        this.run(
-          `DELETE FROM candidates
-           WHERE id IN (
-             SELECT c.id FROM candidates c
-             JOIN moments m ON m.id = c.moment_id
-             WHERE m.received_at < ?
-               AND c.matcher != 'great_library'
-               AND (c.stage IS NULL OR c.stage NOT IN ('reserved', 'applying'))
-             LIMIT ?
-           )`,
-          cutoff,
-          batchLimit,
-        ).changes,
-      );
-      deleted += Number(
-        this.run(
-          `DELETE FROM claims
-           WHERE delivery IN (
-             SELECT d.delivery FROM deliveries d
-             WHERE d.created_at < ?
-               AND d.stage NOT IN ('reserved', 'applying')
-               AND NOT EXISTS (
-                 SELECT 1 FROM claims c JOIN candidates k ON k.id = c.candidate_id
-                 WHERE c.delivery = d.delivery AND k.matcher = 'great_library'
-               )
-             LIMIT ?
-           )`,
-          cutoff,
-          batchLimit,
-        ).changes,
-      );
-      deleted += Number(
-        this.run(
-          `DELETE FROM deliveries
-           WHERE rowid IN (
-             SELECT d.rowid FROM deliveries d
-             WHERE d.created_at < ?
-               AND d.stage NOT IN ('reserved', 'applying')
-               AND NOT EXISTS (
-                 SELECT 1 FROM claims c JOIN candidates k ON k.id = c.candidate_id
-                 WHERE c.delivery = d.delivery AND k.matcher = 'great_library'
-               )
-             LIMIT ?
-           )`,
-          cutoff,
-          batchLimit,
-        ).changes,
-      );
-      deleted += Number(
-        this.run(
-          `DELETE FROM moments
-           WHERE id IN (
-             SELECT m.id FROM moments m
-             WHERE m.received_at < ?
-               AND NOT EXISTS (SELECT 1 FROM candidates c WHERE c.moment_id = m.id)
-               AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.moment_id = m.id)
-             LIMIT ?
-           )`,
-          cutoff,
-          batchLimit,
-        ).changes,
-      );
-      deleted += Number(
-        this.run(
-          `DELETE FROM reads
-           WHERE rowid IN (
-             SELECT rowid FROM reads WHERE read_at < ? AND pending_tool_use_id IS NULL LIMIT ?
-           )`,
-          cutoff,
-          batchLimit,
-        ).changes,
-      );
+      for (const sql of Object.values(PRUNE_OLD_SQL)) {
+        deleted += Number(this.run(sql, cutoff, batchLimit).changes);
+      }
       deleted += Number(
         this.run("DELETE FROM heartbeats WHERE at < (SELECT MAX(at) FROM heartbeats)").changes,
       );
