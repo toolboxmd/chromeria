@@ -3847,10 +3847,21 @@ it.live(
           });
 
         yield* activate(b, target);
-        yield* completeActive(b, target, "dev-1217-target-r1-end");
         yield* activate(b, narrowTarget);
-        yield* completeActive(b, narrowTarget, "dev-1217-narrow-r1-end");
         yield* completeActive(a, parent, "dev-1217-launch-parent-r1-end");
+
+        // The first run keeps its tools, within the original launch grant.
+        const rename = yield* nativeCall(b, target, "t3_thread_update", {
+          threadId: target,
+          action: "rename",
+          title: "Still working",
+        });
+        expect(rename.isError, json(rename.content)).not.toBe(true);
+        expect((yield* b.threads.getThreadShell(target))?.title).toBe("Still working");
+        expect((yield* nativeCall(b, target, "device_list", {})).isError).not.toBe(true);
+        expect((yield* nativeCall(b, narrowTarget, "device_list", {})).isError).toBe(true);
+        yield* completeActive(b, target, "dev-1217-target-r1-end");
+        yield* completeActive(b, narrowTarget, "dev-1217-narrow-r1-end");
 
         // No live authority at all: unattributed agent run is refused.
         yield* b.threads.dispatch({
