@@ -1,4 +1,5 @@
 import * as ClientState from "@t3tools/client-runtime/state/client-state";
+import { mirrorDesktopCookies } from "../rpc/cookieMirrorConnection.ts";
 import { Connection, type ConnectionTarget } from "@t3tools/client-runtime/connection";
 import { ClientCapabilities } from "@t3tools/client-runtime/platform";
 import type { ServerConfigSubscriptionOptions } from "@t3tools/client-runtime/state/server";
@@ -63,6 +64,7 @@ const layerProvidedClientConnection = layerClientState.pipe(
   Layer.provideMerge(
     Connection.layerWithOptions({
       ...WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
+      onReady: mirrorDesktopCookies,
       pingInterval: "10 seconds",
     }),
   ),
