@@ -27,18 +27,33 @@ const encodeImportSource = Schema.encodeSync(BrowserImportSource);
 const decodeDesktopImportInput = Schema.decodeUnknownSync(DesktopPreviewImportCookiesInputSchema);
 const chromiumKeychainSecret = "fixture-chromium-keychain-secret";
 
-vi.mock("@napi-rs/keyring", () => ({
-  AsyncEntry: class {
-    readonly getPassword: () => Promise<string | undefined>;
-
-    constructor(service: string, account: string) {
-      this.getPassword = async () =>
-        service === "Chromium Safe Storage" && account === "Chromium"
-          ? chromiumKeychainSecret
-          : undefined;
-    }
-  },
-}));
+// The fork reads the Keychain on a worker (ChromiumKeys.ts); this answers as that worker would.
+vi.mock("node:worker_threads", async () => {
+  const { EventEmitter } = await import("node:events");
+  return {
+    Worker: class extends EventEmitter {
+      constructor(
+        _path: string,
+        options: { readonly workerData: { readonly service: string; readonly account: string } },
+      ) {
+        super();
+        const { service, account } = options.workerData;
+        queueMicrotask(() =>
+          this.emit(
+            "message",
+            service === "Chromium Safe Storage" && account === "Chromium"
+              ? { secret: chromiumKeychainSecret }
+              : { reason: "keychainItemMissing" },
+          ),
+        );
+      }
+      unref() {}
+      async terminate() {
+        return 0;
+      }
+    },
+  };
+});
 
 const layerRejectedBeforeSession = Layer.succeed(
   BrowserSession.BrowserSession,
@@ -287,5 +302,48 @@ describe("BrowserImport.checkBrowserImportPolicy", () => {
         assert.include(yield* outcome(unreadable), "could not be read");
       }
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+const cookie = {
+  url: "https://rejected.example/path",
+  name: "session",
+  value: "value",
+  domain: undefined,
+  path: "/",
+  secure: true,
+  httpOnly: true,
+  expirationDate: undefined,
+  sameSite: "lax" as const,
+};
+
+// Fork: anti-bot verdict cookies (datadome) are never imported.
+describe("BrowserImport.writeCookies", () => {
+  it.effect("flushes the store after writing, and reports success if the flush fails", () =>
+    Effect.gen(function* () {
+      const events: Array<string> = [];
+      const result = yield* BrowserImport.writeCookies(
+        {
+          cookies: {
+            set: () => {
+              events.push("set");
+              return Promise.resolve();
+            },
+            flushStore: () => {
+              events.push("flush");
+              return Promise.reject(new Error("fixture flush failure"));
+            },
+          },
+        },
+        {
+          cookies: [cookie, { ...cookie, name: "datadome" }, cookie],
+          undecryptable: 0,
+          undecryptableHosts: [],
+        },
+      );
+
+      assert.deepEqual(events, ["set", "set", "flush"]);
+      assert.deepEqual(result, { imported: 2, skipped: 1, skippedDomains: [] });
+    }),
   );
 });
