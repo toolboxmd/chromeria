@@ -121,6 +121,50 @@ export interface TranscriptionPostProcessingResult {
   transcription: string;
 }
 
+/** Drivers whose text-generation runners read image attachments; the captcha solver needs eyes. */
+export const IMAGE_TEXT_GENERATION_DRIVERS: ReadonlySet<string> = new Set([
+  "codex",
+  "claudeAgent",
+  "opencode",
+]);
+
+export type CaptchaWidgetKind = "type" | "click" | "drag" | "press" | "select";
+
+/** One further click of a multi-click answer: an image grid's remaining tiles and its Verify. */
+export interface CaptchaAnswerStep {
+  readonly locator?: string | undefined;
+  readonly x?: number | undefined;
+  readonly y?: number | undefined;
+}
+
+export interface CaptchaAnswerGenerationInput {
+  cwd: string;
+  modelSelection: ModelSelection;
+  projectId?: ProjectId | null | undefined;
+  attachments?: ReadonlyArray<ChatAttachment> | undefined;
+  /** The page accessibility tree, so the solver can name refs and locators, not pixels. */
+  accessibilityTree?: string | undefined;
+  /** Error from the previous pass's failed action, so the solver avoids repeating a bad target. */
+  previousFailure?: string | undefined;
+  /** Bounds the model's answer once the provider is ready, not for it to start. */
+  responseTimeout?: `${number} ${Duration.Unit}` | undefined;
+}
+
+export interface CaptchaAnswerGenerationResult {
+  present: boolean;
+  kind?: CaptchaWidgetKind | undefined;
+  text?: string | undefined;
+  locator?: string | undefined;
+  x?: number | undefined;
+  y?: number | undefined;
+  source?: string | undefined;
+  target?: string | undefined;
+  key?: string | undefined;
+  values?: ReadonlyArray<string> | undefined;
+  /** The clicks that follow the first action, in order; a grid answers every tile and Verify at once. */
+  steps?: ReadonlyArray<CaptchaAnswerStep> | undefined;
+}
+
 export interface ProviderTextGeneration {
   readonly generateTranscriptionPostProcessing: (
     input: TranscriptionPostProcessingInput,
@@ -145,4 +189,8 @@ export interface ProviderTextGeneration {
   readonly generateReviewGuide: (
     input: ReviewGuideGenerationInput,
   ) => Effect.Effect<ReviewGuideGenerationResult, TextGenerationError>;
+
+  readonly generateCaptchaAnswer: (
+    input: CaptchaAnswerGenerationInput,
+  ) => Effect.Effect<CaptchaAnswerGenerationResult, TextGenerationError>;
 }
