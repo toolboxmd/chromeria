@@ -1,11 +1,14 @@
 import type { ProviderInstanceId } from "@t3tools/contracts";
 import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Scope from "effect/Scope";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { fileInstallingMarker } from "./providerMaintenanceCommandCoordinator.ts";
@@ -22,9 +25,42 @@ interface InstanceGate {
   readonly turnstile: Semaphore.Semaphore;
   readonly room: Semaphore.Semaphore;
   readonly sessions: Set<RunningSession>;
+  readonly healthyStartMs: number[];
 }
 
 const ROOM_PERMITS = Number.MAX_SAFE_INTEGER;
+
+// Twice the observed p99 (22.143 s) for 1,105 completed first delegated starts, rounded up.
+const FALLBACK_START_MS = 45_000;
+const MAX_START_WAIT_MS = 180_000;
+
+export class ProviderUpdateWaitEnded extends Schema.TaggedError<ProviderUpdateWaitEnded>()(
+  "ProviderUpdateWaitEnded",
+  { reason: Schema.Literals(["expired", "retired", "stopped"]) },
+) {
+  override get message() {
+    switch (this.reason) {
+      case "expired":
+        return "Waiting for provider update exceeded the startup budget.";
+      case "retired":
+        return "The provider instance was retired while waiting for its update.";
+      case "stopped":
+        return "Provider startup was stopped while waiting for its update.";
+    }
+  }
+}
+
+export const failWhenRetired = (retired: Effect.Effect<void> | undefined) =>
+  retired?.pipe(Effect.andThen(Effect.fail(new ProviderUpdateWaitEnded({ reason: "retired" }))));
+
+export type InstallationWait<E> = (
+  permit: Effect.Effect<void, ProviderUpdateWaitEnded>,
+) => Effect.Effect<void, E>;
+
+export class TurnInstallationWait extends Context.Reference<InstallationWait<Error>>(
+  "t3/provider/TurnInstallationWait",
+  { defaultValue: () => (permit) => permit },
+) {}
 
 /** One driver's CLI at one location; a `null` location matches the driver's CLI anywhere. */
 export interface Installation {
@@ -45,11 +81,14 @@ export class ProviderInstallationGate extends Context.Service<
   ProviderInstallationGate,
   {
     /** Runs provider work once no update of the instance's installation is running or waiting. */
-    readonly execute: <A, E, R>(
+    readonly execute: <A, E, R, WaitError = never>(
       instanceId: ProviderInstanceId,
       effect: Effect.Effect<A, E, R>,
+      wait?: InstallationWait<WaitError>,
+      retired?: Effect.Effect<never, WaitError>,
+      retryOpen?: (error: E) => Effect.Effect<boolean>,
       session?: RunningSession,
-    ) => Effect.Effect<A, E, R>;
+    ) => Effect.Effect<A, E | WaitError, R>;
     /**
      * Runs an installation update after the instances' in-flight work, excluding new work. Naming
      * the `installation` also holds back new work on other T3 servers on this machine.
@@ -112,6 +151,7 @@ export const make = (marker: InstallingMarker) => {
         turnstile: Semaphore.makeUnsafe(1),
         room: Semaphore.makeUnsafe(ROOM_PERMITS),
         sessions: new Set<RunningSession>(),
+        healthyStartMs: [],
       };
       gates.set(instanceId, gate);
       return gate;
@@ -119,24 +159,22 @@ export const make = (marker: InstallingMarker) => {
   let resolveInstallation = (_instanceId: ProviderInstanceId): Effect.Effect<Installation | null> =>
     Effect.succeed(null);
 
-  const execute = Effect.fn("ProviderInstallationGate.execute")(function* <A, E, R>(
+  const execute = Effect.fn("ProviderInstallationGate.execute")(function* <
+    A,
+    E,
+    R,
+    WaitError = never,
+  >(
     instanceId: ProviderInstanceId,
     effect: Effect.Effect<A, E, R>,
+    wait?: InstallationWait<WaitError>,
+    retired?: Effect.Effect<never, WaitError>,
+    retryOpen?: (error: E) => Effect.Effect<boolean>,
     session?: RunningSession,
   ) {
-    // Waited for before taking a permit, so this server's own update can still drain its work.
-    const installation = yield* resolveInstallation(instanceId);
-    if (installation !== null) {
-      yield* marker.isInstalling(installation).pipe(
-        Effect.repeat({
-          while: (installing) => installing,
-          schedule: Schedule.spaced("1 second"),
-        }),
-      );
-    }
+    const clock = yield* Clock.Clock;
     const gate = yield* gateFor(instanceId);
-    yield* gate.turnstile.withPermits(1)(Effect.void);
-    return yield* gate.room.withPermit(
+    const tracked =
       session === undefined
         ? effect
         : Effect.gen(function* () {
@@ -146,8 +184,64 @@ export const make = (marker: InstallingMarker) => {
               Effect.sync(() => gate.sessions.delete(session)),
             );
             return yield* effect;
-          }),
+          });
+    const open = Effect.scopedWith((scope) =>
+      Effect.gen(function* () {
+        // Waited for before taking a permit, so this server's own update can still drain its work.
+        const installation = yield* resolveInstallation(instanceId);
+        if (installation !== null) {
+          yield* marker.isInstalling(installation).pipe(
+            Effect.repeat({
+              while: (installing) => installing,
+              schedule: Schedule.spaced("1 second"),
+            }),
+          );
+        }
+        const room = Scope.provide(scope)(gate.room.takeScoped(1));
+        if (!wait) {
+          yield* gate.turnstile.withPermit(room);
+          return yield* tracked;
+        }
+        const started = clock.monotonicTimeNanosUnsafe();
+        let retryDeadline: bigint | undefined;
+        if (Option.isNone(yield* gate.turnstile.withPermitsIfAvailable(1)(room))) {
+          const budget = Math.min(
+            MAX_START_WAIT_MS,
+            Math.max(FALLBACK_START_MS, ...gate.healthyStartMs.map((ms) => ms * 2)),
+          );
+          retryDeadline = started + BigInt(Math.ceil(budget * 1e6));
+          const permit = gate.turnstile.withPermit(room).pipe(
+            Effect.timeoutOrElse({
+              duration: budget,
+              orElse: () => Effect.fail(new ProviderUpdateWaitEnded({ reason: "expired" })),
+            }),
+            Effect.provideService(Clock.Clock, clock),
+          );
+          yield* wait(permit);
+        }
+        const deadline = retryDeadline;
+        const opened = yield* deadline === undefined || retryOpen === undefined
+          ? tracked
+          : tracked.pipe(
+              Effect.catch((error) =>
+                Effect.gen(function* () {
+                  if (
+                    !(yield* retryOpen(error)) ||
+                    clock.monotonicTimeNanosUnsafe() >= deadline ||
+                    Option.isNone(yield* gate.turnstile.withPermitsIfAvailable(1)(Effect.void))
+                  )
+                    return yield* Effect.fail(error);
+                  // The original permit still pins this installation and selection.
+                  return yield* tracked;
+                }),
+              ),
+            );
+        gate.healthyStartMs.push(Number(clock.monotonicTimeNanosUnsafe() - started) / 1e6);
+        if (gate.healthyStartMs.length > 32) gate.healthyStartMs.shift();
+        return opened;
+      }),
     );
+    return yield* retired === undefined ? open : Effect.raceFirst(retired, open);
   });
 
   const update = Effect.fn("ProviderInstallationGate.update")(function* <A, E, R>(
