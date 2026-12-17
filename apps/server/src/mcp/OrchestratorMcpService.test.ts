@@ -2660,7 +2660,12 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           completedAt: null,
         });
         const dependencies = layerOrchestratorMcp({
-          wrapThreadLaunch: (real) => ({ ...real, isNonGitProject: () => Effect.succeed(false) }),
+          wrapThreadLaunch: (real) => ({
+            ...real,
+            isNonGitProject: () => Effect.succeed(false),
+            // The fixture's projects live outside the launch service's store; no nested repos.
+            childWorktreeRepositories: () => Effect.undefined,
+          }),
           wrapThreads: (real) => ({
             ...real,
             hasReceipt: () => Effect.succeed(false),

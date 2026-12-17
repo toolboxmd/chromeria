@@ -3407,7 +3407,8 @@ describe("storage cleanup reports and local file policies", () => {
           setBranchReadStderr,
         } = yield* cleanupFixture();
         const changed = { outcome: "kept", reason: "Repository or branch changed" };
-        yield* command(worktree, ["switch", "--orphan", "other"]);
+        // An orphan branch would be kept as a missing ref and never followed; take a born one.
+        yield* command(worktree, ["switch", "-c", "other"]);
         expect((yield* service.runNow).entries[0]).toMatchObject(changed);
         yield* command(worktree, ["tag", "feature", "feature"]);
         // Newer Git refuses to create a tag named HEAD, but still reads one.

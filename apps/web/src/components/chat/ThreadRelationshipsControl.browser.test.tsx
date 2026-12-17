@@ -362,6 +362,22 @@ it("shows a queued follow-up to a linked-environment thread in that thread's one
     updatedAt: DateTime.makeUnsafe(startedAt),
   });
   state.remoteShells.set("linked/remote-thread", { title: "Remote work" });
+  // Fork: a linked child's running state comes from its shell in the thread graph.
+  state.relatedShells = [
+    {
+      environmentId: remoteChild.environmentId,
+      shell: {
+        id: remoteChild.threadId,
+        title: "Remote work",
+        activityRunStatus: "running",
+        lineage: {
+          parentThreadId: projection.thread.id,
+          relationshipToParent: "subagent",
+          sideChat: false,
+        },
+      },
+    },
+  ];
   state.projection = {
     ...projection,
     subagents: [

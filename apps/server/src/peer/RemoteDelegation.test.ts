@@ -3593,9 +3593,8 @@ it.effect.each(
         );
         expect(yield* Ref.get(thread.interrupted)).toBe(0);
         if (!cancel) expect(yield* Ref.get(thread.launchIds)).toHaveLength(1);
-        expect(yield* b.linkedSessions).toHaveLength(
-          restriction === "revoked link" ? 0 : restriction === "replaced link" ? 2 : 1,
-        );
+        // Relinking ends the replaced session there, as unlinking does.
+        expect(yield* b.linkedSessions).toHaveLength(restriction === "revoked link" ? 0 : 1);
       }),
     ).pipe(Effect.provide(layerLoopbackServerTest)),
 );

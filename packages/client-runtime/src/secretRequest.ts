@@ -26,7 +26,8 @@ export const secretRequestPrivacyLabel = (_item: SecretRequestItem, resolve: M =
   resolve(msg("Kept out of chat"));
 
 export const secretRequestPrivacyNote = (
-  item: Pick<SecretRequestItem, "destination">,
+  // Upstream callers still name a delivery; the fork delivers every value the same private way.
+  item: Partial<Pick<SecretRequestItem, "destination">> & { readonly delivery?: string },
   resolve: M = mSource,
 ) =>
   item.destination === undefined
