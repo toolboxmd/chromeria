@@ -7,6 +7,7 @@ import {
   type OrchestrationMessageContext,
   type ProjectId,
   type ProviderInteractionMode,
+  type PurposeIntent,
   type RuntimeMode,
 } from "@t3tools/contracts";
 import {
@@ -34,12 +35,16 @@ export interface ProjectThreadStartTurnSpec {
   readonly modelSelection: ModelSelection;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
+  readonly purposeIntent?: PurposeIntent | undefined;
   readonly workspaceMode: "local" | "worktree";
   readonly branch: string | null;
   readonly worktreePath: string | null;
   readonly startFromOrigin: boolean;
   /** Tracked repositories a new worktree takes, by path; absent leaves the choice to the server. */
   readonly worktreeRepositories?: ReadonlyArray<string>;
+  /** Fork: start the thread bare (toolboxmd/chromeria#319). */
+  readonly bare?: boolean;
+  readonly prismRole?: "promachos";
 }
 
 export function buildProjectThreadStartTurnInput(
@@ -63,9 +68,12 @@ export function buildProjectThreadStartTurnInput(
       attachments: spec.uploadedAttachments,
     },
     modelSelection: spec.modelSelection,
+    ...(spec.bare ? { bare: {} } : {}),
+    ...(spec.prismRole ? { prismRole: spec.prismRole } : {}),
     titleSeed: title,
     runtimeMode: spec.runtimeMode,
     interactionMode: spec.interactionMode,
+    ...(spec.purposeIntent === undefined ? {} : { purposeIntent: spec.purposeIntent }),
     bootstrap: {
       createThread: {
         projectId: spec.projectId,

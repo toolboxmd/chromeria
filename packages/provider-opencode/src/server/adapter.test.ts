@@ -624,6 +624,7 @@ const openWakeFixture = Effect.fn("openWakeFixture")(function* (
     failAbort?: boolean;
     ownedExit?: boolean;
     busy?: boolean;
+    idleOnAbort?: boolean;
   } = {},
 ) {
   const aborted: Array<string> = [];
@@ -664,6 +665,9 @@ const openWakeFixture = Effect.fn("openWakeFixture")(function* (
         ok(sessionID === "root" ? [{ id: "ses_descendant" }] : []),
       abort: async ({ sessionID }: { sessionID: string }) => {
         aborted.push(sessionID);
+        // Fork: stopping a turn holds until each aborted descendant reports idle.
+        if (opts.idleOnAbort && sessionID !== "root")
+          void ctx.nativeEvents.push(ev.status("idle", sessionID));
         if (sessionID === "root" && opts.holdAbort) {
           stats.aborting = true;
           abortStarted.resolve();
@@ -735,6 +739,7 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
     ["supported", "command"],
     ["unknown", "prompt"],
     ["failure", "prompt"],
+    ["saved-default", "prompt"],
     ["unset", "prompt"],
     ["unset", "resume"],
   ] as const)("normalizes reasoning variants for %s inventory at %s dispatch", ([kind, request]) =>
@@ -746,7 +751,9 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
         suffix: `variant-${kind}-${request}`,
         model: "opencode/big-pickle",
         options: [
-          ...(kind === "unset" ? [] : [{ id: "variant", value: "medium" }]),
+          ...(kind === "unset"
+            ? []
+            : [{ id: "variant", value: kind === "saved-default" ? "t3:default" : "medium" }]),
           { id: "agent", value: "plan" },
         ],
         sdk: {
@@ -755,7 +762,13 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
               invCalls++;
               if (kind === "failure") throw new Error("inventory unavailable");
               const variants =
-                kind === "supported" ? { medium: {} } : kind === "unsupported" ? { high: {} } : {};
+                kind === "saved-default" || kind === "unset"
+                  ? { low: {}, high: {}, xhigh: {} }
+                  : kind === "supported"
+                    ? { medium: {} }
+                    : kind === "unsupported"
+                      ? { high: {} }
+                      : {};
               return ok({
                 all: [
                   {
@@ -790,10 +803,11 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
       assert.equal(inputs.length, 1);
       assert.equal(p.agent, "plan");
       if (request === "resume") assert.deepEqual(p.parts, []);
-      if (kind === "supported" || kind === "unknown" || kind === "failure")
+      if (kind === "saved-default" || kind === "unset") assert.equal(p.variant, "high");
+      else if (kind === "supported" || kind === "unknown" || kind === "failure")
         assert.equal(p.variant, "medium");
       else assert.isFalse(Object.hasOwn(p, "variant"));
-      if (kind === "unset") assert.equal(invCalls, 0);
+      if (kind === "unset") assert.equal(invCalls, 1);
     }),
   );
 
@@ -1006,7 +1020,9 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
       yield* thread.resume({ runtimePolicy: sup });
       assert.deepStrictEqual(
         childUpdates().at(-1)!.permission,
-        openCodeChildPermissionRules(openCodePermissionRules(sup, ["grill-me"]), [taskDeny]),
+        openCodeChildPermissionRules(openCodePermissionRules(sup, undefined, ["grill-me"]), [
+          taskDeny,
+        ]),
       );
       yield* thread.resume({ runtimePolicy: full });
       assert.equal(permAction(perms.get(child)!, "bash"), "allow");
@@ -1489,7 +1505,7 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
       "never submits a waiting foreground prompt when wake ends by %s",
       (reason) =>
         Effect.gen(function* () {
-          const fx = yield* openWakeFixture();
+          const fx = yield* openWakeFixture({ idleOnAbort: reason === "stop" });
           const starting = yield* fx.thread.startTurn("follow up").pipe(Effect.forkScoped);
           yield* TestClock.adjust(0);
           assert.equal(fx.promptIds.length, 1);
@@ -1800,7 +1816,14 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
                   ? [`root turn ${e.status}`]
                   : [],
             ),
-          ["subagent running", "subagent running", "root turn completed", `subagent ${outcome}`],
+          [
+            "subagent running",
+            // Fork: the child's first native input resolves the task's native segment boundary.
+            ...(starts ? ["subagent running"] : []),
+            "subagent running",
+            "root turn completed",
+            `subagent ${outcome}`,
+          ],
         );
       }),
   );
@@ -1847,10 +1870,18 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
             e.providerTurn.providerThreadId.includes(child) &&
             e.providerTurn.ordinal === 2,
         );
+        // Fork: a running turn can be reported again as it progresses; count each turn once.
+        const seenTurns = new Set<string>();
         const turns = harness
           .eventsOf("provider_turn.updated")
           .map((e) => e.providerTurn)
-          .filter((t) => t.status === "running" && t.providerThreadId.includes(child));
+          .filter(
+            (t) =>
+              t.status === "running" &&
+              t.providerThreadId.includes(child) &&
+              !seenTurns.has(t.id) &&
+              Boolean(seenTurns.add(t.id)),
+          );
         assert.equal(new Set(turns.map((t) => t.providerThreadId)).size, 1);
         assert.deepEqual(
           turns.map((t) => t.ordinal),

@@ -2,13 +2,22 @@ import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/sna
 import {
   ProviderDriverKind,
   settingsSecretLiteral,
+  type BareSupport,
   type ServerProviderModel,
 } from "@t3tools/contracts";
+import { ProviderAdapterOpenSessionError } from "@t3tools/provider-core/server/ProviderAdapter";
+import { BareLaunchError, unsupportedBare } from "@t3tools/provider-core/server/bareLaunch";
+import {
+  bareHome,
+  bareRoot,
+  prepareOpenCodeBareEnvironment,
+} from "@t3tools/provider-core/server/BareProviderRuntime";
 import { OpenCodeSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as Equal from "effect/Equal";
@@ -180,13 +189,24 @@ function selectOpenCodeRuntimeAdapter(input: {
   readonly resolve: Effect.Effect<ProbedOpenCode, OpenCodeRuntime.OpenCodeRuntimeError>;
   readonly v1: ProviderAdapter.ProviderAdapter["Service"];
   readonly v2: ProviderAdapter.ProviderAdapter["Service"];
+  /** Runs bare 2.x sessions on a private server; absent when only an external server is configured. */
+  readonly v2Bare: ProviderAdapter.ProviderAdapter["Service"] | undefined;
 }): ProviderAdapter.ProviderAdapter["Service"] {
+  const v2BareSupport: BareSupport =
+    input.v2Bare === undefined
+      ? { supported: false, reason: "Bare OpenCode cannot isolate an external serverUrl." }
+      : { supported: true };
+  const bareSupportOf = (adapter: ProviderAdapter.ProviderAdapter["Service"]) =>
+    adapter === input.v2
+      ? Effect.succeed(v2BareSupport)
+      : (adapter.bareSupport ?? Effect.succeed(unsupportedBare(DRIVER_KIND)));
   const pick = <PE>(probed: Effect.Effect<ProbedOpenCode | undefined, PE>) =>
     byOpenCodeRuntime(probed, { v1: Effect.succeed(input.v1), v2: Effect.succeed(input.v2) });
   const hot = pick(Effect.map(input.probe.lastSuccess, Option.getOrUndefined));
   return {
     instanceId: input.v1.instanceId,
     driver: DRIVER_KIND,
+    bareSupport: Effect.flatMap(hot, bareSupportOf),
     preload: Effect.flatMap(input.probe.lastSuccess, (probed) =>
       Option.isSome(probed)
         ? ((probed.value.generation === "v2" ? input.v2 : input.v1).preload ?? Effect.void)
@@ -209,7 +229,21 @@ function selectOpenCodeRuntimeAdapter(input: {
     planSelectionTransition: (transition) =>
       Effect.flatMap(hot, (adapter) => adapter.planSelectionTransition(transition)),
     openSession: (session) =>
-      Effect.flatMap(pick(input.resolve), (adapter) => adapter.openSession(session)),
+      Effect.flatMap(pick(input.resolve), (adapter) =>
+        Effect.gen(function* () {
+          if (session.runtimePolicy.bare === undefined) return yield* adapter.openSession(session);
+          const support = yield* bareSupportOf(adapter);
+          if (!support.supported)
+            return yield* new ProviderAdapterOpenSessionError({
+              driver: DRIVER_KIND,
+              providerSessionId: session.providerSessionId,
+              cause: new BareLaunchError({ reason: support.reason }),
+            });
+          return yield* (adapter === input.v2 ? (input.v2Bare ?? adapter) : adapter).openSession(
+            session,
+          );
+        }),
+      ),
   };
 }
 
@@ -243,6 +277,11 @@ function selectOpenCodeRuntimeTextGeneration(
       byOpenCodeRuntime(resolve, {
         v1: v1.generateReviewGuide(input),
         v2: v2.generateReviewGuide(input),
+      }),
+    generateCaptchaAnswer: (input) =>
+      byOpenCodeRuntime(resolve, {
+        v1: v1.generateCaptchaAnswer(input),
+        v2: v2.generateCaptchaAnswer(input),
       }),
     generateTranscriptionPostProcessing: (input) =>
       byOpenCodeRuntime(resolve, {
@@ -283,7 +322,7 @@ export const OpenCodeDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
-    usageAccess = Effect.succeed(false),
+    usageAccess = Effect.undefined,
     config,
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -381,6 +420,11 @@ export const OpenCodeDriver: ProviderDriver<
     const openCodeV1Adapter = yield* makeLazyProviderAdapter({
       instanceId,
       driver: DRIVER_KIND,
+      bareSupport: Effect.succeed(
+        effectiveConfig.serverUrl.trim()
+          ? { supported: false, reason: "Bare OpenCode cannot isolate an external serverUrl." }
+          : { supported: true },
+      ),
       getCapabilities: () => Effect.succeed(OpenCodeProviderCapabilities),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
       loadModule: () => import("./adapter.ts"),
@@ -394,29 +438,60 @@ export const OpenCodeDriver: ProviderDriver<
           config: effectiveConfig,
         }),
     });
-    const openCode2Server = yield* OpenCode2Server.make({
-      binaryPath: effectiveConfig.binaryPath,
+    const openCode2Client = yield* OpenCode2Client.makeLazy.pipe(
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
+    const makeOpenCode2Server = (server: {
+      readonly serverUrl: string;
+      readonly environment: NodeJS.ProcessEnv;
+    }) =>
+      OpenCode2Server.make({
+        binaryPath: effectiveConfig.binaryPath,
+        serverPassword: effectiveConfig.serverPassword,
+        directory: host.paths.cwd,
+        ...server,
+        // Read at spawn, including after idle expiry. A shared server keeps its
+        // setting until it exits so a toggle cannot interrupt another thread.
+        disableBackgroundCompaction: Effect.gen(function* () {
+          const runtime = yield* runtimeProbe.lastSuccess;
+          if (Option.isNone(runtime) || compareSemverVersions(runtime.value.version, "2.3.1") < 0) {
+            return false;
+          }
+          return !(yield* host.settings.get).backgroundCompactionEnabled;
+        }).pipe(Effect.orElseSucceed(() => true)),
+      }).pipe(
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
+        Effect.provideService(OpenCode2Client.OpenCode2Client, openCode2Client),
+      );
+    const openCode2Server = yield* makeOpenCode2Server({
       serverUrl: effectiveConfig.serverUrl,
-      serverPassword: effectiveConfig.serverPassword,
-      directory: host.paths.cwd,
       environment: processEnv,
-      // Read at spawn, including after idle expiry. A shared server keeps its
-      // setting until it exits so a toggle cannot interrupt another thread.
-      disableBackgroundCompaction: Effect.gen(function* () {
-        const runtime = yield* runtimeProbe.lastSuccess;
-        if (Option.isNone(runtime) || compareSemverVersions(runtime.value.version, "2.3.1") < 0) {
-          return false;
-        }
-        return !(yield* host.settings.get).backgroundCompactionEnabled;
-      }).pipe(Effect.orElseSucceed(() => true)),
-    }).pipe(
-      Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
-      Effect.provideService(
-        OpenCode2Client.OpenCode2Client,
-        yield* OpenCode2Client.makeLazy.pipe(
-          Effect.provideService(HttpClient.HttpClient, httpClient),
-        ),
+    });
+    // Bare needs its own config, so it gets a private server, started at its first open.
+    const secureRandom = yield* SecureRandom.SecureRandom;
+    const instanceScope = yield* Effect.scope;
+    const bareOpenCode2Server = yield* loadProviderModule(() => import("./v2/bare.ts")).pipe(
+      Effect.flatMap(({ OPEN_CODE_2_BARE_CONFIG }) =>
+        prepareOpenCodeBareEnvironment({
+          root: bareRoot(host.paths.stateDir),
+          home: bareHome(host.paths.stateDir, instanceId, "opencode2"),
+          environment: processEnv,
+          config: OPEN_CODE_2_BARE_CONFIG,
+        }),
       ),
+      Effect.mapError(
+        (cause) =>
+          new OpenCodeRuntime.OpenCodeRuntimeError({
+            operation: "bare.prepare",
+            detail: "Could not prepare the bare OpenCode home.",
+            cause,
+          }),
+      ),
+      Effect.flatMap((environment) => makeOpenCode2Server({ serverUrl: "", environment })),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(SecureRandom.SecureRandom, secureRandom),
+      Effect.provideService(Scope.Scope, instanceScope),
+      Effect.cachedWithTTL((exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero)),
     );
     const openCodeV2Adapter = yield* makeLazyProviderAdapter({
       instanceId,
@@ -434,6 +509,34 @@ export const OpenCodeDriver: ProviderDriver<
       resolve: resolveRuntime,
       v1: openCodeV1Adapter,
       v2: openCodeV2Adapter,
+      v2Bare:
+        effectiveConfig.serverUrl.trim().length > 0
+          ? undefined
+          : yield* makeLazyProviderAdapter({
+              instanceId,
+              driver: DRIVER_KIND,
+              getCapabilities: () => Effect.succeed(OpenCode2ProviderCapabilities),
+              planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
+              loadModule: () => import("./v2/adapter.ts"),
+              create: ({ make }) =>
+                make(instanceId, {
+                  root: `${processEnv.XDG_DATA_HOME ?? `${processEnv.HOME ?? "~"}/.local/share`}/opencode`,
+                }).pipe(
+                  Effect.provideService(
+                    OpenCode2Server.OpenCode2Server,
+                    OpenCode2Server.OpenCode2Server.of({
+                      withConnection: Effect.fn("OpenCodeDriver.bareWithConnection")(
+                        function* (use) {
+                          return yield* (yield* bareOpenCode2Server).withConnection(use);
+                        },
+                      ),
+                      forget: Effect.void,
+                      closeIdle: Effect.void,
+                      connections: Stream.empty,
+                    }),
+                  ),
+                ),
+            }),
     });
     const catalogWatch = yield* makeOpenCode2CatalogWatch(processEnv);
     // An external server may not have the host's cwd; without a location it uses its own default.
