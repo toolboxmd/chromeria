@@ -139,6 +139,21 @@ function parseText(
       ) ?? []);
 }
 
+function searchableRows(items: readonly OrchestrationV2ProjectedTurnItem[]) {
+  const foldedAnswers = new Set(
+    items.flatMap(({ item }) =>
+      item.type === "user_input_request" && item.questionAnswer
+        ? [`async-answer:${item.questionAnswer.requestId}`]
+        : [],
+    ),
+  );
+  return items.filter(
+    ({ item }) =>
+      ["user_message", "assistant_message", "proposed_plan"].includes(item.type) &&
+      !(item.type === "user_message" && foldedAnswers.has(item.messageId)),
+  );
+}
+
 function documentFor(row: OrchestrationV2ProjectedTurnItem, count: number): FindDocument {
   return {
     position: row.position,
@@ -232,6 +247,35 @@ function selectMatch(
     occurrence -= document.count;
   }
   return { totalMatches, activeIndex, document: null, occurrence: 0 };
+}
+
+export function findProjectedThreadItems(
+  items: readonly OrchestrationV2ProjectedTurnItem[],
+  input: OrchestrationV2SearchThreadInput,
+  snapshotSequence: number,
+  cwd: string | undefined,
+  windowsDrivePaths: boolean,
+  homeDirectory: string,
+): Effect.Effect<OrchestrationV2SearchThreadResult> {
+  return loadThreadFindText.pipe(
+    Effect.map((threadFindText) => {
+      const docs = searchableRows(items).map((row) =>
+        documentFor(
+          row,
+          countSegments(
+            parseText(
+              threadFindText,
+              textKey(row.item, cwd, input.skills ?? [], input.theme),
+              windowsDrivePaths,
+              homeDirectory,
+            ),
+            input.query,
+          ),
+        ),
+      );
+      return resultForSelection(selectMatch(docs, input), docs, snapshotSequence);
+    }),
+  );
 }
 
 function resultForSelection(
