@@ -288,9 +288,10 @@ vi.mock("expo-image", () => ({ Image: () => null }));
 vi.mock("react-native-webview", () => ({ WebView: () => null }));
 vi.mock("../connection/runtime", () => ({ connectionAtomRuntime: {} }));
 vi.mock("expo/fetch", () => ({}));
-vi.mock("react-native-svg", () => ({}));
+vi.mock("react-native-svg", () => ({ default: () => null }));
 vi.mock("uniwind", () => ({
   ScopedVariables: (props: { children: unknown }) => props.children,
+  withUniwind: (component: unknown) => component,
 }));
 vi.mock("../components/ui/Dialog", () => ({}));
 vi.mock("../components/ui/Sheet", () => ({
