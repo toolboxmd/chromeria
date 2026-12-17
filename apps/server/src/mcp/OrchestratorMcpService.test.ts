@@ -6280,7 +6280,10 @@ describe("OrchestratorMcpService thread stop", () => {
             childAfter.runs.find((run) => run.id === child.turn.runId)?.status,
             "interrupted",
           );
-          assert.equal(childAfter.runs.find((run) => run.id === sent.runId)?.status, "cancelled");
+          const followUp = childAfter.runs.find((run) => run.id === sent.runId)!;
+          assert.equal(followUp.status, "cancelled");
+          assert.equal(followUp.attemptReason, "follow_up");
+          assert.isUndefined(followUp.retryOfRunId);
           assert.isFalse(Orchestrator.threadHasUnfinishedWork(childAfter));
         }).pipe(Effect.provide(layerTest));
       }),

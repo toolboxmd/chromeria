@@ -3372,6 +3372,8 @@ const make = Effect.gen(function* () {
         yield* threadManagement
           .dispatch({
             type: "delegated_task.group.request",
+            prismRole: role,
+            ...(input.lane === undefined ? {} : { requestedLane: input.lane }),
             ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
             createdBy: "agent",
             creationSource: "mcp",
@@ -4857,6 +4859,8 @@ const make = Effect.gen(function* () {
           const result = yield* threadManagement
             .dispatch({
               type: "delegated_task.request",
+              prismRole,
+              ...(input.lane === undefined ? {} : { requestedLane: input.lane }),
               ...(resolvedTools === undefined ? {} : { tools: resolvedTools }),
               ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
               createdBy: "agent",

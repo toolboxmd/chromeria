@@ -2009,10 +2009,15 @@ it.effect.each(["target", "environmentId"] as const)(
           childThreadId: null,
           remoteChild: { environmentId: box.environmentId, label: "Box" },
         });
-        expect(
-          (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.remoteChild
-            ?.launch?.capabilities,
-        ).toEqual(["orchestration"]);
+        const dispatch = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
+        expect(dispatch.remoteChild?.launch?.capabilities).toEqual(["orchestration"]);
+        expect(dispatch).toMatchObject({
+          prismRole: "worker",
+          lane: "hard",
+          requestedLane: "hard",
+          requestedModel: "gpt-5.4",
+          parentRunId,
+        });
         expect((yield* Ref.get(thread.launchedWith))?.modelSelection).toEqual(modelSelection);
         // The box launched it in the project with the same repository.
         expect(yield* Ref.get(thread.launched)).toBe(delegated.remoteChild.threadId);

@@ -1086,7 +1086,24 @@ export const OrchestrationV2RunOutput = Schema.Struct({
 });
 export type OrchestrationV2RunOutput = typeof OrchestrationV2RunOutput.Type;
 
+const dispatchModelFields = {
+  requestedModel: Schema.optional(Schema.String),
+  effort: Schema.optional(Schema.String),
+};
+const attemptFields = {
+  ...dispatchModelFields,
+  attemptReason: Schema.optional(
+    Schema.Literals(["initial", "follow_up", "retry", "recovery", "steer_restart", "continuation"]),
+  ),
+  retryOfRunId: Schema.optional(RunId),
+};
+const delegationFields = {
+  prismRole: Schema.optional(StoredPrismRole),
+  requestedLane: Schema.optional(PrismLane),
+};
+
 export const OrchestrationV2Run = Schema.Struct({
+  ...attemptFields,
   /** Absent only on historical runs; it means legacy unscoped, never thread ownership. */
   purpose: Schema.optional(ExecutionPurpose),
   id: RunId,
@@ -1160,6 +1177,7 @@ export function orchestrationV2RunWorkStartedAt(
 }
 
 export const OrchestrationV2RunAttempt = Schema.Struct({
+  ...attemptFields,
   id: RunAttemptId,
   // Provider-thread rows can be reused after recovery; retain the native input destination.
   nativeThreadId: Schema.optional(Schema.String),
@@ -1394,6 +1412,10 @@ export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChi
 const DedupedBodyMarker = Schema.optionalKey(Schema.Literal(true));
 
 export const OrchestrationV2Subagent = Schema.Struct({
+  ...delegationFields,
+  ...dispatchModelFields,
+  parentRunId: Schema.optional(RunId),
+  lane: Schema.optional(PrismLane),
   nativeSegments: Schema.optional(Schema.Array(NativeExecutionSegment)),
   purpose: Schema.optional(ExecutionPurpose),
   purposeIntent: Schema.optional(PurposeIntent),
@@ -1763,6 +1785,7 @@ export const OrchestrationV2ContextHandoff = Schema.Struct({
 export type OrchestrationV2ContextHandoff = typeof OrchestrationV2ContextHandoff.Type;
 
 export const OrchestrationV2ProviderTurn = Schema.Struct({
+  executedModel: Schema.optional(TrimmedNonEmptyString),
   nativeInputs: Schema.optional(Schema.Array(NativeInputEvidence)),
   id: ProviderTurnId,
   providerThreadId: ProviderThreadId,
@@ -4381,6 +4404,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.request"),
+    ...delegationFields,
     purposeIntent: Schema.optional(PurposeIntent),
     bare: Schema.optional(ThreadBare),
     tools: Schema.optional(ThreadTools),
@@ -4646,6 +4670,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
    */
   Schema.Struct({
     type: Schema.Literal("delegated_task.group.request"),
+    ...delegationFields,
     purposeIntent: Schema.optional(PurposeIntent),
     ...OrchestrationV2CreationFields,
     commandId: CommandId,
