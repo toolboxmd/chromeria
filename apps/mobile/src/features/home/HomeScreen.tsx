@@ -20,6 +20,7 @@ import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-searc
 import type { ThreadSelectionState } from "@t3tools/client-runtime/state/thread-selection";
 import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
+import { promachosHomeRefsAtom } from "../../state/promachos-home";
 import {
   use,
   useEffect,
@@ -92,6 +93,7 @@ import {
   ThreadListSettledShelfHeader,
   ThreadListShowMoreRow,
   ThreadListSnoozedShelfHeader,
+  ThreadListV2PromachosShelfHeader,
   ThreadListWorkingShelfHeader,
 } from "../threads/thread-list-items";
 import { useThreadRowProviderInstanceResolver } from "../threads/thread-provider-instance";
@@ -150,6 +152,7 @@ interface HomeScreenProps {
   readonly onOpenThread: OpenThread;
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly navigationThreads: ReadonlyArray<EnvironmentThreadShell>;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly catalogState: WorkspaceState;
   readonly environments: ReadonlyArray<
@@ -477,6 +480,8 @@ export function HomeScreen(props: HomeScreenProps) {
     setSettledVisibleCount((count) => count + THREAD_LIST_SETTLED_PAGE_COUNT);
   const {
     loaded: shelfPreferencesLoaded,
+    promachosShelfExpanded,
+    togglePromachosShelf,
     settledShelfExpanded,
     snoozedShelfExpanded,
     workingShelfEnabled,
@@ -506,6 +511,7 @@ export function HomeScreen(props: HomeScreenProps) {
     collapsedKeys: collapsedProjectFolderKeys,
     selectedThreadKey,
   });
+  const promachosHomeRefs = useAtomValue(promachosHomeRefsAtom);
   const now = useThreadListNow(props.threads);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const {
@@ -533,6 +539,8 @@ export function HomeScreen(props: HomeScreenProps) {
     olderSettledFailed,
   } = useThreadList({
     threads: props.threads,
+    navigationThreads: props.navigationThreads,
+    promachosHomeRefs,
     pendingTasks: props.pendingTasks,
     environmentId: props.selectedEnvironmentId,
     projectRefs: scopedProjectGroup === null ? null : scopedProjectGroup.projectRefs,
@@ -554,6 +562,7 @@ export function HomeScreen(props: HomeScreenProps) {
     workingShelfEnabled,
     workingShelfExpanded,
     projectFolders,
+    promachosShelfExpanded,
     snoozedShelfExpanded,
     settledShelfExpanded,
     selectedThreadKey,
@@ -736,6 +745,16 @@ export function HomeScreen(props: HomeScreenProps) {
         onToggleShowAll: toggleProjectFolderShowAll,
         pane: sidebarSurface ? "sidebar" : "screen",
       });
+    }
+    if (item.type === "list-promachos-shelf") {
+      return (
+        <ThreadListV2PromachosShelfHeader
+          count={item.count}
+          disabled={item.disabled}
+          expanded={item.expanded}
+          onToggle={togglePromachosShelf}
+        />
+      );
     }
     if (item.type === "list-working-shelf") {
       return (
