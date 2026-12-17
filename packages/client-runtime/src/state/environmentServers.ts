@@ -9,6 +9,7 @@ import {
   type ServerLifecycleWelcomePayload,
   type ServerSelfUpdateOutcome,
   type ServerProviderWorkspaceSnapshot,
+  withoutProviderCredits,
   WS_METHODS,
 } from "@t3tools/contracts";
 import { KEYBINDINGS_DEFAULTS_DIGEST } from "@t3tools/shared/keybindings";
@@ -99,6 +100,13 @@ function withFetchedMachineCatalogs(
   return changed ? { ...projection, config: { ...projection.config, providers } } : projection;
 }
 
+/** A cache may neither store an account's credits nor bring back ones an older build stored. */
+function withoutCredits(config: ServerConfig): ServerConfig {
+  return config.providers.some((provider) => provider.credits !== undefined)
+    ? { ...config, providers: config.providers.map(withoutProviderCredits) }
+    : config;
+}
+
 // Configs are JSON-shaped. Missing and undefined object fields persist identically.
 // `ignoreCheckStamps` treats `checkedAt` fields as equal.
 function sameCacheValue(previous: unknown, next: unknown, ignoreCheckStamps = false): boolean {
@@ -164,11 +172,14 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
       ),
     );
     const state = yield* SubscriptionRef.make<Option.Option<ServerConfigProjection>>(
-      Option.map(cachedConfig, (cached) => ({
-        config: withoutEnvironmentThemes(cached),
-        latestEvent: cachedConfigSnapshotEvent(withoutEnvironmentThemes(cached)),
-        source: "cache" as const,
-      })),
+      Option.map(cachedConfig, (stored) => {
+        const cached = withoutCredits(stored);
+        return {
+          config: withoutEnvironmentThemes(cached),
+          latestEvent: cachedConfigSnapshotEvent(withoutEnvironmentThemes(cached)),
+          source: "cache" as const,
+        };
+      }),
     );
     const persistence = yield* Queue.sliding<ServerConfig>(1);
     const pendingPersistence = yield* Ref.make<Option.Option<ServerConfig>>(Option.none());
@@ -188,7 +199,7 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
         hostPressure: _pressure,
         serverTime: _serverTime,
         ...cacheable
-      } = config;
+      } = withoutCredits(config);
       if (lastPersisted !== undefined && sameCacheValue(lastPersisted, cacheable)) {
         return true;
       }

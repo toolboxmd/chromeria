@@ -25,6 +25,7 @@ import {
   type UsageSummaryInput,
   type WorkflowRunsAboutInput,
   type WorkflowRunsSnapshot,
+  SCHEDULED_TASK_RUNS_WS_METHODS,
   WS_METHODS,
 } from "@t3tools/contracts";
 import {
@@ -1378,6 +1379,10 @@ export function createServerEnvironmentAtoms<R, E>(
         ),
       ),
   });
+  const scheduledTasksLive = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:server:scheduled-tasks:live",
+    tag: WS_METHODS.scheduledTasksSubscribe,
+  });
   const liveWorkflowSnapshot = (environmentId: EnvironmentId) => {
     const live = workflowsLive({ environmentId, input: {} });
     return (get: Atom.AtomContext) => Option.getOrUndefined(AsyncResult.value(get(live)));
@@ -1424,16 +1429,22 @@ export function createServerEnvironmentAtoms<R, E>(
     execute: Effect.fnUntraced(function* (input) {
       const { sparseSettings } = yield* configSubscription;
       const requestSparse = input.sparseResult ?? (sparseSettings === true ? true : undefined);
+      // Fork: this client stores partial Prism project overrides; the server drops
+      // empty Prism lists from project override writes that do not say so.
+      const request =
+        input.patch.projectSettingsOverrides === undefined
+          ? input
+          : { ...input, patch: { ...input.patch, prismRoleOverridesPartial: true } };
       return yield* requestGuarded(
         WS_METHODS.serverUpdateSettings,
         requestSparse === true
           ? {
-              ...input,
+              ...request,
               sparseResult: true,
               settingsDefaultsDigest:
-                input.settingsDefaultsDigest ?? SERVER_SETTINGS_DEFAULTS_DIGEST,
+                request.settingsDefaultsDigest ?? SERVER_SETTINGS_DEFAULTS_DIGEST,
             }
-          : input,
+          : request,
       );
     }),
   });
@@ -1466,8 +1477,18 @@ export function createServerEnvironmentAtoms<R, E>(
       ).pipe(Atom.withLabel("environment-data:server:workflows:about-everywhere")),
   );
 
+  // Fork: whether the config came from this session's server rather than the launch cache.
+  const configLiveAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make(
+      (get) =>
+        AsyncResult.getOrElse(get(configProjectionFamily(environmentId)), () => null)?.source ===
+        "live",
+    ).pipe(Atom.withLabel(`environment-data:server:config-live:${environmentId}`)),
+  );
+
   return {
     configValueAtom,
+    configLiveAtom,
     runStorageCleanup: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:run-storage-cleanup",
       tag: WS_METHODS.serverRunStorageCleanup,
@@ -1699,9 +1720,30 @@ export function createServerEnvironmentAtoms<R, E>(
         return Atom.make((get) => snapshot(get)?.definition?.revision);
       },
     }),
-    scheduledTasksLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
-      label: "environment-data:server:scheduled-tasks:live",
-      tag: WS_METHODS.scheduledTasksSubscribe,
+    /** Full scheduled-task list, with command output the live list leaves out. */
+    scheduledTasksList: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:scheduled-tasks:list",
+      tag: WS_METHODS.scheduledTasksList,
+    }),
+    /** Live scheduled-task list: snapshot on subscribe, fresh list after every server-side change. */
+    scheduledTasksLive,
+    // Fork: a task's kept runs (toolboxmd/chromeria#951), read again when its last run changes.
+    scheduledTaskRuns: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:scheduled-task:runs",
+      tag: SCHEDULED_TASK_RUNS_WS_METHODS.list,
+      // Never served from cache on a return to the page: a run may have ended meanwhile, and
+      // nothing on the client says so for a thread it has not been watching.
+      staleTimeMs: 0,
+      idleTtlMs: 0,
+      refreshTrigger: ({ environmentId, input }) => {
+        const live = scheduledTasksLive({ environmentId, input: {} });
+        return Atom.make((get) => {
+          const task = Option.getOrUndefined(AsyncResult.value(get(live)))?.tasks.find(
+            (entry) => entry.id === input.id,
+          );
+          return `${task?.lastRunAt}:${task?.lastRunStatus}:${task?.runCount}`;
+        });
+      },
     }),
     homeWidgetsLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:home-widgets:live",
