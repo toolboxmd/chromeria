@@ -1,6 +1,6 @@
 import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeNet from "node:net";
-import type * as NodeOS from "node:os";
+import * as NodeOS from "node:os";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -74,10 +74,11 @@ const ownAddresses = (networkInterfaces: () => ReturnType<typeof NodeOS.networkI
   return own;
 };
 
-const isLocal = (
+// Shared with research fetches so proxy and direct requests use the same address policy.
+export const isLocalAddress = (
   address: string,
   family: number,
-  networkInterfaces: () => ReturnType<typeof NodeOS.networkInterfaces>,
+  networkInterfaces: () => ReturnType<typeof NodeOS.networkInterfaces> = NodeOS.networkInterfaces,
 ): boolean => {
   const type = family === 6 ? "ipv6" : "ipv4";
   if (
@@ -87,7 +88,7 @@ const isLocal = (
     return true;
   }
   const embedded = family === 6 ? embeddedIPv4(address) : undefined;
-  return embedded !== undefined && isLocal(embedded, 4, networkInterfaces);
+  return embedded !== undefined && isLocalAddress(embedded, 4, networkInterfaces);
 };
 
 // Connect only to checked addresses to prevent DNS rebinding.
@@ -101,7 +102,7 @@ const publicAddresses = async (
     : await NodeDnsPromises.lookup(host, { all: true, verbatim: true }).catch(() => []);
   if (addresses.length === 0) return undefined;
   const local = addresses.some(({ address, family }) =>
-    isLocal(address, family, networkInterfaces),
+    isLocalAddress(address, family, networkInterfaces),
   );
   if (!local) return addresses;
   const fake =
