@@ -33,6 +33,7 @@ import {
   threadFeedCompactionLabels,
   createThreadFeedCache,
   deriveThreadFeedPresentation,
+  foldKeepWarmPings,
   messageFoldRunId,
   threadFeedEntryMatchesSource,
   type ThreadFeedCache,
@@ -146,6 +147,7 @@ it("keeps historical plan detail accessible from its paged turn item", () => {
   expect(presented.some((entry) => threadFeedEntryMatchesSource(entry, "missing-plan"))).toBe(
     false,
   );
+  expect(threadFeedEntryMatchesSource({ type: "sent-message", id: "sent-1" }, "sent-1")).toBe(true);
   expect(messageFoldRunId(entries, item.id, presented)).toBe(runId);
 });
 
@@ -160,6 +162,45 @@ it("finds text an agent sent with send_to_user by its item id", () => {
   const feed = buildThreadFeed([projected(item, 0)]);
   expect(feed).toMatchObject([{ type: "sent-message", itemId: item.id, text: "Draft plan" }]);
   expect(feed.some((entry) => threadFeedEntryMatchesSource(entry, item.id))).toBe(true);
+});
+
+it("keeps a mail card outside the finished run's work fold", () => {
+  const mail = {
+    ...base("mail", "2026-08-29T00:00:00.000Z", 1),
+    type: "outbound_message",
+    outboundMessage: {
+      channel: "mail",
+      revision: 0,
+      status: "draft",
+      chips: [],
+      envelope: {
+        from: "a@example.org",
+        to: "b@example.org",
+        cc: "",
+        subject: "Lunch",
+        body: "Today?",
+        replyToMessageId: null,
+        attachments: [],
+      },
+    },
+  } satisfies OrchestrationV2TurnItem;
+  const presented = deriveThreadFeedPresentation(
+    buildThreadFeed([
+      projected(userMessage(), 0),
+      projected(command(), 1),
+      projected(mail, 2),
+      projected(assistantMessage(), 3),
+    ]),
+    null,
+    new Set(),
+  );
+  expect(presented.map((entry) => entry.type)).toEqual([
+    "message",
+    "run-fold",
+    "activity-group",
+    "message",
+  ]);
+  expect(presented[2]).toMatchObject({ activities: [{ projectedItem: { item: mail } }] });
 });
 
 it("shows a compact command as one mobile divider before, during, and after compaction", () => {
@@ -2005,6 +2046,14 @@ describe("buildThreadFeed", () => {
       "command-notice",
       "thinking:step",
     ]);
+
+    expect(rows([user, say("[[no-reply]]", 2, false)], "zen", running)).toEqual([
+      "user",
+      "thinking:",
+    ]);
+    expect(
+      rows([user, say("[[no-reply]]\nDeploy green\n[[no-reply]]", 2, false)], "zen", running),
+    ).toEqual(["user", "thinking:Deploy green"]);
     expect(rows(turn, "zen", { ...running, turnEnded: true })).toEqual(["user", "final"]);
     const nextRun = { ...running, runId: RunId.make("run-2") };
     const followUp = { ...say("follow-up", 6, true), runId: nextRun.runId };
@@ -3158,6 +3207,46 @@ it("keeps live streaming subscriptions when a reasoning or assistant preview sta
     summary: "Thinking",
     thought: "Checking the feed",
     streamingThoughtItemId: emptyReasoning.id,
+  });
+});
+
+describe("foldKeepWarmPings", () => {
+  it("folds consecutive pings and their replies into one growing line", () => {
+    const message = (id: string, role: "user" | "assistant", runId: string) =>
+      ({
+        type: "message",
+        id,
+        createdAt: "2026-11-23T10:00:00Z",
+        message: {
+          id: MessageId.make(id),
+          role,
+          text: role === "user" ? "Prompt" : "Ok",
+          attachments: [],
+          runId: RunId.make(runId),
+          streaming: false,
+          visibility: "local",
+          sourceThreadId: ThreadId.make("thread"),
+          createdAt: "2026-11-23T10:00:00Z",
+          updatedAt: "2026-11-23T10:00:00Z",
+        },
+      }) satisfies ThreadFeedEntry;
+    const ping = (n: number) => [
+      message(`keep-warm:thread:0:${n}`, "user", `ping-${n}`),
+      message(`ping-reply-${n}`, "assistant", `ping-${n}`),
+    ];
+    const rows = foldKeepWarmPings([
+      message("ask", "user", "real"),
+      ...ping(1),
+      ...ping(2),
+      message("back", "user", "return"),
+      ...ping(3),
+    ]);
+    expect(rows.map((row) => (row.type === "keep-warm" ? row.label : row.id))).toEqual([
+      "ask",
+      "Kept warm, 2 pings",
+      "back",
+      "Kept warm, 1 ping",
+    ]);
   });
 });
 
