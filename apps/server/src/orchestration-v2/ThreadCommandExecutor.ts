@@ -5,9 +5,15 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 
+class LinkLockOwner extends Context.Reference<{ threadId: ThreadId; fiberId: number } | undefined>(
+  "t3/orchestration-v2/ThreadCommandExecutor/LinkLockOwner",
+  { defaultValue: () => undefined },
+) {}
+
 export class ThreadCommandExecutor extends Context.Service<
   ThreadCommandExecutor,
   KeyedLock.KeyedLock<ThreadId> & {
+    readonly withLinkLock: KeyedLock.KeyedLock<ThreadId>["withLock"];
     /**
      * One thread deletion plans and commits at a time: each decides what its deleted fork
      * sources keep for the forks still alive. Take it before any thread lock.
@@ -17,9 +23,22 @@ export class ThreadCommandExecutor extends Context.Service<
 >()("t3/orchestration-v2/ThreadCommandExecutor") {}
 
 export const make = Effect.gen(function* () {
+  const links = yield* KeyedLock.make<ThreadId>();
   const deletion = yield* Semaphore.make(1);
   return ThreadCommandExecutor.of({
     ...(yield* KeyedLock.make<ThreadId>()),
+    withLinkLock: Effect.fn("ThreadCommandExecutor.withLinkLock")(function* <A, E, R>(
+      threadId: ThreadId,
+      effect: Effect.Effect<A, E, R>,
+    ) {
+      const fiberId = yield* Effect.fiberId;
+      const owner = yield* LinkLockOwner;
+      if (owner?.threadId === threadId && owner.fiberId === fiberId) return yield* effect;
+      return yield* links.withLock(
+        threadId,
+        effect.pipe(Effect.provideService(LinkLockOwner, { threadId, fiberId })),
+      );
+    }),
     withDeletionLock: Effect.fn("ThreadCommandExecutor.withDeletionLock")(function* <A, E, R>(
       effect: Effect.Effect<A, E, R>,
     ) {
