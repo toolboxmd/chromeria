@@ -90,7 +90,7 @@ vi.mock("@t3tools/client-runtime/state/preview", async () => {
   };
 });
 
-import { previewEnvironment, serverBrowserTabsAtom } from "./preview";
+import { previewEnvironment, serverBrowserTabsAtom, threadServerListAtom } from "./preview";
 
 afterEach(() => {
   mockPreview.reset();
@@ -196,12 +196,17 @@ describe("mobile thread preview tabs", () => {
     const unmountB = registry.mount(tabsB);
     // Paints cached tabs immediately before the microtask revalidation lands.
     expect(registry.get(tabsB).tabs.map((tab) => tab.tabId)).toEqual(["tab-pre-disconnect"]);
+    // A cached list was received before anything on screen now, so it orders nothing.
+    const listB = threadServerListAtom(keyB);
+    expect(registry.get(listB).listSeq).toBe(0);
 
     await Promise.resolve();
     expect(mockPreview.listCalls.get(threadB)).toBe(2);
     const resolveRevalidated = mockPreview.pendingLists.get(threadB)?.shift();
     resolveRevalidated!(AsyncResult.success(mockPreview.listResponses.get(threadB)!));
     expect(registry.get(tabsB).tabs.map((tab) => tab.tabId)).toEqual(["tab-post-disconnect"]);
+    const revalidated = registry.get(listB).listSeq;
+    expect(revalidated).toBeGreaterThan(0);
 
     // Subsequent live reconnect push while mounted updates tabs without needing remount.
     const resolveReconnect = mockPreview.pendingLists.get(threadB)?.shift();
@@ -216,6 +221,12 @@ describe("mobile thread preview tabs", () => {
       }),
     );
     expect(registry.get(tabsB).tabs.map((tab) => tab.tabId)).toEqual(["tab-after-reconnect"]);
+    // Each settled live list is received later than the one before.
+    expect(registry.get(listB)).toEqual({
+      serverEpoch: "epoch-2",
+      listSeq: expect.any(Number),
+    });
+    expect(registry.get(listB).listSeq).toBeGreaterThan(revalidated);
 
     unmountB();
     holdList();

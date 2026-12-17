@@ -1,4 +1,5 @@
 import type {
+  EnvironmentId,
   OrchestrationV2PendingBackgroundTask,
   OrchestrationV2ProviderThread,
   OrchestrationV2Run,
@@ -179,6 +180,14 @@ type PendingBackgroundWorkTurnItem = {
   readonly remoteChild?: { readonly environmentId: string; readonly threadId: string } | undefined;
   readonly origin?: string;
   readonly subagentId?: string;
+  readonly remoteChild?:
+    | {
+        readonly environmentId: EnvironmentId;
+        readonly threadId?: ThreadId | undefined;
+        readonly label?: string | undefined;
+      }
+    | null
+    | undefined;
 };
 
 /** Follow-ups sent to one child thread, here or on a linked environment, are one agent. */
@@ -240,15 +249,22 @@ function pendingTaskFromTurnItem(
       : { nativeItemId: String(item.id) }),
   };
   switch (item.type) {
-    case "subagent":
+    case "subagent": {
+      // A remote delegated task has no local child thread; its thread lives
+      // in the linked environment named by remoteChild once attached.
+      const childThreadId = item.childThreadId ?? item.remoteChild?.threadId ?? null;
       return {
         ...named,
         kind: "subagent",
         ...(item.owningProviderInstanceId === undefined
           ? {}
           : { providerInstanceId: item.owningProviderInstanceId }),
-        ...(item.childThreadId == null ? {} : { childThreadId: item.childThreadId }),
+        ...(childThreadId === null ? {} : { childThreadId }),
+        ...(item.childThreadId == null && item.remoteChild?.threadId !== undefined
+          ? { childEnvironmentId: item.remoteChild.environmentId }
+          : {}),
       };
+    }
     case "command_execution":
       return { ...named, kind: item.monitor === true ? "monitor" : "command" };
     default:
@@ -355,13 +371,15 @@ export function derivePendingBackgroundWork(input: {
   for (const task of pullRequestWatchTasks(input.pullRequests)) byTaskId.set(task.taskId, task);
 
   // Follow-up tasks can share a child thread; the pending list counts agents, not messages.
-  const childKeys = new Set<string>();
+  // A remote child is its thread in its own environment, so both name it.
+  const childThreads = new Set<string>();
   return Array.from(byTaskId.values()).filter((task) => {
     if (task.kind !== "subagent") return true;
-    const childKey = task.childThreadId ?? remoteChildKeyByTaskId.get(task.taskId);
-    if (childKey === undefined) return true;
-    if (childKeys.has(childKey)) return false;
-    childKeys.add(childKey);
+    const childThreadKey = task.childThreadId ?? remoteChildKeyByTaskId.get(task.taskId);
+    if (childThreadKey === undefined) return true;
+    const child = `${task.childEnvironmentId ?? ""}\u0000${childThreadKey}`;
+    if (childThreads.has(child)) return false;
+    childThreads.add(child);
     return true;
   });
 }

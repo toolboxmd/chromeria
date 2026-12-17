@@ -1,4 +1,5 @@
 import { expect, it } from "@effect/vitest";
+import { layerLoopbackServerTest } from "./testUtils/loopbackHttpServer.ts";
 import { describe } from "vite-plus/test";
 import * as NodeUtil from "node:util";
 import * as NodeZlib from "node:zlib";
@@ -473,12 +474,12 @@ const makeStaticRequest = Effect.fn("HttpTest.makeStaticRequest")(function* (sta
     ServerHttp.layerStaticAndDevRoute,
     ServerHttp.layerHttpCompression,
   ).pipe(Layer.provideMerge(NodeHttpPlatform.layer));
-  // HttpRouter.serve prefers outer services; inject the test FileSystem between it and NodeHttpServer.layerTest.
+  // HttpRouter.serve prefers outer services; inject the test FileSystem between it and layerLoopbackServerTest.
   const services = yield* Layer.build(
     HttpRouter.serve(layerApp, { disableListenLog: true }).pipe(
       Layer.provideMerge(ServerConfig.layer({ ...config, staticDir })),
       Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, fileSystem)),
-      Layer.provideMerge(NodeHttpServer.layerTest),
+      Layer.provideMerge(layerLoopbackServerTest),
     ),
   );
   const client = Context.get(services, HttpClient.HttpClient);
@@ -1443,7 +1444,7 @@ describe("asset conditional requests", () => {
           ).pipe(Layer.provideMerge(layerFileResponse));
           const services = yield* Layer.build(
             HttpRouter.serve(layerApp, { disableListenLog: true, disableLogger: true }).pipe(
-              Layer.provideMerge(NodeHttpServer.layerTest),
+              Layer.provideMerge(layerLoopbackServerTest),
             ),
           );
           const client = Context.get(services, HttpClient.HttpClient);
