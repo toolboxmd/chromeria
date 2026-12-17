@@ -7,6 +7,7 @@ import {
   ServerSelfUpdateMethod,
 } from "./environment.ts";
 import { AuthClientPresentationMetadata, ServerAuthDescriptor } from "./auth.ts";
+import { BareSupport } from "./bareLaunch.ts";
 import {
   ForwardCompatibleArray,
   IsoDateTime,
@@ -283,6 +284,18 @@ export const McpStartupFailure = Schema.Struct({
 });
 export type McpStartupFailure = typeof McpStartupFailure.Type;
 
+/**
+ * Chromeria: what a Codex login's usage read said it can still spend on credits, and when the
+ * answer arrived. Present only when that answer told: `none` is "nothing to spend", absent is
+ * "not read, or the answer did not say". Live snapshots only; `withoutProviderCredits` keeps it off disk.
+ */
+export const ServerProviderCredits = Schema.Struct({
+  readAt: IsoDateTime,
+  /** Whole credits, `unlimited`, or `none`. */
+  balance: Schema.Union([Schema.Literals(["unlimited", "none"]), PositiveInt]),
+});
+export type ServerProviderCredits = typeof ServerProviderCredits.Type;
+
 export const ServerProvider = Schema.Struct({
   mcpStartupFailures: Schema.optionalKey(Schema.Array(McpStartupFailure)),
   // Only instanceId is stable enough for provider routing.
@@ -299,6 +312,8 @@ export const ServerProvider = Schema.Struct({
   supportedRuntimeModes: Schema.optional(ForwardCompatibleArray(RuntimeMode)),
   supportsConversationRollback: Schema.optional(Schema.Boolean),
   supportsTextGeneration: Schema.optional(Schema.Boolean),
+  /** Fork: whether a new thread may start bare here (toolboxmd/chromeria#319). */
+  bare: Schema.optional(BareSupport),
   /** Its text generation can read a checkout, which review guides need. */
   investigatesCheckout: Schema.optional(Schema.Boolean),
   setup: Schema.optional(
@@ -355,6 +370,7 @@ export const ServerProvider = Schema.Struct({
    */
   workspaceRescannedAt: Schema.optionalKey(IsoDateTime),
   usageLimits: Schema.optional(ServerProviderUsageLimits),
+  credits: Schema.optionalKey(ServerProviderCredits),
   versionAdvisory: Schema.optionalKey(ServerProviderVersionAdvisory),
   compatibilityAdvisory: Schema.optionalKey(ServerProviderCompatibilityAdvisory),
   updateState: Schema.optionalKey(ServerProviderUpdateState),
@@ -367,6 +383,15 @@ export const ServerProvider = Schema.Struct({
   loadedCatalogDigest: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type ServerProvider = typeof ServerProvider.Type;
+
+/** The provider as a cache may hold it, written or read: an account balance never rests on disk. */
+export function withoutProviderCredits<P extends { readonly credits?: ServerProviderCredits }>(
+  provider: P,
+): Omit<P, "credits"> {
+  if (provider.credits === undefined) return provider;
+  const { credits: _credits, ...rest } = provider;
+  return rest;
+}
 
 /** A provider without the lists that equal the ones its reader already holds. */
 export const ServerProviderDelta = ServerProvider.mapFields((fields) => ({
@@ -1161,6 +1186,8 @@ export const ServerConfig = Schema.Struct({
   secretRequestReferences: Schema.optionalKey(Schema.Boolean),
   /** `secrets.storePasted` keeps a key pasted into the composer out of chat. */
   pastedSecretFiles: Schema.optionalKey(Schema.Boolean),
+  /** Chromeria: settings hold `prismUseCredits`; older servers drop the key without an error. */
+  prismUseCreditsSetting: Schema.optionalKey(Schema.Boolean),
   scratchWorkspaceRoot: Schema.optionalKey(TrimmedNonEmptyString),
   newProjectsRoot: Schema.optionalKey(TrimmedNonEmptyString),
   /**
