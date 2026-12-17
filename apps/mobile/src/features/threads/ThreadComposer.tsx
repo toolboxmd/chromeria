@@ -682,6 +682,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     isRecordingDictation ||
     voiceInput.state.phase === "transcribing" ||
     voiceInput.state.phase === "post-processing";
+  // Fork: the Promachos recording bar carries its own waveform.
+  const showDictationLevelPill = showDictationLevel && !promachos;
   // The spoken message is the content, so Send takes the slot an empty draft gives to Stop or Resume.
   const dictationOwnsSend = isRecordingDictation || voiceInput.sendPending;
   const isExpanded = isFocused || settingsSheetPresentation.keepsComposerExpanded;
@@ -1397,7 +1399,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         style={{ maxWidth: props.contentMaxWidth }}
       >
         {props.draftControls}
-        {showsCommandMenu || showDictationLevel ? (
+        {showsCommandMenu || showDictationLevelPill ? (
           <ComposerPopoverAnchor passthrough={!showsCommandMenu}>
             <View className="gap-2">
               {showsCommandMenu && composerMenu.trigger ? (
@@ -1429,7 +1431,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   }}
                 />
               ) : null}
-              {showDictationLevel ? (
+              {showDictationLevelPill ? (
                 <ComposerDictationLevelPill audioLevels={voiceInput.audioLevels} />
               ) : null}
             </View>
