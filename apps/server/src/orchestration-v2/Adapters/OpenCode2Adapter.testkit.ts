@@ -335,6 +335,7 @@ export const openCode2SessionServersReplayAdapter = (
       withConnection: () => Effect.die(new Error("Sessions borrow only their own server.")),
       forget: Effect.void,
       closeIdle: Effect.void,
+      isRunning: Effect.succeed(false),
       connections: Stream.empty,
       forSession: (threadId) =>
         replayServer({

@@ -46,7 +46,6 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -5397,9 +5396,9 @@ it.effect.each([
       }
       assert.lengthOf(steered, ending === "restart before sending" ? 0 : sends.length);
       if (ending === "restart after a failed send") {
-        const retry = Option.getOrThrow(
-          yield* (yield* EffectOutbox.EffectOutboxV2).firstSteer(threadId, messageIds[0]!),
-        );
+        const retry = (yield* (yield* EffectOutbox.EffectOutboxV2).firstSteers(threadId, [
+          messageIds[0]!,
+        ])).get(messageIds[0]!)!;
         assert.deepEqual([retry.status, retry.attemptCount], ["pending", 1]);
       }
       if (kind === "held delegated completion") yield* writeReservation("held");

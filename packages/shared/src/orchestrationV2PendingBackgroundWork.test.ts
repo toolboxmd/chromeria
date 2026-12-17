@@ -656,7 +656,10 @@ describe("deriveRunningSubagentCount", () => {
   });
 
   it("counts follow-ups queued to one linked-environment thread as one subagent", () => {
-    const remoteChild = { environmentId: "linked", threadId: "remote-thread" };
+    const remoteChild = {
+      environmentId: "linked" as never,
+      threadId: "remote-thread" as never,
+    };
     const followUp = (id: string, status: "running" | "pending") => ({
       id,
       type: "subagent" as const,

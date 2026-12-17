@@ -532,6 +532,7 @@ export const OpenCodeDriver: ProviderDriver<
                       ),
                       forget: Effect.void,
                       closeIdle: Effect.void,
+                      isRunning: Effect.succeed(false),
                       connections: Stream.empty,
                     }),
                   ),

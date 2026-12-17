@@ -1946,7 +1946,8 @@ export const make = Effect.gen(function* () {
       // With no enabled usage grant, no reader can return history, so a cold provisional answer
       // skips the remote pricing fetch while still loading saved rates and their background refresh.
       const hasAllowedUsageInstance = Object.values(settings.providerInstances).some(
-        (instance) => instance.usageAccess === "allowed" && resolveProviderInstanceEnabled(instance),
+        (instance) =>
+          instance.usageAccess === "allowed" && resolveProviderInstanceEnabled(instance),
       );
       const skipsPricing = provisional && !fromMemory && !hasAllowedUsageInstance;
       const [, collected] = yield* Effect.all(

@@ -1080,6 +1080,7 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
       detail: unusedMethod,
       preview: unusedMethod,
       checks: unusedMethod,
+      artifacts: unusedMethod,
       watchFingerprint: unusedMethod,
       activity: unusedMethod,
       changes: unusedMethod,

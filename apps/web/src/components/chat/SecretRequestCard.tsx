@@ -170,14 +170,14 @@ function PendingSecretRequestForm(props: {
   const formRef = useRef<HTMLFormElement>(null);
   const fill = useEffectEvent((value: string) => {
     if (inFlight.current || source !== null) return false;
-    const index = inputs.findIndex(
-      (input) => input.secret && !secretRequestValue(values, input.key),
+    const index = fields.findIndex(
+      (field) => field.secret !== false && !(values.get(field.name) ?? ""),
     );
-    const input = inputs[index];
-    if (!input) return false;
+    const field = fields[index];
+    if (!field) return false;
     flushSync(() => {
       setError(null);
-      setValues((current) => ({ ...current, [input.key]: value }));
+      setValues((current) => new Map(current).set(field.name, value));
     });
     formRef.current?.ownerDocument.getElementById(inputId(index))?.focus();
     return true;

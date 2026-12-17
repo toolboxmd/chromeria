@@ -1566,6 +1566,7 @@ const makeOpenCode2Boundary = Effect.fn("makeOpenCode2UrgentStopBoundary")(funct
         withConnection: (use) => use(connection),
         forget: Effect.void,
         closeIdle: Effect.void,
+        isRunning: Effect.succeed(false),
         connections: Stream.empty,
       });
       const adapter = yield* OpenCode2Adapter.make(ProviderInstanceId.make("opencode")).pipe(

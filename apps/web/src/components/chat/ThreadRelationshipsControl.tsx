@@ -833,9 +833,13 @@ export function ThreadRelationshipsPanel(props: {
     (agent): agent is RemoteSubagent =>
       agent.remoteChild !== undefined && subagentChildTarget(agent) === null,
   )) {
-    const key = scopedThreadKey(
-      scopeThreadRef(remote.remoteChild.environmentId, remote.remoteChild.threadId),
-    );
+    // Until its launch attaches, a remote task has no thread to share.
+    const key =
+      remote.remoteChild.threadId === undefined
+        ? `task:${remote.id}`
+        : scopedThreadKey(
+            scopeThreadRef(remote.remoteChild.environmentId, remote.remoteChild.threadId),
+          );
     const current = remoteByChild.get(key);
     if (current === undefined || isPreferredRemoteSubagent(remote, current)) {
       remoteByChild.set(key, remote);

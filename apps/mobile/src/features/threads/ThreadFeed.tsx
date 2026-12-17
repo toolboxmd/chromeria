@@ -2775,7 +2775,6 @@ function renderFeedEntryRow(
           <AssistantMarkdownContent
             markdown={entry.text}
             environmentId={props.environmentId}
-            citationSource={{ threadId: props.threadId, messageId: MessageId.make(entry.itemId) }}
             onCiteAssistantText={props.onCiteAssistantText}
             markdownStyles={markdownStyles.assistant}
             linkHandlers={props.markdownLinkHandlers}

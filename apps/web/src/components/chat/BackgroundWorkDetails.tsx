@@ -104,6 +104,7 @@ export interface BackgroundWorkDetailsProps extends BackgroundWorkCommonProps {
 }
 
 function buildBackgroundSections(
+  environmentId: EnvironmentId,
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
   turnItems: ThreadStructure["turnItems"],
   streamsOutput: boolean,
@@ -163,8 +164,7 @@ function buildBackgroundSections(
           : turnAgent;
       const childThreadId =
         task.kind === "subagent"
-          ? ((task.childEnvironmentId === undefined ||
-            task.childEnvironmentId === props.environmentId
+          ? ((task.childEnvironmentId === undefined || task.childEnvironmentId === environmentId
               ? task.childThreadId
               : undefined) ?? agent?.childThreadId)
           : undefined;
@@ -255,6 +255,7 @@ export function BackgroundWorkDetailsTrigger(props: BackgroundWorkCommonProps) {
   const { open, setOpen, panelId } = useThreadNowDisclosure();
   const streamsOutput = useCommandOutputStreaming(props.environmentId);
   const sections = buildBackgroundSections(
+    props.environmentId,
     props.tasks,
     props.turnItems,
     streamsOutput,
@@ -308,6 +309,7 @@ function BackgroundWorkDetailsContent(
   const requests = useChildThreadInputs(parentRef);
   const watches = props.tasks.filter(isPullRequestWatchTask);
   const sections = buildBackgroundSections(
+    props.environmentId,
     props.tasks,
     props.turnItems,
     streamsOutput,
@@ -366,25 +368,25 @@ function BackgroundWorkDetailsContent(
                       onOpenThread={props.onOpenThread}
                     />
                   ) : !agent ? (
-                  <PendingSubagentRow
-                    environmentId={props.environmentId}
-                    childThreadId={childThreadId}
-                    title={title}
-                    action={action}
-                    onOpenThread={props.onOpenThread}
-                  />
-                ) : (
-                  <SubagentTurnItemLink
-                    parentRef={parentRef}
-                    item={agent}
-                    onOpenThread={props.onOpenThread}
-                    background={{
-                      action,
-                      fallbackTitle: title,
-                      childThreadId,
-                    }}
-                  />
-                );
+                    <PendingSubagentRow
+                      environmentId={props.environmentId}
+                      childThreadId={childThreadId}
+                      title={title}
+                      action={action}
+                      onOpenThread={props.onOpenThread}
+                    />
+                  ) : (
+                    <SubagentTurnItemLink
+                      parentRef={parentRef}
+                      item={agent}
+                      onOpenThread={props.onOpenThread}
+                      background={{
+                        action,
+                        fallbackTitle: title,
+                        childThreadId,
+                      }}
+                    />
+                  );
                 return (
                   <BackgroundWorkBranchRow key={task.taskId} isLast={isLast}>
                     {row}

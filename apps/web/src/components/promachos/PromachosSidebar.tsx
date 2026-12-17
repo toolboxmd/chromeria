@@ -305,6 +305,8 @@ function PromachosConversationList({
             searchInputRef={searchInputRef}
             searchQuery={search.query}
             onSearchQueryChange={search.setQuery}
+            // The Promachos list keeps no recent searches.
+            onSearchFocus={() => undefined}
             onSearchKeyDown={search.onKeyDown}
             isSearching={search.isSearching}
             searchResultCount={search.results.length}

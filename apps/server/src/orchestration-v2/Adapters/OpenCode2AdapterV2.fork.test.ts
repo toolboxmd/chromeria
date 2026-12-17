@@ -519,6 +519,7 @@ it.layer(Layer.merge(McpProviderSessions.layer, NodeCrypto.layer))(
             withConnection: (use) => use(connection),
             forget: Effect.void,
             closeIdle: Effect.void,
+            isRunning: Effect.succeed(false),
             connections: Stream.empty,
           }),
         );
@@ -1658,6 +1659,7 @@ it.layer(Layer.merge(McpProviderSessions.layer, NodeCrypto.layer))(
               withConnection: () => Effect.die(new Error("Sessions borrow only their own server.")),
               forget: Effect.void,
               closeIdle: Effect.void,
+              isRunning: Effect.succeed(false),
               connections: Stream.empty,
               forSession: (id) =>
                 Effect.sync(() => started.push(id)).pipe(

@@ -645,59 +645,59 @@ function SubagentTimelineLink(props: {
     return (
       <>
         {navigation.viewer}
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <ThreadDetailsControl
-              part="backgroundAgent"
-              data-v2-item-type="subagent"
-              aria-label={open && !action ? `${gt`Open subagent`}: ${props.title}` : undefined}
-              aria-description={statusLabel}
-              {...(open
-                ? trigger(
-                    (intent) => {
-                      // A source-side viewer lives in this row, so its dialog stays open.
-                      if (threadId !== null || !navigation.source) onOpen?.();
-                      open(intent);
-                    },
-                    { panel },
-                  )
-                : { render: <div /> })}
-            />
-          }
-        >
-          <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <ThreadDetailsControl
+                part="backgroundAgent"
+                data-v2-item-type="subagent"
+                aria-label={open && !action ? `${gt`Open subagent`}: ${props.title}` : undefined}
+                aria-description={statusLabel}
+                {...(open
+                  ? trigger(
+                      (intent) => {
+                        // A source-side viewer lives in this row, so its dialog stays open.
+                        if (threadId !== null || !navigation.source) onOpen?.();
+                        open(intent);
+                      },
+                      { panel },
+                    )
+                  : { render: <div /> })}
+              />
+            }
+          >
+            <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+              <span
+                className={cn(
+                  "truncate text-xs font-normal text-muted-foreground transition-colors group-hover/subagent:text-foreground",
+                  showDetail && "sm:max-w-3/5 sm:shrink-0",
+                )}
+                dir={textDirection(props.title)}
+              >
+                {props.title}
+              </span>
+              {showDetail ? (
+                <span className="truncate text-xs font-normal text-muted-foreground/60 max-sm:hidden">
+                  {detail}
+                </span>
+              ) : null}
+            </span>
             <span
               className={cn(
-                "truncate text-xs font-normal text-muted-foreground transition-colors group-hover/subagent:text-foreground",
-                showDetail && "sm:max-w-3/5 sm:shrink-0",
+                "shrink-0 text-xs font-normal text-muted-foreground/70",
+                failed && "text-destructive-foreground",
               )}
-              dir={textDirection(props.title)}
             >
-              {props.title}
+              {open && action ? action : statusLabel}
             </span>
-            {showDetail ? (
-              <span className="truncate text-xs font-normal text-muted-foreground/60 max-sm:hidden">
-                {detail}
+            {timing.startedAt ? (
+              <span className="min-w-8 shrink-0 text-end text-xs font-normal text-muted-foreground/70 tabular-nums">
+                <AgentElapsed agent={timing} compact />
               </span>
             ) : null}
-          </span>
-          <span
-            className={cn(
-              "shrink-0 text-xs font-normal text-muted-foreground/70",
-              failed && "text-destructive-foreground",
-            )}
-          >
-            {open && action ? action : statusLabel}
-          </span>
-          {timing.startedAt ? (
-            <span className="min-w-8 shrink-0 text-end text-xs font-normal text-muted-foreground/70 tabular-nums">
-              <AgentElapsed agent={timing} compact />
-            </span>
-          ) : null}
-        </TooltipTrigger>
-        <ThreadHoverCardPopup {...BACKGROUND_WORK_TOOLTIP}>{tooltip}</ThreadHoverCardPopup>
-      </Tooltip>
+          </TooltipTrigger>
+          <ThreadHoverCardPopup {...BACKGROUND_WORK_TOOLTIP}>{tooltip}</ThreadHoverCardPopup>
+        </Tooltip>
       </>
     );
   }

@@ -167,9 +167,7 @@ function KeyDetails(props: PastedSecretChipsProps & { item: PastedKey; duplicate
           </Button>
         </div>
       ) : null}
-      <p className="text-muted-foreground">
-        {secretRequestPrivacyNote({ delivery: "file" }, messages)}
-      </p>
+      <p className="text-muted-foreground">{secretRequestPrivacyNote({}, messages)}</p>
       <div className="flex flex-wrap justify-between gap-1">
         <Button
           type="button"

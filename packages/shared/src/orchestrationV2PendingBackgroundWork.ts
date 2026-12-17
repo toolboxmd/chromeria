@@ -177,7 +177,6 @@ type PendingBackgroundWorkTurnItem = {
   readonly monitor?: boolean | undefined;
   readonly prompt?: string | undefined;
   readonly childThreadId?: ThreadId | null;
-  readonly remoteChild?: { readonly environmentId: string; readonly threadId: string } | undefined;
   readonly origin?: string;
   readonly subagentId?: string;
   readonly remoteChild?:
@@ -194,7 +193,9 @@ type PendingBackgroundWorkTurnItem = {
 function subagentChildKey(item: PendingBackgroundWorkTurnItem): string | null {
   if (item.childThreadId != null) return item.childThreadId;
   const remote = item.remoteChild;
-  return remote === undefined ? null : `${remote.environmentId}:${remote.threadId}`;
+  return remote == null || remote.threadId === undefined
+    ? null
+    : `${remote.environmentId}:${remote.threadId}`;
 }
 
 function isLatestRunSettledForBackgroundWait(
