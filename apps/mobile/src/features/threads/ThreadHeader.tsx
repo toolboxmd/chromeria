@@ -8,7 +8,7 @@ import {
   threadTitleActions,
   threadTitleDeadline,
 } from "@t3tools/client-runtime/state/thread-list";
-import { AuthOrchestrationOperateScope, EnvironmentId } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, EnvironmentId, type ProjectId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 
@@ -34,14 +34,20 @@ import {
 } from "../layout/AdaptiveWorkspaceLayout";
 import type { ThreadInspectorMode } from "./thread-inspector-navigation";
 import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
+
+import { usePromachosChatModels } from "../promachos/promachosHome";
+import { PromachosTitlePill } from "../promachos/PromachosTitlePill";
 import {
   threadTerminalMenu,
   useThreadGitMenuDefinition,
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
+import { useThreadIdleModeMenu } from "./useThreadIdleModeMenu";
 
 export function ThreadHeader(props: {
   readonly thread?: EnvironmentThreadShell;
+  /** Fork: the thread whose idle mode the menu sets, listed or not (toolboxmd/chromeria#928). */
+  readonly idleThread?: EnvironmentThreadShell;
   readonly title: string;
   readonly subtitle: string;
   readonly subtitleAccent?: boolean;
@@ -53,6 +59,9 @@ export function ThreadHeader(props: {
   readonly cwd: string | null;
   readonly inspectorMode: ThreadInspectorMode | null;
   readonly onOpenFilesInspector: () => void;
+  /** Fork: a Promachos chat shows his name pill and one "…" menu (toolboxmd/chromeria#898). */
+  readonly projectId?: ProjectId;
+  /** Fork: what the thread does while idle (toolboxmd/chromeria#928). */
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -161,13 +170,27 @@ export function ThreadHeader(props: {
     gitMenu && props.activityMenu
       ? { ...gitMenu, items: [...props.activityMenu.items, ...gitMenu.items] }
       : (gitMenu ?? props.activityMenu);
-  const menus = [threadMenu, terminalMenu].filter((menu): menu is AppBarMenu => menu != null);
+  const idleMenu = useThreadIdleModeMenu(props.idleThread ?? props.thread ?? null);
+  const menus = [idleMenu, threadMenu, terminalMenu].filter(
+    (menu): menu is AppBarMenu => menu != null,
+  );
+  const promachos =
+    usePromachosChatModels(
+      props.projectId === undefined
+        ? null
+        : {
+            environmentId: EnvironmentId.make(String(props.gitControls.environmentId)),
+            projectId: props.projectId,
+          },
+    ) !== null;
 
   const bar = (
     <AppBar
       title={props.title}
       titleMenu={{ items: titleMenu, paneWidth: panes.contentPaneWidth }}
-      subtitle={props.subtitle}
+      {...(promachos
+        ? { titleContent: <PromachosTitlePill title={props.title} />, centerTitleContent: true }
+        : { subtitle: props.subtitle })}
       subtitleAccent={props.subtitleAccent}
       onBackToList={goBack}
       backInSplitView={
@@ -179,8 +202,8 @@ export function ThreadHeader(props: {
             }
           : undefined
       }
-      actions={actions}
-      menus={menus}
+      actions={promachos ? [] : actions}
+      menus={promachos ? promachosMenu(gt`More`, actions, menus) : menus}
       hideBottomBorder
     />
   );
@@ -196,4 +219,22 @@ export function ThreadHeader(props: {
       </View>
     </>
   );
+}
+
+/** Every header control of the standard view, folded into one "…" menu. */
+function promachosMenu(
+  title: string,
+  actions: ReadonlyArray<AppBarAction>,
+  menus: ReadonlyArray<AppBarMenu>,
+): AppBarMenu[] {
+  const items: AppBarMenuItem[] = [
+    ...actions.map((action) => ({
+      id: action.accessibilityLabel,
+      title: action.accessibilityLabel,
+      ...(action.disabled ? { disabled: true } : {}),
+      onPress: action.onPress,
+    })),
+    ...menus.map((menu) => ({ id: menu.title, title: menu.title, items: menu.items })),
+  ];
+  return items.length === 0 ? [] : [{ title, icon: "ellipsis", items }];
 }

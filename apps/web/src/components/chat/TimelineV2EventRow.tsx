@@ -6,6 +6,7 @@ import { V2LifecycleRow } from "./V2LifecycleRow";
 import { FeedbackRequestCard } from "./FeedbackRequestCard";
 import { HandoffRequestCard } from "./HandoffRequestCard";
 import { LinkRequestCard } from "./LinkRequestCard";
+import { OutboundMessageCard } from "./OutboundMessageCard";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { TimelineRowCtx, type TimelineRow } from "./timelineRowContext";
 
@@ -57,6 +58,9 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
         visibility={visibility}
       />
     );
+  }
+  if (item.type === "outbound_message") {
+    return <OutboundMessageCard environmentId={ctx.activeThreadEnvironmentId} item={item} />;
   }
   if (item.type === "feedback_request") {
     return (

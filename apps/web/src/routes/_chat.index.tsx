@@ -8,6 +8,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { isElectron } from "../env";
 import { NoProjectsHero } from "../components/NoProjectsHero";
+import { usePromachosLanding } from "../components/promachos/promachosMode";
 import { sortScopedProjectsForSidebar } from "../components/Sidebar.logic";
 import { Button } from "../components/ui/button";
 import { HostedEmptyState } from "../components/HostedEmptyState";
@@ -76,13 +77,16 @@ function IndexDraftLanding() {
   );
   // Keep the primary's cached projects usable while it connects. If every
   // machine is offline, preserve the existing recency order.
-  const availableProject = recentProjects.find(
+  const availableProjects = recentProjects.filter(
     (project) =>
       connected.includes(project.environmentId) ||
       (starting && project.environmentId === primary?.environmentId),
   );
-  const mostRecentProject =
-    waitingForPrimary && !timedOut ? null : (availableProject ?? recentProjects[0] ?? null);
+  // Fork: the landing page opens a conversation in the home in Promachos mode, and outside it in Code.
+  const landingProject = usePromachosLanding(
+    availableProjects.length > 0 ? availableProjects : recentProjects,
+  );
+  const mostRecentProject = waitingForPrimary && !timedOut ? null : landingProject;
   const attempt = startState.retryRequest;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts a draft thread in the most recent project and navigates to it while still on the index

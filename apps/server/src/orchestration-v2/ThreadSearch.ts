@@ -37,6 +37,7 @@ import {
   scoreThreadSearch,
   type ThreadSearchSubject,
 } from "@t3tools/shared/paletteSearch";
+import { NO_REPLY_MARKER, presentAssistantReply } from "@t3tools/shared/noReply";
 import { threadSearchPullRequests } from "@t3tools/shared/threadPullRequests";
 import {
   unaccentedMessageSearchText,
@@ -110,6 +111,7 @@ const SearchRow = Schema.Struct({
   source: OrchestrationThreadSearchSource,
   text: Schema.String,
   hasSearchText: Schema.Number,
+  rawAssistantText: Schema.NullOr(Schema.String),
   messageCreatedAt: Schema.NullOr(IsoDateTime),
 });
 
@@ -368,6 +370,19 @@ export function buildSearchSnippet(text: string, matchStart: number): string {
   return `${start > 0 ? "…" : ""}${shown.slice(0, end)}${cut ? "…" : ""}`;
 }
 
+// Excludes exact ASCII-trimmed `[[no-reply]]` assistant rows against the stored raw text
+// (never normalized `search_text`, so links like `[&#91;&#91;no-reply&#93;&#93;](url)` stay searchable).
+const nonExactNoReplyAssistantCondition = (sql: SqlClient.SqlClient, row = "messages") => sql`
+  NOT (
+    ${sql.literal(row)}.role = 'assistant'
+    AND json_valid(${sql.literal(row)}.payload_json)
+    AND trim(
+      coalesce(json_extract(${sql.literal(row)}.payload_json, '$.text'), ''),
+      char(32, 9, 10, 13, 12, 11)
+    ) COLLATE BINARY = ${NO_REPLY_MARKER}
+  )
+`;
+
 // Settled predicates repeat the active shell index expressions so SQLite filters on the index
 // before it reads and parses payload_json.
 export const olderSettledTitleCandidatesQuery = (
@@ -431,6 +446,9 @@ export const messageHitsQuery = (
             messages.role AS source,
             COALESCE(messages.search_text, json_extract(messages.payload_json, '$.text')) AS text,
             messages.search_text IS NOT NULL AS "hasSearchText",
+            -- Fork: no-reply markers are classified on the stored text, not its readable form.
+            CASE WHEN messages.role = 'assistant'
+              THEN json_extract(messages.payload_json, '$.text') END AS "rawAssistantText",
             messages.created_at AS "messageCreatedAt"
           FROM orchestration_v2_projection_messages AS messages
           INNER JOIN eligible ON eligible.thread_id = messages.thread_id
@@ -444,7 +462,11 @@ export const messageHitsQuery = (
           fts_hits AS (
             SELECT orchestration_v2_message_search.rowid AS rowid
             FROM orchestration_v2_message_search
+            -- Fork: marker-only no-reply rows must not use up the candidate limit.
+            CROSS JOIN orchestration_v2_projection_messages AS candidate
+              ON candidate.rowid = orchestration_v2_message_search.rowid
             WHERE orchestration_v2_message_search MATCH ${match}
+              AND ${nonExactNoReplyAssistantCondition(sql, "candidate")}
             ORDER BY orchestration_v2_message_search.rowid DESC
             LIMIT ${MESSAGE_CANDIDATE_LIMIT}
           )
@@ -455,6 +477,9 @@ export const messageHitsQuery = (
             messages.role AS source,
             COALESCE(messages.search_text, json_extract(messages.payload_json, '$.text')) AS text,
             messages.search_text IS NOT NULL AS "hasSearchText",
+            -- Fork: no-reply markers are classified on the stored text, not its readable form.
+            CASE WHEN messages.role = 'assistant'
+              THEN json_extract(messages.payload_json, '$.text') END AS "rawAssistantText",
             messages.created_at AS "messageCreatedAt"
           FROM fts_hits
           CROSS JOIN orchestration_v2_projection_messages AS messages
@@ -466,6 +491,9 @@ export const messageHitsQuery = (
       -- Answers to an agent's question show inside its question card, where
       -- neither find nor a jump can reach them.
       AND messages.message_id NOT LIKE 'async-answer:%'
+      -- Skip exact marker-only assistant rows before the hit limit so silent wakes
+      -- cannot exhaust the candidate budget; JS still classifies every returned row.
+      AND ${nonExactNoReplyAssistantCondition(sql, "messages")}
       -- Nor can they reach a rolled-back turn, or a message of a stopped turn
       -- that no shown item carries, such as a queued prompt that never ran.
       AND NOT EXISTS (
@@ -751,10 +779,20 @@ export const make = Effect.gen(function* () {
     const hitCount = (threadId: ThreadId) => hitCounts.get(threadId) ?? 1;
     const matchMessage = messageMatcher(input.query);
     for (const row of rows) {
+      let readable = row.hasSearchText === 1 ? row.text : plainSearchText(row.text);
+      if (row.source === "assistant" && row.rawAssistantText !== null) {
+        // Classify the raw stored text so Markdown links whose plain text equals
+        // `[[no-reply]]` (e.g. `[&#91;&#91;no-reply&#93;&#93;](url)`) are preserved.
+        const presented = presentAssistantReply(row.rawAssistantText, {
+          streaming: false,
+          runHasUser: false,
+        });
+        if (presented.kind !== "text") continue;
+        if (presented.text !== row.rawAssistantText) readable = plainSearchText(presented.text);
+      }
       // A thread shows a link as its text, so messages are matched as they read. Webhook URL
       // tokens are withheld before matching, so a snippet cut inside the URL has none.
       // search_text is already the readable text; streaming rows have none yet.
-      const readable = row.hasSearchText === 1 ? row.text : plainSearchText(row.text);
       const text = readable.includes("/hooks/") ? withoutWebhookUrlToken(readable) : readable;
       const match = matchMessage(text);
       if (match === null) continue;

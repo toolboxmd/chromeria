@@ -1,4 +1,5 @@
 import * as NodeModule from "node:module";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 
 const requireFromNative = NodeModule.createRequire(
@@ -11,10 +12,11 @@ const { getStateFromPath } = requireFromNative("@react-navigation/core") as {
 const ENVIRONMENT_ID = "environment-1";
 const MCP_THREAD_ID = "mcp:7b5c0f3e-2a41-4c8e-9d6b-1f2e3a4b5c6d";
 
+const platform = vi.hoisted(() => ({ OS: "ios" }));
 vi.mock("react-native", () => ({
   AppState: { addEventListener: vi.fn() },
   Dimensions: { get: () => ({ width: 1180, height: 820 }) },
-  Platform: { OS: "ios" },
+  Platform: platform,
 }));
 // The real createURL, configured as a development build with the dev scheme.
 const expoLinking = await vi.hoisted(async () => {
@@ -34,11 +36,19 @@ vi.mock("expo-constants", () => ({
 }));
 vi.mock("expo/internal/bundle-origin", () => ({ getBundleOrigin: () => null }));
 vi.mock("expo-linking", () => import(expoLinking.createURL));
+const saved = vi.hoisted(() => ({
+  launch: { lastWorkspaceTab: "threads" } as Record<string, unknown>,
+  updated: undefined as unknown,
+}));
 vi.mock("../../../persistence/imperative", () => ({
   loadPreferences: async () => ({
     workspaceSelections: { threads: { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID } },
+    ...saved.launch,
   }),
   savePreferencesPatch: async () => undefined,
+  updatePreferences: async (transform: (current: Record<string, unknown>) => unknown) => {
+    saved.updated = transform(saved.launch);
+  },
 }));
 vi.mock("../../../native/native-layout-metrics", () => ({
   currentNativeLayoutMetrics: () => null,
@@ -66,10 +76,34 @@ vi.mock("../../../state/threads", () => ({
   startOpeningEnvironmentThread: vi.fn(),
 }));
 
-import { launchWorkspaceURL } from "./workspace-selection-store";
+vi.mock("../../agent-awareness/notificationNavigation", () => ({
+  agentNotificationLaunchRouted: async () => undefined,
+}));
+vi.mock("../../../lib/rootNavigation", () => ({ rootNavigationPending: () => false }));
+const home = vi.hoisted(() => ({
+  membership: "unknown",
+  kinds: new Map<string, "promachos" | "chat" | "unknown">(),
+}));
+vi.mock("../../promachos/promachosLaunch", () => ({
+  promachosConversationMembershipAtom: () => home.membership,
+  promachosThreadKindAtom: (thread: { readonly threadId: string }) =>
+    home.kinds.get(thread.threadId) ?? "unknown",
+}));
+
+import {
+  currentWorkspaceSelections,
+  forgetWorkspaceThread,
+  recordWorkspaceSelections,
+  launchWorkspaceTab,
+  launchWorkspaceURL,
+  workspaceSelectionCheck,
+  workspaceThreadReopening,
+} from "./workspace-selection-store";
 
 it("reopens a remembered chat whose id has reserved characters at that same chat", async () => {
+  home.kinds = new Map([[MCP_THREAD_ID, "chat"]]);
   const url = await launchWorkspaceURL();
+  home.kinds = new Map();
   expect(url).not.toBeNull();
 
   const state = getStateFromPath(url!.replace(/^t3code-dev:\/\//, ""), {
@@ -80,4 +114,104 @@ it("reopens a remembered chat whose id has reserved characters at that same chat
     name: "Thread",
     params: { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID },
   });
+});
+
+it("reopens the tab used last, and the Promachos tab its last conversation", async () => {
+  saved.launch = {
+    lastWorkspaceTab: "promachos",
+    promachosConversation: { environmentId: ENVIRONMENT_ID, threadId: "promachos-chat" },
+  };
+  expect(await launchWorkspaceURL()).toMatch(/threads\/environment-1\/promachos-chat$/);
+  expect(launchWorkspaceTab()).toBe("promachos");
+
+  // Another device moved the home away from that conversation: the tab opens on its list.
+  home.membership = "out";
+  expect(await launchWorkspaceURL()).toBeNull();
+  expect(launchWorkspaceTab()).toBe("promachos");
+  home.membership = "unknown";
+
+  // Another tab opens on its list, not beside the last chat.
+  saved.launch = { lastWorkspaceTab: "issues" };
+  expect(await launchWorkspaceURL()).toBeNull();
+  expect(launchWorkspaceTab()).toBe("issues");
+});
+
+it("keeps Chats' own thread over a Promachos conversation, also before its home is known", () => {
+  const route = (threadId: string) => ({
+    key: `Thread-${threadId}`,
+    name: "Thread",
+    params: { environmentId: ENVIRONMENT_ID, threadId },
+  });
+  const record = (threadId: string) =>
+    recordWorkspaceSelections({
+      index: 1,
+      routes: [{ key: "home", name: "Home" }, route(threadId)],
+    } as never);
+  home.kinds = new Map([
+    ["own-chat", "chat"],
+    ["home-chat", "promachos"],
+  ]);
+  record("own-chat");
+  expect(currentWorkspaceSelections().threads).toMatchObject({ threadId: "own-chat" });
+
+  // A notification opens a conversation while its home is unknown, as with a machine offline.
+  record("linked");
+  expect(currentWorkspaceSelections().threads).toMatchObject({ threadId: "own-chat" });
+  home.kinds.set("linked", "promachos");
+  expect(currentWorkspaceSelections().threads).toMatchObject({ threadId: "own-chat" });
+
+  // A chat outside the home, or any chat with the Promachos tab hidden, is Chats' page once known.
+  record("later");
+  home.kinds.set("later", "chat");
+  expect(currentWorkspaceSelections().threads).toMatchObject({
+    threadId: "later",
+    key: "Thread-later",
+  });
+  home.kinds = new Map();
+});
+
+it("never reopens a Promachos conversation as the Chats page", async () => {
+  // Remembered by an older build, or by a link opened before the home was known.
+  saved.launch = { lastWorkspaceTab: "threads" };
+  const remembered = { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID };
+  home.kinds = new Map([[MCP_THREAD_ID, "unknown"]]);
+  expect(workspaceSelectionCheck.thread(remembered)).toBe(false);
+  expect(await launchWorkspaceURL()).toBeNull();
+  home.kinds.set(MCP_THREAD_ID, "promachos");
+  expect(workspaceSelectionCheck.thread({ ...remembered, key: "Thread-1" })).toBe(false);
+  // A home thread with the Promachos tab hidden is an ordinary chat and reopens.
+  home.kinds.set(MCP_THREAD_ID, "chat");
+  expect(workspaceSelectionCheck.thread(remembered)).toBe(true);
+  // This launch recorded it as a chat; its row has since left the shell.
+  home.kinds.set(MCP_THREAD_ID, "unknown");
+  expect(workspaceSelectionCheck.thread({ ...remembered, key: "Thread-1" })).toBe(true);
+  home.kinds = new Map();
+});
+
+it("forgets the saved Promachos conversation with the reopened chat its screen closed", async () => {
+  const conversation = { environmentId: ENVIRONMENT_ID, threadId: "promachos-chat" };
+  saved.launch = { lastWorkspaceTab: "promachos", promachosConversation: conversation };
+  await launchWorkspaceURL();
+  expect(
+    workspaceThreadReopening(ENVIRONMENT_ID as EnvironmentId, "promachos-chat" as ThreadId),
+  ).not.toBeNull();
+
+  forgetWorkspaceThread(ENVIRONMENT_ID as EnvironmentId, "another-chat" as ThreadId);
+  expect(saved.updated).toEqual({});
+  forgetWorkspaceThread(ENVIRONMENT_ID as EnvironmentId, "promachos-chat" as ThreadId);
+  expect(saved.updated).toEqual({ promachosConversation: undefined });
+});
+
+it("marks no reopened chat on Android, where no navigation would clear the mark", async () => {
+  platform.OS = "android";
+  vi.resetModules();
+  const store = await import("./workspace-selection-store");
+  saved.launch = {
+    lastWorkspaceTab: "promachos",
+    promachosConversation: { environmentId: ENVIRONMENT_ID, threadId: "promachos-chat" },
+  };
+  expect(await store.launchWorkspaceURL()).toMatch(/threads\/environment-1\/promachos-chat$/);
+  expect(
+    store.workspaceThreadReopening(ENVIRONMENT_ID as EnvironmentId, "promachos-chat" as ThreadId),
+  ).toBeNull();
 });

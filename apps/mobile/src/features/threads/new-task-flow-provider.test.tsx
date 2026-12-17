@@ -7,6 +7,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
+  ProviderInstanceId,
   type VcsListRefsResult,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -40,6 +41,7 @@ const mocks = vi.hoisted(() => ({
   repositoryChoices: vi.fn(),
   refreshRepositoryChoices: vi.fn(),
   appActive: new Set<() => void>(),
+  promachosModels: vi.fn(),
 }));
 vi.mock("../../state/atom-registry", () => ({
   appAtomRegistry: {
@@ -115,6 +117,7 @@ vi.mock("../../state/workspace", () => ({
   useWorkspaceEnvironments: () => [],
 }));
 vi.mock("../../state/shell", () => ({ useEnvironmentShellReadiness: () => ({}) }));
+vi.mock("../promachos/promachosHome", () => ({ usePromachosChatModels: mocks.promachosModels }));
 vi.mock("../../lib/clock", () => ({ useNowMinuteMs: () => 0 }));
 vi.mock("../../lib/appState", () => ({
   subscribeAppActive: (onActive: () => void) => {
@@ -155,6 +158,7 @@ function setup() {
   });
   const registry = AtomRegistry.make();
   mocks.registry.mockReturnValue(registry);
+  mocks.promachosModels.mockReturnValue(null);
   const projects = [project("one", "a"), project("one", "b"), project("two", "b")];
   mocks.projects.mockReturnValue(projects);
   mocks.presentation.mockReturnValue({
@@ -223,9 +227,9 @@ function setup() {
     return (key === null ? undefined : all[key]) ?? empty;
   });
   mocks.snapshot.mockImplementation(snapshot);
-  mocks.createDraft.mockImplementation((target) => {
+  mocks.createDraft.mockImplementation((target, options?: { promachos?: boolean }) => {
     const key = `new-task:${Object.keys(registry.get(drafts)).length}`;
-    write(key, { project: target });
+    write(key, { project: target, ...(options?.promachos ? { promachos: true } : {}) });
     return key;
   });
   mocks.retargetDraft.mockImplementation((key, target) =>
@@ -270,11 +274,21 @@ function setup() {
     get current() {
       return current;
     },
-    async render(active: boolean, pickOnMount?: EnvironmentProject, routeDraftId?: string) {
+    async render(
+      active: boolean,
+      pickOnMount?: EnvironmentProject,
+      routeDraftId?: string,
+      promachos = false,
+    ) {
       await act(async () =>
         root.render(
           <RegistryContext.Provider value={registry}>
-            <NewTaskFlowProvider active={active} flowKey="test-flow" routeDraftId={routeDraftId}>
+            <NewTaskFlowProvider
+              active={active}
+              flowKey="test-flow"
+              routeDraftId={routeDraftId}
+              promachos={promachos}
+            >
               <Probe pickOnMount={pickOnMount} />
             </NewTaskFlowProvider>
           </RegistryContext.Provider>,
@@ -454,6 +468,56 @@ it("owns a status stream only while the draft is active, retaining draft choices
   expect.soft(screen.current.currentCheckoutBranchName).toBe("updated-checkout");
   expect(screen.current.prompt).toBe("keep this draft");
   expect(screen.snapshot(draftKey).workspaceSelection).toEqual(chosenWorkspace);
+});
+
+it.each([
+  ["the Promachos compose button", true, "promachos", "local"],
+  ["any other entry, such as a share, in the home project", false, undefined, "worktree"],
+] as const)(
+  "starts a draft from %s with the Prism role its route carries",
+  async (_origin, promachos, prismRole, workspaceMode) => {
+    using screen = setup();
+    mocks.promachosModels.mockReturnValue([{ model: "any" }]);
+    await screen.render(true, undefined, undefined, promachos);
+    act(() => {
+      mocks.writeSettings(screen.current.draftKey, {
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "placeholder" },
+      });
+      screen.current.setPrompt("Hello");
+    });
+    const message = screen.current.buildPendingTaskMessage({
+      commandId: "command-1",
+      messageId: "message-1",
+      threadId: "thread-1",
+      createdAt: "2026-11-23T00:00:00Z",
+    });
+    expect(message?.creation?.prismRole).toBe(prismRole);
+    expect(message?.creation?.workspaceMode).toBe(workspaceMode);
+  },
+);
+
+it("keeps a Promachos draft his conversation when it reopens without the compose button's mark", async () => {
+  using screen = setup();
+  mocks.promachosModels.mockReturnValue([{ model: "any" }]);
+  await screen.render(true, undefined, undefined, true);
+  const draftKey = screen.current.draftKey;
+  expect(screen.snapshot(draftKey).promachos).toBe(true);
+  await screen.render(false);
+  await screen.render(true);
+  expect(screen.current.draftKey).toBe(draftKey);
+  act(() => {
+    mocks.writeSettings(draftKey, {
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "placeholder" },
+    });
+    screen.current.setPrompt("Hello");
+  });
+  const message = screen.current.buildPendingTaskMessage({
+    commandId: "command-1",
+    messageId: "message-1",
+    threadId: "thread-1",
+    createdAt: "2026-11-23T00:00:00Z",
+  });
+  expect(message?.creation).toMatchObject({ prismRole: "promachos", promachos: true });
 });
 
 it("saves the effort chosen in the picker over the previously remembered effort", async () => {

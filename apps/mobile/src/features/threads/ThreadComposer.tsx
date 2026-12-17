@@ -14,6 +14,7 @@ import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/at
 import { pastedTextDisposition, replaceTextSelection } from "@t3tools/client-runtime/text-paste";
 import {
   AuthOrchestrationOperateScope,
+  CommandId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type EnvironmentId,
@@ -28,7 +29,12 @@ import {
   isUsageLimitsCommand,
 } from "@t3tools/shared/usageLimits";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
-import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/native";
+import {
+  StackActions,
+  useFocusEffect,
+  useIsFocused,
+  useNavigation,
+} from "@react-navigation/native";
 import { msg, T, useGT, useMessages } from "gt-react-native";
 import type { ReactNode } from "react";
 import {
@@ -36,6 +42,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
   type RefObject,
@@ -142,6 +149,7 @@ import {
   ComposerDictationError,
   ComposerDictationLevelPill,
 } from "../voice-input/ComposerDictationControl";
+import { useDictationAccessibilityFocus } from "../promachos/promachosDictationFocus";
 import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
 import { rawAudioChoiceAtom } from "../voice-input/VoiceInputProvider";
 import { useVoiceInputController } from "../voice-input/useVoiceInputController";
@@ -154,6 +162,41 @@ import {
   useThreadSettingsSheetPresentation,
   type NavigationWithFinishTransitioning,
 } from "./use-thread-settings-sheet-presentation";
+import { promachosPicksModel } from "@t3tools/client-runtime/promachos/start";
+import { usePromachosChatModels, usePromachosDraftModels } from "../promachos/promachosHome";
+import {
+  activePromachosReply,
+  pendingPromachosReply,
+  usePromachosReply,
+} from "../promachos/promachosReply";
+import { PromachosDictationBar } from "../promachos/PromachosDictationBar";
+import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
+import { uuidv4 } from "../../lib/uuid";
+import { resolvePromachosVoiceCallButtonState } from "../promachos/voice/promachosComposerVoice";
+import {
+  promachosVoiceCallController,
+  useIsPromachosVoiceCallActive,
+} from "../promachos/voice/promachosVoiceClient";
+import {
+  PROMACHOS_DICTATION_AUTO_SEND_IDLE,
+  PROMACHOS_DICTATION_BAR_HEIGHT_LARGE,
+  PROMACHOS_DICTATION_BAR_HEIGHT_REGULAR,
+  applyPromachosComposerTextChange,
+  armPromachosDictationSend,
+  clearPromachosDictationNotice,
+  clearPromachosDictationSend,
+  currentPromachosDictationAutoSend,
+  reconcilePromachosDictationAutoSend,
+  recordPromachosDictationCommit,
+  classifyPromachosDictationError,
+  resolvePromachosDictationPresentation,
+  resolvePromachosDictationSelection,
+  runPromachosDictationAutoSend,
+  setPromachosDictationAutoSend,
+  showPromachosDictationNotice,
+  usePromachosDictationAutoSend,
+  type PromachosDictationTarget,
+} from "../promachos/promachosDictation";
 
 export const COMPOSER_COLLAPSED_CHROME = 60;
 export const THREAD_COMPOSER_BOTTOM_GUTTER = COMPOSER_BOTTOM_GUTTER;
@@ -249,6 +292,7 @@ function SendActionButton(props: {
   readonly presentation: ComposerSendPresentation;
   readonly disabled: boolean;
   readonly onSend: (followUp?: ActiveTurnComposerAction) => void;
+  readonly variant?: "primary" | "neutral";
 }) {
   const { presentation } = props;
   const gt = useGT();
@@ -258,7 +302,7 @@ function SendActionButton(props: {
       accessibilityLabel={props.accessibilityLabel}
       size={props.size}
       icon={presentation.icon}
-      variant="primary"
+      variant={props.variant ?? "primary"}
       disabled={props.disabled}
       onPress={() => props.onSend()}
     />
@@ -289,6 +333,17 @@ function SendActionButton(props: {
 }
 
 export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps) {
+  // Fork: a Promachos chat keeps model and history controls out of the composer; a draft is his
+  // only when started on the Promachos tab, and then Prism, not the placeholder, picks its model.
+  const promachosProject = {
+    environmentId: props.environmentId,
+    projectId: props.selectedThread.projectId,
+  };
+  const promachosChatModels = usePromachosChatModels(promachosProject);
+  const promachosDraftModels = usePromachosDraftModels(promachosProject);
+  const promachosModels = props.isDraft ? promachosDraftModels : promachosChatModels;
+  const promachos = promachosModels !== null;
+  const prismPicksModel = props.isDraft === true && promachosPicksModel(promachosModels);
   const gt = useGT();
   const messages = useMessages();
   const project = useProject(scopeProjectRef(props.environmentId, props.selectedThread.projectId));
@@ -296,6 +351,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const { themeVariables: materialTheme } = useAppearancePreferences();
   const composerPanel = materialTheme["--color-composer-panel"];
   const navigation = useNavigation();
+  const isScreenFocused = useIsFocused();
   const foregroundColor = useUniwindTheme()["--color-foreground"];
   const bodyText = useComposerTextRole();
   const fallbackInputRef = useRef<ComposerEditorHandle>(null);
@@ -303,6 +359,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const { rowRef, rowHeight } = props;
   const acceptedSuggestionRef = useRef<string | null>(null);
   const [isFocused, setIsFocused] = useState(false);
+  const dictationSendEpochRef = useRef(0);
   const settingsRoutePresentedRef = useRef(false);
   const settingsSheetPresentation = useThreadSettingsSheetPresentation({
     editorRef: inputRef,
@@ -376,6 +433,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const currentModelSelection = props.selectedThread.modelSelection;
   const workspaceConfig = serverConfigForCwd(props.serverConfig, props.projectCwd);
   const modelUnavailable =
+    !prismPicksModel &&
     props.connectionState === "connected" &&
     isModelSelectionUnavailable(
       workspaceConfig,
@@ -410,9 +468,15 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       props.serverConfig?.providers ?? [],
       props.serverConfig?.usageLimitSources ?? [],
     );
+  // Fork: a pending reply to a Promachos bubble is sent with the text, so the commands that
+  // need a draft of only text do not run with one, as on web (toolboxmd/chromeria#1206).
+  const pendingReply = activePromachosReply(usePromachosReply(composerOwnerKey), {
+    editingQueuedRun: queuedEdit !== null,
+  });
+  const holdsOnlyText = draftAttachments.length === 0 && pendingReply === null;
   const draftRunsLocally = composerRunsDraftLocally({
     text: draftMessage,
-    holdsOnlyText: draftAttachments.length === 0,
+    holdsOnlyText,
     // A redirect's text answers its approval, so `/side` there is that text.
     sideChat: !props.redirectsApproval,
     usageLimits: usageLimitsOffered,
@@ -476,7 +540,17 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     selectedProviderStatus,
     hasThread: !props.isDraft,
     hasCompactableConversation: props.hasCompactableConversation,
-    onChangeDraftMessage: props.onChangeDraftMessage,
+    onChangeDraftMessage: (value) => {
+      applyPromachosComposerTextChange({
+        currentText: getComposerDraftSnapshot(composerDraftKey).text,
+        nextText: value,
+        isSubmissionLocked: false,
+        onChangeDraftMessage: props.onChangeDraftMessage,
+        onAdvanceSendEpoch: () => {
+          dictationSendEpochRef.current += 1;
+        },
+      });
+    },
     offersUsageLimits: usageLimitsOffered,
     onUsageLimits:
       usageLimitsOffered && draftAttachments.length === 0 ? openUsageLimits : undefined,
@@ -486,6 +560,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     ...(props.onFreshSession === undefined ? {} : { onFreshSession: props.onFreshSession }),
     offersSideChat: props.offersSideChat === true,
   });
+  const promachosAutoSend = usePromachosDictationAutoSend(composerOwnerKey);
   const rawAudioEnabled = useAtomValue(rawAudioChoiceAtom);
   const showingAudioHint = useRef(false);
   const closeInspectorSheet = use(InspectorSheetContext);
@@ -524,12 +599,33 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     readDraftMessage: () => getComposerDraftSnapshot(composerDraftKey).text,
     waitForDraft: (signal) => waitForComposerContextImport(composerDraftKey, signal),
     readResetGeneration,
-    selection: composerMenu.selection,
-    readSelection: () => captureComposerDraftInsertion(composerDraftKey),
+    selection: promachos
+      ? resolvePromachosDictationSelection(draftMessage, composerMenu.selection)
+      : composerMenu.selection,
+    readSelection: () => {
+      const selection = captureComposerDraftInsertion(composerDraftKey);
+      return promachos
+        ? resolvePromachosDictationSelection(
+            getComposerDraftSnapshot(composerDraftKey).text,
+            selection,
+          )
+        : selection;
+    },
     hidden: props.hidden,
     onChangeDraftMessage: (text, selection) => {
       setComposerDraftText(composerDraftKey, text);
       rememberComposerDraftSelection(composerDraftKey, text, selection);
+      if (promachos) {
+        setPromachosDictationAutoSend(
+          composerOwnerKey,
+          recordPromachosDictationCommit(currentPromachosDictationAutoSend(composerOwnerKey), {
+            ownerKey: composerOwnerKey,
+            draftKey: composerDraftKey,
+            resetGeneration: readResetGeneration(),
+            text,
+          }),
+        );
+      }
     },
     onChangeSelection: composerMenu.onSelectionChange,
   });
@@ -573,11 +669,21 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     messages,
     voiceInput.rawAudio,
   );
+  // Fork: only the Promachos dictation bar reads the elapsed time, as its screen-reader label.
+  const promachosElapsed = Math.max(0, Math.floor(voiceInput.elapsedSeconds));
+  const promachosStatusLabel =
+    promachos && voiceInput.state.phase === "recording"
+      ? messages(
+          msg`Recording ${{ time: `${Math.floor(promachosElapsed / 60)}:${String(promachosElapsed % 60).padStart(2, "0")}` }}`,
+        )
+      : voicePresentation.statusLabel;
   const isRecordingDictation = voiceInput.state.phase === "recording";
   const showDictationLevel =
     isRecordingDictation ||
     voiceInput.state.phase === "transcribing" ||
     voiceInput.state.phase === "post-processing";
+  // Fork: the Promachos recording bar carries its own waveform.
+  const showDictationLevelPill = showDictationLevel && !promachos;
   // The spoken message is the content, so Send takes the slot an empty draft gives to Stop or Resume.
   const dictationOwnsSend = isRecordingDictation || voiceInput.sendPending;
   const isExpanded = isFocused || settingsSheetPresentation.keepsComposerExpanded;
@@ -597,6 +703,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     (composerMenu.items.length > 0 || composerMenu.trigger.kind === "pull-request");
   const dictationError =
     voiceInput.state.phase === "error" &&
+    // Fork: a Promachos chat shows a no-speech result as its own notice, not this error.
+    classifyPromachosDictationError(promachos, voiceInput.state) === "inline-error" &&
     (!showsCommandMenu || voiceInput.state.errorCode !== "no-speech") ? (
       <ComposerDictationError
         floating={!showsCommandMenu}
@@ -647,6 +755,17 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     props.sendBlockedReason ??
     (pendingPastedTextAttachmentCount > 0 ? gt`Attaching pasted text` : null) ??
     attachmentBlockReason;
+  // Fork: Promachos stop-and-send also needs a live connection and no attachment still converting.
+  const promachosCanSendAfterDictation =
+    props.connectionState === "connected" &&
+    props.canOperateThread &&
+    !contextImports[composerDraftKey] &&
+    props.interactionLocked !== true &&
+    queuedEdit?.saving !== true &&
+    sendBlockedReason === null &&
+    !modelUnavailable &&
+    pendingNativeImageCount === 0 &&
+    pendingPastedTextAttachmentCount === 0;
   // Dictation adds the content and lifts its own lock before the queued send runs.
   const canSendAfterDictation =
     (props.canOperateThread || props.connectionState !== "connected") &&
@@ -659,10 +778,169 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const canTapSend = isRecordingDictation
     ? canSendAfterDictation && pendingNativeImageCount === 0 && !voiceInput.sendPending
     : canSend;
+  const promachosDictationPresentation = resolvePromachosDictationPresentation({
+    promachos,
+    state: voiceInput.state,
+    autoSend: promachosAutoSend,
+    canSendAfterDictation: promachosCanSendAfterDictation,
+  });
+  const promachosBarShown = promachosDictationPresentation.showsRecordingBar;
+  const {
+    startRef: dictationStartRef,
+    finishRef: dictationFinishRef,
+    focusStart,
+    focusFinish,
+  } = useDictationAccessibilityFocus();
+  const isPromachosVoiceCallActive = useIsPromachosVoiceCallActive();
+  const selectWorkspaceDetail = useSelectWorkspaceDetail();
+  const promachosVoiceButton = resolvePromachosVoiceCallButtonState({
+    promachos,
+    hasText: draftMessage.trim().length > 0,
+    hasAttachments: stripAttachments.length > 0,
+    showStopAction,
+    showResumeAction,
+    canOperateThread: props.canOperateThread,
+    connectionState: props.connectionState,
+    geminiCredential: props.serverConfig?.settings.cloudSpeechCredentials?.gemini,
+    isCallActive: isPromachosVoiceCallActive,
+  });
+  const promachosVoiceButtonLabel =
+    promachosVoiceButton.reason === "missing_api_key"
+      ? gt`Add a Gemini API key in Voice settings to start a voice call`
+      : promachosVoiceButton.reason === "disconnected"
+        ? gt`Connect to the environment to start a voice call`
+        : promachosVoiceButton.reason === "read_only"
+          ? gt`This connection cannot start a voice call`
+          : promachosVoiceButton.reason === "call_active"
+            ? gt`Voice call already active`
+            : gt`Start voice call`;
+  const handleStartPromachosVoiceCall = () => {
+    if (promachosVoiceButton.disabled) return;
+    const originatingDraftKey = props.isDraft ? composerDraftKey : undefined;
+    const voiceDefaults = props.serverConfig?.settings.promachosVoice;
+    void promachosVoiceCallController.startCall({
+      environmentId: props.environmentId,
+      ...(props.isDraft
+        ? {
+            materializeDraft: {
+              commandId: CommandId.make(uuidv4()),
+              projectId: props.selectedThread.projectId,
+              modelSelection: props.selectedThread.modelSelection,
+              runtimeMode: props.selectedThread.runtimeMode,
+              interactionMode: props.selectedThread.interactionMode,
+            },
+            originatingDraftKey,
+            onMaterializedThread: (materializedThreadId, draftKeyAtStart) => {
+              const live = promachosLiveStateRef.current;
+              if (
+                promachosMountedRef.current &&
+                live.screenFocused &&
+                !live.hidden &&
+                live.draftKey === draftKeyAtStart
+              ) {
+                selectWorkspaceDetail({
+                  name: "Thread",
+                  params: {
+                    environmentId: String(props.environmentId),
+                    threadId: String(materializedThreadId),
+                  },
+                });
+              }
+            },
+          }
+        : { threadId: props.selectedThread.id }),
+      ...(voiceDefaults !== undefined ? { defaults: voiceDefaults } : {}),
+    });
+  };
+  const promachosBarHeight = usesLargeControls
+    ? PROMACHOS_DICTATION_BAR_HEIGHT_LARGE
+    : PROMACHOS_DICTATION_BAR_HEIGHT_REGULAR;
+
+  const promachosMountedRef = useRef(true);
+  const previousDictationOwnerRef = useRef({
+    ownerKey: composerOwnerKey,
+    draftKey: composerDraftKey,
+    resetGeneration: readResetGeneration(),
+  });
+  const promachosLiveStateRef = useRef({
+    promachos,
+    screenFocused: isScreenFocused,
+    hidden: props.hidden,
+    ownerKey: composerOwnerKey,
+    draftKey: composerDraftKey,
+    connectionState: props.connectionState,
+    canOperateThread: props.canOperateThread,
+    editingQueuedRun: queuedEdit !== null,
+    pendingNativeImageCount,
+    pendingPastedTextAttachmentCount,
+    readResetGeneration,
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps live route, focus, epoch, and permission state readable across async dictation send awaits
+  useLayoutEffect(() => {
+    const currentResetGeneration = readResetGeneration();
+    const prev = previousDictationOwnerRef.current;
+    if (
+      !isScreenFocused ||
+      props.hidden ||
+      props.connectionState !== "connected" ||
+      !props.canOperateThread ||
+      prev.ownerKey !== composerOwnerKey ||
+      prev.draftKey !== composerDraftKey ||
+      prev.resetGeneration !== currentResetGeneration
+    ) {
+      dictationSendEpochRef.current += 1;
+    }
+    previousDictationOwnerRef.current = {
+      ownerKey: composerOwnerKey,
+      draftKey: composerDraftKey,
+      resetGeneration: currentResetGeneration,
+    };
+    promachosLiveStateRef.current = {
+      promachos,
+      screenFocused: isScreenFocused,
+      hidden: props.hidden,
+      ownerKey: composerOwnerKey,
+      draftKey: composerDraftKey,
+      connectionState: props.connectionState,
+      canOperateThread: props.canOperateThread,
+      editingQueuedRun: queuedEdit !== null,
+      pendingNativeImageCount,
+      pendingPastedTextAttachmentCount,
+      readResetGeneration,
+    };
+  }, [
+    previousDictationOwnerRef,
+    promachosLiveStateRef,
+    promachos,
+    isScreenFocused,
+    props.hidden,
+    composerOwnerKey,
+    composerDraftKey,
+    props.connectionState,
+    props.canOperateThread,
+    queuedEdit,
+    pendingNativeImageCount,
+    pendingPastedTextAttachmentCount,
+    readResetGeneration,
+  ]);
 
   // A pending sheet presentation or focus restore has no composer left to act on.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the pending settings sheet presentation and focus restore on unmount
-  useEffect(() => () => disposeSettingsSheetPresentation(), []);
+  useEffect(
+    () => () => {
+      promachosMountedRef.current = false;
+      dictationSendEpochRef.current += 1;
+      disposeSettingsSheetPresentation();
+    },
+    [],
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears any pending Promachos send-after-transcribe when the thread/composer unmounts
+  useEffect(
+    () => () => setPromachosDictationAutoSend(composerOwnerKey, PROMACHOS_DICTATION_AUTO_SEND_IDLE),
+    [composerOwnerKey],
+  );
 
   const onPressPreview = (source: FilePreviewSource) => {
     wasExpandedBeforePreviewRef.current = isFocused;
@@ -693,6 +971,18 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   };
 
   const onEditorFocusChange = props.onEditorFocusChange;
+  const handleUserDraftTextChange = (nextText: string) => {
+    applyPromachosComposerTextChange({
+      currentText: getComposerDraftSnapshot(composerDraftKey).text,
+      nextText,
+      isSubmissionLocked: composerLocked,
+      onChangeDraftMessage: props.onChangeDraftMessage,
+      onAdvanceSendEpoch: () => {
+        dictationSendEpochRef.current += 1;
+      },
+    });
+  };
+
   const handleFocus = () => {
     setIsFocused(true);
     settingsSheetPresentation.onEditorFocusChange(true);
@@ -704,11 +994,100 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     settingsSheetPresentation.onEditorFocusChange(false);
     onEditorFocusChange?.(false);
   };
-  const handleSend = async (followUp?: ActiveTurnComposerAction) => {
+  const readPromachosDictationLiveState = () => {
+    const live = promachosLiveStateRef.current;
+    const liveDraft = getComposerDraftSnapshot(live.draftKey);
+    const liveReply = activePromachosReply(pendingPromachosReply(live.ownerKey), {
+      editingQueuedRun: live.editingQueuedRun,
+    });
+    return {
+      mounted: promachosMountedRef.current,
+      promachos: live.promachos,
+      screenFocused: live.screenFocused,
+      hidden: live.hidden,
+      sendEpoch: dictationSendEpochRef.current,
+      ownerKey: live.ownerKey,
+      draftKey: live.draftKey,
+      resetGeneration: live.readResetGeneration(),
+      connectionState: live.connectionState,
+      canOperateThread: live.canOperateThread,
+      hasPendingNativeImages:
+        live.pendingNativeImageCount > 0 ||
+        live.pendingPastedTextAttachmentCount > 0 ||
+        nativePasteSubmit.isPending(),
+      holdsOnlyText: liveDraft.attachments.length === 0 && liveReply === null,
+      currentDraftText: liveDraft.text,
+    };
+  };
+
+  const handleSend = async (
+    followUp?: ActiveTurnComposerAction,
+    options?: {
+      readonly dictationAutoSend?: {
+        readonly target: PromachosDictationTarget;
+        readonly expectedText: string;
+      };
+    },
+  ) => {
     if (isSubmissionLocked || sendBlockedReason !== null) return;
+    const dictationAutoSend = options?.dictationAutoSend;
+    if (dictationAutoSend !== undefined) {
+      const threadKey = scopedThreadKey(props.environmentId, props.selectedThread.id);
+      if (inFlightThreadIdsRef.current.has(threadKey)) return;
+      inFlightThreadIdsRef.current.add(threadKey);
+      await runPromachosDictationAutoSend({
+        target: dictationAutoSend.target,
+        expectedText: dictationAutoSend.expectedText,
+        readLiveState: readPromachosDictationLiveState,
+        tryUsageLimitsCommand: (committedText, liveHoldsOnlyText) => {
+          if (!usageLimitsOffered || !isUsageLimitsCommand(committedText) || !liveHoldsOnlyText) {
+            return false;
+          }
+          if (openUsageLimits()) onChangeDraftMessage("");
+          return true;
+        },
+        dispatchSend: async (dictationStillSendable) => {
+          const draftAtSend = getComposerDraftSnapshot(composerDraftKey);
+          const stillSendable = () => {
+            if (!dictationStillSendable()) return false;
+            const draft = getComposerDraftSnapshot(composerDraftKey);
+            return (
+              draft.attachments.length === draftAtSend.attachments.length &&
+              draft.attachments.every(
+                (attachment, index) => attachment.id === draftAtSend.attachments[index]?.id,
+              )
+            );
+          };
+          const sent = await settlePromise(() => onSendMessage(followUp, stillSendable));
+          if (AsyncResult.isFailure(sent)) {
+            console.error("[composer] send failed", squashAtomCommandFailure(sent));
+            return;
+          }
+          if (sent.value === null) return;
+          if (isSkillReloadCommand(draftAtSend.text) && props.projectCwd) {
+            void refreshProviders({
+              environmentId: props.environmentId,
+              input: {
+                instanceId: currentModelSelection.instanceId,
+                cwd: props.projectCwd,
+                fresh: true,
+              },
+            });
+          }
+          armAgentAwarenessLiveActivityForLocalWork({
+            environmentId: props.environmentId,
+            threadTitle: props.selectedThread.title,
+            projectTitle: props.environmentLabel ?? "T3 Code",
+          });
+        },
+      }).finally(() => {
+        inFlightThreadIdsRef.current.delete(threadKey);
+      });
+      return;
+    }
     // Native can accept a paste before the render that disables Send.
     if (nativePasteSubmit.deferSend(followUp)) return;
-    if (usageLimitsOffered && isUsageLimitsCommand(draftMessage) && draftAttachments.length === 0) {
+    if (usageLimitsOffered && isUsageLimitsCommand(draftMessage) && holdsOnlyText) {
       if (openUsageLimits()) onChangeDraftMessage("");
       return;
     }
@@ -762,7 +1141,104 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     });
   };
 
+  const submitPromachosDictation = useEffectEvent(
+    (target: PromachosDictationTarget, expectedText: string) => {
+      void handleSend(undefined, { dictationAutoSend: { target, expectedText } });
+    },
+  );
+  const handlePromachosNoSpeech = useEffectEvent(() => {
+    showPromachosDictationNotice(composerOwnerKey, gt`No speech detected`);
+    voiceInput.cancel();
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- submits a one-shot Promachos send-after-transcribe once the transcript lands on the same active draft
+  useEffect(() => {
+    const decision = reconcilePromachosDictationAutoSend(promachosAutoSend, {
+      promachos,
+      phase: voiceInput.state.phase,
+      ownerKey: composerOwnerKey,
+      draftKey: composerDraftKey,
+      resetGeneration: readResetGeneration(),
+      screenFocused: isScreenFocused,
+      hidden: props.hidden,
+      connectionState: props.connectionState,
+      canOperateThread: props.canOperateThread,
+      canSend,
+      hasPendingNativeImages: pendingNativeImageCount > 0 || pendingPastedTextAttachmentCount > 0,
+      currentDraftText: draftMessage,
+    });
+    if (decision.nextState !== promachosAutoSend) {
+      setPromachosDictationAutoSend(composerOwnerKey, decision.nextState);
+    }
+    if (decision.shouldSubmit && decision.target !== null && decision.expectedText !== null) {
+      submitPromachosDictation(decision.target, decision.expectedText);
+    }
+  }, [
+    promachos,
+    promachosAutoSend,
+    voiceInput.state.phase,
+    composerOwnerKey,
+    composerDraftKey,
+    readResetGeneration,
+    isScreenFocused,
+    props.hidden,
+    props.connectionState,
+    props.canOperateThread,
+    canSend,
+    pendingNativeImageCount,
+    pendingPastedTextAttachmentCount,
+    draftMessage,
+  ]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- converts Promachos no-speech results into a transient top pill notice and clears the voice error state
+  useEffect(() => {
+    if (promachosDictationPresentation.errorKind !== "no-speech-notice") return;
+    handlePromachosNoSpeech();
+  }, [promachosDictationPresentation.errorKind]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears any lingering no-speech notice when a new Promachos dictation starts
+  useEffect(() => {
+    if (!promachosDictationPresentation.showsRecordingBar) return;
+    clearPromachosDictationNotice(composerOwnerKey);
+  }, [composerOwnerKey, promachosDictationPresentation.showsRecordingBar]);
+
+  const handlePromachosStopToDraft = () => {
+    setPromachosDictationAutoSend(composerOwnerKey, clearPromachosDictationSend());
+    voiceInput.stop();
+  };
+
+  const handlePromachosCancelDictation = () => {
+    setPromachosDictationAutoSend(composerOwnerKey, clearPromachosDictationSend());
+    voiceInput.cancel();
+  };
+
+  const handlePromachosStopAndSend = () => {
+    const next = armPromachosDictationSend(
+      {
+        ownerKey: composerOwnerKey,
+        draftKey: composerDraftKey,
+        resetGeneration: readResetGeneration(),
+      },
+      {
+        promachos,
+        phase: voiceInput.state.phase,
+        canSendAfterDictation: promachosCanSendAfterDictation,
+        screenFocused: isScreenFocused,
+        hidden: props.hidden,
+      },
+    );
+    setPromachosDictationAutoSend(composerOwnerKey, next);
+    if (next.status === "armed") {
+      voiceInput.stop();
+    }
+  };
+
   const handleDictationSend = (followUp?: ActiveTurnComposerAction) => {
+    // Fork: a Promachos chat sends dictation through its own stop-and-send, never the queued send too.
+    if (promachos) {
+      handlePromachosStopAndSend();
+      return;
+    }
     // Native paste events can precede the render that disables Send.
     if (!canTapSend || nativePasteSubmit.isPending()) return;
     voiceInput.queueSend(nativePasteSubmit.afterDictation(followUp));
@@ -923,7 +1399,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         style={{ maxWidth: props.contentMaxWidth }}
       >
         {props.draftControls}
-        {showsCommandMenu || showDictationLevel ? (
+        {showsCommandMenu || showDictationLevelPill ? (
           <ComposerPopoverAnchor passthrough={!showsCommandMenu}>
             <View className="gap-2">
               {showsCommandMenu && composerMenu.trigger ? (
@@ -955,7 +1431,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   }}
                 />
               ) : null}
-              {showDictationLevel ? (
+              {showDictationLevelPill ? (
                 <ComposerDictationLevelPill audioLevels={voiceInput.audioLevels} />
               ) : null}
             </View>
@@ -1025,12 +1501,24 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
             </View>
           ) : null}
           <View
+            style={
+              promachosDictationPresentation.showsRecordingBar
+                ? { minHeight: promachosBarHeight }
+                : undefined
+            }
             onLayout={(event) => {
               compactEditor.onRowLayout(event);
               setCompactRowWidth(event.nativeEvent.layout.width);
             }}
           >
-            <View className="flex-row items-end">
+            {/* Fork: a Promachos recording bar covers the row, which stays mounted beneath it. */}
+            <View
+              className="flex-row items-end"
+              accessibilityElementsHidden={promachosBarShown}
+              importantForAccessibility={promachosBarShown ? "no-hide-descendants" : "auto"}
+              pointerEvents={promachosBarShown ? "none" : "auto"}
+              style={promachosBarShown ? { opacity: 0 } : undefined}
+            >
               <ComposerAttachmentButton
                 size={usesLargeControls ? "large" : "regular"}
                 disabled={isEditorLocked}
@@ -1099,7 +1587,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     // Mobile has no Tab key; a leading space has no other use in an empty draft.
                     if (offeredPromptSuggestion !== null && text === " ") {
                       const end = offeredPromptSuggestion.length;
-                      props.onChangeDraftMessage(offeredPromptSuggestion);
+                      handleUserDraftTextChange(offeredPromptSuggestion);
                       // The typed space's caret is reported next and would be paired with the suggestion.
                       acceptedSuggestionRef.current = offeredPromptSuggestion;
                       // UIKit places its caret after the typed space once this edit returns.
@@ -1108,7 +1596,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                       );
                       return;
                     }
-                    props.onChangeDraftMessage(text);
+                    handleUserDraftTextChange(text);
                   }}
                   onSelectionChange={(selection) => {
                     const accepted = acceptedSuggestionRef.current;
@@ -1135,7 +1623,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                         text: paste.text,
                       });
                       const selection = { start: insertion.cursor, end: insertion.cursor };
-                      props.onChangeDraftMessage(insertion.value);
+                      handleUserDraftTextChange(insertion.value);
                       composerMenu.onSelectionChange(selection);
                     };
                     const capabilities = props.serverConfig?.environment.capabilities;
@@ -1239,20 +1727,22 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   className="min-w-0 shrink flex-row items-center"
                   entering={compactEditor.toolbarControlsEntering}
                 >
-                  {compactControl}
-                  {modelControl}
+                  {promachos ? null : compactControl}
+                  {promachos ? null : modelControl}
                 </Animated.View>
-                <ComposerDictationButton
-                  size={usesLargeControls ? "large" : "regular"}
-                  state={voiceInput.state}
-                  statusLabel={voicePresentation.statusLabel}
-                  rawAudio={acceptsAudio && rawAudioEnabled === true}
-                  isAvailable={voiceInput.isAvailable}
-                  disabled={isSubmissionLocked}
-                  onStart={startVoiceInput}
-                  onStop={voiceInput.stop}
-                  onCancel={voiceInput.cancel}
-                />
+                <View ref={dictationStartRef} collapsable={false}>
+                  <ComposerDictationButton
+                    size={usesLargeControls ? "large" : "regular"}
+                    state={voiceInput.state}
+                    statusLabel={voicePresentation.statusLabel}
+                    rawAudio={acceptsAudio && rawAudioEnabled === true}
+                    isAvailable={voiceInput.isAvailable}
+                    disabled={isSubmissionLocked || voiceInput.isBlockedByVoiceCall}
+                    onStart={startVoiceInput}
+                    onStop={voiceInput.stop}
+                    onCancel={voiceInput.cancel}
+                  />
+                </View>
                 {showStopAction && !dictationOwnsSend ? (
                   <ComposerActionButton
                     size={usesLargeControls ? "large" : "regular"}
@@ -1270,6 +1760,15 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     disabled={!props.canOperateThread || resumingQueue}
                     onPress={() => void handleResumeQueue()}
                   />
+                ) : promachosVoiceButton.visible && !dictationOwnsSend ? (
+                  <ComposerActionButton
+                    size={usesLargeControls ? "large" : "regular"}
+                    accessibilityLabel={promachosVoiceButtonLabel}
+                    icon="waveform"
+                    variant="neutral"
+                    disabled={promachosVoiceButton.disabled}
+                    onPress={handleStartPromachosVoiceCall}
+                  />
                 ) : (
                   <SendActionButton
                     size={usesLargeControls ? "large" : "regular"}
@@ -1277,11 +1776,36 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     presentation={sendPresentation}
                     disabled={!canTapSend}
                     onSend={submitDraft}
+                    variant={promachos ? "neutral" : "primary"}
                   />
                 )}
               </View>
             </View>
           </View>
+          {promachos ? (
+            <View
+              collapsable={false}
+              pointerEvents={promachosBarShown ? "auto" : "none"}
+              style={{ position: "absolute", bottom: surfacePaddingVertical, left: 0, right: 0 }}
+            >
+              <PromachosDictationBar
+                sendRef={dictationFinishRef}
+                visible={promachosBarShown}
+                height={promachosBarHeight}
+                size={usesLargeControls ? "large" : "regular"}
+                phase={voiceInput.state.phase}
+                statusLabel={promachosStatusLabel}
+                audioLevels={voiceInput.audioLevels}
+                stopAction={promachosDictationPresentation.stopAction}
+                sendAction={promachosDictationPresentation.sendAction}
+                onStopToDraft={handlePromachosStopToDraft}
+                onCancel={handlePromachosCancelDictation}
+                onStopAndSend={handlePromachosStopAndSend}
+                onShown={focusFinish}
+                onHidden={focusStart}
+              />
+            </View>
+          ) : null}
         </ComposerSurface>
 
         {props.connectionState === "connected" && operateDenied ? (
