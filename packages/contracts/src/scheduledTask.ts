@@ -376,6 +376,7 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   createdBy: Schema.optional(OrchestrationV2Actor),
   creationSource: Schema.optional(OrchestrationV2CreationSource),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
+  ...Fork.ScheduledTaskUpsertForkFields,
 });
 export type ScheduledTaskUpsertInput = typeof ScheduledTaskUpsertInput.Type;
 

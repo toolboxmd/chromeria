@@ -1617,6 +1617,49 @@ it.effect(
     }).pipe(Effect.scoped),
 );
 
+it.effect("a direct upsert changes a command task's command and gives no other task one", () =>
+  Effect.gen(function* () {
+    const database = yield* tempDatabase;
+    yield* TestClock.setTime(Date.parse(CANONICAL));
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const input = {
+        purposeIntent: { version: 1, intent: { type: "unscoped" } } as const,
+        title: "Sweep",
+        prompt: "Run the sweep",
+        enabled: true,
+        projectId,
+        threadId: null,
+        schedule: { type: "interval" as const, everyMs: 3_600_000 },
+        workspaceStrategy: { type: "root" as const },
+        modelSelection: selection,
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+      };
+      const { task } = yield* service.upsert(input);
+      yield* writeCheckState(null, {
+        ...checkState(task.id),
+        kind: "command",
+        command: "sweep",
+        checks: [],
+      });
+      const edited = yield* service.upsert({ ...input, id: task.id, shellCommand: "sweep --all" });
+      assert.equal(edited.task.command?.command, "sweep --all");
+      assert.equal((yield* readCheckState(task.id))?.command, "sweep --all");
+
+      const agent = (yield* service.upsert(input)).task;
+      const converted = yield* Effect.flip(
+        service.upsert({ ...input, id: agent.id, shellCommand: "sweep" }),
+      );
+      assert.include(converted.message, "Only a command task");
+      assert.isNull(yield* readCheckState(agent.id));
+      const created = yield* Effect.flip(service.upsert({ ...input, shellCommand: "sweep" }));
+      assert.include(created.message, "Only a command task");
+      assert.lengthOf((yield* service.list()).tasks, 2);
+    }).pipe(Effect.provide(runtime(database)), Effect.scoped);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("a direct upsert cannot bind a restricted task to a thread", () =>
   Effect.gen(function* () {
     const database = yield* tempDatabase;
