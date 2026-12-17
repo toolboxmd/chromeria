@@ -1365,8 +1365,10 @@ function upsertProviderTurn(
   next: OrchestrationV2ProviderTurn,
 ): Array<OrchestrationV2ProviderTurn> {
   const current = turns.find((turn) => turn.id === next.id);
+  const executedModel = next.model ?? current?.executedModel;
   return upsertById(turns, {
     ...withPreviousProviderTurnUsage(turns, next),
+    ...(executedModel === undefined ? {} : { executedModel }),
     ...((next.nativeInputs ?? current?.nativeInputs) === undefined
       ? {}
       : {
@@ -4075,13 +4077,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 existing === undefined
                   ? undefined
                   : yield* decodeProviderTurnPayload(existing.payload_json);
-              const providerTurn =
-                previousTurn === undefined
-                  ? event.payload
-                  : upsertProviderTurn([previousTurn], event.payload)[0]!;
-              // Fork: stored native inputs accumulate, so the stored event cannot stand in for the row.
+              const providerTurn = upsertProviderTurn(
+                previousTurn === undefined ? [] : [previousTurn],
+                event.payload,
+              )[0]!;
+              // Stored native inputs and the reported model can outlive a sparse adapter update.
               const storedEvent =
-                (previousTurn?.nativeInputs?.length ?? 0) === 0 ? encoded : undefined;
+                (previousTurn?.nativeInputs?.length ?? 0) === 0 &&
+                providerTurn.executedModel === event.payload.executedModel
+                  ? encoded
+                  : undefined;
               const payloadJson = storedEvent ?? (yield* encodeProviderTurnPayload(providerTurn));
               const payload = parseEncodedPayload(payloadJson);
               writes.push(sql`

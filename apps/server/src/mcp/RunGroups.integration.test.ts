@@ -185,6 +185,7 @@ function adapter(
           type: "provider_turn.updated",
           driver,
           providerTurn: {
+            model: "provider-reported",
             id,
             providerThreadId: turn.providerThread.id,
             nodeId: turn.rootNodeId,
@@ -1323,6 +1324,18 @@ describe("Run groups", () => {
           }
           const parent = yield* orchestrator.getThreadProjection(parentThreadId);
           expect(parent.subagents.filter((task) => task.origin === "app_owned")).toHaveLength(2);
+          expect(parent.subagents.map((task) => task.requestedModel)).toEqual([
+            codexModel,
+            claudeModel,
+          ]);
+          for (const task of parent.subagents) {
+            expect(task).toMatchObject({
+              prismRole: "roast",
+              runGroupId: first.groupId,
+              parentRunId: parent.runs[0]!.id,
+            });
+            expect(task.lane).toBeUndefined();
+          }
         }),
     ),
   );
@@ -2008,9 +2021,17 @@ describe("Run groups", () => {
             expect(workerCall.isError).toBe(false);
             const workerTask = yield* decodeTask(workerCall.structuredContent).pipe(Effect.orDie);
             const workerThreadId = workerTask.childThreadId!;
-            yield* waitForProjection(orchestrator, workerThreadId, (projection) =>
+            const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+            expect(parent.subagents[0]).toMatchObject({
+              prismRole: "worker",
+              lane: "medium",
+              parentRunId: parent.runs[0]!.id,
+              requestedModel: parent.subagents[0]!.model,
+            });
+            const worker = yield* waitForProjection(orchestrator, workerThreadId, (projection) =>
               projection.providerTurns.some((turn) => turn.status === "running"),
             );
+            expect(worker.providerTurns[0]?.executedModel).toBe("provider-reported");
 
             const groupCall = yield* invokeAs(workerThreadId, "delegate_task", {
               task: "Review the change.",
