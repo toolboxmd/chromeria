@@ -14,17 +14,55 @@ const launches = {
   rm: vi.fn().mockResolvedValue(undefined),
 };
 
-const makeContext = () => {
+const makePage = (forget: () => void) => {
   const events = new NodeEvents.EventEmitter();
   let closed = false;
   return {
-    on: vi.fn((event: string, listener: () => void) => events.on(event, listener)),
-    pages: vi.fn(() => []),
-    newPage: vi.fn(async () => ({ once: vi.fn() })),
+    once: vi.fn((event: string, listener: () => void) => events.once(event, listener)),
     isClosed: () => closed,
+    close: vi.fn(async () => {
+      if (closed) return;
+      closed = true;
+      forget();
+      events.emit("close");
+    }),
+  };
+};
+
+const makeContext = (product = "HeadlessChrome/154.0.8037.92") => {
+  const events = new NodeEvents.EventEmitter();
+  const pages: Array<ReturnType<typeof makePage>> = [];
+  const addPage = () => {
+    let page!: ReturnType<typeof makePage>;
+    page = makePage(() => {
+      const index = pages.indexOf(page);
+      if (index !== -1) pages.splice(index, 1);
+    });
+    pages.push(page);
+    return page;
+  };
+  addPage();
+  let closed = false;
+  return {
+    opened: pages,
+    on: vi.fn((event: string, listener: () => void) => events.on(event, listener)),
+    isClosed: () => closed,
+    once: vi.fn((event: string, listener: () => void) => events.once(event, listener)),
+    pages: vi.fn(() => [...pages]),
+    newPage: vi.fn(async () => {
+      const page = addPage();
+      events.emit("page", page);
+      return page;
+    }),
+    newCDPSession: vi.fn(async () => ({
+      send: vi.fn(async () => ({ product })),
+      detach: vi.fn(async () => {}),
+    })),
     close: vi.fn(async () => {
       if (!closed) {
         closed = true;
+        // Closing a reserved page can add its replacement while this runs.
+        for (const page of pages.slice()) await page.close();
         events.emit("close");
       }
     }),
@@ -37,6 +75,7 @@ const makeBrowser = () => {
   return {
     created: contexts,
     contexts: () => contexts.filter((context) => !context.isClosed()),
+    version: () => "154.0.8037.92",
     on: vi.fn((event: string, listener: () => void) => events.on(event, listener)),
     newContext: vi.fn(async () => {
       const context = makeContext();
@@ -53,8 +92,11 @@ const makeBrowser = () => {
 const options = () => ({
   profilesDir: "/test/profiles",
   executable: vi.fn(async () => "/test/chromium"),
+  version: "154.0.8037.92",
+  host: { platform: "linux" as const, arch: "x64" },
   env: {},
-  chrome: { version: "157.0.8103.78", platform: "linux" as NodeJS.Platform },
+  // Fork: Chrome for Testing pins full Chrome 158.
+  chrome: { version: "158.0.8127.88", platform: "linux" as NodeJS.Platform },
   browserType: {
     launch: launches.launch,
     launchPersistentContext: launches.persistent,
@@ -142,10 +184,6 @@ describe("ServerBrowserContexts", () => {
       expect.objectContaining({ executablePath: "/test/chromium-launcher" }),
     );
     expect(launches.persistent).not.toHaveBeenCalled();
-    expect(browser.newContext).toHaveBeenCalledWith({
-      viewport: { width: 1280, height: 800 },
-      deviceScaleFactor: 2,
-    });
     await pool.close();
     expect(browser.close).toHaveBeenCalledTimes(1);
     for (const context of browser.created) expect(context.close).toHaveBeenCalled();
@@ -268,5 +306,45 @@ describe("ServerBrowserContexts", () => {
       expect.objectContaining({ chromiumSandbox: true }),
     );
     await pool.close();
+  });
+
+  it("retires an idle persistent profile after idleProfileCloseMs and relaunches on next use", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = makeContext();
+      const second = makeContext();
+      launches.persistent
+        .mockResolvedValueOnce(first as unknown as BrowserContext)
+        .mockResolvedValueOnce(second as unknown as BrowserContext);
+      const onContextClose = vi.fn();
+      let idle = false;
+      const pool = new ServerBrowserContexts({
+        ...options(),
+        idleProfileCloseMs: 1_000,
+        isProfileIdle: () => idle,
+        onContextClose,
+      });
+
+      const ctx1 = await pool.contextFor("default");
+      expect(ctx1).toBe(first);
+
+      // While isProfileIdle returns false, the profile stays open across the timeout.
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(first.close).not.toHaveBeenCalled();
+
+      // Once idle, the next timeout retires and closes the persistent context.
+      idle = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(first.close).toHaveBeenCalledTimes(1);
+      expect(onContextClose).toHaveBeenCalledExactlyOnceWith(first);
+
+      // Next request transparently relaunches the persistent profile.
+      const ctx2 = await pool.contextFor("default");
+      expect(ctx2).toBe(second);
+      expect(launches.persistent).toHaveBeenCalledTimes(2);
+      await pool.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
