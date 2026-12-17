@@ -233,7 +233,7 @@ describe("promachosTurnItemDisposition", () => {
     }
   });
 
-  it("hides technical tool, reasoning, approval, user input, checkpoint, and interrupt request items", () => {
+  it("hides technical tool, reasoning, approval, user input, checkpoint, interrupt request, and command notification items", () => {
     const hiddenItems: ReadonlyArray<OrchestrationV2TurnItem> = [
       { ...base, type: "reasoning", text: "thinking", streaming: false },
       { ...base, type: "todo_list", planId: PlanId.make("plan-2"), steps: [] },
@@ -262,6 +262,14 @@ describe("promachosTurnItemDisposition", () => {
       },
       { ...base, type: "run_interrupt_request", message: "Stopping" },
       { ...base, type: "dynamic_tool", toolName: "mcp__t3-code__request_secret", input: {} },
+      // Contracts decode the legacy background_command source to command.
+      {
+        ...base,
+        type: "notification",
+        source: { kind: "command" },
+        outcome: "failed",
+        summary: "Command /bin/zsh -lc 'sleep 60' exited with code 130",
+      },
     ];
 
     for (const item of hiddenItems) {
@@ -291,6 +299,7 @@ describe("promachosNoticeForTurnItem", () => {
     expect(completed).toEqual({
       label: "Fix Promachos spacing · completed",
       tone: "completed",
+      agent: true,
       target: {
         threadId: ThreadId.make("child-1"),
         subagentId: NodeId.make("task-1"),
@@ -308,6 +317,7 @@ describe("promachosNoticeForTurnItem", () => {
     expect(failed).toEqual({
       label: "Run tests · failed",
       tone: "failed",
+      agent: true,
       target: {
         subagentId: NodeId.make("task-2"),
         taskIds: [NodeId.make("task-2")],
@@ -342,7 +352,7 @@ describe("promachosNoticeForTurnItem", () => {
       outcome: "completed",
       summary: "Run group completed",
     });
-    expect(aggregate).toEqual({ label: "Run group completed", tone: "completed" });
+    expect(aggregate).toEqual({ label: "Run group completed", tone: "completed", agent: true });
     expect(aggregate?.target).toBeUndefined();
 
     // Defensive check on resolvePromachosNoticeTarget with multi-task targets in either order.
@@ -429,8 +439,53 @@ describe("promachosNoticeForTurnItem", () => {
       result: null,
     });
     expect(running?.target?.remoteChild).toEqual(remoteChild);
+    expect(running).toMatchObject({ tone: "running", agent: true });
+    expect(completed).toMatchObject({ tone: "completed", agent: true });
     expect(isPromachosNoticeEqual(running ?? undefined, completed ?? undefined)).toBe(false);
     expect(isPromachosNoticeEqual(completed ?? undefined, { ...completed! })).toBe(true);
+  });
+
+  it("marks only agent work as agent notices, whatever the outcome or target", () => {
+    const notification = (
+      source: Extract<OrchestrationV2TurnItem, { type: "notification" }>["source"],
+      outcome: "completed" | "failed" | "cancelled" | "updated" = "completed",
+    ) =>
+      promachosNoticeForTurnItem({
+        ...base,
+        type: "notification",
+        source,
+        outcome,
+        summary: "Finished",
+      });
+    expect(notification({ kind: "subagent" })).toEqual({
+      label: "Finished",
+      tone: "completed",
+      agent: true,
+    });
+    expect(notification({ kind: "delegated_task", taskIds: [] }, "cancelled")).toEqual({
+      label: "Finished",
+      tone: "warning",
+      agent: true,
+    });
+    for (const source of [
+      { kind: "command" },
+      { kind: "monitor" },
+      { kind: "background_task" },
+      { kind: "system" },
+    ] as const) {
+      expect(notification(source, "failed")?.agent).toBeUndefined();
+    }
+    expect(
+      promachosNoticeForTurnItem({
+        ...base,
+        type: "system_notice",
+        level: "error",
+        message: "Provider failed",
+      })?.agent,
+    ).toBeUndefined();
+    const agentNotice = notification({ kind: "subagent" })!;
+    const { agent: _agent, ...plain } = agentNotice;
+    expect(isPromachosNoticeEqual(agentNotice, plain)).toBe(false);
   });
 
   it("classifies system_notice with voiceCallReceipt as a clickable notice formatted as <title> · MM:SS", () => {
