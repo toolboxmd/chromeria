@@ -10,13 +10,12 @@ export const PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME =
   "[--primary-foreground:var(--background)] [--primary:var(--foreground)] [--ring:var(--foreground)] [--contrast-ring:var(--foreground)]";
 
 /**
- * Re-points the message tokens so the user's bubble is a dark neutral, darker than his replies in
- * both appearances, as the send button is.
- * The message body paints itself `text-foreground`, so it is re-inked too, and so is a quoted
- * response card (the `data-thread-find-ignore` copy boundary), whose own ink assumes a light bubble.
+ * Re-points the message tokens to a dark neutral bubble, darker than his replies, as the send button
+ * is. Body ink and quoted response cards (`data-thread-find-ignore`) are re-inked to match.
+ * The action pair follows the bubble: a voice pill matches it, and play buttons invert.
  */
 export const PROMACHOS_OUTBOUND_BUBBLE_CLASS_NAME =
-  "rounded-[18px] px-3 py-1.5 [--contrast-message-foreground:var(--background)] [--message-foreground:var(--background)] [--message-surface:color-mix(in_srgb,black_82%,var(--background))] dark:[--contrast-message-foreground:var(--foreground)] dark:[--message-foreground:var(--foreground)] dark:[--message-surface:color-mix(in_srgb,white_9%,var(--background))] [&_.text-foreground]:text-message-foreground [&_.text-muted-foreground]:text-message-foreground/75 [&_[data-thread-find-ignore][data-markdown-copy]]:bg-message-foreground/10! [&_[data-thread-find-ignore][data-markdown-copy]]:text-message-foreground/80! [&_[data-thread-find-ignore][data-markdown-copy]:hover]:bg-message-foreground/15! [&_[data-thread-find-ignore][data-markdown-copy]_*]:text-inherit";
+  "rounded-[18px] px-3 py-1.5 [--contrast-message-foreground:var(--background)] [--message-foreground:var(--background)] [--message-surface:color-mix(in_srgb,black_82%,var(--background))] dark:[--contrast-message-foreground:var(--foreground)] dark:[--message-foreground:var(--foreground)] dark:[--message-surface:color-mix(in_srgb,white_9%,var(--background))] [&_.text-foreground]:text-message-foreground [&_.text-muted-foreground]:text-message-foreground/75 [&_[data-thread-find-ignore][data-markdown-copy]]:bg-message-foreground/10! [&_[data-thread-find-ignore][data-markdown-copy]]:text-message-foreground/80! [&_[data-thread-find-ignore][data-markdown-copy]:hover]:bg-message-foreground/15! [&_[data-thread-find-ignore][data-markdown-copy]_*]:text-inherit [--message-action:var(--message-surface)] [--message-action-foreground:var(--contrast-message-foreground)] [&_button.bg-message-action]:bg-message-action-foreground [&_button.bg-message-action]:text-message-action [&_span[dir=ltr]:has(>button.bg-message-action)]:text-message-foreground";
 
 /**
  * One pill row for the composer: attach on the left, the prompt in the middle, dictation and send

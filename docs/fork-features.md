@@ -1817,7 +1817,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "https://github.com/toolboxmd/chromeria/issues/898",
     "https://github.com/toolboxmd/chromeria/issues/902",
     "https://github.com/toolboxmd/chromeria/issues/911",
-    "https://github.com/toolboxmd/chromeria/issues/1259"
+    "https://github.com/toolboxmd/chromeria/issues/1259",
+    "https://github.com/toolboxmd/chromeria/issues/1397"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/fork/v2...feat/175-promachos-v2"],
   "newFiles": [
@@ -1930,6 +1931,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/components/ui/AppBar.types.ts",
     "apps/mobile/src/features/threads/DraftThreadHeader.tsx",
     "apps/mobile/src/features/threads/ThreadComposer.tsx",
+    "apps/mobile/src/features/threads/ThreadInlineFilePreview.tsx",
     "apps/mobile/src/features/threads/ThreadHeader.tsx",
     "apps/mobile/src/Stack.tsx",
     "apps/mobile/src/features/layout/workspace/useWorkspaceCompose.ts",
