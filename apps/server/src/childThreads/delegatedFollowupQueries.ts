@@ -27,6 +27,7 @@ export const delegatedFollowupRecoveryQuery = (sql: SqlClient.SqlClient) => sql`
   WITH subagent_children AS MATERIALIZED (
     SELECT child.thread_id, json_extract(child.payload_json, '$.lineage.parentThreadId') AS parent_id
     FROM orchestration_v2_projection_threads AS child
+      INDEXED BY orchestration_v2_projection_threads_subagent_result_idx
     WHERE CASE WHEN json_valid(child.payload_json) THEN
       json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
       AND json_extract(child.payload_json, '$.lineage.parentThreadId') IS NOT NULL
