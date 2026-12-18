@@ -13,6 +13,7 @@ export default Effect.gen(function* () {
     ON orchestration_v2_projection_run_attempts(json_extract(payload_json, '$.nativeThreadId'), status)
     WHERE json_valid(payload_json)
   `;
+  yield* sql`DROP INDEX IF EXISTS contextmd_running_native_thread_idx`;
   yield* sql`
     CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_compaction_idx
     ON orchestration_v2_projection_threads(thread_id, updated_at, json_extract(payload_json, '$.settledAt'))

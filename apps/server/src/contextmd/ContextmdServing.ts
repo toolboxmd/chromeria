@@ -920,7 +920,7 @@ const make = Effect.gen(function* () {
     function* (session: string, kind?: string) {
       const rows = yield* sql<{ readonly run_id: string; readonly thread_id: string }>`
         SELECT DISTINCT run_id, thread_id FROM orchestration_v2_projection_run_attempts
-        WHERE status = 'running' AND json_extract(payload_json, '$.nativeThreadId') = ${session}`;
+        WHERE json_valid(payload_json) AND status = 'running' AND json_extract(payload_json, '$.nativeThreadId') = ${session}`;
       if (rows.length > 1) return { type: "ambiguous" } as RunJoin;
       if (rows.length === 1) {
         rememberJoinedRun(session, rows[0]!.run_id, rows[0]!.thread_id);
@@ -952,7 +952,7 @@ const make = Effect.gen(function* () {
         }>`
           SELECT run_id, thread_id, json_extract(payload_json, '$.completedAt') AS completed_at
           FROM orchestration_v2_projection_run_attempts
-          WHERE json_extract(payload_json, '$.nativeThreadId') = ${session}
+          WHERE json_valid(payload_json) AND json_extract(payload_json, '$.nativeThreadId') = ${session}
             AND json_extract(payload_json, '$.completedAt') IS NOT NULL
           ORDER BY rowid DESC
           LIMIT 64

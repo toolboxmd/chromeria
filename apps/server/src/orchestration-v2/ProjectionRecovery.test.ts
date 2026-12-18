@@ -1413,21 +1413,13 @@ it.effect("seeks descendant edges through deleted parents and guards a live gran
     assert.deepEqual(new Set(owned), new Set([parent, child]));
     const rejected = yield* ownedRunsDrainedPlan(root, owned).guards[0]!.pipe(trace, Effect.flip);
     assert.equal(rejected.kind, "state_conflict");
-    yield* sql`SELECT DISTINCT run_id, thread_id FROM orchestration_v2_projection_run_attempts
-      WHERE json_valid(payload_json) AND status = 'running' AND json_extract(payload_json, '$.nativeThreadId') = 'session'`.pipe(
-      trace,
-    );
-    assert.equal(statements.length, 4);
+    assert.equal(statements.length, 3);
     for (const [query, params] of statements) {
       const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
       const details = plan.map((row) => row.detail).join("\n");
       assert.match(
         details,
-        query.includes("RECURSIVE")
-          ? /SEARCH .*threads_parent_idx/
-          : query.includes("nativeThreadId")
-            ? /SEARCH .*attempts_native_idx/
-            : /SEARCH .*runs.*thread_id=/,
+        query.includes("RECURSIVE") ? /SEARCH .*threads_parent_idx/ : /SEARCH .*runs.*thread_id=/,
         details,
       );
     }

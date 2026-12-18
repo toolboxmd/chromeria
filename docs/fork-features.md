@@ -2408,7 +2408,10 @@ sources and reasons.
   "issues": ["https://github.com/toolboxmd/chromeria/issues/249"],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/261"],
   "newFiles": [],
-  "upstreamFiles": ["apps/server/src/auth/ServerSecretStore.test.ts"],
+  "upstreamFiles": [
+    "apps/server/src/auth/ServerSecretStore.test.ts",
+    "apps/server/src/auth/ServerSecretStore.ts"
+  ],
   "sharedFiles": [],
   "keywords": ["getOrCreateRandom", "fileSystem.link", "half-written secret"]
 }

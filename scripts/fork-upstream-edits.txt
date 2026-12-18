@@ -310,6 +310,7 @@ apps/web/src/components/chat/MermaidDiagram.tsx
 apps/server/src/cli/invocation.test.ts
 apps/server/src/environment/ServerEnvironment.test.ts
 apps/server/src/auth/ServerSecretStore.test.ts
+apps/server/src/auth/ServerSecretStore.ts
 
 # Exports used by carried fork instructions and ACP regressions.
 packages/shared/package.json

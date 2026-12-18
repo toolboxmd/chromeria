@@ -180,9 +180,15 @@ const makeHarness = (
     );
     const sql = Context.get(database, SqlClient.SqlClient);
     let transcriptReads = 0;
+    const joins: Array<ReturnType<SqlStatement.Statement<unknown>["compile"]>> = [];
     const observedSql = new Proxy(sql, {
       apply(target, thisArg, args) {
         const statement: SqlStatement.Statement<unknown> = Reflect.apply(target, thisArg, args);
+        if (
+          String(args[0]?.[0]).includes("FROM orchestration_v2_projection_run_attempts") &&
+          String(args[0]?.[0]).includes("$.nativeThreadId")
+        )
+          joins.push(statement.compile());
         if (String(args[0]?.[0]).includes("SELECT ordinal, type, payload_json")) transcriptReads++;
         return String(args[0]?.[0]).includes("SELECT DISTINCT run_id, thread_id")
           ? statement.pipe(Effect.tap((rows) => onRunLookup(rows, String(args[1]))))
@@ -286,6 +292,7 @@ const makeHarness = (
       fact,
       evidence,
       seed,
+      joins,
       transcriptReads: () => transcriptReads,
     };
   });
@@ -387,6 +394,14 @@ describe("ContextMD startup run registration", () => {
           false,
         );
         assert.equal(h.joined(delivery)?.run_id, "finished-run");
+        assert.isAtLeast(h.joins.length, 2);
+        for (const [query, params] of h.joins) {
+          const plan = yield* h.sql.unsafe<{ detail: string }>(
+            `EXPLAIN QUERY PLAN ${query}`,
+            params,
+          );
+          assert.match(plan.map((row) => row.detail).join("\n"), /SEARCH .*attempts_native_idx/);
+        }
       }).pipe(Effect.scoped),
     ),
   );
