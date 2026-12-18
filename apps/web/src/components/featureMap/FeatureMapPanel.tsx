@@ -102,8 +102,6 @@ export function FeatureMapPanel({
   threadRef: ScopedThreadRef;
   /** The server answers `featureMap.read`; an older one leaves the map unknown. */
   supported: boolean;
-  /** Retained optional for callers outside the featureMap surface. */
-  theme?: "light" | "dark";
 }) {
   const gt = useGT();
   const query = useFeatureMap(environmentId, supported ? projectId : null);

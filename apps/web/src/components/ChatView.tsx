@@ -4112,7 +4112,7 @@ export default function ChatView(props: ChatViewProps) {
             : undefined,
       }}
       issuesSupported={serverConfig?.environment.capabilities.issues === true}
-      map={{ supported: featureMapSupported, theme: resolvedTheme }}
+      map={{ supported: featureMapSupported }}
       files={{
         projectId: activeProject?.id,
         projectName: activeProject?.title ?? null,

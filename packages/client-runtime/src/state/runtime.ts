@@ -624,13 +624,21 @@ const refreshEveryUntilFinal =
       { initialValueTarget: self },
     );
   };
-/**
- * Fork (toolboxmd/t3code#52): an atom never observes its own cancellation, so an interrupt-only
- * failure is the server's. A read that joins a shared lookup another request's cancellation is
- * tearing down comes back interrupted; it is read once more instead of shown as an error.
- */
-function retryInterruptedRead<A, E, R>(read: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
-  return read.pipe(Effect.catchCauseIf(Cause.hasInterruptsOnly, () => read));
+// A shared server lookup can return another caller's interruption. Only a live atom retries.
+function retryInterruptedRead<A, E, R>(
+  get: Atom.AtomContext,
+  read: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> {
+  let disposed = false;
+  get.addFinalizer(() => {
+    disposed = true;
+  });
+  return read.pipe(
+    Effect.catchCauseIf(
+      (cause) => !disposed && Cause.hasInterruptsOnly(cause),
+      () => read,
+    ),
+  );
 }
 
 const isStale = (result: AsyncResult.AsyncResult<unknown, unknown>, staleTimeMs: number) => {
@@ -811,6 +819,7 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
             case "connected":
               return Option.isSome(session)
                 ? retryInterruptedRead(
+                    get,
                     runInEnvironment(
                       target.environmentId,
                       options

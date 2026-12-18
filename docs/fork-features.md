@@ -3206,6 +3206,7 @@ sources and reasons.
     "apps/mobile/src/features/threads/useThreadList.test.tsx",
     "apps/web/src/hooks/useThreadActionMenu.ts",
     "apps/web/src/components/Sidebar.browser.test.tsx",
+    "packages/client-runtime/src/state/threadList.test.ts",
     "packages/client-runtime/src/state/threadList.ts",
     "packages/client-runtime/src/state/threadListLayout.ts",
     "packages/client-runtime/src/state/threadOrderHold.ts"
@@ -4298,6 +4299,7 @@ sources and reasons.
   "newFiles": [],
   "upstreamFiles": [
     "packages/provider-opencode/src/server/OpenCodeServerOwner.ts",
+    "packages/provider-opencode/src/server/OpenCodeServerLedger.test.ts",
     "packages/provider-opencode/src/server/OpenCodeServerOwner.test.ts",
     "packages/provider-opencode/src/server/v2/OpenCode2Server.ts",
     "packages/provider-opencode/src/server/v2/OpenCode2Server.test.ts"

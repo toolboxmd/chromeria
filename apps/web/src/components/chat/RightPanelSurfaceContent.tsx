@@ -105,7 +105,7 @@ export function RightPanelSurfaceContent(props: {
   readonly onOpenInMainView?:
     | ((surface: Extract<RightPanelSurface, { kind: "thread" | "linked-thread" }>) => void)
     | undefined;
-  readonly map: { readonly supported: boolean; readonly theme: "light" | "dark" };
+  readonly map: { readonly supported: boolean };
 }) {
   const { surface, threadRef, visible, onCloseSurface } = props;
   const gt = useGT();
@@ -270,7 +270,6 @@ export function RightPanelSurfaceContent(props: {
           projectId={props.pullRequest.projectId}
           threadRef={threadRef}
           supported={props.map.supported}
-          theme={props.map.theme}
         />
       );
     case "subagents":

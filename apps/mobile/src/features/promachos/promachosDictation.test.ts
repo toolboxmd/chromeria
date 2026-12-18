@@ -17,6 +17,7 @@ import {
   PROMACHOS_DICTATION_AUTO_SEND_IDLE,
   applyPromachosComposerTextChange,
   armPromachosDictationSend,
+  scheduleDictationFocus,
   classifyPromachosDictationError,
   clearPromachosDictationNotice,
   clearPromachosDictationSend,
@@ -759,6 +760,22 @@ describe("runPromachosDictationAutoSend async handoff", () => {
     await ackRun;
     expect(sendableAfterAck).toBe(true);
   });
+});
+
+it("cancels focus restoration when dictation reopens during fade-out", () => {
+  vi.useFakeTimers();
+  try {
+    const hidden = vi.fn();
+    const shown = vi.fn();
+    const cancelHide = scheduleDictationFocus(hidden);
+    cancelHide();
+    scheduleDictationFocus(shown);
+    vi.runAllTimers();
+    expect(hidden).not.toHaveBeenCalled();
+    expect(shown).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 describe("Promachos no-speech top notice store", () => {

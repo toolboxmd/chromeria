@@ -7,6 +7,13 @@ import type { RemoteClientConnectionState } from "../../lib/connection";
 /** Inner bar heights that land the Promachos pill at 76 pt (regular) and 84 pt (large). */
 export const PROMACHOS_DICTATION_BAR_HEIGHT_REGULAR = 72;
 export const PROMACHOS_DICTATION_BAR_HEIGHT_LARGE = 66;
+export const BAR_FADE_MS = 180;
+
+export function scheduleDictationFocus(report: () => void) {
+  const timer = setTimeout(report, BAR_FADE_MS);
+  return () => clearTimeout(timer);
+}
+
 export const PROMACHOS_DICTATION_NOTICE_DURATION_MS = 2_500;
 
 export type PromachosDictationTarget = {

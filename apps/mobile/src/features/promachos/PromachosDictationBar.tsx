@@ -1,6 +1,6 @@
 import type { VoiceInputPhase } from "@t3tools/client-runtime/voice-input";
 import { useGT } from "gt-react-native";
-import { useEffect, useEffectEvent, type Ref } from "react";
+import { useEffect, useEffectEvent, useRef, type Ref } from "react";
 import { Pressable, View, type ViewInstance } from "react-native";
 import Animated, {
   Easing,
@@ -19,12 +19,13 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 import { cn } from "../../lib/cn";
 import { VoiceWaveform } from "../voice-input/ComposerDictationControl";
-import type {
-  PromachosDictationSendAction,
-  PromachosDictationStopAction,
+import {
+  BAR_FADE_MS,
+  scheduleDictationFocus,
+  type PromachosDictationSendAction,
+  type PromachosDictationStopAction,
 } from "./promachosDictation";
 
-const BAR_FADE_MS = 180;
 const STATUS_TIMING = {
   duration: 180,
   easing: Easing.out(Easing.cubic),
@@ -55,17 +56,16 @@ export function PromachosDictationBar({
   const gt = useGT();
   const { scale } = useAndroidControlSizing();
   const reducedMotion = useReducedMotion();
+  const wasVisible = useRef(false);
   const reportShown = useEffectEvent(() => props.onShown?.());
   const reportHidden = useEffectEvent(() => props.onHidden?.());
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- hands screen reader focus between the mic button and the active recording bar
   useEffect(() => {
-    if (!props.visible) return;
-    const shownTimer = setTimeout(reportShown, BAR_FADE_MS);
-    return () => {
-      clearTimeout(shownTimer);
-      setTimeout(reportHidden, BAR_FADE_MS);
-    };
+    const restore = wasVisible.current;
+    wasVisible.current = props.visible;
+    if (props.visible) return scheduleDictationFocus(reportShown);
+    if (restore) return scheduleDictationFocus(reportHidden);
   }, [props.visible]);
 
   const recording = props.phase === "recording";

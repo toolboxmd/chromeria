@@ -36,7 +36,7 @@ function stopAllTracks(media: MediaStream): void {
   }
 }
 
-async function openVoiceMicrophone(deviceId?: string): Promise<MediaStream> {
+async function openVoiceMicrophone(deviceId?: string, signal?: AbortSignal): Promise<MediaStream> {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error("Microphone capture is unavailable in this browser.");
   }
@@ -51,8 +51,13 @@ async function openVoiceMicrophone(deviceId?: string): Promise<MediaStream> {
       return await navigator.mediaDevices.getUserMedia({
         audio: { ...baseAudio, deviceId: { exact: deviceId } },
       });
-    } catch {
-      // Fall back to default microphone if the preferred device is no longer connected.
+    } catch (error) {
+      if (
+        signal?.aborted ||
+        !(error instanceof DOMException) ||
+        (error.name !== "NotFoundError" && error.name !== "OverconstrainedError")
+      )
+        throw error;
     }
   }
   return await navigator.mediaDevices.getUserMedia({ audio: baseAudio });
@@ -124,7 +129,7 @@ export async function startPromachosDuplexAudio(
 
   // Track MediaStream ownership immediately upon acquisition so a failing addModule/resume
   // or concurrent abort NEVER leaks live microphone tracks.
-  const mediaPromise = openVoiceMicrophone(options.deviceId).then((media) => {
+  const mediaPromise = openVoiceMicrophone(options.deviceId, options.signal).then((media) => {
     if (disposed || options.signal?.aborted) {
       stopStreamOnce(media);
       throw new Error("Voice audio session was cancelled.");
@@ -145,6 +150,11 @@ export async function startPromachosDuplexAudio(
     }
 
     for (const track of media.getTracks()) {
+      const ensureLive = () => {
+        if (track.readyState === "ended")
+          throw new Error(options.resolve(msg("The microphone disconnected.")));
+      };
+      ensureLive();
       track.addEventListener(
         "ended",
         () => {
@@ -154,6 +164,7 @@ export async function startPromachosDuplexAudio(
         },
         { once: true },
       );
+      ensureLive();
     }
 
     const node = new AudioWorkletNode(audioContext, "promachos-voice-duplex", {

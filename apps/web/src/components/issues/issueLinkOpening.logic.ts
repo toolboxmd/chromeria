@@ -12,12 +12,8 @@ import {
 } from "@t3tools/client-runtime/change-request-links";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 
-function hasUrlFragment(url: string): boolean {
-  try {
-    return new URL(url.trim()).hash.length > 0;
-  } catch {
-    return false;
-  }
+export function isIssueFragmentLink(url: string): boolean {
+  return url.includes("#") && parseIssueUrl(url) !== null;
 }
 
 /**
@@ -47,7 +43,7 @@ export function issueLinkCandidate({
   readonly pullRequestUrl: string;
   readonly pullRequestTarget: { environmentId: EnvironmentId; input: PullRequestRef } | null;
 } | null {
-  if (!issues || environmentId === null || hasUrlFragment(url) || parseIssueUrl(url) === null) {
+  if (!issues || environmentId === null || url.includes("#") || parseIssueUrl(url) === null) {
     return null;
   }
   const pullRequestUrl = sourceControlClients.changeRequestUrlFromReferenceAutolink(url);
