@@ -1421,6 +1421,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/prism/RecoveryCoordinator.test.ts",
     "apps/server/src/prism/RecoveryCoordinator.ts",
     "apps/server/src/prism/RecoveryHooks.ts",
+    "apps/server/src/prism/executionAccounting.test.ts",
     "apps/server/src/prism/executionAccounting.ts",
     "apps/server/src/prism/RecoveryHistory.ts",
     "apps/server/src/prism/RecoveryHistory.integration.test.ts",
@@ -1639,6 +1640,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/mcp/toolkits/orchestrator/forkToolGuidance.test.ts",
     "evals/mcp-tool-use/cases/thread-follow-ups.ndjson",
     "evals/mcp-tool-use/cases/thread-links.ndjson",
+    "evals/mcp-tool-use/cases/prism.ndjson",
     "evals/mcp-tool-use/cases/computer-use.ndjson"
   ],
   "upstreamFiles": [

@@ -194,8 +194,17 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
       title: TrimmedNonEmptyString,
       generateTitle: Schema.optional(Schema.Boolean),
       modelSelection: Schema.optional(OrchestratorMcpModelSelection),
-      lane: Schema.optional(PrismLane),
-      prismRole: Schema.optional(PrismRole),
+      lane: Schema.optional(
+        PrismLane.annotate({
+          description: "Worker only. Use easy, medium (default), hard, or ui for frontend work.",
+        }),
+      ),
+      prismRole: Schema.optional(
+        PrismRole.annotate({
+          description:
+            "Prism kit for this thread. Defaults to planner. Only worker accepts a lane.",
+        }),
+      ),
       bare: Schema.optional(BareLaunchRequest),
       tools: Schema.optional(ThreadToolsRequest),
       runtimeMode: Schema.optional(RuntimeMode),

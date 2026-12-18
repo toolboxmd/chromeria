@@ -44,7 +44,7 @@ export function usePrismSettingsSave(): {
     expectation: PrismWriteExpectation,
   ) {
     if (plan.unavailableReason) throw new Error(plan.unavailableReason);
-    if (!prismSaveStore.getState().begin(plan, expectation)) {
+    if (!prismSaveStore.getState().begin(plan, expectation, allEnvironments)) {
       throw new Error(m(msg("Wait for the current settings update to finish.")));
     }
     let result;

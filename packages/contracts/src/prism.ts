@@ -23,6 +23,7 @@ import {
 export const PRISM_DELEGATE_ROLES = [
   "planner",
   "researcher",
+  "auditor",
   "designer",
   "worker",
   "writer",
@@ -100,7 +101,14 @@ export function admitDelegateRole(
  * Read-only roles, the only ones whose Run may exceed 1: one delegation then
  * starts that many of the role's Colors as one Run group.
  */
-const PRISM_RUN_GROUP_ROLES = ["researcher", "designer", "roast", "reviewer", "judge"] as const;
+const PRISM_RUN_GROUP_ROLES = [
+  "researcher",
+  "auditor",
+  "designer",
+  "roast",
+  "reviewer",
+  "judge",
+] as const;
 export type PrismRunGroupRole = (typeof PRISM_RUN_GROUP_ROLES)[number];
 export const PrismRunGroupRole = Schema.Literals(PRISM_RUN_GROUP_ROLES);
 export function isPrismRunGroupRole(role: PrismRole): role is PrismRunGroupRole {
@@ -156,6 +164,7 @@ export type PrismLaneModels = typeof PrismLaneModels.Type;
 export const PRISM_ROLE_LABELS: Record<PrismRole, string> = {
   planner: "Planner",
   researcher: "Researcher",
+  auditor: "Auditor",
   designer: "Designer",
   worker: "Worker",
   writer: "Writer",
@@ -172,12 +181,14 @@ export const PRISM_ROLE_DESCRIPTIONS: Record<PrismRole, string> = {
     "Owns judgment, plans and acceptance and delegates the rest. Lets the user chat with one model while another plans.",
   researcher:
     "Investigates read-only and reports cited facts, unknowns and options. Changes nothing.",
+  auditor:
+    "Inspects existing codebases, runtime traces, databases and systems in depth for bugs, races, leaks, dead code, security flaws and performance bottlenecks. Changes nothing.",
   designer:
     "Proposes or compares designs, interfaces and plans for a goal, and recommends one. Changes nothing.",
   worker:
     "Implements the task and commits as it goes. Use optional lane for difficulty: easy, medium, hard; or ui for UI and frontend work, which runs only on the ui lane's Colors.",
   writer:
-    "Writes and edits docs, copy, emails, posts, comments and replies. Runs only on writing Colors.",
+    "Writes and edits human text (emails, client messages, docs, READMEs, changelogs, posts, comments, replies, Issue/PR summaries) and agent text (AGENTS.md, SKILL.md, prompts, system and tool descriptions, eval rubrics, GLOSSARY.md, ContextMD Library entries). Uses only writing Colors.",
   "computer-use":
     "Drives the browser (preview_*) and desktop; reports back. Gets all browser or desktop driving, even checks you start, unless the user chose another tool. A page open plus one snapshot, read or screenshot stays inline; a child given that driving does it.",
   roast:
@@ -188,12 +199,6 @@ export const PRISM_ROLE_DESCRIPTIONS: Record<PrismRole, string> = {
     "Scores or labels supplied outputs against a caller-provided rubric, one structured verdict per item. Never fixes.",
   promachos: "Starts a new Promachos conversation on the first Color with capacity.",
 };
-
-/** `delegate_task` roles with their descriptions, for tool and instruction text. */
-export const PRISM_DELEGATE_ROLE_GUIDE = PRISM_DELEGATE_ROLES.map(
-  (role) =>
-    `${role} (${PRISM_ROLE_DESCRIPTIONS[role]}${isPrismRunGroupRole(role) ? " Read-only; supports Run groups when Run is above 1 in Prism settings." : ""})`,
-).join("; ");
 
 /** Saved kits may still carry `threadTools`; decoding drops it like any unknown key. */
 const kitFields = {
@@ -254,6 +259,26 @@ const computerUseKit = Schema.Struct({
 export const PrismRoleKits = Schema.Struct({
   planner: singleListKit,
   researcher: runGroupKit,
+  auditor: Schema.Struct({
+    ...kitFields,
+    ...runField,
+    models: Schema.Array(Color).pipe(
+      Schema.withDecodingDefault(
+        Effect.succeed([
+          {
+            instanceId: defaultInstanceIdForDriver(ProviderDriverKind.make("antigravity")),
+            model: "gemini-4-neon",
+            options: [{ id: "thought_level", value: "high" }],
+          },
+          {
+            instanceId: defaultInstanceIdForDriver(ProviderDriverKind.make("codex")),
+            model: "gpt-6.3-astra",
+            effort: "high",
+          },
+        ]),
+      ),
+    ),
+  }).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   designer: runGroupKit,
   worker: workerKit,
   writer: Schema.Struct({ ...kitFields, models: opusModels }).pipe(
@@ -333,6 +358,7 @@ export const PrismRoleKitsPatch = Schema.Struct({
   writer: Schema.optionalKey(Schema.Struct({ ...singleListKitPatch.fields, ...singleRun })),
   "computer-use": Schema.optionalKey(Schema.Struct({ ...singleListKitPatch.fields, ...singleRun })),
   researcher: Schema.optionalKey(runGroupKitPatch),
+  auditor: Schema.optionalKey(runGroupKitPatch),
   designer: Schema.optionalKey(runGroupKitPatch),
   worker: Schema.optionalKey(
     Schema.Struct({

@@ -1,4 +1,4 @@
-import { PRISM_DELEGATE_ROLES } from "@t3tools/contracts";
+import { PRISM_DELEGATE_ROLES, PRISM_ROLE_DESCRIPTIONS } from "@t3tools/contracts";
 import { T3_CODE_TOOL_USE_INSTRUCTIONS } from "@t3tools/shared/forkToolInstructions";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -12,7 +12,8 @@ import {
 describe("fork orchestration guidance", () => {
   it("names every Prism delegate role where agents read their guidance", () => {
     for (const role of PRISM_DELEGATE_ROLES) {
-      expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).toContain(role);
+      expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).toContain(PRISM_ROLE_DESCRIPTIONS[role]);
+      expect(T3_CODE_TOOL_USE_INSTRUCTIONS).not.toContain(PRISM_ROLE_DESCRIPTIONS[role]);
       expect(T3_CODE_TOOL_USE_INSTRUCTIONS).toContain(role);
     }
     expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).toContain(

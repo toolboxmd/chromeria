@@ -16,6 +16,7 @@ export function modelFields(selection: ModelSelection) {
     "thinking",
     "thinkingLevel",
     "thoughtEffort",
+    "thought_level",
   ]
     .map((id) => getModelSelectionStringOptionValue(selection, id))
     .find((value) => value !== undefined);

@@ -7,12 +7,18 @@ import {
 } from "./PrismSettings.logic";
 
 type Plan = ReturnType<typeof planPrismRolePatch>;
+type Environments = Parameters<typeof prismWriteObserved>[1];
 interface PrismSaveState {
-  pendingWrite: { plan: Plan; expectation: PrismWriteExpectation; acknowledged: boolean } | null;
+  pendingWrite: {
+    plan: Plan;
+    expectation: PrismWriteExpectation;
+    baseline: Environments;
+    acknowledged: boolean;
+  } | null;
   saveError: string | null;
-  begin: (plan: Plan, expectation: PrismWriteExpectation) => boolean;
+  begin: (plan: Plan, expectation: PrismWriteExpectation, baseline: Environments) => boolean;
   acknowledge: (failed: ReadonlySet<EnvironmentId>) => void;
-  observe: (environments: Parameters<typeof prismWriteObserved>[1]) => void;
+  observe: (environments: Environments) => void;
   fail: (message: string) => void;
   setSaveError: (message: string | null) => void;
 }
@@ -21,9 +27,9 @@ export function createPrismSaveStore() {
   return createStore<PrismSaveState>((set, get) => ({
     pendingWrite: null,
     saveError: null,
-    begin: (plan, expectation) => {
+    begin: (plan, expectation, baseline) => {
       if (get().pendingWrite) return false;
-      set({ pendingWrite: { plan, expectation, acknowledged: false }, saveError: null });
+      set({ pendingWrite: { plan, expectation, baseline, acknowledged: false }, saveError: null });
       return true;
     },
     acknowledge: (failed) => {
@@ -46,7 +52,7 @@ export function createPrismSaveStore() {
       const pending = get().pendingWrite;
       if (
         pending?.acknowledged &&
-        prismWriteObserved(pending.plan, environments, pending.expectation)
+        prismWriteObserved(pending.plan, environments, pending.expectation, pending.baseline)
       ) {
         set({ pendingWrite: null });
       }

@@ -642,10 +642,12 @@ describe("PrismService", () => {
     it.effect("is refused for roles other than worker", () =>
       Effect.gen(function* () {
         const service = yield* Prism.PrismService;
-        const error = yield* Effect.flip(
-          service.resolve({ projectId, role: "reviewer", lane: "ui", inherited: selection }),
-        );
-        assert.strictEqual(error.code, "invalid_request");
+        for (const lane of ["easy", "medium", "hard", "ui"] as const) {
+          const error = yield* Effect.flip(
+            service.resolve({ projectId, role: "reviewer", lane, inherited: selection }),
+          );
+          assert.strictEqual(error.code, "invalid_request");
+        }
       }).pipe(withProviders(true, { reviewer: { models: [selection] } })),
     );
   });
