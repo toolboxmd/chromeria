@@ -87,7 +87,7 @@ _Avoid_: Model Router, router (alone)
 
 **Prism role**:
 What delegated work is for, with its own instructions and ordered Colors:
-Planner, Researcher, Designer, Worker, Writer, Computer use, Roast, Reviewer or Judge.
+Planner, Researcher, Auditor, Designer, Worker, Writer, Computer use, Roast, Reviewer or Judge.
 Promachos is a stored launch kit, not a role `delegate_task` accepts.
 
 **Run group**:

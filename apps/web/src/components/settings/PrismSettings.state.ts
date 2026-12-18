@@ -7,12 +7,18 @@ import {
 } from "./PrismSettings.logic";
 
 type Plan = ReturnType<typeof planPrismRolePatch>;
+type Environments = Parameters<typeof prismWriteObserved>[1];
 interface PrismSaveState {
-  pendingWrite: { plan: Plan; expectation: PrismWriteExpectation; acknowledged: boolean } | null;
+  pendingWrite:
+    | ({
+        plan: Plan;
+        expectation: PrismWriteExpectation;
+      } & ({ acknowledged: false } | { acknowledged: true; atReceipt: Environments }))
+    | null;
   saveError: string | null;
   begin: (plan: Plan, expectation: PrismWriteExpectation) => boolean;
-  acknowledge: (failed: ReadonlySet<EnvironmentId>) => void;
-  observe: (environments: Parameters<typeof prismWriteObserved>[1]) => void;
+  acknowledge: (failed: ReadonlySet<EnvironmentId>, atReceipt: Environments) => void;
+  observe: (environments: Environments) => void;
   fail: (message: string) => void;
   setSaveError: (message: string | null) => void;
 }
@@ -26,27 +32,24 @@ export function createPrismSaveStore() {
       set({ pendingWrite: { plan, expectation, acknowledged: false }, saveError: null });
       return true;
     },
-    acknowledge: (failed) => {
+    acknowledge: (failed, atReceipt) => {
       const pending = get().pendingWrite;
       if (!pending) return;
+      const plan = {
+        ...pending.plan,
+        serverWrites: pending.plan.serverWrites.filter((write) => !failed.has(write.environmentId)),
+      };
       set({
-        pendingWrite: {
-          ...pending,
-          acknowledged: true,
-          plan: {
-            ...pending.plan,
-            serverWrites: pending.plan.serverWrites.filter(
-              (write) => !failed.has(write.environmentId),
-            ),
-          },
-        },
+        pendingWrite: prismWriteObserved(plan, atReceipt, pending.expectation)
+          ? null
+          : { ...pending, plan, acknowledged: true, atReceipt },
       });
     },
     observe: (environments) => {
       const pending = get().pendingWrite;
       if (
         pending?.acknowledged &&
-        prismWriteObserved(pending.plan, environments, pending.expectation)
+        prismWriteObserved(pending.plan, environments, pending.expectation, pending.atReceipt)
       ) {
         set({ pendingWrite: null });
       }

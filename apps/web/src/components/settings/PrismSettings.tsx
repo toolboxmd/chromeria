@@ -11,6 +11,7 @@ import { msg, T, useGT, useMessages, type Msg } from "gt-react";
 import { type ReactNode, useState } from "react";
 import { useEnvironmentProviders } from "../../state/environments";
 import {
+  ScanSearchIcon,
   ArrowDownIcon,
   ArrowUpIcon,
   ChevronRightIcon,
@@ -63,6 +64,7 @@ type PageRole = (typeof PRISM_DELEGATE_ROLES)[number];
 const ROLE_ICONS: Record<PageRole, ReactNode> = {
   planner: <ListChecksIcon />,
   researcher: <SearchIcon />,
+  auditor: <ScanSearchIcon />,
   designer: <PencilRulerIcon />,
   worker: <HammerIcon />,
   writer: <PenLineIcon />,
@@ -100,6 +102,7 @@ function RoleItem({
   summary: string | null;
   children: ReactNode;
 }) {
+  const gt = useGT();
   return (
     <Collapsible open={open} onOpenChange={onOpenChange} render={<div id={`prism-${role}`} />}>
       <div className={cn("transition-colors", open ? "bg-muted/45" : "hover:bg-muted/25")}>
@@ -109,10 +112,14 @@ function RoleItem({
           </span>
           <span className="min-w-0 flex-1">
             <span className="block truncate text-sm font-medium text-foreground">
-              {PRISM_ROLE_LABELS[role]}
+              {role === "auditor" ? gt`Auditor` : PRISM_ROLE_LABELS[role]}
             </span>
             <span className="mt-0.5 line-clamp-2 text-xs leading-normal text-muted-foreground/80">
-              {PRISM_ROLE_DESCRIPTIONS[role]}
+              {role === "auditor"
+                ? gt`Inspects code, traces, databases and systems for bugs, races, leaks, dead code, security flaws and bottlenecks. Changes nothing.`
+                : role === "writer"
+                  ? gt`Writes and edits messages, documentation and agent instructions. Uses only writing Colors.`
+                  : PRISM_ROLE_DESCRIPTIONS[role]}
             </span>
           </span>
           {summary ? (
@@ -318,7 +325,7 @@ export function PrismSettings() {
                 </>
               ) : (
                 <ColorList
-                  title={PRISM_ROLE_LABELS[role]}
+                  title={role === "auditor" ? gt`Auditor` : PRISM_ROLE_LABELS[role]}
                   saved={settings.prismRoles[role].models}
                   providers={providerChoices}
                   disabled={!target}

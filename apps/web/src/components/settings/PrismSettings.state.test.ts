@@ -42,9 +42,7 @@ describe("Prism save lifecycle", () => {
     expect(store.getState().begin(plan, expectation)).toBe(true);
     unsubscribe(); // Scope navigation unmounts the editor while its RPC is outstanding.
     expect(store.getState().begin(plan, expectation)).toBe(false);
-    store.getState().observe([updatedEnvironment]);
-    expect(store.getState().pendingWrite).not.toBeNull(); // Stream may arrive before the receipt.
-    store.getState().acknowledge(new Set());
+    store.getState().acknowledge(new Set(), [environment]);
     store.getState().observe([environment]);
     expect(store.getState().begin(plan, expectation)).toBe(false); // Receipt alone cannot release stale data.
     store.getState().observe([updatedEnvironment]);
@@ -64,10 +62,51 @@ describe("Prism save lifecycle", () => {
     expect(settings.prismRoles.worker.lanes.hard).toEqual(models);
   });
 
+  it("keeps the guard when an unrelated broadcast precedes acknowledgement", () => {
+    const store = createPrismSaveStore();
+    store.getState().begin(plan, expectation);
+    const unrelated = {
+      ...environment,
+      serverConfig: {
+        settings: applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+          autoResumeLimitedThreads: !DEFAULT_SERVER_SETTINGS.autoResumeLimitedThreads,
+        }),
+      },
+    };
+    store.getState().observe([unrelated]);
+    store.getState().acknowledge(new Set(), [unrelated]);
+    store.getState().observe([unrelated]);
+    expect(store.getState().begin(plan, expectation)).toBe(false);
+    store.getState().observe([updatedEnvironment]);
+    expect(store.getState().pendingWrite).toBeNull();
+  });
+
+  it("releases a matching broadcast as soon as the RPC acknowledges", () => {
+    const store = createPrismSaveStore();
+    store.getState().begin(plan, expectation);
+    store.getState().observe([updatedEnvironment]);
+    expect(store.getState().pendingWrite).not.toBeNull();
+    store.getState().acknowledge(new Set(), [updatedEnvironment]);
+    expect(store.getState().pendingWrite).toBeNull();
+  });
+
+  it("accepts a superseding snapshot when the editor missed its own update", () => {
+    const store = createPrismSaveStore();
+    store.getState().begin(plan, expectation);
+    store.getState().acknowledge(new Set(), [environment]);
+    store.getState().observe([environment]);
+    expect(store.getState().pendingWrite).not.toBeNull();
+    const settings = applyServerSettingsPatch(updatedEnvironment.serverConfig.settings, {
+      prismRoles: { worker: { lanes: { easy: [{ ...models[0]!, model: "remote" }] } } },
+    });
+    store.getState().observe([{ ...environment, serverConfig: { settings } }]);
+    expect(store.getState().pendingWrite).toBeNull();
+  });
+
   it("releases failed writes without expecting nonexistent snapshots and retains their error", () => {
     const store = createPrismSaveStore();
     store.getState().begin(plan, expectation);
-    store.getState().acknowledge(new Set([environment.environmentId]));
+    store.getState().acknowledge(new Set([environment.environmentId]), [environment]);
     store.getState().setSaveError("one failed");
     store.getState().observe([environment]);
     expect(store.getState().pendingWrite).toBeNull();

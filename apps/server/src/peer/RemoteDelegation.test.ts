@@ -3276,7 +3276,6 @@ const recordPending = (
           projectId: boxProject,
           title: "Remote suite",
           prismRole: "roast",
-          lane: "hard",
           workspaceStrategy,
           runtimeMode: "full-access",
           interactionMode: "default",
@@ -3377,7 +3376,6 @@ it.effect.each([false, true])(
           const task = yield* taskResult(after, taskId);
           expect(task?.remoteChild?.launch).toMatchObject({
             prismRole: "roast",
-            lane: "hard",
             workspaceStrategy: { type: "root", branch: "remote-root" },
           });
           expect(task?.remoteChild?.launch?.modelSelection).toBeUndefined();

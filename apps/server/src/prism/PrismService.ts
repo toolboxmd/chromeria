@@ -373,10 +373,10 @@ const make = Effect.gen(function* () {
             .filter(Boolean)
             .join("\n\n");
       const ui = input.lane === "ui";
-      if (ui && input.role !== "worker")
+      if (input.lane !== undefined && input.role !== "worker")
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
-          message: "The ui lane is only for the worker role.",
+          message: `The ${input.lane} lane is only for the worker role.`,
         });
       // Callers can pass an inherited model as an explicit target.
       const restricted = ui

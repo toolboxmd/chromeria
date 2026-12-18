@@ -48,9 +48,17 @@ describe("Prism role kits", () => {
   });
   it("keeps other roles without preferred models", () => {
     for (const [role, kit] of Object.entries(DEFAULT_PRISM_ROLE_KITS)) {
-      if (role === "computer-use" || role === "writer") continue;
+      if (role === "auditor" || role === "computer-use" || role === "writer") continue;
       if ("models" in kit) expect(kit.models).toEqual([]);
     }
+    expect(DEFAULT_PRISM_ROLE_KITS.auditor.models).toEqual([
+      {
+        instanceId: "antigravity",
+        model: "gemini-4-neon",
+        options: [{ id: "thought_level", value: "high" }],
+      },
+      { instanceId: "codex", model: "gpt-6.3-astra", effort: "high" },
+    ]);
     expect(DEFAULT_PRISM_ROLE_KITS.promachos.models).toEqual([]);
     expect(DEFAULT_PRISM_ROLE_KITS.worker.lanes).toEqual({
       easy: [],
@@ -325,8 +333,9 @@ describe("Prism role kits", () => {
 
   it("run read-only roles once by default and accept a Run above 1 only for them", () => {
     const kits = decodeServerSettings({}).prismRoles;
-    for (const role of ["researcher", "designer", "roast", "reviewer", "judge"] as const)
+    for (const role of ["researcher", "auditor", "designer", "roast", "reviewer", "judge"] as const)
       expect(kits[role].run).toBe(1);
+    expect(decodeKitsPatch({ auditor: { run: 2 } })).toEqual({ auditor: { run: 2 } });
     expect(decodeKitsPatch({ roast: { run: 2 } })).toEqual({ roast: { run: 2 } });
     expect(() => decodeKitsPatch({ roast: { run: 0 } })).toThrow();
     expect(() => decodeUnknownKitsPatch({ worker: { run: 2 } })).toThrow(

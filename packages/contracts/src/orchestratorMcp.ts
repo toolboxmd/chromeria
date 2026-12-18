@@ -13,7 +13,7 @@ import {
   SavedPurposeIntent,
 } from "./executionPurpose.ts";
 import {
-  PRISM_DELEGATE_ROLE_GUIDE,
+  PRISM_DELEGATE_ROLES,
   PrismDelegateRoleInput,
   PrismLane,
   PrismRunGroupRole,
@@ -241,7 +241,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   prismRole: Schema.optional(
     PrismDelegateRoleInput.annotate({
-      description: `Prism role kit: ${PRISM_DELEGATE_ROLE_GUIDE}. Omitted, \`role\` maps review to reviewer, research to researcher, design to designer, else worker. dispatcher, retry and escalation only retry a request an older build accepted.`,
+      description: `Prism role kit: ${PRISM_DELEGATE_ROLES.join(", ")}. Omitted, \`role\` maps review to reviewer, research to researcher, design to designer, else worker. dispatcher, retry and escalation only retry a request an older build accepted.`,
     }),
   ),
   task: OrchestratorMcpPrompt,

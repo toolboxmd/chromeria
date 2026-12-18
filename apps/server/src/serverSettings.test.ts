@@ -2230,7 +2230,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             Record<string, unknown>
           >,
         )
-          .filter(([role]) => role !== "computer-use" && role !== "writer")
+          .filter(([role]) => role !== "auditor" && role !== "computer-use" && role !== "writer")
           // Builds before the ui lane stored only the three difficulty lanes.
           .map(([role, { run: _run, ...kit }]) =>
             role === "worker"
