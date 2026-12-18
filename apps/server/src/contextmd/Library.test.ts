@@ -224,6 +224,9 @@ describe("Library sources and cache", () => {
       assert.deepStrictEqual(after.commands, [["y"]]);
       assert.notStrictEqual(after.version, before.version);
       assert.strictEqual(after.self, b);
+      NodeFS.unlinkSync(alias);
+      yield* Store.load([lib], cache);
+      assert.strictEqual(cache.size, 0);
     }).pipe(
       Effect.scoped,
       Effect.provide(Layer.merge(NodeServices.layer, NodeCryptoServices.layer)),

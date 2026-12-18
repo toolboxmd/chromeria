@@ -468,6 +468,10 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
       .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
       .map((name) => ({ root, name, file: path.join(root, name) }));
   });
+  const files = new Set(jobs.map(({ file }) => file));
+  for (const file of cache.keys()) {
+    if (roots.has(path.dirname(file)) && !files.has(file)) cache.delete(file);
+  }
   const [ownerList, loaded] = yield* Effect.all(
     [
       Effect.forEach(existingRoots, (root) => headCommit(root), { concurrency: FILE_CONCURRENCY }),

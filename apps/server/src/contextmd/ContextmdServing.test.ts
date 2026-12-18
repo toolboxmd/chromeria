@@ -32,6 +32,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as ServerActivation from "../serverActivation.ts";
 import * as ContextmdServing from "./ContextmdServing.ts";
+import { CueClient } from "./Cue.ts";
 import * as Shown from "./Shown.ts";
 import { ServingState } from "./ServingState.ts";
 
@@ -158,6 +159,7 @@ const makeHarness = (
   disk = false,
   onRunLookup: (rows: ReadonlyArray<unknown>, session: string) => Effect.Effect<void> = () =>
     Effect.void,
+  activation: Effect.Effect<void> = Effect.never,
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -177,9 +179,11 @@ const makeHarness = (
       disk ? SqlitePersistence.layerFromPath(config.dbPath) : SqlitePersistence.layerMemory,
     );
     const sql = Context.get(database, SqlClient.SqlClient);
+    let transcriptReads = 0;
     const observedSql = new Proxy(sql, {
       apply(target, thisArg, args) {
         const statement: SqlStatement.Statement<unknown> = Reflect.apply(target, thisArg, args);
+        if (String(args[0]?.[0]).includes("SELECT ordinal, type, payload_json")) transcriptReads++;
         return String(args[0]?.[0]).includes("SELECT DISTINCT run_id, thread_id")
           ? statement.pipe(Effect.tap((rows) => onRunLookup(rows, String(args[1]))))
           : statement;
@@ -196,7 +200,7 @@ const makeHarness = (
             ConfigProvider.fromUnknown({ CONTEXTMD_SERVING_CONFIG: configPath }),
           ),
         ),
-        Layer.provide(Layer.succeed(ServerActivation.ServerActivation, Effect.never)),
+        Layer.provide(Layer.succeed(ServerActivation.ServerActivation, activation)),
       ),
     );
     const service = Context.get(services, ContextmdServing.ContextmdServing);
@@ -272,7 +276,18 @@ const makeHarness = (
         now,
       );
     };
-    return { service, db, sql, config, configPath, moment, fact, evidence, seed };
+    return {
+      service,
+      db,
+      sql,
+      config,
+      configPath,
+      moment,
+      fact,
+      evidence,
+      seed,
+      transcriptReads: () => transcriptReads,
+    };
   });
 const withNode = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)));
@@ -356,6 +371,26 @@ const startupHarness = (
   });
 
 describe("ContextMD startup run registration", () => {
+  it.effect("joins Stop after 64 newer attempts from other sessions", () =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* startupHarness();
+        yield* h.persist("finished", "finished-run", "completed");
+        yield* h.sql`UPDATE orchestration_v2_projection_run_attempts
+          SET payload_json = json_set(payload_json, '$.completedAt', ${at(0)})
+          WHERE run_id = 'finished-run'`;
+        for (let i = 0; i < 64; i++) yield* h.persist(`other-${i}`, `run-${i}`);
+        const { delivery } = yield* h.moment(
+          "claude",
+          "finished",
+          { hook_event_name: "Stop" },
+          false,
+        );
+        assert.equal(h.joined(delivery)?.run_id, "finished-run");
+      }).pipe(Effect.scoped),
+    ),
+  );
+
   it.effect.each([
     { harness: "claude", event: "SessionStart", late: false },
     { harness: "claude", event: "UserPromptSubmit", late: false },
@@ -780,6 +815,99 @@ describe("ContextMD startup run registration", () => {
 });
 
 describe("ContextMD Library callback scheduling", () => {
+  it.effect("releases invalidated and expired watches without reloading unrelated Libraries", () =>
+    withNode(
+      Effect.gen(function* () {
+        const changed = yield* Deferred.make<void>();
+        const closed = yield* Queue.unbounded<string>();
+        const reads: string[] = [];
+        const h = yield* makeHarness((fs) => ({
+          ...fs,
+          readDirectory: (root) => {
+            reads.push(root);
+            return fs.readDirectory(root);
+          },
+          watch: (root) =>
+            Stream.fromEffect(
+              NodePath.basename(root) === "keys"
+                ? Deferred.await(changed).pipe(
+                    Effect.as({ _tag: "Update" as const, path: "public.md" }),
+                  )
+                : Effect.never,
+            ).pipe(Stream.ensuring(Queue.offer(closed, root))),
+        }));
+        const root = NodeFS.realpathSync(h.config.baseDir);
+        const first = NodePath.join(root, "keys");
+        const second = NodePath.join(root, "second");
+        NodeFS.mkdirSync(second);
+        yield* h.moment();
+        NodeFS.writeFileSync(h.configPath, JSON.stringify({ exact_keys: [second] }));
+        yield* h.moment("claude", "second");
+        yield* Deferred.succeed(changed, undefined);
+        assert.equal(yield* Queue.take(closed), first);
+        yield* h.moment("claude", "again");
+        assert.deepEqual(reads, [first, second]);
+        yield* TestClock.adjust("4 seconds");
+        NodeFS.writeFileSync(h.configPath, JSON.stringify({ exact_keys: [first] }));
+        yield* h.moment("claude", "third");
+        assert.equal(yield* Queue.take(closed), second);
+        assert.deepEqual(reads, [first, second, first]);
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect("skips the transcript while Cue is down", () =>
+    withNode(
+      Effect.gen(function* () {
+        using probe = vi.spyOn(CueClient.prototype, "probe").mockResolvedValue(false);
+        // Keep config reads synchronous when the test clock wakes the probe.
+        const fs = yield* FileSystem.FileSystem;
+        let info: FileSystem.File.Info | undefined;
+        const h = yield* makeHarness(
+          (base) => ({
+            ...base,
+            stat: (file) =>
+              file.endsWith("/serving.json") && info ? Effect.succeed(info) : base.stat(file),
+            readFileString: (file, encoding) =>
+              file.endsWith("/serving.json")
+                ? Effect.sync(() => NodeFS.readFileSync(file, "utf8"))
+                : base.readFileString(file, encoding),
+          }),
+          false,
+          undefined,
+          Effect.void,
+        );
+        const cue = NodePath.join(h.config.baseDir, "keys");
+        const url = "http://127.0.0.1:12345";
+        NodeFS.writeFileSync(
+          NodePath.join(cue, "cue.md"),
+          `---\nid: public-cue\nname: Public\napplies: A public request.\ntarget: ${h.configPath}\n---\nPublic knowledge.\n`,
+        );
+        NodeFS.writeFileSync(
+          h.configPath,
+          JSON.stringify({ exact_keys: [], cue: [cue], cue_url: url }),
+        );
+        info = yield* fs.stat(h.configPath);
+        h.db.prepare("INSERT INTO cue_down VALUES (?, 0)").run(url);
+        const { delivery } = yield* h.moment("claude", "down", {
+          hook_event_name: "UserPromptSubmit",
+        });
+        yield* TestClock.adjust("30 seconds");
+        assert.equal(probe.mock.calls.length, 1);
+        NodeFS.writeFileSync(h.configPath, "{}");
+        info = yield* fs.stat(h.configPath);
+        yield* TestClock.adjust("30 seconds");
+        assert.equal(h.transcriptReads(), 0);
+        assert.equal(probe.mock.calls.length, 1);
+        assert.equal(
+          h.db.prepare("SELECT cue_status FROM moments WHERE delivery = ?").get(delivery)
+            ?.cue_status,
+          "not_called",
+        );
+      }).pipe(Effect.scoped),
+    ),
+  );
+
   it.effect("serves first input when filesystem callbacks share a busy event-loop turn", () =>
     withNode(
       Effect.gen(function* () {
