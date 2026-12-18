@@ -46,7 +46,7 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import type * as OpenCodeAdapter from "./adapter.ts";
-import { OpenCode2ProviderCapabilities, OpenCodeProviderCapabilities } from "./capabilities.ts";
+import { openCode2CapabilitiesFor, OpenCodeProviderCapabilities } from "./capabilities.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
@@ -496,7 +496,7 @@ export const OpenCodeDriver: ProviderDriver<
     const openCodeV2Adapter = yield* makeLazyProviderAdapter({
       instanceId,
       driver: DRIVER_KIND,
-      getCapabilities: () => Effect.succeed(OpenCode2ProviderCapabilities),
+      getCapabilities: () => Effect.succeed(openCode2CapabilitiesFor(openCode2Server)),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
       loadModule: () => import("./v2/adapter.ts"),
       create: ({ make }) =>
@@ -515,7 +515,7 @@ export const OpenCodeDriver: ProviderDriver<
           : yield* makeLazyProviderAdapter({
               instanceId,
               driver: DRIVER_KIND,
-              getCapabilities: () => Effect.succeed(OpenCode2ProviderCapabilities),
+              getCapabilities: () => Effect.succeed(openCode2CapabilitiesFor({})),
               planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
               loadModule: () => import("./v2/adapter.ts"),
               create: ({ make }) =>

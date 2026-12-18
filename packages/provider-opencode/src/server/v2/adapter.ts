@@ -144,7 +144,7 @@ const NativeTodoList = Schema.Struct({
 });
 const isNativeTodoList = Schema.is(NativeTodoList);
 
-import { OpenCode2ProviderCapabilities } from "../capabilities.ts";
+import { openCode2CapabilitiesFor } from "../capabilities.ts";
 
 type EventOf<T extends OpenCodeEvent["type"]> = Extract<OpenCodeEvent, { readonly type: T }>;
 type Tokens = EventOf<"session.step.ended">["data"]["tokens"];
@@ -905,16 +905,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
   const crypto = yield* Digest.Digest;
   const driver = OPENCODE_PROVIDER;
   let nativeGoalSupport: boolean | undefined;
-  const capabilities =
-    server.forSession === undefined
-      ? OpenCode2ProviderCapabilities
-      : {
-          ...OpenCode2ProviderCapabilities,
-          sessions: {
-            ...OpenCode2ProviderCapabilities.sessions,
-            supportsMultipleProviderThreadsPerSession: false,
-          },
-        };
+  const capabilities = openCode2CapabilitiesFor(server);
   // Threads sharing a process need their own server names, or they would replace each other's credential.
   const mcpServerNameFor = (threadId: string) =>
     server.forSession === undefined
