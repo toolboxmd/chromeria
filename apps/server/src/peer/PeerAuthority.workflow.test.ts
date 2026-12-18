@@ -53,6 +53,7 @@ import {
   instanceId,
   json,
   makeNode,
+  type Node as PeerNode,
   nativeCall,
   restoreAuthority,
   seedParent,
@@ -3768,6 +3769,156 @@ it.live(
     ),
 );
 
+const completeActive = (node: PeerNode, threadId: ThreadId, eventId: string) =>
+  Effect.gen(function* () {
+    const activeRunId = (yield* node.threads.getThreadShell(threadId))?.activeRunId;
+    if (activeRunId == null) return;
+    const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.find(
+      (candidate) => candidate.id === activeRunId,
+    );
+    if (!run) return;
+    const completedAt = yield* DateTime.now;
+    yield* node.sink.write({
+      events: [
+        {
+          id: EventId.make(eventId),
+          type: "run.updated",
+          threadId,
+          runId: run.id,
+          providerInstanceId: instanceId,
+          occurredAt: completedAt,
+          payload: { ...run, status: "completed", completedAt },
+        },
+      ],
+    });
+  });
+
+it.live(
+  "#1395: a local child can forward while its parent is idle and accept a local follow-up",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const a = yield* makeNode(descriptorOf("1395-a", "A", { peerAuthority: 1 }));
+        const b = yield* makeNode(descriptorOf("1395-b", "B", { peerAuthority: 1 }), "disk", {
+          productionKernel: true,
+        });
+        const c = yield* makeNode(descriptorOf("1395-c", "C", { peerAuthority: 1 }));
+        yield* linkTo(a.links, b, "full-access");
+        yield* linkTo(b.links, c, "full-access");
+        const parent = ThreadId.make("1395-source");
+        yield* seedParent(a, parent);
+        const launch = yield* nativeCall(a, parent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Delegate locally",
+          message: "Work",
+          clientRequestId: "1395-parent",
+        });
+        expect(launch.isError, json(launch.content)).not.toBe(true);
+        const target = (yield* decodeLaunchReceipt(launch.structuredContent)).threadId;
+        const destinationDb = Context.get(b.database, SqlClient.SqlClient);
+        yield* activate(b, target);
+        yield* completeActive(a, parent, "1395-source-end");
+        const delegated = yield* nativeCall(b, target, "delegate_task", {
+          task: "Keep working while the parent is idle",
+          mode: "async",
+          clientRequestId: "1395-local-child",
+          purposeIntent: {
+            version: 1,
+            intent: {
+              type: "reference",
+              reference: {
+                host: "github.com",
+                repository: "example/repo",
+                kind: "issue",
+                number: 1395,
+              },
+            },
+          },
+          target: { providerInstanceId: instanceId, model: "gpt-5.4" },
+        });
+        expect(delegated.isError, json(delegated.content)).not.toBe(true);
+        const taskId = (yield* decodeTaskReceipt(delegated.structuredContent)).taskId;
+        const child = (yield* b.threads.getThreadRecords(target, ["subagents"])).subagents.find(
+          (task) => task.id === taskId,
+        )?.childThreadId;
+        if (!child) return yield* Effect.die("Missing local child");
+        yield* completeActive(b, target, "1395-parent-idle");
+        yield* awaitAutomationPrepared(b, child);
+        expect((yield* b.threads.getThreadShell(target))?.activeRunId).toBeNull();
+        const [childStart] = yield* destinationDb<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${child} AND effect_type='provider-turn.start'`;
+        yield* b.authority.checkEffect(childStart!.effect_id, child);
+        yield* activate(b, child);
+        const edit = yield* nativeCall(b, child, "t3_thread_update", {
+          threadId: child,
+          action: "rename",
+          title: "Working independently",
+        });
+        expect(edit.isError, json(edit.content)).not.toBe(true);
+        const onward = yield* nativeCall(b, child, "t3_thread_launch", {
+          environmentId: c.environmentId,
+          projectId: c.project.id,
+          modelSelection: selection,
+          title: "Forwarded by local child",
+          message: "Work",
+          clientRequestId: "1395-onward",
+        });
+        expect(onward.isError, json(onward.content)).not.toBe(true);
+        const forwarded = (yield* decodeLaunchReceipt(onward.structuredContent)).threadId;
+        expect((yield* c.threads.getThreadShell(forwarded))?.title).toBe(
+          "Forwarded by local child",
+        );
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("1395-resume"),
+          threadId: target,
+          messageId: MessageId.make("1395-resume"),
+          text: "Follow up with the child",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(b, target);
+        yield* completeActive(b, child, "1395-child-end");
+        const followUp = yield* nativeCall(b, target, "t3_thread_send", {
+          threadId: child,
+          message: "Continue",
+          mode: "auto",
+          clientRequestId: "1395-followup",
+        });
+        expect(followUp.isError, json(followUp.content)).not.toBe(true);
+        yield* awaitAutomationPrepared(b, child);
+        const [start] = yield* destinationDb<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${child} AND effect_type='provider-turn.start' AND effect_id != ${childStart!.effect_id}`;
+        yield* b.authority.checkEffect(start!.effect_id, child);
+        yield* activate(b, child);
+        yield* b.authority.checkThread(child);
+        yield* completeActive(b, child, "1395-followup-end");
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("1395-child-unattributed"),
+          threadId: child,
+          messageId: MessageId.make("1395-child-unattributed"),
+          text: "Unattributed agent",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* activate(b, child);
+        expect((yield* Effect.result(b.authority.checkThread(child)))._tag).toBe("Failure");
+
+        yield* completeActive(b, target, "1395-parent-end");
+        expect((yield* Effect.result(b.authority.checkThread(child)))._tag).toBe("Failure");
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
 it.live(
   "#1217 #1395: launched thread keeps tools on its first run, automated wakes and owner runs after launcher ends",
   () =>
@@ -3823,30 +3974,6 @@ it.live(
         expect(narrowLaunch.isError, json(narrowLaunch.content)).not.toBe(true);
         const narrowTarget = (yield* decodeLaunchReceipt(narrowLaunch.structuredContent)).threadId;
 
-        const completeActive = (node: typeof a, threadId: ThreadId, eventId: string) =>
-          Effect.gen(function* () {
-            const activeRunId = (yield* node.threads.getThreadShell(threadId))?.activeRunId;
-            if (activeRunId == null) return;
-            const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.find(
-              (candidate) => candidate.id === activeRunId,
-            );
-            if (!run) return;
-            const completedAt = yield* DateTime.now;
-            yield* node.sink.write({
-              events: [
-                {
-                  id: EventId.make(eventId),
-                  type: "run.updated",
-                  threadId,
-                  runId: run.id,
-                  providerInstanceId: instanceId,
-                  occurredAt: completedAt,
-                  payload: { ...run, status: "completed", completedAt },
-                },
-              ],
-            });
-          });
-
         yield* activate(b, target);
         yield* activate(b, narrowTarget);
         yield* completeActive(a, parent, "dev-1217-launch-parent-r1-end");
@@ -3871,59 +3998,8 @@ it.live(
         expect((yield* nativeCall(b, target, "device_list", {})).isError).not.toBe(true);
         expect((yield* nativeCall(b, narrowTarget, "device_list", {})).isError).toBe(true);
         const first = (yield* b.threads.getThreadRecords(target, ["runs"])).runs[0]!;
-        const delegated = yield* nativeCall(b, target, "delegate_task", {
-          task: "Keep working while the parent is idle",
-          mode: "async",
-          clientRequestId: "1395-local-child",
-          purposeIntent: {
-            version: 1,
-            intent: {
-              type: "reference",
-              reference: {
-                host: "github.com",
-                repository: "example/repo",
-                kind: "issue",
-                number: 1395,
-              },
-            },
-          },
-          target: { providerInstanceId: instanceId, model: "gpt-5.4" },
-        });
-        expect(delegated.isError, json(delegated.content)).not.toBe(true);
-        const taskId = (yield* decodeTaskReceipt(delegated.structuredContent)).taskId;
-        const child = (yield* b.threads.getThreadRecords(target, ["subagents"])).subagents.find(
-          (task) => task.id === taskId,
-        )?.childThreadId;
-        if (!child) return yield* Effect.die("Missing local child");
         yield* completeActive(b, target, "dev-1217-target-r1-end");
         yield* completeActive(b, narrowTarget, "dev-1217-narrow-r1-end");
-        expect((yield* b.threads.getThreadShell(target))?.activeRunId).toBeNull();
-        const [childStart] = yield* destinationDb<{
-          effect_id: string;
-        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${child} AND effect_type='provider-turn.start'`;
-        yield* b.authority.checkEffect(childStart!.effect_id, child);
-        yield* activate(b, child);
-        const edit = yield* nativeCall(b, child, "t3_thread_update", {
-          threadId: child,
-          action: "rename",
-          title: "Working independently",
-        });
-        expect(edit.isError, json(edit.content)).not.toBe(true);
-        yield* completeActive(b, child, "1395-child-end");
-        yield* b.threads.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("1395-child-unattributed"),
-          threadId: child,
-          messageId: MessageId.make("1395-child-unattributed"),
-          text: "Unattributed agent",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "agent",
-          creationSource: "mcp",
-        });
-        yield* activate(b, child);
-        expect((yield* Effect.result(b.authority.checkThread(child)))._tag).toBe("Failure");
-
         const recovered = RunId.make("1395-restart");
         yield* b.sink.writeWithEffects({
           events: [
@@ -3956,7 +4032,6 @@ it.live(
         yield* b.authority.checkEffect("effect:1395-restart", target);
         yield* activate(b, target);
         yield* rename("Recovered launch");
-        expect((yield* Effect.result(b.authority.checkThread(child)))._tag).toBe("Failure");
         yield* completeActive(b, target, "1395-restart-end");
 
         for (const wake of [

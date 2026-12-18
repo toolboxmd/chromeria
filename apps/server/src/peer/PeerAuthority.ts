@@ -1327,7 +1327,7 @@ const make = Effect.gen(function* () {
         return false;
       const source = run.restartContinuationOfRunId ?? run.forkPrismContinuationSourceRunId;
       if (source === undefined) {
-        if (owner !== undefined) return run.ordinal === 1;
+        if (owner !== undefined) return run.ordinal >= 1;
         return (
           run.userMessageId != null &&
           (yield* isOwnerMessage(threadId, run.userMessageId, launchRecordId !== undefined))
@@ -1376,7 +1376,7 @@ const make = Effect.gen(function* () {
           record.tool === "preview_viewer" ? "preview" : "device",
         );
       }
-      const accepted =
+      const accepted: Coverage =
         coverage ??
         (purpose === "local"
           ? yield* coverageFor(record)
@@ -1747,13 +1747,22 @@ const make = Effect.gen(function* () {
         interactionMode: thread.interactionMode,
       };
       const parent = record.parentId === null ? undefined : yield* read(record.parentId);
+      // Each forwarding hop validates its own source thread, including callbacks
+      // from the destination after the original prepare call has returned.
+      const sourceCoverage =
+        parent === undefined || accepted.callerThreadId === thread.id
+          ? accepted
+          : Object.assign(new Map(accepted), {
+              executions: accepted.executions,
+              callerThreadId: thread.id,
+            });
       const ceiling =
         parent === undefined
           ? record.ceiling
           : yield* validate(
               parent,
               stop?.upstream ?? stop,
-              accepted,
+              sourceCoverage,
               purpose,
               replacements,
               capabilityView,
@@ -1768,7 +1777,7 @@ const make = Effect.gen(function* () {
           ceiling,
           { type: "thread", thread },
           stop?.upstream ?? stop,
-          accepted,
+          sourceCoverage,
         );
       }
       return intersect(current, intersect(record.ceiling, ceiling));
