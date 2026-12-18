@@ -154,6 +154,7 @@ const ProjectEventType = Schema.Literals([
   "project.created",
   "project.meta-updated",
   "project.deleted",
+  "project.restored",
 ]);
 const ActorKind = Schema.Literals(["client", "server", "provider"]);
 
@@ -421,7 +422,9 @@ const makeEventStore = Effect.gen(function* () {
       occurredAt: event.occurredAt,
       commandId: event.commandId,
       payloadJson:
-        event.type === "project.deleted" || !event.payload.projectIcon
+        event.type === "project.deleted" ||
+        event.type === "project.restored" ||
+        !event.payload.projectIcon
           ? event.payload
           : { ...event.payload, projectIcon: encodeProjectIcon(event.payload.projectIcon) },
       metadataJson: event.metadata,
@@ -525,6 +528,12 @@ const makeEventStore = Effect.gen(function* () {
         : sql`${payloadJson}`;
     const compareNode =
       skipUnchangedNode && event.type === "node.updated" ? event.payload.id : undefined;
+    // Fork (child-threads): a repeated turn-item snapshot stores no event, as the transactional path does.
+    const compareTurnItem =
+      ordinal !== undefined && event.type === "turn-item.updated" ? event.payload.id : undefined;
+    const incomingPayload = ordinal
+      ? sql`json_set(${storedPayload}, '$.ordinal', ${ordinal})`
+      : storedPayload;
     const statement = sql<{
       readonly sequence: number;
       readonly stores_full_prompt?: number;
@@ -563,17 +572,23 @@ const makeEventStore = Effect.gen(function* () {
         NULL,
         ${commandId ?? null},
         ${event.rawEventId === undefined ? "server" : "provider"},
-        ${compareNode !== undefined ? sql`incoming.payload` : ordinal ? sql`json_set(${storedPayload}, '$.ordinal', ${ordinal})` : storedPayload},
+        ${compareNode !== undefined || compareTurnItem !== undefined ? sql`incoming.payload` : incomingPayload},
         ${yield* encodeJson(metadataForV2Event(event))},
         2
       ${
-        compareNode === undefined
-          ? sql``
-          : sql`
+        compareNode !== undefined
+          ? sql`
         FROM (SELECT ${storedPayload} AS payload) incoming
         WHERE NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_nodes
           WHERE node_id = ${compareNode} AND payload_json = incoming.payload)
       `
+          : compareTurnItem !== undefined
+            ? sql`
+        FROM (SELECT ${incomingPayload} AS payload) incoming
+        WHERE NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items
+          WHERE turn_item_id = ${compareTurnItem} AND payload_json = incoming.payload)
+      `
+            : sql``
       }
       RETURNING sequence${ordinal ? sql`, json_extract(payload_json, '$.ordinal') AS ordinal` : sql``}${
         hint === undefined
