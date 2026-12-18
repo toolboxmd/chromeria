@@ -139,6 +139,41 @@ describe("model switch change", () => {
     ).toEqual({ modelChanged: true, effort: null });
   });
 
+  it("resolves a saved Default to the catalog variant during handoff", () => {
+    const catalog = [
+      {
+        instanceId: from,
+        models: [
+          {
+            slug: "omlx/qwen4",
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "variant",
+                  type: "select",
+                  currentValue: "high",
+                  options: [
+                    { id: "high", label: "High", isDefault: true },
+                    { id: "low", label: "Low" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ] as unknown as ServerProvider[];
+    expect(
+      resolveModelSwitchChange(
+        {
+          from: selection("omlx/qwen4", { variant: "t3:default" }),
+          to: selection("omlx/qwen4", { variant: "low" }),
+        },
+        catalog,
+      ),
+    ).toEqual({ modelChanged: false, effort: { from: "High", to: "Low" } });
+  });
+
   it("labels the default variant sentinel when the catalog lacks the model", () => {
     expect(
       resolveModelSwitchChange(
