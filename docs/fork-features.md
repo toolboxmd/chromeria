@@ -4259,7 +4259,7 @@ sources and reasons.
 ```json
 {
   "id": "opencode-deferred-tools",
-  "purpose": "OpenCode 1.x and OpenCode 2 register the T3 MCP server with deferred tool exposure, so a new thread lists the core tools plus tool_search instead of every schema. A bare launch that names individual T3 tools keeps them listed upfront. Normal OpenCode 2 threads allow execute, so Code Mode keeps MCP tools off the direct request list and the deferred header only limits the catalog. Session rules still hide OpenCode's desktop-only browser tools and skill and its keyless websearch. Drop when upstream sends the exposure header from the OpenCode adapter or replaces deferred listing.",
+  "purpose": "OpenCode 1.x and OpenCode 2 register the T3 MCP server with deferred tool exposure, so a new thread lists the core tools plus tool_search instead of every schema. A bare launch that names individual T3 tools keeps them listed upfront. Normal OpenCode 2 threads allow execute, so Code Mode keeps MCP tools off the direct request list and the deferred header only limits the catalog. Session rules hide native tools only when the T3 MCP server provides replacements. External servers keep native tools. Drop when upstream sends the exposure header from the OpenCode adapter or replaces deferred listing.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/778",
     "https://github.com/toolboxmd/chromeria/issues/1013",
@@ -4271,7 +4271,7 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/pull/1017"
   ],
   "newFiles": [],
-  "upstreamFiles": ["apps/server/testkit/fixtures/opencode2_fork/opencode_transcript.ndjson"],
+  "upstreamFiles": [],
   "sharedFiles": [
     "apps/server/src/orchestration-v2/Adapters/OpenCode2Adapter.test.ts",
     "packages/provider-opencode/src/server/adapter.ts",

@@ -919,7 +919,6 @@ packages/contracts/src/orchestrationV2.test.ts
 apps/server/testkit/fixtures/claude_idle_resume/output.ts
 
 # Hidden OpenCode tools and undeferred T3 tools for OpenCode 2 (#1013, #1018).
-apps/server/testkit/fixtures/opencode2_fork/opencode_transcript.ndjson
 
 # Prism runs Codex on credits once its plan windows are spent (#1012).
 apps/server/src/provider/CodexProvider.ts
