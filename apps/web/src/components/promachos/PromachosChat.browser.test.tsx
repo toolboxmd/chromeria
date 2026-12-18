@@ -656,6 +656,135 @@ it.each([375, 480, 640, 900])(
   },
 );
 
+it.each([375, 900])(
+  "keeps a trailing full-width Promachos table card clear of PromachosAssistantMeta and both controls clickable at %dpx",
+  async (width) => {
+    await using _viewport = await wideViewport();
+    const threadId = ThreadId.make(`thread-table-card-${width}`);
+    const runId = RunId.make(`run-table-card-${width}`);
+    const at = DateTime.makeUnsafe("2026-03-17T23:45:00.000Z");
+    const markdown = [
+      "Summary:",
+      "",
+      "| Sprawa | Kto prowadzi | Stan |",
+      "| --- | --- | --- |",
+      "| Księgowość | Wątek operacyjny za listopad | Czeka na potwierdzenie dokumentów i wysyłkę odpowiedzi do klienta. |",
+    ].join("\n");
+    const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        {
+          id: TurnItemId.make(`tbl-${width}`),
+          threadId,
+          runId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed" as const,
+          title: null,
+          startedAt: at,
+          completedAt: at,
+          updatedAt: at,
+          type: "assistant_message" as const,
+          messageId: MessageId.make(`tbl-${width}`),
+          text: markdown,
+          streaming: false,
+        },
+      ].map((turnItem, position) => ({
+        item: turnItem,
+        position,
+        visibility: "local" as const,
+        sourceThreadId: threadId,
+        sourceItemId: turnItem.id,
+      })),
+      optimisticMessages: [],
+    });
+    const container = document.createElement("div");
+    container.style.cssText = `height: 500px; width: ${width}px; display: flex; flex-direction: column;`;
+    await using screen = await render(
+      <MessagesTimeline
+        presentation="promachos"
+        timelineEntries={timelineEntries}
+        onReplyToResponse={() => true}
+        isWorking={false}
+        listRef={createRef<LegendListRef | null>()}
+        latestRun={{
+          runId,
+          status: "completed",
+          startedAt: "2026-03-17T23:45:00.000Z",
+          completedAt: "2026-03-17T23:45:00.000Z",
+        }}
+        turnDiffSummaries={[]}
+        runs={[]}
+        routeThreadKey={`environment-local:${threadId}`}
+        onOpenThread={() => {}}
+        onForkFromRun={async () => {}}
+        supportsConversationRollback={false}
+        onRevertToTurnCount={() => {}}
+        isRevertingCheckpoint={false}
+        onImageExpand={() => {}}
+        activeThreadEnvironmentId={"environment-local" as never}
+        markdownCwd={undefined}
+        resolvedTheme="light"
+        timestampFormat="12-hour"
+        workspaceRoot={undefined}
+        anchorMessageId={null}
+        onAnchorReady={() => {}}
+        onAnchorSizeChanged={() => {}}
+        contentInsetEndAdjustment={0}
+        emptyPlaceholderInset={0}
+        liveFollowEnabled
+        onIsAtEndChange={() => {}}
+      />,
+      { container },
+    );
+
+    const card = screen.container.querySelector<HTMLElement>("[data-promachos-card]")!;
+    await expect.element(page.elementLocator(card)).toBeVisible();
+    const row = card.closest<HTMLElement>("[data-timeline-row-id]")!;
+    const meta = row.querySelector<HTMLElement>("[data-promachos-assistant-meta]")!;
+    await userEvent.hover(card);
+    await vi.waitFor(() => expect(getComputedStyle(meta).opacity).toBe("1"));
+
+    const metaRect = meta.getBoundingClientRect();
+    for (const cell of card.querySelectorAll<HTMLElement>("td")) {
+      const cellRect = cell.getBoundingClientRect();
+      const overlaps =
+        metaRect.left < cellRect.right &&
+        metaRect.right > cellRect.left &&
+        metaRect.top < cellRect.bottom &&
+        metaRect.bottom > cellRect.top;
+      expect(overlaps, `meta overlaps table cell at ${width}px`).toBe(false);
+    }
+
+    const copyButton = page
+      .elementLocator(card)
+      .getByRole("button", { name: "Copy table" })
+      .element();
+    const copyRect = copyButton.getBoundingClientRect();
+    const copyHit = document.elementFromPoint(
+      copyRect.left + copyRect.width / 2,
+      copyRect.top + copyRect.height / 2,
+    );
+    expect(copyHit, `elementFromPoint for Copy table at ${width}px`).not.toBeNull();
+    expect(copyButton.contains(copyHit), `Copy table button intercepted at ${width}px`).toBe(true);
+
+    const replyButton = page
+      .elementLocator(meta)
+      .getByRole("button", { name: "Reply to this response" })
+      .element();
+    const replyRect = replyButton.getBoundingClientRect();
+    const replyHit = document.elementFromPoint(
+      replyRect.left + replyRect.width / 2,
+      replyRect.top + replyRect.height / 2,
+    );
+    expect(replyHit, `elementFromPoint for Reply at ${width}px`).not.toBeNull();
+    expect(replyButton.contains(replyHit), `Reply button intercepted at ${width}px`).toBe(true);
+  },
+);
+
 it("isolates Promachos row z-index so sibling overlays at z-20 win over hovered toolbars when topFadeEnabled is false", async () => {
   const threadId = ThreadId.make("thread-isolation");
   const runId = RunId.make("run-isolation");

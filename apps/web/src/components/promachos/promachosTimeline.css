@@ -15,3 +15,25 @@
   contain: layout style !important;
   z-index: 100001 !important;
 }
+
+/* When a Promachos reply ends with a full-width table card, seat the floating hover meta
+   inside the card's bottom-right copy bar and move the copy trigger to the start so neither
+   overlaps table cells, the card border, or each other. */
+@media not (pointer: coarse) {
+  [data-promachos-timeline]
+    div:has(.chat-markdown > [data-promachos-card]:last-child)
+    > [data-promachos-assistant-meta] {
+    inset-inline-end: 0.875rem;
+    bottom: 0.375rem;
+    flex-direction: row;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  [data-promachos-timeline]
+    [data-promachos-card]:last-child
+    .chat-markdown-table-container
+    > :last-child {
+    justify-content: flex-start;
+  }
+}
