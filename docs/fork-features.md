@@ -1818,7 +1818,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "https://github.com/toolboxmd/chromeria/issues/902",
     "https://github.com/toolboxmd/chromeria/issues/911",
     "https://github.com/toolboxmd/chromeria/issues/1259",
-    "https://github.com/toolboxmd/chromeria/issues/1397"
+    "https://github.com/toolboxmd/chromeria/issues/1397",
+    "https://github.com/toolboxmd/chromeria/issues/1421"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/fork/v2...feat/175-promachos-v2"],
   "newFiles": [
@@ -1904,6 +1905,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/chat/TimelineUserMessageRow.tsx",
     "apps/web/src/components/chat/TimelineWorkGroupRows.tsx",
     "apps/web/src/components/chat/useComposerSend.ts",
+    "apps/web/src/index.css",
     "apps/web/src/markdown/wordsHast.ts",
     "apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3WorkspaceNavigationModule.kt",
     "apps/mobile/modules/t3-native-controls/ios/T3SidebarTabBarView.swift",
