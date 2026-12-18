@@ -438,7 +438,10 @@ it.live("reports V2 thread HTTP and WebSocket transfer budgets", () =>
           // Shell items carry the shell read when their batch is projected, and unchanged
           // shells are skipped, so a turn split across batches may never yield an item at
           // the last sequence. Wait for the final shell instead.
-          const finalShell = yield* projection.getThreadShell(THREAD_ID);
+          // Fork: live shells carry the conversation preview, so the final shell reads it too.
+          const finalShell = yield* projection.getThreadShell(THREAD_ID, {
+            includeLatestVisibleMessage: true,
+          });
           if (finalShell === null) return yield* Effect.die("Expected final thread shell");
           const initialShell = decodedShell.threads[0];
           if (initialShell === undefined) return yield* Effect.die("Expected initial thread shell");
