@@ -113,7 +113,8 @@ const make = Effect.gen(function* () {
     const indexed = new Set(
       (yield* sql<{ id: string }>`SELECT id FROM pages`).map((row) => row.id),
     );
-    for (const file of yield* fs.readDirectory(directory)) {
+    for (const { name: file, type } of yield* fs.readDirectoryEntries(directory)) {
+      if (type !== "File") continue;
       if (/^[a-f0-9]{64}\.gz$/.test(file) && !indexed.has(file.slice(0, -3))) {
         yield* fs
           .remove(path.join(directory, file), { force: true })
