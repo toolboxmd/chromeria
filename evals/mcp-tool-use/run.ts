@@ -3495,12 +3495,6 @@ const anthropicEndpoint = (base: string) => {
   const trimmed = base.trim().replace(/\/+$/, "");
   return trimmed.endsWith("/v1") ? trimmed : `${trimmed}/v1`;
 };
-/** Rocky's CLIProxyAPI on the tailnet. The IP works on machines that do not resolve MagicDNS. */
-const ROCKY_PROXY = "http://100.77.241.44:8317";
-const isRockyProxy = (base: string) => {
-  const url = new URL(anthropicEndpoint(base));
-  return url.hostname === "100.77.241.44" && url.port === "8317";
-};
 class OpenBaoReadError extends Schema.TaggedError<OpenBaoReadError>()("OpenBaoReadError", {
   message: Schema.String,
 }) {}
@@ -3790,7 +3784,15 @@ const main = Effect.gen(function* () {
     }
     return;
   }
-  const requestedBase = flags["anthropic-base-url"] ?? (!codex ? ROCKY_PROXY : undefined);
+  const proxyBase = yield* Config.String("MCP_EVAL_CLAUDE_PROXY_URL").pipe(
+    Config.withDefault(""),
+    Effect.map((value) => value.trim()),
+  );
+  const requestedBase = flags["anthropic-base-url"] ?? (!codex ? proxyBase : undefined);
+  if (!codex && !requestedBase?.trim())
+    return yield* Effect.die(
+      new Error("Set MCP_EVAL_CLAUDE_PROXY_URL or pass --anthropic-base-url for Claude evals."),
+    );
   if (requestedBase !== undefined && codex) {
     return yield* Effect.die(
       new Error("--anthropic-base-url applies to Claude models. Codex already uses its own proxy."),
@@ -3802,20 +3804,22 @@ const main = Effect.gen(function* () {
       : { url: anthropicEndpoint(requestedBase), headers: {} };
   // oxlint-disable-next-line t3code/prefer-redacted-config -- the runner strips this key from its own output through privateValues
   let apiKey = yield* Config.String("ANTHROPIC_API_KEY").pipe(Config.withDefault(""));
-  if (claudeProxy !== undefined && isRockyProxy(claudeProxy.url)) {
+  if (
+    claudeProxy !== undefined &&
+    proxyBase !== "" &&
+    claudeProxy.url === anthropicEndpoint(proxyBase)
+  ) {
     apiKey = yield* readOpenBaoField("shared/cliproxyapi", "api_key");
     if (apiKey === "") {
       return yield* Effect.die(
-        new Error(
-          `Claude evals use ${ROCKY_PROXY} and need shared/cliproxyapi api_key in OpenBao.`,
-        ),
+        new Error("Claude proxy evals need shared/cliproxyapi api_key in OpenBao."),
       );
     }
   }
   const out = flags.out;
   if ((!apiKey && !codex) || out === undefined) {
     const message =
-      "Set ANTHROPIC_API_KEY and pass --out <directory>. ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL are ignored. Claude evals use http://100.77.241.44:8317. --anthropic-base-url overrides that.";
+      "Set ANTHROPIC_API_KEY and pass --out <directory>. ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL are ignored. Claude evals use MCP_EVAL_CLAUDE_PROXY_URL. --anthropic-base-url overrides that.";
     return yield* Effect.die(new Error(message));
   }
   const config: Config = {

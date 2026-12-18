@@ -96,7 +96,7 @@ const prism = Prism.layer.pipe(
       database,
       registry,
       Settings.layerTest({
-        prismRoles: { reviewer: { instructions: "Use the reviewer kit.", models: [selection] } },
+        prismRoles: { reviewer: { models: [selection] } },
       }),
     ),
   ),
@@ -194,7 +194,7 @@ it.effect("bare Colors persist their additions and ceiling without a Prism kit",
     assert.strictEqual(bare.bare?.nativeHomeOwnerThreadId, bare.id);
     assert.strictEqual(bare.runtimeMode, "approval-required");
     assert.strictEqual(state.participants[0]!.instructions, "Only this task input.");
-    assert.strictEqual(state.participants[1]!.instructions, "Use the reviewer kit.");
+    assert.strictEqual(state.participants[1]!.instructions, "");
     assert.isUndefined((yield* projections.getThread(state.participants[1]!.threadId)).bare);
   }).pipe(
     Effect.provide(
@@ -224,7 +224,7 @@ it.effect("resolves Colors through Prism, inherits ownership and launches exact 
     yield* setup;
     const launch = yield* Launch.SpectrumLaunchService;
     const state = yield* launch.register(input);
-    assert.strictEqual(state.participants[1]!.instructions, "Use the reviewer kit.");
+    assert.strictEqual(state.participants[1]!.instructions, "");
     assert.deepStrictEqual(yield* launch.register(input), state);
     const projections = yield* Projection.ProjectionStoreV2;
     for (const color of state.participants) {
@@ -363,7 +363,7 @@ it.effect("refuses the ui lane and fallbacks outside Prism for Writer", () =>
   }).pipe(Effect.provide(runtime)),
 );
 
-it.effect("legacy Color instance and model overrides keep Prism role instructions", () =>
+it.effect("legacy Color instance and model overrides do not add instructions", () =>
   Effect.gen(function* () {
     yield* setup;
     const launch = yield* Launch.SpectrumLaunchService;
@@ -375,7 +375,7 @@ it.effect("legacy Color instance and model overrides keep Prism role instruction
         { label: "Red", role: "reviewer", instanceId: "codex", model: "test-model" },
       ],
     });
-    assert.strictEqual(state.participants[1]!.instructions, "Use the reviewer kit.");
+    assert.strictEqual(state.participants[1]!.instructions, "");
     for (const color of state.participants) {
       assert.strictEqual(color.selection.instanceId, "codex");
       assert.strictEqual(color.selection.model, "test-model");

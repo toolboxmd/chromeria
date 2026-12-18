@@ -16,7 +16,6 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
-import { runForkV1Backfills } from "../persistence/forkV1Backfills.ts";
 import {
   forkV1SnapshotLayer,
   vacuumForkV1Snapshot,
@@ -121,8 +120,6 @@ it.effect("carries stored Issue links through the V1 import into V2 reads", () =
       const importer = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
       const sql = yield* SqlClient.SqlClient;
       assert.equal((yield* importer.reconcileShells).importedThreadCount, 3);
-      // Unchanged rows need no backfill; startup still runs the hook after the import.
-      yield* runForkV1Backfills();
 
       const links = yield* IssueLinks.IssueLinks;
       const read = Effect.gen(function* () {
@@ -178,9 +175,8 @@ it.effect("carries stored Issue links through the V1 import into V2 reads", () =
           },
         ],
       });
-      // Every startup imports and runs the hook again; the links stay exactly as they were.
+      // Every startup reconciles shells; the links stay exactly as they were.
       assert.equal((yield* importer.reconcileShells).importedThreadCount, 0);
-      yield* runForkV1Backfills();
       assert.deepEqual(yield* read, first);
     }).pipe(
       Effect.provide(
@@ -226,7 +222,6 @@ it.effect.skipIf(!realSource)(
         assert.isAbove(before.length, 0);
         const importer = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
         yield* importer.reconcileShells;
-        yield* runForkV1Backfills();
 
         const links = yield* IssueLinks.IssueLinks;
         const stored = (source: string) =>
@@ -267,9 +262,8 @@ it.effect.skipIf(!realSource)(
         assertSame("threads found by Issue", first.found, shown);
         // The live threads' rows are exactly V1's, every field, after the prune those reads ran.
         assertSame("stored rows", first.stored, before);
-        // Every startup imports and runs the hook again; the links stay exactly as they were.
+        // Every startup reconciles shells; the links stay exactly as they were.
         yield* importer.reconcileShells;
-        yield* runForkV1Backfills();
         const repeated = yield* read;
         assertSame("repeated visible links", repeated.visible, first.visible);
         assertSame("repeated threads found by Issue", repeated.found, first.found);

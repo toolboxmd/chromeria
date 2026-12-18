@@ -140,17 +140,14 @@ export interface CheckedRunDeps {
   }) => Effect.Effect<string, ScheduledTaskCheckError>;
   /**
    * The Prism pick for a task with a role, null without one. A null thread ID asks
-   * for a model for a new thread; a post only uses the kit. It fails when a
+   * for a model for a new thread. It fails when a
    * role cannot be honored; a role never falls back to the task's model.
    */
   readonly role: (
     state: CheckState,
     task: ScheduledTask,
     threadId: ThreadId | null,
-  ) => Effect.Effect<
-    { readonly modelSelection: ModelSelection; readonly kitText: string | null } | null,
-    ScheduledTaskCheckError
-  >;
+  ) => Effect.Effect<{ readonly modelSelection: ModelSelection } | null, ScheduledTaskCheckError>;
   /**
    * Whether the run's latest send's work is still continuing or undecided, such
    * as an admitted continuation or pending recovery; read in the caller's transaction.
@@ -183,16 +180,9 @@ const runContext = (task: ScheduledTask, run: CheckedRun) =>
   `Scheduled task ${task.id}, run ${run.id}. Immutable outcome check version ${run.checkVersion}.\n`;
 
 /** First sends carry the task prompt; continuations ask the same thread to finish. */
-function sendText(
-  task: ScheduledTask,
-  run: CheckedRun,
-  send: Pick<RunSend, "kind">,
-  kit: string | null,
-): string {
+function sendText(task: ScheduledTask, run: CheckedRun, send: Pick<RunSend, "kind">): string {
   if (send.kind === "start")
-    return task.bare === undefined
-      ? `${runContext(task, run)}${kit === null ? "" : `${kit}\n\n`}${task.prompt}`
-      : task.prompt;
+    return task.bare === undefined ? `${runContext(task, run)}${task.prompt}` : task.prompt;
   return `${runContext(task, run)}Continue in this conversation. Check what is already done, then finish. Do not repeat completed side effects.\n${run.error ?? "Recovering after a server restart."}\n${run.check?.output ?? ""}`;
 }
 
@@ -390,12 +380,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
                 }),
             ),
           );
-    const text = sendText(
-      task,
-      run,
-      { kind },
-      kind === "start" && task.bare === undefined ? (role?.kitText ?? null) : null,
-    );
+    const text = sendText(task, run, { kind });
     const ownsThread =
       run.threadId === ownedCheckedRunThreadId(run.id) ||
       (yield* ownsScheduledThread({ id: task.id, threadId: run.threadId }));

@@ -2551,7 +2551,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
   );
 
   it.live(
-    "reserves slot before draft materialization (zero orphan threads on busy), uses Prism Promachos selection + kit text, and sanitizes upstream credential markers from errors",
+    "reserves slot before draft materialization (zero orphan threads on busy), uses Prism Promachos selection, and sanitizes upstream credential markers from errors",
     () =>
       Effect.gen(function* () {
         const prismModelSelection = {
@@ -2560,13 +2560,12 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         } as const;
         const syntheticSecret = "AIzaSySyntheticLeakToken999";
 
-        // 1. Prism selection + kit text on draft materialization + zero orphan threads on busy contention.
+        // 1. Prism selection on draft materialization + zero orphan threads on busy contention.
         const h1 = yield* makeHarness({
           prismService: {
             resolve: () =>
               Effect.succeed({
                 modelSelection: prismModelSelection,
-                kitText: "PROMACHOS_KIT_MARKER: follow sprint discipline",
               } as never),
           } as unknown as Prism.PrismService["Service"],
           providerRegistry: {} as ProviderRegistry.ProviderRegistry["Service"],
@@ -2598,15 +2597,11 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         const threadCountAfterBusy = yield* h1.projections.countThreads();
         assert.equal(threadCountAfterBusy, threadCountBeforeBusy);
 
-        // Connect and verify kitText is present in setup systemInstruction and first send_message.
         const client = yield* connectClientVoiceWs(
           `${h1.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(started.token)}`,
         );
         const conn = yield* h1.fakeGemini.nextConnection;
-        const setup = (yield* Deferred.await(conn.setupDeferred)).setup as Record<string, unknown>;
-        const sysInst = (setup.systemInstruction as { parts: Array<{ text: string }> }).parts[0]!
-          .text;
-        assert.include(sysInst, "PROMACHOS_KIT_MARKER");
+        yield* Deferred.await(conn.setupDeferred);
         yield* takeMatchingFrame(client.jsonFrames, (frame) => frame.type === "ready");
 
         yield* conn.sendJson({
@@ -2623,7 +2618,6 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         const firstUserMsg = itemsAfterFirst.find((item) => item.type === "user_message");
         assert.isDefined(firstUserMsg);
         if (firstUserMsg?.type === "user_message") {
-          assert.include(firstUserMsg.text, "PROMACHOS_KIT_MARKER");
           assert.include(firstUserMsg.text, "Start release check.");
         }
         yield* client.sendJson({ type: "hangup" });
@@ -2901,7 +2895,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
   );
 
   it.live(
-    "preserves spoken context on GoAway without resumptionHandle, supports Gemini 3.8 Live models, and carries Prism kit to first coding turn across calls",
+    "preserves spoken context on GoAway without resumptionHandle, supports Gemini 3.8 Live models, and accepts coding turns across calls",
     () =>
       Effect.gen(function* () {
         // 1. Unit check of buildGeminiLiveSetupPayload across gemini-4-live, standard gemini-3.8-live,
@@ -3007,9 +3001,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         yield* clientNH.sendJson({ type: "hangup" });
         yield* Deferred.await(clientNH.closed);
 
-        // 4. Two-call Prism kit persistence: Call 1 materializes draft and hangs up with 0 coding runs;
-        //    Call 2 on that threadId still delivers Prism kit ONCE on the first coding send_message!
-        const hKit = yield* makeHarness({
+        const reconnected = yield* makeHarness({
           prismService: {
             resolve: () =>
               Effect.succeed({
@@ -3017,39 +3009,36 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
                   instanceId: ProviderInstanceId.make("codex"),
                   model: "gpt-5.4-promachos-kit",
                 },
-                kitText: "PROMACHOS_TWO_CALL_KIT_MARKER",
               } as never),
           } as unknown as Prism.PrismService["Service"],
           providerRegistry: {} as ProviderRegistry.ProviderRegistry["Service"],
         });
-        const sessionK = yield* hKit.issueAuthSession(AuthStandardClientScopes, "two-call-kit");
+        const sessionK = yield* reconnected.issueAuthSession(AuthStandardClientScopes, "two-call");
 
         // Call 1: materialize draft, hang up WITHOUT sending any coding message.
-        const call1 = yield* hKit.voice.startVoiceCall(sessionK, {
+        const call1 = yield* reconnected.voice.startVoiceCall(sessionK, {
           materializeDraft: {
-            commandId: CommandId.make("draft-two-call-kit"),
-            title: "Two-call kit thread",
+            commandId: CommandId.make("draft-two-call"),
+            title: "Two-call thread",
           },
         });
         const clientK1 = yield* connectClientVoiceWs(
-          `${hKit.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(call1.token)}`,
+          `${reconnected.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(call1.token)}`,
         );
-        const connK1 = yield* hKit.fakeGemini.nextConnection;
+        const connK1 = yield* reconnected.fakeGemini.nextConnection;
         yield* Deferred.await(connK1.setupDeferred);
         yield* takeMatchingFrame(clientK1.jsonFrames, (frame) => frame.type === "ready");
         yield* clientK1.sendJson({ type: "hangup" });
         yield* Deferred.await(clientK1.closed);
 
-        // Call 2: reconnect by threadId -> first coding send_message MUST carry kit once, second MUST NOT!
-        const call2 = yield* hKit.voice.startVoiceCall(sessionK, { threadId: call1.threadId });
+        const call2 = yield* reconnected.voice.startVoiceCall(sessionK, {
+          threadId: call1.threadId,
+        });
         const clientK2 = yield* connectClientVoiceWs(
-          `${hKit.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(call2.token)}`,
+          `${reconnected.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(call2.token)}`,
         );
-        const connK2 = yield* hKit.fakeGemini.nextConnection;
-        const setupK2 = (yield* Deferred.await(connK2.setupDeferred)).setup as {
-          systemInstruction: { parts: Array<{ text: string }> };
-        };
-        assert.include(setupK2.systemInstruction.parts[0]!.text, "PROMACHOS_TWO_CALL_KIT_MARKER");
+        const connK2 = yield* reconnected.fakeGemini.nextConnection;
+        yield* Deferred.await(connK2.setupDeferred);
         yield* takeMatchingFrame(clientK2.jsonFrames, (frame) => frame.type === "ready");
 
         yield* connK2.sendJson({
@@ -3070,14 +3059,12 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         });
         yield* takeMatchingInboxMessage(connK2.messages, (msg) => "toolResponse" in msg);
 
-        const recordsAfterCall2 = yield* hKit.projections.getThreadRecords(call1.threadId, [
+        const recordsAfterCall2 = yield* reconnected.projections.getThreadRecords(call1.threadId, [
           "messages",
         ]);
         const userMessages = recordsAfterCall2.messages.filter((msg) => msg.role === "user");
         assert.equal(userMessages.length, 2);
-        assert.include(userMessages[0]!.text, "PROMACHOS_TWO_CALL_KIT_MARKER");
         assert.include(userMessages[0]!.text, "First coding message.");
-        assert.notInclude(userMessages[1]!.text, "PROMACHOS_TWO_CALL_KIT_MARKER");
         assert.include(userMessages[1]!.text, "Second coding message.");
 
         yield* clientK2.sendJson({ type: "hangup" });
@@ -3281,7 +3268,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
   );
 
   it.live(
-    "forwards intervening conn0 speech via clientContent before next audio on no-handle GoAway reconnect and deduplicates Prism kit across concurrent functionCalls",
+    "forwards intervening conn0 speech via clientContent before next audio on no-handle GoAway reconnect and preserves both messages from concurrent functionCalls",
     () =>
       Effect.gen(function* () {
         // 1. Hold conn1 setupComplete while a final spoken correction arrives on conn0;
@@ -3383,8 +3370,6 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         yield* clientGap.sendJson({ type: "hangup" });
         yield* Deferred.await(clientGap.closed);
 
-        // 2. Concurrent send_message calls in a single functionCalls array must attach the
-        // Promachos first-turn Prism kit to ONLY ONE accepted user message.
         const hConcurrent = yield* makeHarness({
           prismService: {
             resolve: () =>
@@ -3393,21 +3378,20 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
                   instanceId: ProviderInstanceId.make("codex"),
                   model: "gpt-5.4-promachos-batch",
                 },
-                kitText: "PROMACHOS_BATCH_KIT_ONCE",
               } as never),
           } as unknown as Prism.PrismService["Service"],
           providerRegistry: {} as ProviderRegistry.ProviderRegistry["Service"],
         });
         const sessionC = yield* hConcurrent.issueAuthSession(
           AuthStandardClientScopes,
-          "concurrent-kit",
+          "concurrent",
         );
 
         // Call 1: materialize draft and hang up with 0 runs.
         const callC1 = yield* hConcurrent.voice.startVoiceCall(sessionC, {
           materializeDraft: {
-            commandId: CommandId.make("draft-concurrent-kit"),
-            title: "Concurrent kit thread",
+            commandId: CommandId.make("draft-concurrent"),
+            title: "Concurrent thread",
           },
         });
         const clientC1 = yield* connectClientVoiceWs(
@@ -3446,10 +3430,10 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         ]);
         const batchUsers = batchRecords.messages.filter((msg) => msg.role === "user");
         assert.equal(batchUsers.length, 2);
-        const messagesWithKit = batchUsers.filter((msg) =>
-          msg.text.includes("PROMACHOS_BATCH_KIT_ONCE"),
+        assert.sameMembers(
+          batchUsers.map((message) => message.text),
+          ["Concurrent first task.", "Concurrent second task."],
         );
-        assert.equal(messagesWithKit.length, 1);
 
         yield* clientC2.sendJson({ type: "hangup" });
         yield* Deferred.await(clientC2.closed);

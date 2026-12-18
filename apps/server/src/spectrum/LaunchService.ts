@@ -301,7 +301,7 @@ const make = Effect.gen(function* () {
         later: ReadonlyArray<ModelSelection>,
       ): Effect.Effect<
         {
-          readonly target: { readonly modelSelection: ModelSelection; readonly kitText: string };
+          readonly target: { readonly modelSelection: ModelSelection };
           readonly fallbacks: ReadonlyArray<ModelSelection>;
         },
         OrchestratorMcpFailure
@@ -361,12 +361,7 @@ const make = Effect.gen(function* () {
         selection,
         fallbacks,
         attempted,
-        instructions: [
-          color.bare !== undefined || color.role === undefined ? "" : target.kitText,
-          color.instructions ?? "",
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
+        instructions: color.instructions ?? "",
       };
     });
     const resolved = yield* Effect.forEach(input.colors, (color, index) =>

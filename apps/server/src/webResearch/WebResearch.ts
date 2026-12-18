@@ -85,8 +85,6 @@ export class WebResearch extends Context.Service<
 
 const decodeInput = Schema.decodeEffect(WebReadInput);
 const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
-const DEFAULT_SUBPAGE_PATTERN =
-  "camere|alloggi|appartament|ospitalit|rooms|soggiorn|eventi|prezzi|tariffe";
 const READ_BUDGET_MS = 30_000;
 const parseUrl = (value: string, base?: string) => {
   try {
@@ -854,11 +852,11 @@ const make = Effect.gen(function* () {
     );
     if ((input.url === undefined) === (input.cacheId === undefined))
       return yield* new WebResearchInputError({ reason: "invalid_input" });
-    const terms = (input.subpagePattern ?? DEFAULT_SUBPAGE_PATTERN)
-      .toLowerCase()
+    const terms = input.subpagePattern
+      ?.toLowerCase()
       .split("|")
       .map((term) => term.trim());
-    if (terms.some((term) => term.length === 0))
+    if (terms?.some((term) => term.length === 0))
       return yield* new WebResearchInputError({ reason: "invalid_input" });
     const startedAt = yield* Clock.currentTimeMillis;
     const follow =
@@ -905,7 +903,7 @@ const make = Effect.gen(function* () {
         const target = parseUrl(link.url);
         if (!target || target.origin !== origin || visited.has(target.href)) continue;
         const searchable = `${target.pathname}${target.search}\n${link.label}`.toLowerCase();
-        if (!terms.some((term) => searchable.includes(term))) continue;
+        if (terms && !terms.some((term) => searchable.includes(term))) continue;
         visited.add(target.href);
         candidates.push(target);
       }

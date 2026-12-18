@@ -324,7 +324,7 @@ export function themeColorWithAlpha(color: string, alpha: number): string {
 }
 
 /** Black over a dark user bubble, enough for the dark syntax palette's punctuation to read. */
-export const DARK_USER_FENCE_ALPHA = 0.46;
+const DARK_USER_FENCE_ALPHA = 0.46;
 
 export function createMobileThemeVariables(
   colors: ThemeColors,

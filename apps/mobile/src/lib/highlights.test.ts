@@ -1,4 +1,3 @@
-import { Hct, SchemeTonalSpot, argbFromHex, hexFromArgb } from "@material/material-color-utilities";
 import { codeToTokens } from "@pierre/highlights";
 import { pierreDark, pierreLight } from "@pierre/highlights/themes";
 import { MOBILE_THEME_IDS } from "@t3tools/shared/themePalettes";
@@ -6,39 +5,9 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import { withReadableDarkPunctuation } from "../../scripts/generate-highlights.mts";
 import { highlightCode, tokenizeCode } from "./highlights";
-import type { MaterialYouPalette } from "./materialYouPalette";
-import { materialYouPaletteToMobileThemeVariables } from "./materialYouTheme.android";
 import { promachosReplyCodeFence } from "./promachosCodeFence";
 import { codeFenceRenderer } from "../native/codeBlockMarkdown";
 import { getMobileThemeVariables } from "./mobileTheme";
-import { getMobileThemeRuntimeVariables } from "./mobileThemeVariables";
-
-const MATERIAL_YOU_ROLES = [
-  "primary",
-  "onPrimary",
-  "primaryContainer",
-  "onPrimaryContainer",
-  "inversePrimary",
-  "secondaryContainer",
-  "onSecondaryContainer",
-  "tertiary",
-  "tertiaryContainer",
-  "onTertiaryContainer",
-  "surface",
-  "onSurface",
-  "onSurfaceVariant",
-  "surfaceContainer",
-  "surfaceContainerHigh",
-  "surfaceContainerHighest",
-  "surfaceContainerLow",
-  "surfaceContainerLowest",
-  "errorContainer",
-  "onErrorContainer",
-  "outline",
-  "outlineVariant",
-  "scrim",
-] as const satisfies ReadonlyArray<keyof MaterialYouPalette>;
-
 vi.mock("react-native-nitro-modules", async () => {
   const { createWasmHighlightsModule } = await import("./highlights.testing");
   const highlights = createWasmHighlightsModule();
@@ -71,7 +40,7 @@ describe("highlightCode", () => {
     }
   });
 
-  it("draws dark punctuation at 4.5:1 on every dark code fence", () => {
+  it("draws dark punctuation at 4.5:1 on built-in dark code fences", () => {
     const rgba = (color: string) => {
       const css = /^rgba\((\d+), (\d+), (\d+), ([\d.]+)\)$/.exec(color);
       if (css) return [...css.slice(1, 4).map(Number), Number(css[4])];
@@ -94,26 +63,8 @@ describe("highlightCode", () => {
     };
     const contrast = (a: ReadonlyArray<number>, b: ReadonlyArray<number>) =>
       (Math.max(luminance(a), luminance(b)) + 0.05) / (Math.min(luminance(a), luminance(b)) + 0.05);
-    const materialYou = (appearance: "light" | "dark") =>
-      ["#6750a4", "#9c4146", "#a3b08b", "#006a6a"].map((seed) => {
-        const scheme = new SchemeTonalSpot(
-          Hct.fromInt(argbFromHex(seed)),
-          appearance === "dark",
-          0,
-        );
-        const palette = Object.fromEntries(
-          MATERIAL_YOU_ROLES.map((role) => [role, `${hexFromArgb(scheme[role])}ff`]),
-        ) as Record<keyof MaterialYouPalette, string>;
-        return materialYouPaletteToMobileThemeVariables(
-          palette,
-          appearance,
-          getMobileThemeRuntimeVariables("material-you", appearance, "android"),
-        );
-      });
-    const themes = (appearance: "light" | "dark") => [
-      ...MOBILE_THEME_IDS.map((themeId) => getMobileThemeVariables(themeId, appearance)),
-      ...materialYou(appearance),
-    ];
+    const themes = (appearance: "light" | "dark") =>
+      MOBILE_THEME_IDS.map((themeId) => getMobileThemeVariables(themeId, appearance));
     // Light Promachos replies keep their fence; only the dark scheme's fences change.
     for (const variables of themes("light")) {
       expect(promachosReplyCodeFence(variables, "light")).toBe(variables["--color-md-code-bg"]);

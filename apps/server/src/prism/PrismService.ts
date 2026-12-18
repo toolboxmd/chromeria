@@ -313,7 +313,6 @@ export class PrismService extends Context.Service<
         readonly modelSelection: ModelSelection;
         /** `modelSelection` first, then any further Colors `count` asked for. */
         readonly modelSelections: readonly [ModelSelection, ...Array<ModelSelection>];
-        readonly kitText: string;
       },
       OrchestratorMcpFailure
     >;
@@ -362,15 +361,6 @@ const make = Effect.gen(function* () {
   const resolve: PrismService["Service"]["resolve"] = Effect.fn("PrismService.resolve")(
     function* (input) {
       const { saved, kits, fallbacks } = yield* readPrismSettings(input.projectId);
-      const kit = kits[input.role];
-      const kitText = input.bare
-        ? ""
-        : [
-            kit.instructions,
-            kit.skills.length > 0 ? `Use these skills: ${kit.skills.join(", ")}.` : "",
-          ]
-            .filter(Boolean)
-            .join("\n\n");
       const ui = input.lane === "ui";
       if (input.lane !== undefined && input.role !== "worker")
         return yield* new OrchestratorMcpFailure({
@@ -434,7 +424,7 @@ const make = Effect.gen(function* () {
             code: "invalid_request",
             message: `${modelSelection.instanceId}/${modelSelection.model} is not one of the ${restricted} Colors. Omit the model to use them.`,
           });
-        return { modelSelection, modelSelections: [modelSelection], kitText };
+        return { modelSelection, modelSelections: [modelSelection] };
       }
       let rawProviders = yield* registry.getProviders;
       if (restricted && preferences.length === 0)
@@ -789,8 +779,7 @@ const make = Effect.gen(function* () {
         }
       }
       const [first, ...rest] = started;
-      if (first !== undefined)
-        return { modelSelection: first, modelSelections: [first, ...rest], kitText };
+      if (first !== undefined) return { modelSelection: first, modelSelections: [first, ...rest] };
       // Without a kit the inherited selection was the only candidate; name why it cannot run.
       if (preferences.length === 0 && input.inherited && input.validate)
         yield* input.validate(input.inherited);

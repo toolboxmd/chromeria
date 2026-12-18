@@ -1,4 +1,3 @@
-import { CommandId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -80,31 +79,7 @@ const make = Effect.gen(function* () {
         existing.projectId === input.projectId &&
         existing.lineage.relationshipToParent !== "subagent"
       ) {
-        const messageReceipt = yield* receipts
-          .getByCommandId(CommandId.make(`${input.commandId}:initial-message`))
-          .pipe(
-            Effect.mapError((cause) => new PromachosLaunchError({ reason: "read-thread", cause })),
-          );
-        if (Option.isSome(messageReceipt) && messageReceipt.value.status === "accepted") {
-          return { ...input, modelSelection: existing.modelSelection };
-        }
-        // Creation can commit before the first message. Its retry keeps the stored model
-        // and reads the current launch kit until that message has its own accepted receipt.
-        const selected = yield* prism
-          .resolve({
-            projectId: input.projectId,
-            role: "promachos",
-            explicit: existing.modelSelection,
-          })
-          .pipe(Effect.mapError((cause) => new PromachosLaunchError({ reason: "routing", cause })));
-        return {
-          ...input,
-          modelSelection: existing.modelSelection,
-          initialMessage: {
-            ...input.initialMessage,
-            text: [selected.kitText, input.initialMessage.text].filter(Boolean).join("\n\n"),
-          },
-        };
+        return { ...input, modelSelection: existing.modelSelection };
       }
       return yield* new PromachosLaunchError({ reason: "initial-only" });
     }
@@ -123,10 +98,6 @@ const make = Effect.gen(function* () {
     return {
       ...input,
       modelSelection: selected.modelSelection,
-      initialMessage: {
-        ...input.initialMessage,
-        text: [selected.kitText, input.initialMessage.text].filter(Boolean).join("\n\n"),
-      },
     };
   });
   return PromachosLaunch.of({ prepare });

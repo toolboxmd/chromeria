@@ -762,8 +762,6 @@ apps/server/src/persistence/Migrations/066_RepairClientSettlementTimestamps.test
 apps/mobile/src/lib/protectedData.test.ts
 
 # Upstream absorption at 6d82a22: retained mobile cache bridge and carried hooks (#620).
-apps/mobile/src/persistence/mobile-database.test.ts
-apps/mobile/src/persistence/mobile-database.ts
 apps/mobile/src/state/threadOutboxDelivery.ts
 apps/server/src/mcp/delegatedTaskModes.ts
 apps/server/src/mcp/linkOrigin.test.ts
@@ -902,7 +900,6 @@ apps/web/src/components/chat/AssistantCitationChip.tsx
 apps/mobile/scripts/generate-highlights.mts
 apps/mobile/src/lib/highlights.generated.ts
 apps/mobile/src/lib/highlights.test.ts
-apps/mobile/src/lib/materialYouTheme.android.ts
 apps/server/src/mcp/OrchestratorMcpService.schedules.test.ts
 apps/server/testkit/McpToolkitSupport.ts
 apps/server/testkit/ScheduledTaskHarness.ts

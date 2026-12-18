@@ -89,7 +89,7 @@ out. AgentsMD's "routing tool" means Prism here.
 _Avoid_: Model Router, router (alone)
 
 **Prism role**:
-What delegated work is for, with its own instructions and ordered Colors:
+What delegated work is for, with its own ordered Colors:
 Planner, Researcher, Auditor, Designer, Worker, Writer, Computer use, Roast, Reviewer or Judge.
 Promachos is a stored launch kit, not a role `delegate_task` accepts.
 

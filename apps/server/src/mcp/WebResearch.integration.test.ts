@@ -203,7 +203,7 @@ it.effect(
         Effect.succeed(
           response(
             url.pathname === "/"
-              ? '<h1>Research fixture</h1><p>Room and event facts live on separate pages. The reader preserves their provenance and shares one output budget.</p><a href="/camere">Rooms</a><a href="/eventi">Events</a>'
+              ? '<h1>Research fixture</h1><p>Room and event facts live on separate pages. The reader preserves their provenance and shares one output budget.</p><a href="/guide">Guide</a><a href="/agenda">Events</a>'
               : body,
           ),
         ),
@@ -221,7 +221,7 @@ it.effect(
           expect((yield* Queue.take(f.requests)).url).toBe("https://subpage-integration.example/");
           yield* TestClock.adjust(3000);
           expect((yield* Queue.take(f.requests)).url).toBe(
-            "https://subpage-integration.example/camere",
+            "https://subpage-integration.example/guide",
           );
           const result = yield* Fiber.join(fiber);
           expect(result.isError).not.toBe(true);
@@ -229,10 +229,10 @@ it.effect(
           expect(pages).toMatchObject({
             status: "ok",
             nextOffset: null,
-            subpages: [{ url: "https://subpage-integration.example/camere", status: "ok" }],
+            subpages: [{ url: "https://subpage-integration.example/guide", status: "ok" }],
             truncated: true,
             truncationReasons: ["output_budget"],
-            pendingSubpages: ["https://subpage-integration.example/eventi"],
+            pendingSubpages: ["https://subpage-integration.example/agenda"],
             unvisitedSubpages: 1,
           });
           expect(pages.text.length + pages.subpages[0]!.text.length).toBe(20_000);

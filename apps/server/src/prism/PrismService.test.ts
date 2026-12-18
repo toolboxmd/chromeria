@@ -104,33 +104,7 @@ describe("PrismService", () => {
       }
     }),
   );
-  it.effect("bare selection keeps routing and removes both role instructions and skill hints", () =>
-    Effect.gen(function* () {
-      const service = yield* Prism.PrismService;
-      const intent = { projectId, role: "worker" as const, explicit: selection };
-      const normal = yield* service.resolve(intent);
-      const bare = yield* service.resolve({ ...intent, bare: true });
-      assert.strictEqual(normal.kitText, "Follow the kit.\n\nUse these skills: unasked-skill.");
-      assert.strictEqual(bare.kitText, "");
-      assert.deepStrictEqual(bare.modelSelection, normal.modelSelection);
-    }).pipe(
-      Effect.provide(
-        Prism.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              registry([]),
-              Settings.layerTest({
-                prismRoles: {
-                  worker: { instructions: "Follow the kit.", skills: ["unasked-skill"] },
-                },
-              }),
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-  it.effect("explicit model wins even when configured capacity is exhausted, and kit remains", () =>
+  it.effect("explicit model wins even when configured capacity is exhausted", () =>
     Effect.gen(function* () {
       const service = yield* Prism.PrismService;
       const result = yield* service.resolve({
@@ -139,7 +113,6 @@ describe("PrismService", () => {
         explicit: { instanceId, model: "chosen" },
       });
       assert.strictEqual(result.modelSelection.model, "chosen");
-      assert.strictEqual(result.kitText, "Follow the kit.");
     }).pipe(
       Effect.provide(
         Prism.layer.pipe(
@@ -148,7 +121,7 @@ describe("PrismService", () => {
               registry([]),
               Settings.layerTest({
                 prismRoles: {
-                  worker: { instructions: "Follow the kit.", lanes: { medium: [selection] } },
+                  worker: { lanes: { medium: [selection] } },
                 },
               }),
             ),
@@ -372,13 +345,12 @@ describe("PrismService", () => {
                 ]),
                 Settings.layerTest({
                   prismRoles: {
-                    reviewer: { instructions: "Environment kit", models: [selection] },
+                    reviewer: { models: [selection] },
                   },
                   projectSettingsOverrides: {
                     [projectId]: {
                       prismRoles: {
                         reviewer: {
-                          instructions: "Project kit",
                           models: [selection, { instanceId: peerId, model: "configured" }],
                         },
                       },
@@ -391,7 +363,6 @@ describe("PrismService", () => {
         ),
       );
       assert.strictEqual(result.modelSelection.instanceId, peerId);
-      assert.strictEqual(result.kitText, "Project kit");
     }),
   );
   it.effect("names each skipped Color and why when none can start", () =>
@@ -539,7 +510,6 @@ describe("PrismService", () => {
         ] as const) {
           const result = yield* service.resolve({ projectId, role });
           assert.strictEqual(result.modelSelection.model, model);
-          assert.strictEqual(result.kitText, `${role} kit.`);
         }
       }).pipe(
         Effect.provide(
@@ -551,18 +521,15 @@ describe("PrismService", () => {
                   prismRoles: {
                     "computer-use": {
                       models: [{ instanceId, model: "computer" }],
-                      instructions: "computer-use kit.",
                     },
                     researcher: {
                       models: [{ instanceId, model: "research" }],
-                      instructions: "researcher kit.",
                     },
                     designer: {
                       models: [{ instanceId, model: "design" }],
-                      instructions: "designer kit.",
                     },
-                    roast: { models: [{ instanceId, model: "roast" }], instructions: "roast kit." },
-                    judge: { models: [{ instanceId, model: "judge" }], instructions: "judge kit." },
+                    roast: { models: [{ instanceId, model: "roast" }] },
+                    judge: { models: [{ instanceId, model: "judge" }] },
                   },
                 }),
               ),
@@ -608,23 +575,19 @@ describe("PrismService", () => {
         ),
       );
     const writing = { projectId, role: "writer" as const, inherited: selection };
-    it.effect(
-      "routes bare and normal writing to Opus and only adds the Writer kit to normal work",
-      () =>
-        Effect.gen(function* () {
-          const service = yield* Prism.PrismService;
-          const normal = yield* service.resolve(writing);
-          assert.deepStrictEqual(normal.modelSelection, {
-            ...opus,
-            options: [{ id: "effort", value: "medium" }],
-          });
-          assert.strictEqual(normal.kitText, "Edit.\n\nUse these skills: prose.");
-          const bare = yield* service.resolve({ ...writing, bare: true });
-          assert.strictEqual(bare.kitText, "");
-          assert.deepStrictEqual(bare.modelSelection, normal.modelSelection);
-          const error = yield* Effect.flip(service.resolve({ ...writing, explicit: selection }));
-          assert.strictEqual(error.code, "invalid_request");
-        }).pipe(withProviders(true, { writer: { instructions: "Edit.", skills: ["prose"] } })),
+    it.effect("routes bare and normal writing to Opus", () =>
+      Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        const normal = yield* service.resolve(writing);
+        assert.deepStrictEqual(normal.modelSelection, {
+          ...opus,
+          options: [{ id: "effort", value: "medium" }],
+        });
+        const bare = yield* service.resolve({ ...writing, bare: true });
+        assert.deepStrictEqual(bare.modelSelection, normal.modelSelection);
+        const error = yield* Effect.flip(service.resolve({ ...writing, explicit: selection }));
+        assert.strictEqual(error.code, "invalid_request");
+      }).pipe(withProviders(true, {})),
     );
     it.effect("only tries configured writing Colors when Opus is unavailable", () =>
       Effect.gen(function* () {

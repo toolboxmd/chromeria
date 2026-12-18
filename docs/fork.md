@@ -117,24 +117,8 @@ cookies on every hop. See
 
 The server uses `chromeria-v2.sqlite` in its userdata directory. When missing,
 upstream initialization seeds it from a read-only sibling `state.sqlite` and
-imports V1 data into V2. Backfills run after shell import and before recovery;
-they can use imported V2 shells and frozen V1 data, never hydrated transcripts.
-Transcript hydration remains upstream's later background work.
-
+imports V1 data into V2. Transcript hydration remains upstream’s background work.
 Never start a server against live `~/.t3/userdata` or open that source read-write.
-For real-data import proof, the snapshot harness opens the source read-only and
-uses `VACUUM INTO` to create a private, consistent snapshot. Migrations and import
-run only on that snapshot, without a server or providers:
-
-```bash
-CHROMERIA_V1_SNAPSHOT_SOURCE="$HOME/.t3/userdata/state.sqlite" \
-  pnpm exec vp test run apps/server/src/persistence/forkV1Backfills.test.ts
-```
-
-The test refuses snapshot overwrite, checks shell-only hook order, exercises
-partial-failure recovery and repeated execution, then verifies transcript import.
-Feature backfills register in the fork-owned registry and own their idempotency.
-Keep private database contents out of GitHub evidence.
 
 ## Proof and upstream overlap
 

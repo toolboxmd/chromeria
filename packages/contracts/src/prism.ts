@@ -2,12 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
-import {
-  NonNegativeInt,
-  PositiveInt,
-  TrimmedNonEmptyString,
-  TrimmedString,
-} from "./baseSchemas.ts";
+import { NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProviderOptionSelections } from "./model.ts";
 import {
   defaultInstanceIdForDriver,
@@ -16,7 +11,7 @@ import {
 } from "./providerInstance.ts";
 
 /**
- * Prism roles and their kits: instructions and skills plus an ordered list of Colors, one list per
+ * Prism roles and their kits: an ordered list of Colors, one list per
  * lane for the worker. Kits live in server settings under `prismRoles`, overridable per project;
  * `delegate_task` and `t3_thread_launch` apply them through Prism.
  */
@@ -200,28 +195,20 @@ export const PRISM_ROLE_DESCRIPTIONS: Record<PrismRole, string> = {
   promachos: "Starts a new Promachos conversation on the first Color with capacity.",
 };
 
-/** Saved kits may still carry `threadTools`; decoding drops it like any unknown key. */
-const kitFields = {
-  /** Prepended to the first message of every thread started in this role. */
-  instructions: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
-  /** Skill names the role is told to use. */
-  skills: Schema.Array(TrimmedNonEmptyString).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
-};
-
 /**
  * The worker keeps one list per lane: the primary model first and fallbacks
  * after it. Eligible = these ∩ models enabled in Providers for the project
  * and environment.
  */
-const workerKit = Schema.Struct({ ...kitFields, lanes: PrismLaneModels }).pipe(
+const workerKit = Schema.Struct({ lanes: PrismLaneModels }).pipe(
   Schema.withDecodingDefault(Effect.succeed({})),
 );
 
 /** Every other role keeps one ordered list. */
-const singleList = Schema.Struct({ ...kitFields, models: modelList });
+const singleList = Schema.Struct({ models: modelList });
 /** How many of the role's Colors one delegation starts; Run above 1 makes a Run group. */
 const runField = { run: PositiveInt.pipe(Schema.withDecodingDefault(Effect.succeed(1))) };
-const runGroupList = Schema.Struct({ ...kitFields, ...runField, models: modelList });
+const runGroupList = Schema.Struct({ ...runField, models: modelList });
 /** Settings saved before one list per role kept one list per lane; medium becomes the list. */
 const fromLegacyLanes = SchemaTransformation.transform({
   decode: ({ lanes, ...saved }: Record<string, unknown>) => {
@@ -242,7 +229,6 @@ const runGroupKit = Schema.Record(Schema.String, Schema.Unknown).pipe(
 );
 
 const computerUseKit = Schema.Struct({
-  ...kitFields,
   models: Schema.Array(Color).pipe(
     Schema.withDecodingDefault(
       Effect.succeed([
@@ -255,12 +241,11 @@ const computerUseKit = Schema.Struct({
   ),
 }).pipe(Schema.withDecodingDefault(Effect.succeed({})));
 
-/** Kits of removed roles in saved settings are dropped like any unknown key. */
+/** Decoding ignores retired roles and kit keys such as instructions, skills and threadTools. */
 export const PrismRoleKits = Schema.Struct({
   planner: singleListKit,
   researcher: runGroupKit,
   auditor: Schema.Struct({
-    ...kitFields,
     ...runField,
     models: Schema.Array(Color).pipe(
       Schema.withDecodingDefault(
@@ -281,7 +266,7 @@ export const PrismRoleKits = Schema.Struct({
   }).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   designer: runGroupKit,
   worker: workerKit,
-  writer: Schema.Struct({ ...kitFields, models: opusModels }).pipe(
+  writer: Schema.Struct({ models: opusModels }).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
   "computer-use": computerUseKit,
@@ -333,12 +318,7 @@ export function resolveFallbackInstanceChain(
   return result;
 }
 
-const kitPatchFields = {
-  instructions: Schema.optionalKey(TrimmedString),
-  skills: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
-};
 const singleListKitPatch = Schema.Struct({
-  ...kitPatchFields,
   models: Schema.optionalKey(Schema.Array(Color)),
 });
 /** Roles that can change things may specify only a Run of 1. */
@@ -352,7 +332,7 @@ const runGroupKitPatch = Schema.Struct({
   run: Schema.optionalKey(PositiveInt),
 });
 
-/** Per-role, per-field, per-lane update; arrays (skills, a model list) replace whole. */
+/** Per-role, per-field, per-lane update; model lists replace whole. */
 export const PrismRoleKitsPatch = Schema.Struct({
   planner: Schema.optionalKey(Schema.Struct({ ...singleListKitPatch.fields, ...singleRun })),
   writer: Schema.optionalKey(Schema.Struct({ ...singleListKitPatch.fields, ...singleRun })),
@@ -362,7 +342,6 @@ export const PrismRoleKitsPatch = Schema.Struct({
   designer: Schema.optionalKey(runGroupKitPatch),
   worker: Schema.optionalKey(
     Schema.Struct({
-      ...kitPatchFields,
       ...singleRun,
       lanes: Schema.optionalKey(
         Schema.Struct({
@@ -428,14 +407,14 @@ export function overlayPrismRoleKits<Kits extends PrismRoleKits | PrismRoleKitsP
 }
 
 /**
- * Drop the empty lists, blank instructions and Run of 1 that a
+ * Drop the empty lists and Run of 1 that a
  * whole-kit Prism override carries for roles the project never set, so those
  * roles inherit the environment. Set values are kept; `undefined` when
  * nothing is left.
  */
 function dropUnsetPrismRoleFields(kits: PrismProjectRoleKits): PrismProjectRoleKits | undefined {
   const isSet = (value: unknown) =>
-    value !== undefined && value !== "" && !(Array.isArray(value) && value.length === 0);
+    value !== undefined && !(Array.isArray(value) && value.length === 0);
   const next: Record<string, Record<string, unknown>> = {};
   for (const [role, kit] of Object.entries(kits)) {
     const fields: Record<string, unknown> = {};

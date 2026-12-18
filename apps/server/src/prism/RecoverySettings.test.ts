@@ -28,11 +28,11 @@ it.effect("Prism settings writes preserve a saved reset-recovery opt-out", () =>
     yield* fs.writeFileString(config.settingsPath, '{"autoResumeLimitedThreads":false}');
     assert.strictEqual((yield* settings.getSettings).autoResumeLimitedThreads, false);
     yield* settings.updateSettings({
-      prismRoles: { planner: { instructions: "Use the project plan." } },
+      prismRoles: { reviewer: { run: 2 } },
     });
     const persisted = yield* decodeSettingsJson(yield* fs.readFileString(config.settingsPath));
     assert.strictEqual(persisted.autoResumeLimitedThreads, false);
-    assert.strictEqual(persisted.prismRoles.planner.instructions, "Use the project plan.");
+    assert.strictEqual(persisted.prismRoles.reviewer.run, 2);
   }).pipe(Effect.provide(settingsLayer)),
 );
 
@@ -41,7 +41,7 @@ it.effect("fresh Chromeria settings enable reset recovery by default", () =>
     const settings = yield* Settings.ServerSettingsService;
     assert.strictEqual((yield* settings.getSettings).autoResumeLimitedThreads, true);
     yield* settings.updateSettings({
-      prismRoles: { planner: { instructions: "Keep the default." } },
+      prismRoles: { reviewer: { run: 2 } },
     });
     assert.strictEqual((yield* settings.getSettings).autoResumeLimitedThreads, true);
   }).pipe(Effect.provide(settingsLayer)),

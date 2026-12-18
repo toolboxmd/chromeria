@@ -905,7 +905,6 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
     readonly threadId: ThreadId;
     readonly sessionId?: string | undefined;
     readonly sessionScopes: ReadonlyArray<AuthEnvironmentScope>;
-    readonly initialKitText?: string | undefined;
     readonly workspaceRoot?: string | null | undefined;
     readonly maxRuntimeMode?: RuntimeMode | undefined;
     readonly contextmd?: PromachosVoiceContextmdSession | undefined;
@@ -984,20 +983,12 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
           activeRun !== undefined
             ? ({ type: "queue_after_active" } as const)
             : ({ type: "start_immediately" } as const);
-        const shouldPrependKit =
-          input.initialKitText !== undefined &&
-          input.initialKitText.trim().length > 0 &&
-          (records === null || records.runs.length === 0);
-        const dispatchText = shouldPrependKit
-          ? [input.initialKitText!.trim(), text].join("\n\n")
-          : text;
-
         const command = {
           type: "message.dispatch",
           commandId,
           threadId,
           messageId,
-          text: dispatchText,
+          text,
           attachments: [],
           createdBy: "user",
           creationSource: "server",

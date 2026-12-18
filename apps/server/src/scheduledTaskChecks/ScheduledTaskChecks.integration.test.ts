@@ -2808,10 +2808,7 @@ it.effect(
           )
           .pipe(Effect.exit);
         assert.deepEqual(
-          launches.map(({ model, text }) => [
-            model,
-            text?.startsWith("KIT\n\nDo the scheduled work"),
-          ]),
+          launches.map(({ model, text }) => [model, text?.startsWith("Do the scheduled work")]),
           [
             ["picked-model", true],
             ["picked-model", true],
@@ -2826,7 +2823,6 @@ it.effect(
                   ? Effect.succeed({
                       modelSelection: picked,
                       modelSelections: [picked],
-                      kitText: "KIT",
                     })
                   : Effect.suspend(() => {
                       refusals += 1;

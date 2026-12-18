@@ -159,7 +159,7 @@ export class RemoteDelegation extends Context.Service<
       },
     ) => Effect.Effect<{ readonly taskId: NodeId }, OrchestratorMcpFailure>;
     /**
-     * `delegate_task` of a Run group to a linked environment: its Colors and kit come from
+     * `delegate_task` of a Run group to a linked environment: its Colors come from
      * there, and every member is recorded here in one command, followed before any wait.
      */
     readonly delegateGroup: (
@@ -449,7 +449,7 @@ const make = Effect.gen(function* () {
         message: "The destination is no longer linked here.",
       });
     yield* requireLifecycle(target.environmentId, link.launchIdentity);
-    // The Colors, their modes and the kit, read once there; nothing is recorded or launched yet.
+    // The Colors and their modes, read once there; nothing is recorded or launched yet.
     const there = yield* forwarding.call(scope, RemoteCapabilitiesTool, target.environmentId, {
       prismColors: {
         projectId,
@@ -516,7 +516,6 @@ const make = Effect.gen(function* () {
             purpose: resolvedPurpose.purpose,
           },
         },
-        runGroupMember: { kitText: there.prismColors!.kitText },
       };
       return {
         modelSelection: color.modelSelection,
@@ -1098,13 +1097,6 @@ const make = Effect.gen(function* () {
               ? {}
               : { interactionMode: launch.interactionMode }),
             delegatedFrom: launch.delegatedFrom,
-            // Only a committed Run group member carries the kit its group read there.
-            ...(launch.runGroupMember !== undefined &&
-            task.origin === "app_owned" &&
-            task.runGroupId !== undefined &&
-            launch.clientRequestId.startsWith("delegate-group:")
-              ? { runGroupMember: launch.runGroupMember }
-              : {}),
             ...(launch.delegatedFrom.purposeLaunch === undefined
               ? {}
               : {

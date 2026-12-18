@@ -1331,8 +1331,6 @@ export const OrchestrationV2RemoteTaskLaunch = Schema.Struct({
   runtimeMode: Schema.optional(RuntimeMode),
   interactionMode: Schema.optional(ProviderInteractionMode),
   delegatedFrom: OrchestrationV2DelegatedFrom,
-  /** A Run group member's kit, read once from the destination when its group was recorded. */
-  runGroupMember: Schema.optional(Schema.Struct({ kitText: Schema.String })),
 });
 export type OrchestrationV2RemoteTaskLaunch = typeof OrchestrationV2RemoteTaskLaunch.Type;
 

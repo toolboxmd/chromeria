@@ -65,55 +65,49 @@ export function registerPromachosLaunchTests<E>({
     Layer.provide(Prism.layer),
     Layer.provide(CommandReceiptStore.layer),
   );
-  it.effect(
-    "Promachos launch persists the Prism model and kit once, then replays its receipt",
-    () => {
-      const harness = makeHarness({
-        providers: [promachosProvider],
-        serverSettings: {
-          prismRoles: {
-            promachos: {
-              models: [{ ...modelSelection, effort: "high" }],
-              instructions: "Read the home persona.",
-            },
+  it.effect("Promachos launch persists the Prism model once, then replays its receipt", () => {
+    const harness = makeHarness({
+      providers: [promachosProvider],
+      serverSettings: {
+        prismRoles: {
+          promachos: {
+            models: [{ ...modelSelection, effort: "high" }],
           },
         },
+      },
+    });
+    return Effect.gen(function* () {
+      const promachos = yield* PromachosLaunch.PromachosLaunch;
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const input = {
+        ...launchInput({
+          command: "promachos:first",
+          thread: "promachos:first",
+          message: "Hello",
+        }),
+        modelSelection: { ...modelSelection, model: "placeholder" },
+        prismRole: "promachos" as const,
+      };
+      const first = yield* launches.launch(yield* promachos.prepare(input));
+      const settings = yield* ServerSettings.ServerSettingsService;
+      // The thread records its role, so the Promachos can answer requests (toolboxmd/chromeria#532).
+      expect(first.projection.thread.prismRole).toBe("promachos");
+      // Non-Claude Promachos launches skip default keep-warm without failing.
+      expect((yield* settings.getSettings).threadIdleModes[first.threadId]).toBeUndefined();
+      expect(first.projection.thread.modelSelection).toEqual({
+        ...modelSelection,
+        options: [{ id: "reasoningEffort", value: "high" }],
       });
-      return Effect.gen(function* () {
-        const promachos = yield* PromachosLaunch.PromachosLaunch;
-        const launches = yield* ThreadLaunch.ThreadLaunchService;
-        const input = {
-          ...launchInput({
-            command: "promachos:first",
-            thread: "promachos:first",
-            message: "Hello",
-          }),
-          modelSelection: { ...modelSelection, model: "placeholder" },
-          prismRole: "promachos" as const,
-        };
-        const first = yield* launches.launch(yield* promachos.prepare(input));
-        const settings = yield* ServerSettings.ServerSettingsService;
-        // The thread records its role, so the Promachos can answer requests (toolboxmd/chromeria#532).
-        expect(first.projection.thread.prismRole).toBe("promachos");
-        // Non-Claude Promachos launches skip default keep-warm without failing.
-        expect((yield* settings.getSettings).threadIdleModes[first.threadId]).toBeUndefined();
-        expect(first.projection.thread.modelSelection).toEqual({
-          ...modelSelection,
-          options: [{ id: "reasoningEffort", value: "high" }],
-        });
-        expect(first.projection.messages.map((message) => message.text)).toEqual([
-          "Read the home persona.\n\nHello",
-        ]);
-        const second = yield* launches.launch(yield* promachos.prepare(input));
-        expect(second.resumed).toBe(true);
-        expect(second.projection.messages).toHaveLength(1);
-        expect(second.projection.runs).toHaveLength(1);
-        expect(second.projection.thread.modelSelection).toEqual(
-          first.projection.thread.modelSelection,
-        );
-      }).pipe(Effect.provide(layerPromachos.pipe(Layer.provideMerge(harness.layer))));
-    },
-  );
+      expect(first.projection.messages.map((message) => message.text)).toEqual(["Hello"]);
+      const second = yield* launches.launch(yield* promachos.prepare(input));
+      expect(second.resumed).toBe(true);
+      expect(second.projection.messages).toHaveLength(1);
+      expect(second.projection.runs).toHaveLength(1);
+      expect(second.projection.thread.modelSelection).toEqual(
+        first.projection.thread.modelSelection,
+      );
+    }).pipe(Effect.provide(layerPromachos.pipe(Layer.provideMerge(harness.layer))));
+  });
   it.effect(
     "Promachos launch uses the project's configured Color over the environment Color",
     () => {
@@ -149,12 +143,12 @@ export function registerPromachosLaunchTests<E>({
       }).pipe(Effect.provide(layerPromachos.pipe(Layer.provideMerge(harness.layer))));
     },
   );
-  it.effect("Promachos launch retains the kit after only its create receipt commits", () => {
+  it.effect("Promachos launch retains the model after only its create receipt commits", () => {
     const harness = makeHarness({
       providers: [promachosProvider],
       serverSettings: {
         prismRoles: {
-          promachos: { models: [modelSelection], instructions: "Read the home persona." },
+          promachos: { models: [modelSelection] },
         },
       },
     });
@@ -192,24 +186,19 @@ export function registerPromachosLaunchTests<E>({
         prismRoles: {
           promachos: {
             models: [{ ...modelSelection, model: "new-preference-must-not-reroute" }],
-            instructions: "Current home persona.",
           },
         },
       });
       const retried = yield* launches.launch(yield* promachos.prepare(input));
       expect(retried.projection.thread.modelSelection).toEqual(modelSelection);
-      expect(retried.projection.messages.map((message) => message.text)).toEqual([
-        "Current home persona.\n\nHello",
-      ]);
+      expect(retried.projection.messages.map((message) => message.text)).toEqual(["Hello"]);
       yield* settings.updateSettings({
-        prismRoles: { promachos: { instructions: "Must not reload." } },
+        prismRoles: { promachos: { models: [] } },
       });
       const replay = yield* promachos.prepare(input);
       expect(replay.initialMessage?.text).toBe("Hello");
       const acceptedRetry = yield* launches.launch(replay);
-      expect(acceptedRetry.projection.messages.map((message) => message.text)).toEqual([
-        "Current home persona.\n\nHello",
-      ]);
+      expect(acceptedRetry.projection.messages.map((message) => message.text)).toEqual(["Hello"]);
       expect(acceptedRetry.projection.thread.modelSelection).toEqual(modelSelection);
       expect(acceptedRetry.projection.messages).toHaveLength(1);
       expect(acceptedRetry.projection.runs).toHaveLength(1);
