@@ -207,7 +207,9 @@ const voided = Effect.flatMap(
 );
 
 const resolve = (role: "worker" | "computer-use" = "worker") =>
-  Effect.flatMap(Prism.PrismService, (prism) => prism.resolve({ projectId, role, lane: "hard" }));
+  Effect.flatMap(Prism.PrismService, (prism) =>
+    prism.resolve({ projectId, role, lane: role === "worker" ? "hard" : undefined }),
+  );
 
 /** The limited instance told of a reset redeemed elsewhere; `refresh` stands in for its usage read. */
 const clearRedeemed = (refresh: Effect.Effect<void>, readFailed = false) =>
