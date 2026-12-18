@@ -624,7 +624,16 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     const settleUntil = (yield* Clock.currentTimeMillis) + SOLVE_CAPTCHA_SETTLE_MS;
     let previous: string | undefined;
     for (let read = 0; read < SOLVE_CAPTCHA_SETTLE_READS; read++) {
-      if ((yield* Clock.currentTimeMillis) > settleUntil) return false;
+      if (read > 0) {
+        const interval = SOLVE_CAPTCHA_SETTLE_MS / SOLVE_CAPTCHA_SETTLE_READS;
+        if (
+          (yield* Clock.currentTimeMillis) + interval >= settleUntil ||
+          (yield* remainingWallMs()) <= interval
+        )
+          return false;
+        yield* Effect.sleep(interval);
+      }
+      if ((yield* Clock.currentTimeMillis) >= settleUntil) return false;
       const tree = yield* readTree();
       if (tree === undefined) return false;
       if (isCheckboxSolved(tree)) return true;

@@ -42,6 +42,7 @@ import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
 import { resolvePartitionScope } from "../../preview/PartitionScope.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as BrowserImport from "../../preview/BrowserImport/BrowserImport.ts";
+import { tunnelSession } from "../../preview/ChromeIdentitySession.ts";
 import * as LoopbackTunnel from "../../preview/LoopbackTunnel.ts";
 import * as PreviewManager from "../../preview/Manager.ts";
 import { normalizeCaptureFailure } from "../../preview/captureErrors.ts";
@@ -353,7 +354,11 @@ const getPreviewConfig = DesktopIpc.makeIpcMethod({
     // Session creation installs UA and permission handlers before a guest can attach.
     const session = yield* manager.getBrowserSession(scope, persistent, namespace);
     // Routed before the renderer learns the partition, so no guest loads loopback directly.
-    yield* tunnel.route({ environmentId, session, tunnelled: tunnelLoopback === true });
+    yield* tunnel.route({
+      environmentId,
+      session: tunnelSession(session),
+      tunnelled: tunnelLoopback === true,
+    });
     return {
       partition: yield* manager.getBrowserPartition(scope, persistent, namespace),
       webPreferences: PREVIEW_WEBVIEW_PREFERENCES,

@@ -7,6 +7,41 @@ import {
   type ChromeIdentityHost,
 } from "./ChromeUserAgent.ts";
 
+type RequestListener = NonNullable<Parameters<Session["webRequest"]["onBeforeRequest"]>[0]>;
+type TunnelPolicy = { session: Session; route?: RequestListener };
+const tunnels = new WeakMap<object, TunnelPolicy>();
+
+// Electron retains only the last request listener. Give LoopbackTunnel a stable session
+// for its routing WeakSet and capture its filtered handler without replacing ours.
+export const tunnelSession = (session: Session) => {
+  const existing = tunnels.get(session);
+  if (existing) return existing.session;
+  const policy: TunnelPolicy = {
+    session: {
+      setProxy: (config: Electron.ProxyConfig) => session.setProxy(config),
+      closeAllConnections: () => session.closeAllConnections(),
+      webRequest: {
+        onBeforeRequest(filter: Electron.WebRequestFilter | null, listener?: RequestListener) {
+          if (!filter || !listener) {
+            delete policy.route;
+            return;
+          }
+          // The tunnel registers only exact scheme and host patterns with a wildcard path.
+          const hosts = new Set(filter.urls);
+          policy.route = (details, callback) => {
+            const url = new URL(details.url);
+            if (hosts.has(url.protocol + "//" + url.hostname + "/*"))
+              return listener(details, callback);
+            callback({});
+          };
+        },
+      },
+    } as Session,
+  };
+  tunnels.set(session, policy);
+  return policy.session;
+};
+
 export const installChromeIdentity = (
   session: {
     readonly getUserAgent: Session["getUserAgent"];
@@ -28,9 +63,11 @@ export const installChromeIdentity = (
     }
   >();
   session.webRequest.onBeforeRequest((details, callback) => {
+    const route = tunnels.get(session)?.route;
+    const resume = () => (route ? route(details, callback) : callback({}));
     const contents = details.webContents;
     if (details.resourceType !== "mainFrame" || !contents) {
-      callback({});
+      resume();
       return;
     }
     let controller = observed.get(contents);
@@ -120,7 +157,7 @@ export const installChromeIdentity = (
     // Never hold the request on the command: Chromium suspends renderer-bound CDP messages during
     // navigation, and Emulation.setUserAgentOverride reaches the renderer, so its reply cannot arrive.
     // This request's headers were fixed already; later requests and the document get the identity.
-    callback({});
+    resume();
     controller.start(details.url);
   });
   return (contents: WebContents) => observed.get(contents)?.restore() ?? Promise.resolve();
