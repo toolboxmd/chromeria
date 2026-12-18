@@ -1,6 +1,9 @@
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  EventId,
+  ContextTransferId,
+  ProviderDriverKind,
   MessageId,
   NodeId,
   type OrchestrationV2Run,
@@ -34,6 +37,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import type * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -365,6 +369,160 @@ function makeShellSnapshot(
 }
 
 it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
+  // Fork: preserve the provider instance across local and remote tasks.
+  it.effect.each(["local", "remote"] as const)(
+    "taskStatus preserves the %s task instance and execution identity",
+    (location) =>
+      Effect.gen(function* () {
+        const childRunId = RunId.make("run-mcp-child");
+        const codexDriver = ProviderDriverKind.make("codex");
+        const latestResult = {
+          environmentId: EnvironmentId.make("remote-environment"),
+          threadId: childThreadId,
+          runId: RunId.make("remote-followup"),
+          eventId: EventId.make("remote-followup-result"),
+          sequence: 2,
+          status: "completed" as const,
+          text: "Follow-up result",
+          truncated: false,
+        };
+        const stop = { requestId: "remote-stop", state: "pending" as const };
+        const parentProjection = makeProjection(
+          makeShell({ threadId: parentThreadId, title: "Parent" }),
+          {
+            runs: [makeRun({ id: activeRunId, ordinal: 1, status: "running" })],
+            subagents: [
+              {
+                id: taskId,
+                threadId: parentThreadId,
+                runId: activeRunId,
+                parentNodeId: NodeId.make("node-parent"),
+                origin: "app_owned",
+                createdBy: "agent",
+                driver: codexDriver,
+                providerInstanceId: customCodexInstanceId,
+                providerThreadId: null,
+                childThreadId: location === "local" ? childThreadId : null,
+                ...(location === "local"
+                  ? {}
+                  : {
+                      remoteChild: {
+                        environmentId: latestResult.environmentId,
+                        threadId: childThreadId,
+                        label: "Remote",
+                        title: "Remote review",
+                        runId: childRunId,
+                        availability: "current",
+                        latestResult,
+                        stop,
+                      },
+                    }),
+                nativeTaskRef: null,
+                prompt: "Inspect the custom instance.",
+                title: null,
+                model: "gpt-5.4",
+                status: "running",
+                result: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            ],
+          },
+        );
+        const modelSelection = { instanceId: customCodexInstanceId, model: "gpt-5.4" };
+        const childProjection = makeProjection(
+          {
+            ...makeShell({
+              threadId: childThreadId,
+              title: "Child",
+              lineage: {
+                parentThreadId,
+                relationshipToParent: "subagent",
+                rootThreadId: parentThreadId,
+              },
+            }),
+            providerInstanceId: customCodexInstanceId,
+            modelSelection,
+            createdBy: "agent",
+          },
+          {
+            runs: [
+              {
+                ...makeRun({
+                  id: childRunId,
+                  threadId: childThreadId,
+                  ordinal: 1,
+                  status: "running",
+                }),
+                providerInstanceId: customCodexInstanceId,
+                modelSelection,
+              },
+            ],
+            contextTransfers: [
+              {
+                id: ContextTransferId.make("spawn"),
+                type: "subagent_spawn",
+                sourceThreadId: parentThreadId,
+                targetThreadId: childThreadId,
+                targetRunId: childRunId,
+                sourcePoint: { threadId: parentThreadId, runId: activeRunId },
+                basePoint: null,
+                sourceProviderInstanceId: parentInstanceId,
+                targetProviderInstanceId: customCodexInstanceId,
+                status: "consumed",
+                resolution: null,
+                createdBy: "agent",
+                error: null,
+                createdAt: now,
+                updatedAt: now,
+                consumedAt: now,
+              },
+            ],
+          },
+        );
+        const layer = layerService({
+          getThreadRecords: (id) =>
+            id === parentThreadId
+              ? Effect.succeed(parentProjection)
+              : id === childThreadId
+                ? Effect.succeed(childProjection)
+                : Effect.die("unexpected thread"),
+        }).pipe(
+          Layer.provide(
+            Layer.effect(
+              RemoteDelegation.RemoteDelegation,
+              Effect.map(RemoteDelegation.RemoteDelegation, (real) => ({
+                ...real,
+                runStatus: () => Effect.succeed(null),
+              })),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const result = yield* service.taskStatus(makeScope(), taskId);
+          expect(result.providerInstanceId).toBe(customCodexInstanceId);
+          expect(result.providerInstanceId).not.toBe(ProviderInstanceId.make(String(codexDriver)));
+          expect(result.status).toBe("running");
+          expect(result.taskId).toBe(taskId);
+          expect(result.childThreadId).toBe(location === "local" ? childThreadId : null);
+          if (location === "remote") {
+            expect(result.childRunId).toBeNull();
+            expect(result.link).toMatch(
+              /^\[Remote review\]\(t3-thread:\/\/v2\/remote-environment\//,
+            );
+            expect(result.remoteObservation).toMatchObject({
+              originalRunId: childRunId,
+              availability: "current",
+              latestResult,
+              stop,
+            });
+          }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
   it.effect(
     "readThread preserves caller access errors and matches shell status and latestRunId",
     () =>
@@ -899,6 +1057,7 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
         expect(outside.items.at(-1)?.position).toBe(99);
         expect(outside.earlierPosition).toBe(outside.items[0]?.position);
         expect(outside.hasMore).toBe(false);
+        expect(outside.items).toEqual(result.items);
         // The t3 thread CLI pages forward from here, following only hasMore.
         expect(fromStart.items[0]?.position).toBe(0);
         expect(fromStart.hasMore).toBe(true);
@@ -1086,6 +1245,8 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
           modelSelection: { instanceId: parentInstanceId, model: "gpt-5.4" },
           runtimeMode: "approval-required",
           interactionMode: "default",
+          // Fork: schedules require a purpose before saving.
+          purposeIntent: { version: 1, intent: { type: "unscoped" } },
         });
 
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -1159,6 +1320,20 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
           .requestSecret(makeScope(), { label: "Secret", reason: "requires a run" })
           .pipe(Effect.flip);
         expect(secret.code).toBe("parent_not_active");
+        // Fork: upstream's delivery "file" returns one path, so it cannot combine with fields.
+        const fileWithFields = yield* service
+          .requestSecret(makeScope(), {
+            label: "Client",
+            reason: "two values",
+            fields: [
+              { name: "client_id", label: "Client ID" },
+              { name: "client_secret", label: "Client secret" },
+            ],
+            delivery: "file",
+          })
+          .pipe(Effect.flip);
+        expect(fileWithFields.code).toBe("invalid_request");
+        expect(fileWithFields.message).toContain('delivery "file" returns one path');
 
         parentShell = { ...parentShell, providerInstanceId: customCodexInstanceId };
         const switchedScope = {
@@ -1254,6 +1429,7 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
           expect("file" in pasted && typeof pasted.file === "string").toBe(true);
           expect(JSON.stringify(pasted)).not.toContain("482916");
           if ("file" in pasted && pasted.file !== undefined) {
+            expect(pasted).toMatchObject({ files: { value: pasted.file } });
             expect(yield* fileSystem.readFileString(pasted.file)).toBe("482916");
           }
           expect(dispatched).toEqual([]);
@@ -1269,7 +1445,8 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
           expect(asRef.code).toBe("invalid_request");
           expect(asRef.message).not.toContain("482916");
 
-          for (const conflicting of [{ delivery: "secretRef" as const }, { value: "pw" }]) {
+          // Fork: field cards return a path per field by default.
+          for (const conflicting of [{ delivery: "file" as const }, { placeholder: "Login" }]) {
             const refused = yield* service
               .requestSecret(makeScope(), {
                 label: "Staging login",
@@ -1282,15 +1459,15 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
           }
           expect(dispatched).toEqual([]);
 
-          yield* service.requestSecret(makeScope(), {
+          const declined = yield* service.requestSecret(makeScope(), {
             label: "Staging login",
             reason: "Signs in the QA account.",
             fields,
           });
+          expect(declined.status).toBe("declined");
           expect(dispatched[0]).toMatchObject({
             type: "secret_request.record",
             secretStatus: "pending",
-            delivery: "file",
             fields,
           });
         }).pipe(Effect.provide(layer));

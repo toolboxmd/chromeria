@@ -17,6 +17,7 @@ import type {
   ProjectionRecords,
   ProjectionRuntimeRecoveryState,
 } from "./ProjectionStore.ts";
+import { RESTART_CUT_REASONS, type RestartCutReason } from "@t3tools/shared/restartCut";
 
 import * as ServerSettings from "../serverSettings.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
@@ -29,7 +30,6 @@ import {
   continuationFailedBeforePrompt,
   isAwaitedWork,
   isRestartContinuationSource,
-  cancelledBeforeStart,
   isRestartNoteSource,
   neverStarted,
   restartCancelledBackgroundWorkNote,
@@ -173,21 +173,20 @@ function hasOpenAwaitedWork(
   );
 }
 
-/** Settled runs require a live session so stale crash records cannot wake them. */
-export function restartContinuationRun(
-  projection: Pick<
-    ProjectionRuntimeRecoveryState,
-    | "thread"
-    | "runs"
-    | "providerThreads"
-    | "providerSessions"
-    | "providerTurns"
-    | "runtimeRequests"
-    | "turnItems"
-  >,
-  now: DateTime.Utc,
-): OrchestrationV2Run | undefined {
-  const run = projection.runs.reduce<OrchestrationV2Run | undefined>(
+type RestartProjection = Pick<
+  ProjectionRuntimeRecoveryState,
+  | "thread"
+  | "runs"
+  | "providerThreads"
+  | "providerSessions"
+  | "providerTurns"
+  | "runtimeRequests"
+  | "turnItems"
+>;
+
+function latestRestartSource(projection: RestartProjection) {
+  // Queued runs never started; recovery holds them behind the cut run.
+  return projection.runs.reduce<OrchestrationV2Run | undefined>(
     (latest, candidate) =>
       candidate.status !== "queued" &&
       !neverStarted(candidate) &&
@@ -196,14 +195,25 @@ export function restartContinuationRun(
         : latest,
     undefined,
   );
-  if (!run) return;
+}
+
+function restartContinuationReason(
+  projection: RestartProjection,
+  run: OrchestrationV2Run,
+  now: DateTime.Utc,
+): RestartCutReason | undefined {
+  if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null)
+    return RESTART_CUT_REASONS.THREAD_INACTIVE;
   const preparedContinuation =
     run.status === "starting" && run.restartContinuationOfRunId !== undefined;
   const settled = run.status === "completed" || run.status === "waiting";
-  if (run.status !== "running" && !preparedContinuation && !settled) return;
-  if (restartContinuationBlocked(projection, run, now, settled)) return;
+  if (run.status !== "running" && !preparedContinuation && !settled)
+    return RESTART_CUT_REASONS.NOT_STARTED;
+  if (restartContinuationBlocked(projection, run, now, settled))
+    return RESTART_CUT_REASONS.NO_CONTINUATION;
   const liveTurnRequired = !preparedContinuation && !settled;
-  if (projection.thread.providerInstanceId !== run.providerInstanceId) return;
+  if (projection.thread.providerInstanceId !== run.providerInstanceId)
+    return RESTART_CUT_REASONS.PROVIDER_CHANGED;
   const providerThread = projection.providerThreads.find(
     (thread) => thread.id === run.providerThreadId,
   );
@@ -215,23 +225,30 @@ export function restartContinuationRun(
     providerThread.nativeThreadRef?.nativeId == null ||
     providerThread.nativeThreadRef.strength !== "strong" ||
     providerThread.nativeThreadRef.driver !== providerThread.driver ||
-    (liveTurnRequired && providerThread.status !== "active") ||
     providerThread.status === "closed" ||
     providerThread.status === "archived"
   )
-    return;
+    return RESTART_CUT_REASONS.NOT_RESUMABLE;
   const session = projection.providerSessions.find(
     (candidate) => candidate.id === providerThread.providerSessionId,
   );
-  // Adapters remain ready during turns; only stopped or failed sessions rule out liveness.
+  // Recovery stops shared sessions while visiting other bound threads. The
+  // run's own live turn establishes liveness; a prior runtime error still rules it out.
   if (
     session === undefined ||
     session.providerInstanceId !== run.providerInstanceId ||
-    session.driver !== providerThread.driver ||
-    (!preparedContinuation && (session.status === "stopped" || session.status === "error"))
+    session.driver !== providerThread.driver
   )
-    return;
-  if (settled) return hasOpenAwaitedWork(projection, providerThread) ? run : undefined;
+    return RESTART_CUT_REASONS.NOT_RESUMABLE;
+  if (liveTurnRequired && session.status === "error") return RESTART_CUT_REASONS.SESSION_FAILED;
+  // Settled turns have no live attempt to distinguish this cut from an older crash.
+  if (settled) {
+    if (session.status === "stopped" || session.status === "error")
+      return RESTART_CUT_REASONS.NOT_RESUMABLE;
+    return hasOpenAwaitedWork(projection, providerThread)
+      ? undefined
+      : RESTART_CUT_REASONS.BACKGROUND_ONLY;
+  }
   if (
     liveTurnRequired &&
     !projection.providerTurns.some(
@@ -241,8 +258,50 @@ export function restartContinuationRun(
         turn.status === "running",
     )
   )
-    return;
-  return run;
+    return RESTART_CUT_REASONS.NO_LIVE_TURN;
+}
+
+export function restartContinuationRun(
+  projection: RestartProjection,
+  now: DateTime.Utc,
+): OrchestrationV2Run | undefined {
+  const run = latestRestartSource(projection);
+  return run !== undefined && restartContinuationReason(projection, run, now) === undefined
+    ? run
+    : undefined;
+}
+
+type RestartCutDecision =
+  | { readonly run: OrchestrationV2Run; readonly cut: { readonly continuation: "scheduled" } }
+  | {
+      readonly run: OrchestrationV2Run;
+      readonly cut: { readonly continuation: "declined"; readonly reason: RestartCutReason };
+    };
+
+/** Decide only a run this reconciliation actually cancels; checkpoint replay is not a cut. */
+export function restartCutDecision(
+  projection: RestartProjection,
+  cancelled: ReadonlySet<RunId>,
+  enabled: boolean | undefined,
+  now: DateTime.Utc,
+): RestartCutDecision | undefined {
+  const run = latestRestartSource(projection);
+  if (run === undefined || !cancelled.has(run.id)) return;
+  const reason =
+    projection.thread.archivedAt !== null || projection.thread.deletedAt !== null
+      ? RESTART_CUT_REASONS.THREAD_INACTIVE
+      : run.status !== "running" &&
+          run.status !== "waiting" &&
+          !(run.status === "starting" && run.restartContinuationOfRunId !== undefined)
+        ? RESTART_CUT_REASONS.NOT_STARTED
+        : enabled === undefined
+          ? RESTART_CUT_REASONS.SETTINGS_UNAVAILABLE
+          : !enabled
+            ? RESTART_CUT_REASONS.CONTINUATION_OFF
+            : restartContinuationReason(projection, run, now);
+  return reason === undefined
+    ? { run, cut: { continuation: "scheduled" } }
+    : { run, cut: { continuation: "declined", reason } };
 }
 
 export const continueRestartedRun = Effect.fn("RestartContinuation.continueRestartedRun")(
@@ -255,9 +314,6 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     const ids = { threadId: input.threadId, sourceRunId: input.sourceRunId };
     const skip = (reason: string) =>
       Effect.logInfo("orchestration-v2.restart-continuation.skipped", { ...ids, reason });
-    const settings = yield* ServerSettings.ServerSettingsService;
-    const enabled = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
-    if (!enabled) return yield* skip("settings-unavailable");
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const messageId = MessageId.make(`message:restart-continuation:${input.sourceRunId}`);
     const projection = yield* threads.getThreadRecords(
@@ -265,40 +321,42 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       ["messages", "runs", "providerTurns", "attempts", "runtimeRequests", "turnItems"],
       { messageIds: [messageId], turnItemTypes: ["secret_request"] },
     );
-    if (
-      !resolveProjectSettings(enabled, projection.thread.projectId).settings
-        .continueThreadsAfterServerUpdate
-    )
-      return yield* skip("disabled");
     if (projection.messages.some((message) => message.id === messageId))
       return yield* skip("already-dispatched");
     const source = projection.runs.find((run) => run.id === input.sourceRunId);
     if (!source) return yield* skip("source-not-found");
-    if (
-      !isRestartContinuationSource(source, projection.providerTurns) &&
-      !continuationFailedBeforePrompt(source, projection.providerTurns)
-    )
+    // A native note continuation may wake a settled run that lost awaited work.
+    if (source.restartCut?.continuation === "declined") return yield* skip("declined");
+    const decline = (reason: RestartCutReason) =>
+      threads.recordRestartCutDecline(input.threadId, input.sourceRunId, reason);
+    if (!(
+      isRestartContinuationSource(source, projection.providerTurns) ||
+      continuationFailedBeforePrompt(source, projection.providerTurns)
+    )) {
+      if (source.status === "cancelled") yield* decline(RESTART_CUT_REASONS.BACKGROUND_ONLY);
       return yield* skip("source-ineligible");
-    const reason = restartContinuationBlockReason(
+    }
+    // Settings failures use the worker's existing retry/failure path, never a successful no-op.
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const enabled = yield* settings.getSettings;
+    if (
+      !resolveProjectSettings(enabled, projection.thread.projectId).settings
+        .continueThreadsAfterServerUpdate
+    ) {
+      yield* decline(RESTART_CUT_REASONS.CONTINUATION_OFF);
+      return yield* skip("disabled");
+    }
+    const blockReason = restartContinuationBlockReason(
       projection,
       source,
       yield* DateTime.now,
       isRestartNoteSource(source, projection.providerTurns),
     );
-    if (reason) return yield* skip(reason);
-    if (
-      projection.runs.some(
-        (run) =>
-          run.id !== source.id &&
-          run.status !== "queued" &&
-          !cancelledBeforeStart(run) &&
-          runRanAfter(run, source),
-      )
-    )
-      return yield* skip("newer-run");
-    if (projection.thread.providerInstanceId !== source.providerInstanceId)
-      return yield* skip("provider-changed");
-    // A turn that keeps crashing the server would otherwise restart it forever.
+    if (blockReason) {
+      yield* decline(RESTART_CUT_REASONS.NO_CONTINUATION);
+      return yield* skip(blockReason);
+    }
+    // Bound consecutive crash recovery without creating another retry owner.
     let chainLength = 0;
     const loopWindowStart =
       DateTime.toEpochMillis(source.completedAt ?? source.requestedAt) -
@@ -316,18 +374,25 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         ? chainLength >= MAX_CONTINUATION_CHAIN
         : input.processLossCount > MAX_CONTINUATION_CHAIN
     ) {
+      yield* decline(RESTART_CUT_REASONS.INVALID_CHAIN);
       return yield* Effect.logWarning("orchestration-v2.restart-continuation.skipped", {
         ...ids,
         reason: "restart-limit",
       });
     }
-    if (yield* restartStopRequested(threads.getThreadRecords, projection.thread, source))
+    // Archive, provider changes and newer work are decided again at dispatch,
+    // in the same transaction that records their refusal.
+    if (yield* restartStopRequested(threads.getThreadRecords, projection.thread, source)) {
+      yield* decline(RESTART_CUT_REASONS.STOP_REQUESTED);
       return yield* skip("stop-requested");
+    }
     const sourceMessage = (yield* threads.getThreadRecords(input.threadId, ["messages"], {
       messageIds: [source.userMessageId],
     })).messages.find((message) => message.id === source.userMessageId);
-    if (sourceMessage !== undefined && isNativeMaintenanceCommand(sourceMessage))
+    if (sourceMessage !== undefined && isNativeMaintenanceCommand(sourceMessage)) {
+      yield* decline(RESTART_CUT_REASONS.MAINTENANCE);
       return yield* skip("maintenance-command");
+    }
     const note = restartContinuationNote(
       source,
       projection.runs,
@@ -335,7 +400,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       projection.attempts,
     );
     const noteText =
-      note.work.length === 0
+      projection.thread.bare !== undefined || note.work.length === 0
         ? undefined
         : restartCancelledBackgroundWorkNote(note.work, input.cause);
     const text =
@@ -387,8 +452,12 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         // Disabled instances, and threads above a policy ceiling, cannot resume; still run success
         // cleanup so delegated children recover without futile retries.
         Effect.catchTags({
-          ThreadManagementProviderInstanceDisabledError: () => skip("instance-disabled"),
-          OrchestratorRuntimeModeAboveCeilingError: () => skip("above-ceiling"),
+          ThreadManagementProviderInstanceDisabledError: () =>
+            decline(RESTART_CUT_REASONS.NOT_RESUMABLE).pipe(
+              Effect.andThen(skip("instance-disabled")),
+            ),
+          OrchestratorRuntimeModeAboveCeilingError: () =>
+            decline(RESTART_CUT_REASONS.NOT_RESUMABLE).pipe(Effect.andThen(skip("above-ceiling"))),
         }),
       );
   },
