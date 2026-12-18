@@ -35,7 +35,8 @@ import * as HandoffTestkit from "./handoff/ThreadHandoff.testkit.ts";
 import * as ThreadImportService from "../orchestration-v2/ThreadImportService.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
-import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import * as SqlClient from "effect/sql/SqlClient";
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 
 const a = descriptorOf("authority-a", "A", { peerAuthority: 1 });
@@ -56,7 +57,6 @@ const scope: McpInvocationScope = {
   capabilities: new Set(["orchestration"]),
 };
 const projections = Layer.mock(ProjectionStore.ProjectionStoreV2)({
-  findThread: () => Effect.succeed(idleThreadProjection(shell).thread),
   getThreadShell: () => Effect.succeed(shell),
 });
 const threadService = Layer.mock(Threads.ThreadManagementService)({
@@ -87,6 +87,7 @@ const makeSource = (environment = a, store = projections) =>
       Layer.build,
     );
     return {
+      sql: Context.get(services, SqlClient.SqlClient),
       forwarding: Context.get(services, PeerForwarding.PeerForwarding),
       peers: Context.get(services, PeerMcpClient.PeerMcpClient),
       links: Context.get(services, PeerLinks.PeerLinks),
@@ -161,23 +162,22 @@ it.effect("walks local ancestry without loading sidebar shells", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const parent = ThreadId.make("parent");
-      const visited: Array<ThreadId> = [];
       const source = yield* makeSource(
         a,
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          findThread: (id) => {
-            visited.push(id);
-            const thread = idleThreadProjection(liveThreadShell(id)).thread;
-            return Effect.succeed({
-              ...thread,
-              lineage: { ...thread.lineage, parentThreadId: id === sourceThread ? parent : null },
-            });
-          },
           getThreadShell: () => Effect.die("unexpected sidebar read"),
         }),
       );
+      yield* source.sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES (${sourceThread},'p','child','codex','full-access','default','','',
+          json_object('lineage',json_object('parentThreadId',${parent}))),
+          (${parent},'p','parent','codex','full-access','default','','',
+          json_object('linkOrigin',json_object('sessionId','legacy-session')))`;
       expect(yield* source.authority.forThread(sourceThread)).toBeUndefined();
-      expect(visited).toEqual([sourceThread, parent]);
+      expect(
+        yield* source.sql`SELECT session_id FROM peer_legacy_authority WHERE thread_id = ${sourceThread}`,
+      ).toEqual([{ session_id: "legacy-session" }]);
     }),
   ),
 );

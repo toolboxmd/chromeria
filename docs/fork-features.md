@@ -645,6 +645,7 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/orchestration-v2/ProjectionMaintenance.ts",
     "apps/server/src/orchestration-v2/ProjectionRecovery.test.ts",
     "apps/server/src/persistence/Migrations.ts",
+    "apps/server/src/persistence/reconcileV2PreviewMigration.test.ts",
     "apps/server/src/persistence/initializeV2Database.test.ts",
     "apps/server/src/config.ts",
     "apps/server/src/orchestration-v2/ThreadPullRequestService.test.ts",
