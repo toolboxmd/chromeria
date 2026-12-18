@@ -52,8 +52,6 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadForkService from "../orchestration-v2/ThreadForkService.ts";
-import "../persistence/forkV1Backfills.ts";
-import { importedLineageRepairs } from "../childThreads/lineageBackfill.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as AgentAwarenessRelay from "./AgentAwarenessRelay.ts";
 import mainOracle from "./agentAwarenessMainOracle.59b2d2480e5.json" with { type: "json" };
@@ -15168,22 +15166,19 @@ describe("filters expired remote waits before selection so they never hide a liv
           payload: forkPlan.targetThread,
         });
 
-        // 2. Real writer: importedLineageRepairs moves P under A (root A) and leaves C's root as P.
-        const repairs = importedLineageRepairs([
-          threadAPayload,
-          threadPPayload,
-          forkPlan.targetThread,
-        ]);
-        assert.strictEqual(repairs.length, 1);
-        assert.strictEqual(repairs[0]?.id, threadPId);
-        assert.strictEqual(repairs[0]?.lineage.parentThreadId, threadAId);
-        assert.strictEqual(repairs[0]?.lineage.rootThreadId, threadAId);
         yield* store.apply({
           id: EventId.make("event:r31:p-repaired"),
           type: "thread.metadata-updated",
           threadId: threadPId,
           occurredAt: sept2Time,
-          payload: repairs[0]!,
+          payload: {
+            ...threadPPayload,
+            lineage: {
+              parentThreadId: threadAId,
+              rootThreadId: threadAId,
+              relationshipToParent: "subagent",
+            },
+          },
         });
 
         // 3. C has a live remote command approval at 11:55Z.

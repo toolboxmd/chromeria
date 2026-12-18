@@ -34,8 +34,6 @@ const roles = {
   ...DEFAULT_SERVER_SETTINGS.prismRoles,
   worker: {
     ...DEFAULT_SERVER_SETTINGS.prismRoles.worker,
-    instructions: "Keep this kit",
-    skills: ["test"],
     lanes: { ...rolesLanes, medium: [first] },
   },
 };
@@ -171,7 +169,6 @@ describe("Prism role preferences", () => {
               defaultAutoPull: false,
               prismRoles: {
                 promachos: { models: [second] },
-                worker: { instructions: "Project instructions" },
               },
             },
           },
@@ -208,12 +205,11 @@ describe("Prism role preferences", () => {
       defaultAutoPull: false,
       prismRoles: {
         promachos: { models: [second] },
-        worker: { instructions: "Project instructions", lanes: { medium: [second, first] } },
+        worker: { lanes: { medium: [second, first] } },
       },
     });
     expect(resolveProjectSettings(next, projectId).settings.prismRoles.worker).toEqual({
       ...roles.worker,
-      instructions: "Project instructions",
       lanes: { ...rolesLanes, medium: [second, first] },
     });
 
@@ -501,7 +497,7 @@ it("resets environment Prism roles without changing the Promachos launch kit", (
   const env = environment("one");
   env.serverConfig.settings.prismRoles = {
     ...roles,
-    promachos: { ...roles.promachos, models: [second], instructions: "Persona" },
+    promachos: { ...roles.promachos, models: [second] },
   };
   const plan = planPrismRolesReset(resolveSettingsScope({}, [], [env]), [env]);
   expect(plan.unavailableReason).toBeNull();

@@ -166,7 +166,6 @@ export interface PromachosVoiceAdmissionBinding {
   readonly speed: number;
   readonly language: string;
   readonly apiKey: Redacted.Redacted<string>;
-  readonly kitText?: string | undefined;
 }
 
 type ActiveVoiceSlot =
@@ -444,25 +443,10 @@ const make = Effect.gen(function* () {
       existingReceipt.value.commandType === "thread.create"
     ) {
       const existingThreadId = existingReceipt.value.threadId;
-      let existingKitText: string | undefined;
-      if (Option.isSome(prismOpt)) {
-        const existingThread = yield* Effect.option(projections.getThread(existingThreadId));
-        if (Option.isSome(existingThread)) {
-          const resolved = yield* prismOpt.value
-            .resolve({
-              projectId,
-              role: "promachos",
-              explicit: existingThread.value.modelSelection,
-            })
-            .pipe(Effect.orElseSucceed(() => null));
-          existingKitText = resolved?.kitText || undefined;
-        }
-      }
-      return { threadId: existingThreadId, kitText: existingKitText };
+      return { threadId: existingThreadId };
     }
 
     let modelSelection = draft.modelSelection ?? settings.defaultModelSelection;
-    let kitText: string | undefined;
     if (Option.isSome(prismOpt) && Option.isSome(adaptersOpt) && Option.isSome(providersOpt)) {
       const adapters = adaptersOpt.value;
       const providers = providersOpt.value;
@@ -488,7 +472,6 @@ const make = Effect.gen(function* () {
           ),
         );
       modelSelection = selected.modelSelection;
-      kitText = selected.kitText || undefined;
     } else if (modelSelection === null) {
       return yield* new PromachosVoiceCallError({
         code: "draft_materialize_failed",
@@ -522,7 +505,7 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-    return { threadId, kitText };
+    return { threadId };
   });
 
   const emitReceiptAndFinalize = Effect.fn("PromachosVoice.emitReceiptAndFinalize")(
@@ -741,33 +724,6 @@ const make = Effect.gen(function* () {
   // Recover any calls left in receipt_pending or active across a prior process crash.
   yield* recoverPendingReceipts().pipe(Effect.ignore);
 
-  const resolveFirstTurnKitForThread = Effect.fn("PromachosVoice.resolveFirstTurnKitForThread")(
-    function* (shell: {
-      readonly id: ThreadId;
-      readonly projectId: ServerSettingsContract["promachosHome"];
-      readonly prismRole?: string | undefined;
-      readonly modelSelection: Parameters<Prism.PrismService["Service"]["resolve"]>[0]["explicit"];
-    }) {
-      if (shell.prismRole !== "promachos" || shell.projectId === null || Option.isNone(prismOpt)) {
-        return undefined;
-      }
-      const records = yield* projections
-        .getThreadRecords(shell.id, ["runs"])
-        .pipe(Effect.orElseSucceed(() => null));
-      if (records !== null && records.runs.length > 0) {
-        return undefined;
-      }
-      const resolved = yield* prismOpt.value
-        .resolve({
-          projectId: shell.projectId,
-          role: "promachos",
-          explicit: shell.modelSelection,
-        })
-        .pipe(Effect.orElseSucceed(() => null));
-      return resolved?.kitText || undefined;
-    },
-  );
-
   const startVoiceCall: PromachosVoiceService["Service"]["startVoiceCall"] = Effect.fn(
     "PromachosVoiceService.startVoiceCall",
   )(function* (session, input) {
@@ -848,21 +804,10 @@ const make = Effect.gen(function* () {
     liveCallIds.add(callId);
 
     return yield* Effect.gen(function* () {
-      let threadId: ThreadId;
-      let kitText: string | undefined;
-      if (input.threadId !== undefined) {
-        const shell = yield* ensurePromachosThreadEligible(input.threadId, settings.promachosHome);
-        threadId = input.threadId;
-        kitText = yield* resolveFirstTurnKitForThread(shell);
-      } else {
-        const materialized = yield* materializeDraftThread(input.materializeDraft!, settings);
-        threadId = materialized.threadId;
-        kitText = materialized.kitText;
-        const shell = yield* ensurePromachosThreadEligible(threadId, settings.promachosHome);
-        if (kitText === undefined) {
-          kitText = yield* resolveFirstTurnKitForThread(shell);
-        }
-      }
+      const threadId =
+        input.threadId ??
+        (yield* materializeDraftThread(input.materializeDraft!, settings)).threadId;
+      yield* ensurePromachosThreadEligible(threadId, settings.promachosHome);
 
       yield* recoverPendingReceipts(threadId).pipe(Effect.ignore);
 
@@ -890,7 +835,6 @@ const make = Effect.gen(function* () {
         speed,
         language,
         apiKey,
-        kitText,
       };
 
       const promoted = yield* Ref.modify(activeSlot, (current) => {
@@ -1509,7 +1453,6 @@ const make = Effect.gen(function* () {
               threadId: binding.threadId,
               sessionId: binding.sessionId,
               sessionScopes: binding.scopes,
-              initialKitText: binding.kitText,
               workspaceRoot,
               maxRuntimeMode: serverSettings.managedPolicy?.limits?.maxRuntimeMode,
               contextmd: contextmdSession,
@@ -1525,8 +1468,7 @@ const make = Effect.gen(function* () {
               Effect.provideService(Path.Path, path),
               Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
             );
-            // Serialize send_message per thread so concurrent functionCalls in one batch cannot
-            // both observe runs.length === 0 and duplicate the Promachos first-turn Prism kit.
+            // Serialize sends so the next call sees the preceding active run.
             const outcome =
               call.name === "send_message"
                 ? yield* getThreadSendSemaphore(binding.threadId).withPermits(1)(runToolEffect)
@@ -1800,7 +1742,6 @@ const make = Effect.gen(function* () {
           buildPromachosVoiceSystemInstruction({
             threadId: binding.threadId,
             language,
-            kitText: binding.kitText,
             currentCallEntries,
           }).pipe(
             Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),

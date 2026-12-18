@@ -196,10 +196,8 @@ const harness = (
                     new ScheduledTaskCheckError({ message: `no Prism pick for ${state.role}` }),
                   )
                 : Effect.succeed({
-                    // A post only takes the kit; a launch takes Prism's model too.
                     modelSelection:
                       threadId === null ? { ...selection, model: options.role } : selection,
-                    kitText: "KIT",
                   }),
           ),
         ),
@@ -556,14 +554,14 @@ it.effect("a role without a Prism pick fails visibly instead of using the task's
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("a Prism pick selects the model of a new thread only and prefixes its kit", () =>
+it.effect("a Prism pick selects the model of a new thread only", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
     const wired = yield* harness({ role: "picked-model" });
     yield* wired.save({ checkCommand: "check", checkReason: "outcome", role: "worker" });
     yield* wired.fire("scheduled", NOW, task({ threadId: null }));
     assert.equal(wired.sent[0]?.modelSelection?.model, "picked-model");
-    assert.match(wired.sent[0]!.text, /KIT\n\nDo the work\n\n/);
+    assert.match(wired.sent[0]!.text, /Do the work\n\n/);
     assert.include(wired.sent[0]!.text, "t3_thread_organize");
     // Posting to a bound thread keeps that thread's stored model and effort.
     const bound = yield* harness({ role: "picked-model" });
@@ -572,7 +570,7 @@ it.effect("a Prism pick selects the model of a new thread only and prefixes its 
     yield* bound.fire("manual", NOW + 1);
     assert.equal(bound.sent.length, 1);
     assert.isNull(bound.sent[0]!.modelSelection);
-    assert.match(bound.sent[0]!.text, /KIT\n\nDo the work$/);
+    assert.match(bound.sent[0]!.text, /Do the work$/);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
@@ -588,7 +586,7 @@ it.effect("a role needs no outcome check, until the task gets one", () =>
     const launched = task({ threadId: null });
     assert.deepEqual(yield* h.decide("scheduled", NOW, launched), {
       _tag: "upstream",
-      role: { modelSelection: { ...selection, model: "picked-model" }, kitText: "KIT" },
+      role: { modelSelection: { ...selection, model: "picked-model" } },
     });
     assert.deepEqual((yield* h.state()).runs, []);
     // Its first check is tested like any new one, and judges the runs after it.

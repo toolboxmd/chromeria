@@ -25,15 +25,14 @@ const settings = {
     promachos: {
       ...DEFAULT_SERVER_SETTINGS.prismRoles.promachos,
       models: [first],
-      instructions: "Persona",
     },
   },
   projectSettingsOverrides: {
     [projectId]: {
       defaultAutoPull: false,
       prismRoles: {
-        worker: { instructions: "Project work", lanes: { hard: [first] } },
-        promachos: { models: [second], instructions: "Project persona" },
+        worker: { lanes: { hard: [first] } },
+        promachos: { models: [second] },
       },
     },
   },
@@ -100,9 +99,6 @@ describe.each<[string, ResolvedSettingsScope]>([
       expect(next.prismRoles.reviewer).toEqual(settings.prismRoles.reviewer);
       expect(next.projectSettingsOverrides[projectId]?.prismRoles?.worker).toEqual(
         settings.projectSettingsOverrides[projectId]!.prismRoles.worker,
-      );
-      expect(effective.prismRoles.promachos.instructions).toBe(
-        scope.kind === "project" ? "Project persona" : "Persona",
       );
     }
   });

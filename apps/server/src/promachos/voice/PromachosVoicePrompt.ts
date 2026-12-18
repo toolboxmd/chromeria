@@ -140,7 +140,6 @@ export const buildPromachosVoiceSystemInstruction = Effect.fn(
 )(function* (input: {
   readonly threadId: ThreadId;
   readonly language: string;
-  readonly kitText?: string | undefined;
   readonly currentCallEntries?: ReadonlyArray<PromachosVoiceTranscriptEntry> | undefined;
 }) {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -201,10 +200,6 @@ export const buildPromachosVoiceSystemInstruction = Effect.fn(
 
   if (directionSection !== null) {
     sections.push(directionSection);
-  }
-
-  if (input.kitText !== undefined && input.kitText.trim().length > 0) {
-    sections.push(clampChars(input.kitText, 4_000));
   }
 
   if (input.language !== "auto" && input.language.trim().length > 0) {

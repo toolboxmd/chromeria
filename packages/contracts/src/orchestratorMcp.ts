@@ -1049,7 +1049,7 @@ export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
 export type OrchestratorMcpCapabilitiesInput = typeof OrchestratorMcpCapabilitiesInput.Type;
 
 /**
- * The Colors and kit a linked environment's Run group starts. Agents never send it, so the tool
+ * The Colors a linked environment's Run group starts. Agents never send it, so the tool
  * advertises it opaque and the destination decodes it.
  */
 export const OrchestratorMcpPrismColorsRequest = Schema.Struct({
@@ -1059,8 +1059,6 @@ export const OrchestratorMcpPrismColorsRequest = Schema.Struct({
   count: PositiveInt,
 });
 export type OrchestratorMcpPrismColorsRequest = typeof OrchestratorMcpPrismColorsRequest.Type;
-/** A Run group member's launch kit, sent only by its delegation owner; advertised opaque. */
-export const OrchestratorMcpRunGroupMember = Schema.Struct({ kitText: Schema.String });
 
 export const OrchestratorMcpEnvironmentLink = Schema.Struct({
   environmentId: EnvironmentId,
@@ -1094,7 +1092,6 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
           supportedRuntimeModes: Schema.optional(Schema.Array(RuntimeMode)),
         }),
       ),
-      kitText: Schema.String,
     }),
   ),
   executionPurposeVersions: Schema.optional(Schema.Array(Schema.Literal(1))),

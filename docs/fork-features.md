@@ -146,7 +146,6 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/orchestration-v2/ProjectionStore.ts",
     "apps/server/src/orchestration-v2/runtimeLayer.ts",
     "apps/server/testkit/ProviderReplayHarness.ts",
-    "apps/server/src/persistence/forkV1Backfills.ts",
     "apps/server/src/prism/PrismService.ts",
     "apps/server/src/policy/managedSettings.ts",
     "apps/server/src/serverSettings.ts",
@@ -604,23 +603,20 @@ only when that file set changes; this is not an exhaustive history of follow-ups
 ```json
 {
   "id": "data-foundation",
-  "purpose": "Isolate the Chromeria V2 database, retain passive legacy tables and deferred settings data and provide shell-only backfills and fork-origin PR lookup. Retain the mobile legacy file-cache import that upstream removed in 67661cfbb5 until every Chromeria mobile client has run it, then remove it (#620).",
+  "purpose": "Isolate the Chromeria V2 database, retain passive legacy tables and deferred settings data and provide fork-origin PR lookup.",
   "issues": ["https://github.com/toolboxmd/chromeria/issues/167"],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/fork/v2...port/167-foundation"],
   "newFiles": [
     "apps/server/src/persistence/Migrations/162_ThreadRecoveryIndexes.ts",
     "apps/server/src/orchestration-v2/forkProjectionCompaction.test.ts",
     "apps/server/src/orchestration-v2/forkProjectionCompaction.ts",
-    "apps/server/src/persistence/forkV1Backfills.test.ts",
-    "apps/server/src/persistence/forkV1Backfills.ts",
     "apps/server/src/persistence/forkV1Snapshot.testFixtures.ts",
     "apps/server/src/pullRequest/forkRepositoryIdentity.ts",
+    "apps/server/src/persistence/forkV1Migrations.test.ts",
     "apps/server/src/persistence/forkV1Migrations.ts",
     "apps/server/src/ws.fork.test.ts"
   ],
   "upstreamFiles": [
-    "apps/mobile/src/persistence/mobile-database.test.ts",
-    "apps/mobile/src/persistence/mobile-database.ts",
     "apps/server/src/orchestration-v2/ProjectionMaintenance.ts",
     "apps/server/src/orchestration-v2/ProjectionRecovery.test.ts",
     "apps/server/src/persistence/Migrations.ts",
@@ -644,7 +640,6 @@ only when that file set changes; this is not an exhaustive history of follow-ups
   "sharedFiles": [],
   "keywords": [
     "chromeria-v2.sqlite",
-    "forkV1Backfills",
     "reconcileShells",
     "repositoryIdentity",
     "identity.origin",
@@ -946,8 +941,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/mcp/toolkits/thread/handlers.threadPeople.test.ts",
     "apps/server/src/orchestration-v2/ThreadPeople.test.ts",
     "apps/server/src/orchestration-v2/ThreadPeople.ts",
-    "apps/server/src/persistence/forkThreadPeopleBackfill.test.ts",
-    "apps/server/src/persistence/forkThreadPeopleBackfill.ts",
     "apps/server/src/persistence/forkThreadPeopleSchema.ts",
     "apps/web/src/components/people/ClientPersonSelect.tsx",
     "apps/web/src/components/people/PersonPicker.tsx",
@@ -991,7 +984,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/contracts/src/index.ts",
     "apps/server/src/ws.ts",
     "apps/server/src/orchestration-v2/V1ImportBoundary.test.ts",
-    "apps/server/src/persistence/forkV1Backfills.ts",
     "apps/server/src/mcp/OrchestratorMcpService.ts",
     "apps/server/src/mcp/OrchestratorMcpToolkit.integration.test.ts",
     "apps/server/src/mcp/toolkits/thread/handlers.ts",
@@ -1037,8 +1029,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/childThreads/delegatedIntake.ts",
     "apps/server/src/childThreads/delegatedFollowups.ts",
     "apps/server/src/childThreads/delegatedFollowupQueries.ts",
-    "apps/server/src/childThreads/lineageBackfill.test.ts",
-    "apps/server/src/childThreads/lineageBackfill.ts",
     "apps/server/src/childThreads/pendingRequests.test.ts",
     "apps/server/src/childThreads/pendingRequests.ts",
     "apps/server/src/childThreads/providerStop.test.ts",
@@ -1124,7 +1114,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/contracts/src/orchestrationV2ShellWire.ts"
   ],
   "sharedFiles": [
-    "apps/server/src/persistence/forkV1Backfills.ts",
     "apps/server/src/ws.ts",
     "apps/server/src/orchestration-v2/ProjectionStore.ts",
     "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts",
@@ -1139,7 +1128,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "forkRetirement",
     "forkResumedRetirements",
     "subagent_result",
-    "lineageBackfill",
     "restartCut",
     "restartContinuationOfRunId",
     "continueRestartedRun",
@@ -1561,7 +1549,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
 ```json
 {
   "id": "run-groups",
-  "purpose": "Let one delegate_task call run several Colors of a read-only Prism role (Researcher, Designer, Roast, Reviewer, Judge) as one Run group: one command commits every member that can start, members share the caller's checkout, and the parent wakes once after every member is terminal. task_status and task_cancel take the groupId or a member; Run 1 keeps the single-task result. A group sent to a linked environment takes its Colors and kit from there, runs in that project's checkout, and behaves as a local group except where the network forces it (#751).",
+  "purpose": "Let one delegate_task call run several Colors of a read-only Prism role (Researcher, Designer, Roast, Reviewer, Judge) as one Run group: one command commits every member that can start, members share the caller's checkout, and the parent wakes once after every member is terminal. task_status and task_cancel take the groupId or a member; Run 1 keeps the single-task result. A group sent to a linked environment takes its Colors from there, runs in that project's checkout, and behaves as a local group except where the network forces it (#751).",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/402",
     "https://github.com/toolboxmd/chromeria/issues/511",
@@ -2078,9 +2066,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/scheduledTaskChecks/spentOnce.ts",
     "apps/server/src/scheduledTaskChecks/state.ts",
     "apps/server/src/scheduledTaskChecks/store.ts",
-    "apps/server/src/scheduledTaskChecks/v1Import.actual.integration.test.ts",
-    "apps/server/src/scheduledTaskChecks/v1Import.test.ts",
-    "apps/server/src/scheduledTaskChecks/v1Import.ts",
     "apps/web/src/components/ScheduledCommandNotifications.browser.test.tsx",
     "apps/web/src/components/ScheduledCommandNotifications.tsx",
     "apps/web/src/components/settings/ScheduledTaskRuns.tsx",
@@ -2125,7 +2110,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/mcp/OrchestratorMcpService.ts",
     "apps/server/src/orchestration-v2/runtimeLayer.ts",
     "apps/server/src/persistence/Sqlite.ts",
-    "apps/server/src/persistence/forkV1Backfills.ts",
     "apps/web/src/components/chat/QueuedRunsControl.tsx",
     "apps/web/src/components/chat/TimelineUserMessageRow.tsx",
     "apps/web/src/components/settings/settingsSearch.ts",
@@ -4392,15 +4376,14 @@ sources and reasons.
 ```json
 {
   "id": "mobile-dark-code-punctuation",
-  "purpose": "Mobile dark-scheme code blocks draw pierre-dark's #636363 punctuation in its ANSI white #bcbcbc, and backs these fences for dark-scheme code: dark user fences in the built-in and Material You themes are black-backed, a Promachos user's fence is black-backed in both appearances, and a Promachos reply's fence is opaque over the screen in dark appearance. On those fences punctuation, punctuation.special included, reaches 4.5:1. The light scheme keeps pierre-light. Drop when @pierre/highlights' dark punctuation and upstream's dark fences reach 4.5:1 together.",
+  "purpose": "Mobile dark-scheme code blocks draw pierre-dark's #636363 punctuation in its ANSI white #bcbcbc, and backs these fences for dark-scheme code: dark user fences in the built-in themes are black-backed, a Promachos user's fence is black-backed in both appearances, and a Promachos reply's fence is opaque over the screen in dark appearance. On those fences punctuation, punctuation.special included, reaches 4.5:1. The light scheme keeps pierre-light. Drop when @pierre/highlights' dark punctuation and upstream's dark fences reach 4.5:1 together.",
   "issues": ["https://github.com/toolboxmd/chromeria/issues/923"],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/main...mobile-dark-punctuation-contrast"],
   "newFiles": ["apps/mobile/src/lib/promachosCodeFence.ts"],
   "upstreamFiles": [
     "apps/mobile/scripts/generate-highlights.mts",
     "apps/mobile/src/lib/highlights.generated.ts",
-    "apps/mobile/src/lib/highlights.test.ts",
-    "apps/mobile/src/lib/materialYouTheme.android.ts"
+    "apps/mobile/src/lib/highlights.test.ts"
   ],
   "sharedFiles": [
     "apps/mobile/generated-uniwind-default-theme-variables.json",
@@ -4830,7 +4813,6 @@ sources and reasons.
     "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
     "apps/server/src/orchestration-v2/RunExecutionService.ts",
     "apps/server/src/orchestration-v2/runtimeLayer.ts",
-    "apps/server/src/persistence/forkV1Backfills.ts",
     "apps/server/src/server.ts",
     "apps/server/src/serverSettings.test.ts",
     "apps/server/src/ws.ts",

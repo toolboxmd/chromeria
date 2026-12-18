@@ -2657,9 +2657,6 @@ it.effect.each(["full-access", "approval-required"] as const)(
       yield* fs.writeFileString(`${root}/named.txt`, "Named body");
       const h = makeHarness({
         bare: true,
-        serverSettings: {
-          prismRoles: { worker: { instructions: "UNASKED_ROLE_KIT", skills: ["unasked-skill"] } },
-        },
         providers: [
           {
             instanceId: modelSelection.instanceId,

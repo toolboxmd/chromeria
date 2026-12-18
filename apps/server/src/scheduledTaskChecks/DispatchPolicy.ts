@@ -9,10 +9,9 @@ import * as Schema from "effect/Schema";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
-/** Prism's pick for a role task without an outcome check: a new thread's model, and the role's kit. */
+/** Prism's pick for a role task without an outcome check: a new thread's model. */
 export const ScheduledTaskRole = Schema.Struct({
   modelSelection: ModelSelection,
-  kitText: Schema.NullOr(Schema.String),
 });
 
 /**
@@ -65,7 +64,7 @@ export class ScheduledTaskDispatchPolicy extends Context.Reference<ScheduledTask
   },
 ) {}
 
-/** The prompt and model one fire dispatches, with its role's kit and pick applied. */
+/** The prompt and model one fire dispatches, with its role's pick applied. */
 export const asRole = (
   decision: ScheduledTaskDispatchDecision,
   fire: { readonly prompt: string; readonly modelSelection: ModelSelection },
@@ -73,7 +72,7 @@ export const asRole = (
   const role = decision._tag === "upstream" ? decision.role : undefined;
   if (role === undefined) return fire;
   return {
-    prompt: role.kitText === null ? fire.prompt : `${role.kitText}\n\n${fire.prompt}`,
+    prompt: fire.prompt,
     modelSelection: role.modelSelection,
   };
 };

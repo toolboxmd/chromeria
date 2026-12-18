@@ -62,7 +62,7 @@ const prism = Prism.layer.pipe(
       database,
       registry,
       Settings.layerTest({
-        prismRoles: { reviewer: { instructions: "Use the reviewer kit.", models: [selection] } },
+        prismRoles: { reviewer: { models: [selection] } },
       }),
     ),
   ),

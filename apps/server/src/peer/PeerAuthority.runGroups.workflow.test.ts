@@ -28,7 +28,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { descriptorOf, linkTo } from "./PeerLinks.testkit.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
 import { runGroupWakeDetail } from "../orchestration-v2/RunGroups.ts";
-import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import {
   activate,
@@ -53,7 +52,7 @@ const services = Layer.merge(
   Layer.merge(NodeServices.layer, layerFixtureHostServices),
 );
 
-/** A at Run 2 for reviewers; B's reviewer kit lists two Colors and its own kit text. */
+/** A at Run 2 for reviewers; B's reviewer kit lists two Colors. */
 const pair = Effect.fn("runGroups.pair")(function* (
   name: string,
   options?: Parameters<typeof makeNode>[2],
@@ -67,7 +66,6 @@ const pair = Effect.fn("runGroups.pair")(function* (
   yield* b.fixtureSettings.updateSettings({
     prismRoles: {
       reviewer: {
-        instructions: "B review kit.",
         models: [
           { instanceId: "codex", model: "gpt-5.4" },
           { instanceId: "codex", model: "gpt-5" },
@@ -164,7 +162,6 @@ it.live("runGroups751: a Run group to a linked environment starts B's Colors and
       expect(group.tasks).toHaveLength(2);
       const members = yield* tasksOf(a, parentId);
       expect(members.map((task) => task.runGroupId)).toEqual([group.groupId, group.groupId]);
-      // The kit travels apart from the task, so a destination that ignores it never doubles it.
       expect(members.map((task) => task.prompt)).toEqual(["Review the plan.", "Review the plan."]);
       const children = yield* Effect.forEach(members, (task) =>
         recorded(a, parentId, task.id, (current) => current.remoteChild?.threadId !== undefined),
@@ -178,7 +175,7 @@ it.live("runGroups751: a Run group to a linked environment starts B's Colors and
         ),
       );
       expect(models.map((child) => child.model).toSorted()).toEqual(["gpt-5", "gpt-5.4"]);
-      for (const child of models) expect(child.text).toBe("B review kit.\n\nReview the plan.");
+      for (const child of models) expect(child.text).toBe("Review the plan.");
       for (const [index, task] of children.entries())
         yield* finishLifecycleRun(b, task.remoteChild!.threadId!, `rg-basic-${index}`);
       for (const task of children)
@@ -443,7 +440,7 @@ const destinationThreads = (node: Node) =>
   );
 
 it.live(
-  "runGroups751: members launch with the kit read at selection, each on its own follower",
+  "runGroups751: members launch with the Colors read at selection, each on its own follower",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -464,7 +461,7 @@ it.live(
         ];
         expect(new Set(held).size).toBe(2);
         yield* b.fixtureSettings.updateSettings({
-          prismRoles: { reviewer: { instructions: "B changed kit." } },
+          prismRoles: { reviewer: { models: [] } },
         } as never);
         yield* Deferred.succeed(a.releaseLaunchRequests, undefined);
         const group = yield* decodeGroup(receipt.structuredContent);
@@ -476,7 +473,7 @@ it.live(
             (current) => current.remoteChild?.threadId !== undefined,
           );
           const child = yield* b.threads.getThreadRecords(childOf(member), ["messages"]);
-          expect(child.messages[0]?.text).toBe("B review kit.\n\nReview the plan.");
+          expect(child.messages[0]?.text).toBe("Review the plan.");
         }
       }),
     ).pipe(Effect.provide(services)),
@@ -655,65 +652,6 @@ it.live("runGroups751: an older destination refuses the group before anything is
       expect(yield* destinationThreads(b)).toBe(0);
     }),
   ).pipe(Effect.provide(services)),
-);
-
-it.live(
-  "runGroups751: only a Run group launch from its delegation owner carries a member kit",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { a, b, parentId } = yield* pair("rg-provenance");
-        const launch = {
-          projectId: b.project.id,
-          title: "Forged member",
-          message: "Review the plan.",
-          prismRole: "reviewer",
-          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
-          runGroupMember: { kitText: "Forged kit." },
-          clientRequestId: "rg-forged",
-        };
-        // An agent here cannot send one: refused before anything is forwarded.
-        const forwarded = yield* nativeCall(a, parentId, "t3_thread_launch", {
-          ...launch,
-          environmentId: b.environmentId,
-        });
-        expect(forwarded.isError).toBe(true);
-        expect(json(forwarded.content)).toContain("runGroupMember");
-        // An agent there cannot either.
-        const bParent = ThreadId.make("rg-provenance-b-parent");
-        yield* seedParent(b, bParent);
-        const local = yield* nativeCall(b, bParent, "t3_thread_launch", launch);
-        expect(local.isError).toBe(true);
-        // A linked caller without the delegation's pair, or with another role or no Color, neither.
-        const scope = caller(a, parentId);
-        const delegatedFrom = { environmentId: a.environmentId, threadId: parentId, title: "A" };
-        for (const args of [
-          { ...launch, delegatedFrom },
-          { ...launch, delegatedFrom, prismRole: "worker", clientRequestId: "rg-forged-worker" },
-        ]) {
-          const result = yield* a.forwarding
-            .call(scope, ProjectToolkit.tools.t3_thread_launch, b.environmentId, args as never)
-            .pipe(Effect.result);
-          expect(result._tag).toBe("Failure");
-        }
-        const { modelSelection: _color, ...uncolored } = launch;
-        const noColor = yield* a.forwarding
-          .call(
-            scope,
-            ProjectToolkit.tools.t3_thread_launch,
-            b.environmentId,
-            { ...uncolored, delegatedFrom, clientRequestId: "rg-forged-color" } as never,
-            {
-              expectedLinkIdentity: Option.getOrThrow(yield* a.links.get(b.environmentId))
-                .launchIdentity,
-              pair: { parentThreadId: parentId, taskId: NodeId.make("rg-forged-task") },
-            },
-          )
-          .pipe(Effect.result);
-        expect(noColor._tag).toBe("Failure");
-        expect(yield* destinationThreads(b)).toBe(0);
-      }),
-    ).pipe(Effect.provide(services)),
 );
 
 const namespaceOf = (a: Node, parentId: ThreadId) => `thread:${a.environmentId}:${parentId}`;
@@ -986,7 +924,6 @@ const recordUnsent = Effect.fn("runGroups.recordUnsent")(function* (
           runtimeMode: "full-access" as const,
           interactionMode: "default" as const,
           delegatedFrom: { environmentId: a.environmentId, threadId: parentId, title: parentId },
-          runGroupMember: { kitText: "B review kit." },
         },
       },
     };
@@ -1312,8 +1249,6 @@ it.live("runGroups751: a destination rejects an argument it does not declare", (
   Effect.scoped(
     Effect.gen(function* () {
       const { a, b } = yield* pair("rg-undeclared");
-      // Sent as is, past this side's own encoding: a destination from before Run groups
-      // declares no runGroupMember, and refuses it as it refuses this.
       const connected = yield* a.reconnect();
       const refused = yield* connected.peers
         .call({
@@ -1323,7 +1258,7 @@ it.live("runGroups751: a destination rejects an argument it does not declare", (
             projectId: b.project.id,
             title: "Undeclared",
             message: "Review the plan.",
-            notDeclaredHere: { kitText: "Kit." },
+            notDeclaredHere: {},
           },
           limits: { runtimeMode: "full-access", interactionMode: "default" },
           success: Schema.Struct({ threadId: ThreadId }),

@@ -271,7 +271,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     ).pipe(Effect.provide(layerServerSettings())),
   );
   it.effect(
-    "preserves saved V1 Prism kits and moves saved Wight activations into thread idle modes",
+    "drops retired Prism instructions and skills, preserves routing and migrates Wight activations",
     () =>
       Effect.gen(function* () {
         const config = yield* ServerConfig.ServerConfig;
@@ -283,7 +283,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             { instanceId: ProviderInstanceId.make("claude"), model: "claude-sonnet-4-6" },
           ];
           const kit = (role: string) => ({
-            instructions: `${scope} ${role} instructions.\nPreserve the complete saved kit.`,
+            instructions: `${scope} ${role} instructions.`,
             skills: ["operations", `${scope}-${role}`],
             models,
           });
@@ -325,6 +325,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             },
           };
         };
+        const routing = (kits: ReturnType<typeof savedKits>) =>
+          Object.fromEntries(
+            Object.entries(kits).map(
+              ([role, { instructions: _instructions, skills: _skills, ...settings }]) => [
+                role,
+                settings,
+              ],
+            ),
+          );
         const opaque = {
           prismRoles: savedKits("environment"),
           wightModes: {
@@ -342,8 +351,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             projectSettingsOverrides: { legacy: project },
           }),
         );
+        const environmentRouting = routing(opaque.prismRoles);
+        const expectedProject = { ...project, prismRoles: routing(project.prismRoles) };
         const initial = yield* service.getSettings;
-        assert.deepEqual(initial.prismRoles, { ...DEFAULT_PRISM_ROLE_KITS, ...opaque.prismRoles });
+        assert.deepEqual(initial.prismRoles, { ...DEFAULT_PRISM_ROLE_KITS, ...environmentRouting });
         assert.isUndefined(initial.wightModes);
         assert.deepEqual(
           initial.threadIdleModes,
@@ -351,14 +362,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             Object.entries(opaque.wightModes).map(([id, mode]) => [id, { type: "wight", ...mode }]),
           ),
         );
-        assert.deepEqual(initial.projectSettingsOverrides[ProjectId.make("legacy")], project);
+        assert.deepEqual(
+          initial.projectSettingsOverrides[ProjectId.make("legacy")],
+          expectedProject,
+        );
         yield* service.updateSettings({ responseStreamingMode: "turn" });
         const persisted = JSON.parse(yield* fs.readFileString(config.settingsPath));
-        assert.deepEqual(persisted.prismRoles, opaque.prismRoles);
+        assert.deepEqual(persisted.prismRoles, environmentRouting);
         assert.isUndefined(persisted.wightModes);
         assert.deepEqual(persisted.threadIdleModes, initial.threadIdleModes);
         assert.isTrue(persisted.autoUpdateProviders);
-        assert.deepEqual(persisted.projectSettingsOverrides.legacy, project);
+        assert.deepEqual(persisted.projectSettingsOverrides.legacy, expectedProject);
       }).pipe(Effect.provide(layerServerSettings())),
   );
 
@@ -3066,7 +3080,6 @@ it.effect("publishes edits made before the restored settings watch is registered
       const service = yield* ServerSettingsModule.ServerSettingsService;
       yield* fs.symlink(target, config.settingsPath);
       yield* service.start;
-      const changes = yield* service.subscribeChanges;
 
       yield* fs.rename(active, path.join(dotfiles, "previous"));
       yield* fs.rename(restored, active);
@@ -3078,6 +3091,8 @@ it.effect("publishes edits made before the restored settings watch is registered
       yield* TestClock.adjust("1 second");
       yield* Deferred.await(registering);
       yield* service.withSettingsSnapshot(() => Effect.void);
+      // Subscribe after replacement events drain, while the restored watch is still blocked.
+      const changes = yield* service.subscribeChanges;
       yield* fs.writeFileString(target, `{ "responseStreamingMode": "paragraph" }`);
       yield* Deferred.succeed(allowRegistration, undefined).pipe(
         Effect.delay(1),

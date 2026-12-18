@@ -12,7 +12,7 @@ describe("Prism project override resolution", () => {
     const luna = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-luna" };
     const environment = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       prismRoles: {
-        reviewer: { models: [sol], instructions: "Review." },
+        reviewer: { models: [sol] },
         worker: { lanes: { medium: [grok], hard: [sol] } },
       },
       projectSettingsOverrides: {
@@ -23,7 +23,7 @@ describe("Prism project override resolution", () => {
       },
     });
     const kits = resolveProjectSettings(environment, projectId).settings.prismRoles;
-    expect(kits.reviewer).toMatchObject({ instructions: "Review.", skills: [], models: [sol] });
+    expect(kits.reviewer).toMatchObject({ models: [sol] });
     expect(kits.worker.lanes).toMatchObject({ easy: [], medium: [grok], hard: [luna] });
     // A present empty list is the project's own value: the caller's model.
     expect(kits.planner.models).toEqual([]);

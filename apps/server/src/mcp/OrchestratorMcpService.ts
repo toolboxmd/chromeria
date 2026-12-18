@@ -2082,7 +2082,7 @@ const make = Effect.gen(function* () {
   const decodePrismColors = Schema.decodeUnknownEffect(OrchestratorMcpPrismColorsRequest);
 
   /**
-   * The Colors and kit a linked environment's Run group starts here, chosen as `t3_thread_launch`
+   * The Colors a linked environment's Run group starts here, chosen as `t3_thread_launch`
    * would choose them. Admitted as a project read, before any kit read or provider refresh.
    */
   const prismColors = Effect.fn("OrchestratorMcpService.prismColors")(function* (
@@ -2142,7 +2142,7 @@ const make = Effect.gen(function* () {
         ...(modes === undefined ? {} : { supportedRuntimeModes: [...modes] }),
       };
     });
-    return { colors: [first!, ...rest] as const, kitText: resolved.kitText };
+    return { colors: [first!, ...rest] as const };
   });
 
   /** The folder the composer's model picker scans for this thread. */
@@ -3303,7 +3303,7 @@ const make = Effect.gen(function* () {
           );
         if (target !== undefined && environmentId !== undefined) {
           yield* requireCapability(callerScope);
-          // The Colors and kit come from there; every member is recorded here in one command.
+          // The Colors come from there; every member is recorded here in one command.
           yield* remoteDelegation.delegateGroup(
             scope,
             { ...input, target: { ...target, environmentId } },
@@ -3388,7 +3388,7 @@ const make = Effect.gen(function* () {
             parentRunId: parentRun.id,
             parentNodeId: parentRun.rootNodeId,
             groupId,
-            task: [colors.kitText, taskPrompt(input)].filter(Boolean).join("\n\n"),
+            task: taskPrompt(input),
             ...(title === undefined ? {} : { title }),
             members: [first!, ...rest],
             interactionMode: yield* resolveInteractionMode(
@@ -4882,7 +4882,7 @@ const make = Effect.gen(function* () {
               ...(preparedBare === undefined
                 ? {}
                 : { bare: preparedBare.bare, workspaceStrategy: preparedBare.workspaceStrategy }),
-              task: [target.kitText, taskPrompt(input)].filter(Boolean).join("\n\n"),
+              task: taskPrompt(input),
               ...(title === undefined ? {} : { title }),
               modelSelection: target.modelSelection,
               runtimeMode,

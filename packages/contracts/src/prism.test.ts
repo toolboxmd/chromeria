@@ -117,26 +117,19 @@ describe("Prism role kits", () => {
   it("loads older settings without a Promachos kit and permits clearing its preferences", () => {
     const old = decodeServerSettings({ prismRoles: { planner: { instructions: "Lead." } } });
     expect(old.prismRoles.promachos.models).toEqual([]);
-    expect(old.prismRoles.planner.instructions).toBe("Lead.");
     expect(decodeKitsPatch({ promachos: { models: [] } })).toEqual({ promachos: { models: [] } });
-  });
-
-  it("ship no role instructions or skills by default", () => {
-    for (const kit of Object.values(DEFAULT_PRISM_ROLE_KITS)) {
-      expect(kit.instructions).toBe("");
-      expect(kit.skills).toEqual([]);
-    }
   });
 
   it("load saved settings that still carry a thread-tool scope, dropping it", () => {
     const settings = decodeUnknownServerSettings({
       prismRoles: {
-        planner: { instructions: "Lead.", threadTools: "children" },
+        planner: { instructions: "Lead.", skills: ["old"], threadTools: "children" },
         worker: { threadTools: "none", lanes: { easy: [] } },
         reviewer: { threadTools: "none" },
       },
     });
-    expect(settings.prismRoles.planner.instructions).toBe("Lead.");
+    expect(settings.prismRoles.planner).not.toHaveProperty("instructions");
+    expect(settings.prismRoles.planner).not.toHaveProperty("skills");
     const encoded = encodeKits(settings.prismRoles) as Record<string, object>;
     for (const role of ["planner", "worker", "reviewer"] as const) {
       expect("threadTools" in settings.prismRoles[role]).toBe(false);
@@ -246,7 +239,6 @@ describe("Prism role kits", () => {
     const settings = decodeServerSettings({
       prismRoles: { reviewer: { instructions: "Read.", runtimeMode: "approval-required" } },
     });
-    expect(settings.prismRoles.reviewer.instructions).toBe("Read.");
     expect("runtimeMode" in settings.prismRoles.reviewer).toBe(false);
   });
 
@@ -261,13 +253,10 @@ describe("Prism role kits", () => {
       },
     });
     expect(settings.prismRoles.planner.models).toEqual([opus]);
-    expect(settings.prismRoles.planner.instructions).toBe("Lead.");
     expect("lanes" in settings.prismRoles.planner).toBe(false);
     expect(settings.prismRoles.reviewer.models).toEqual([]);
     expect(settings.prismRoles.judge.models).toEqual([luna]);
     expect(encodeKits(settings.prismRoles).planner).toEqual({
-      instructions: "Lead.",
-      skills: [],
       models: [opus],
     });
   });
@@ -293,7 +282,6 @@ describe("Prism role kits", () => {
     expect(settings.prismRoles.worker.lanes.hard[0]?.effort).toBe("xhigh");
     expect(settings.prismRoles.worker.lanes.easy).toEqual([]);
     expect(settings.prismRoles.roast.models).toEqual([]);
-    expect(settings.prismRoles.reviewer.instructions).toBe("");
   });
 
   it("keep a project override partial: only the roles it set, an empty list kept", () => {
@@ -326,8 +314,8 @@ describe("Prism role kits", () => {
     expect(decodeKitsPatch({ worker: { lanes: { hard: [] } } })).toEqual({
       worker: { lanes: { hard: [] } },
     });
-    expect(decodeKitsPatch({ roast: { instructions: "Attack." } })).toEqual({
-      roast: { instructions: "Attack." },
+    expect(decodeUnknownKitsPatch({ roast: { instructions: "Attack." } })).toEqual({
+      roast: {},
     });
   });
 

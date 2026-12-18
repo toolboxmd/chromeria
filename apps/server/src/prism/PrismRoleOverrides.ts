@@ -1,10 +1,6 @@
 import { type ServerSettings, withoutUnsetPrismRoles } from "@t3tools/contracts";
 
-/**
- * One-time rewrite of project `prismRoles` overrides saved as whole kits, whose empty lists and blank
- * fields made roles run on the caller's model. Empty lists, blank instructions and the default
- * `enabled` are dropped so those roles inherit again; set values are kept.
- */
+/** Drop empty Color lists and the default Run of 1 from old whole-kit overrides so projects inherit them. */
 export function migratePrismRoleOverrides(settings: ServerSettings): ServerSettings {
   if (settings.prismRoleOverridesPartial) return settings;
   const entries = Object.entries(settings.projectSettingsOverrides);

@@ -237,8 +237,6 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
       delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
       /** Set by a linked environment whose workflow run this thread is a step of; ignored otherwise. */
       workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
-      /** Set by a linked environment launching its Run group member here; refused otherwise. */
-      runGroupMember: Schema.optional(Schema.Unknown),
       purposeIntent: Schema.optional(PurposeIntent),
     }),
   ),

@@ -532,9 +532,7 @@ const makeEngine = Effect.gen(function* () {
           role: state.role,
           // A post keeps its thread's model; a ui task only posts into the thread it launched.
           lane: launching ? (state.lane ?? undefined) : undefined,
-          // A post keeps its thread's model, so only the kit is taken. A launch asks
-          // Prism for a model and validates it like any unattended launch; with no
-          // eligible model the run retries rather than using the task's own model.
+          // Validate new launches before dispatch. Posts retain their existing model.
           ...(launching
             ? {
                 validate: (selection: ModelSelection) =>
@@ -548,7 +546,6 @@ const makeEngine = Effect.gen(function* () {
         .pipe(
           Effect.map((picked) => ({
             modelSelection: picked.modelSelection,
-            kitText: picked.kitText === "" ? null : picked.kitText,
           })),
           Effect.mapError(
             (error) =>
