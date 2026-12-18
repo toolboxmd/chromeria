@@ -170,7 +170,7 @@ describe("web_read at the registered MCP seam", () => {
     }),
   );
 
-  it.effect("includes a matching depth-one subpage with its own provenance by default", () =>
+  it.effect("follows unique depth-one links with their own provenance by default", () =>
     Effect.gen(function* () {
       const f = yield* fixture((url) =>
         Effect.succeed(
@@ -178,33 +178,34 @@ describe("web_read at the registered MCP seam", () => {
             url.pathname === "/"
               ? html.replace(
                   "</body>",
-                  `<a href="/camere#one">Camere</a>
-                  <a href="https://SUBPAGES.example:443/a/../camere#two">Duplicate</a>
-                  <a href="/eventi">Eventi</a><a href="/#rooms">Rooms home</a>
+                  `<a href="/guide#one">Guide</a>
+                  <a href="https://SUBPAGES.example:443/a/../guide#two">Duplicate</a>
+                  <a href="/agenda">Agenda</a><a href="/#rooms">Rooms home</a>
                   <a href="/about">About us</a></body>`,
                 )
               : html
                   .replace("eight guest rooms", "twelve guest rooms")
                   .replace(
                     "</body>",
-                    '<a href="/prezzi">Prices at depth two</a><a href="/">Home</a></body>',
+                    '<a href="/details">Prices at depth two</a><a href="/">Home</a></body>',
                   ),
           ),
         ),
       );
       yield* Effect.gen(function* () {
-        const result = yield* finish(read({ url: "https://subpages.example/" }), f.requests, 4);
+        const result = yield* finish(read({ url: "https://subpages.example/" }), f.requests, 5);
         expect(result).toMatchObject({
           status: "ok",
           subpages: [
             {
-              url: "https://subpages.example/camere",
-              finalUrl: "https://subpages.example/camere",
+              url: "https://subpages.example/guide",
+              finalUrl: "https://subpages.example/guide",
               status: "ok",
               rung: "http",
               sourceRung: "http",
             },
-            { url: "https://subpages.example/eventi", status: "ok" },
+            { url: "https://subpages.example/agenda", status: "ok" },
+            { url: "https://subpages.example/about", status: "ok" },
           ],
           truncated: false,
           pendingSubpages: [],
@@ -220,8 +221,9 @@ describe("web_read at the registered MCP seam", () => {
         expect(f.observed.map((request) => request.url)).toEqual([
           "https://subpages.example/robots.txt",
           "https://subpages.example/",
-          "https://subpages.example/camere",
-          "https://subpages.example/eventi",
+          "https://subpages.example/guide",
+          "https://subpages.example/agenda",
+          "https://subpages.example/about",
         ]);
         expect(
           f.observed.slice(1).every((request, i) => request.at - f.observed[i]!.at >= 3000),
@@ -234,7 +236,7 @@ describe("web_read at the registered MCP seam", () => {
         expect(cached.subpages.every((page) => page.rung === "cache" && page.delayMs === 0)).toBe(
           true,
         );
-        expect(f.observed).toHaveLength(4);
+        expect(f.observed).toHaveLength(5);
       }).pipe(Effect.provide(f.layer));
     }),
   );
@@ -1129,9 +1131,12 @@ describe("web_read at the registered MCP seam", () => {
         ),
       );
       yield* Effect.gen(function* () {
-        expect((yield* finish(read({ url: "https://footer.example/" }), f.requests)).status).toBe(
-          "ok",
-        );
+        expect(
+          (yield* finish(
+            read({ url: "https://footer.example/", followSubpages: false }),
+            f.requests,
+          )).status,
+        ).toBe("ok");
       }).pipe(Effect.provide(f.layer));
     }),
   );

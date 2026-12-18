@@ -2277,7 +2277,7 @@ type Config = {
   readonly apiKey: string;
   readonly model: Model;
   readonly proxy?: ModelEndpoint;
-  /** Set only by `--anthropic-base-url`. Claude calls go here instead of api.anthropic.com. */
+  /** Claude endpoint from `--anthropic-base-url` or `MCP_EVAL_CLAUDE_PROXY_URL`. */
   readonly claudeProxy?: ModelEndpoint;
   readonly effort: string;
   readonly maxSteps: number;
