@@ -14,6 +14,7 @@ import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -422,4 +423,114 @@ it.live("selects durable destination context without borrowing a live provider c
       expect(yield* Ref.get(target.callingThread)).toBe(sourceThread);
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.live(
+  "#1412: redelivers unacknowledged transient validate frames on SSE-to-polling fallback and stream close",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const target = yield* makeDestination();
+        const source = yield* makeSource();
+        yield* linkTo(source.links, target, "full-access");
+        if (target.peerAuthority === undefined)
+          return yield* Effect.die("Missing authority service");
+        const [session] = yield* target.linkedSessions;
+        if (!session) return yield* Effect.die("Missing linked session");
+        const resolved = yield* source.links.resolve(b.environmentId);
+        const peer = {
+          version: 1 as const,
+          environmentId: a.environmentId,
+          generation: resolved.link.launchIdentity,
+        };
+        const linkedScope: McpInvocationScope = {
+          environmentId: b.environmentId,
+          requestNamespace: "peer",
+          issuedAt: 0,
+          thread: undefined,
+          client: {
+            sessionId: session.sessionId,
+            label: "T3 Code · A",
+            access: "full-access",
+            linked: true,
+          },
+          capabilities: new Set(["orchestration"]),
+        };
+        yield* target.peerAuthority.enroll(linkedScope, peer);
+        const limits = {
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+        };
+        const envelope = yield* source.authority.prepare(
+          scope,
+          b.environmentId,
+          resolved.link.launchIdentity,
+          "t3_project_list",
+          {},
+          limits,
+          undefined,
+          true,
+        );
+        const acceptedFiber = yield* Effect.forkChild(
+          target.peerAuthority.accept(linkedScope, envelope),
+        );
+
+        // First delivery over SSE stream (without answering, simulating stream drop before processing).
+        const streamBatch = yield* target.peerAuthority.exchange(
+          linkedScope,
+          { ...peer, answers: [], after: 0 },
+          "stream",
+        );
+        expect(streamBatch.frames.length).toBe(1);
+        const frame = streamBatch.frames[0]!;
+        expect(frame.body.type).toBe("validate");
+
+        // Falling back to POST polling recovers the unacknowledged stream-delivered frame immediately.
+        const pollFallback = yield* target.peerAuthority.exchange(
+          linkedScope,
+          { ...peer, answers: [], after: 0, wait: false },
+          "poll",
+        );
+        expect(pollFallback.frames.map((candidate) => candidate.id)).toEqual([frame.id]);
+
+        // A subsequent poll while the frame is in flight does not spin-loop re-deliver it.
+        const secondPoll = yield* target.peerAuthority.exchange(
+          linkedScope,
+          { ...peer, answers: [], after: 0, wait: false },
+          "poll",
+        );
+        expect(secondPoll.frames).toEqual([]);
+
+        // Stream reopen and stream close also reset unacknowledged delivery.
+        yield* target.peerAuthority.onControlStreamOpen!(session.sessionId);
+        const reopened = yield* target.peerAuthority.exchange(
+          linkedScope,
+          { ...peer, answers: [], after: 0, wait: false },
+          "stream",
+        );
+        expect(reopened.frames.map((candidate) => candidate.id)).toEqual([frame.id]);
+
+        yield* target.peerAuthority.onControlStreamClose!(session.sessionId);
+        const afterClose = yield* target.peerAuthority.exchange(
+          linkedScope,
+          { ...peer, answers: [], after: 0, wait: false },
+          "stream",
+        );
+        expect(afterClose.frames.map((candidate) => candidate.id)).toEqual([frame.id]);
+
+        // Answering the recovered frame unblocks the waiting validation cleanly.
+        const answer = yield* source.authority.process(
+          b.environmentId,
+          resolved.link.launchIdentity,
+          frame,
+        );
+        yield* target.peerAuthority.exchange(
+          linkedScope,
+          { ...peer, answers: [answer], wait: false },
+          "poll",
+        );
+        const accepted = yield* Fiber.join(acceptedFiber);
+        expect(accepted.envelope.recordId).toBe(envelope.recordId);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
 );

@@ -2605,7 +2605,7 @@ const layerPeerControl = Layer.unwrap(
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const result = yield* Effect.gen(function* () {
           const input = yield* decodePeerExchange(yield* request.json);
-          return yield* authority.value.exchange(scope, input);
+          return yield* authority.value.exchange(scope, input, "poll");
         }).pipe(Effect.result);
         return result._tag === "Success"
           ? HttpServerResponse.jsonUnsafe(result.success)
@@ -2621,10 +2621,13 @@ const layerPeerControl = Layer.unwrap(
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const peer = yield* decodePeerSession(request.headers[PeerAuthority.LINK_HEADER]);
         yield* authority.value.enroll(scope, peer);
+        if (scope.client !== undefined && authority.value.onControlStreamOpen !== undefined) {
+          yield* authority.value.onControlStreamOpen(scope.client.sessionId);
+        }
         const encoder = new TextEncoder();
         const updates = Stream.unfold(0, (cursor) =>
           authority.value
-            .exchange(scope, { ...peer, answers: [], after: cursor })
+            .exchange(scope, { ...peer, answers: [], after: cursor }, "stream")
             .pipe(
               Effect.map(
                 (batch) =>
@@ -2632,8 +2635,14 @@ const layerPeerControl = Layer.unwrap(
               ),
             ),
         );
+        const onStreamClose =
+          scope.client !== undefined && authority.value.onControlStreamClose !== undefined
+            ? authority.value.onControlStreamClose(scope.client.sessionId)
+            : Effect.void;
         return HttpServerResponse.stream(
-          Stream.concat(Stream.make(encoder.encode(": peer-control\n\n")), updates),
+          Stream.concat(Stream.make(encoder.encode(": peer-control\n\n")), updates).pipe(
+            Stream.ensuring(onStreamClose),
+          ),
           {
             headers: {
               "content-type": "text/event-stream",

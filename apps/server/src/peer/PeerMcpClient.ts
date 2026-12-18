@@ -407,6 +407,13 @@ const make = Effect.gen(function* () {
   const lifetime = yield* Scope.Scope;
   const delivery = yield* Effect.serviceOption(PeerNoticeDelivery.PeerNoticeDelivery);
   const channels = new Set<string>();
+  const requestProtocolCache = new Map<string, PeerRequestProtocol>();
+  const clearRequestProtocolCache = (environmentId: EnvironmentId) => {
+    const prefix = `${environmentId}\0`;
+    for (const key of requestProtocolCache.keys()) {
+      if (key.startsWith(prefix)) requestProtocolCache.delete(key);
+    }
+  };
   const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
   const changes = yield* Effect.serviceOption(PeerLinkEvents.PeerLinkEvents);
   // One MCP session per peer and address, reused across calls. The peer keeps
@@ -689,6 +696,7 @@ const make = Effect.gen(function* () {
       });
     });
     yield* streaming.pipe(
+      Effect.ensuring(Effect.sync(() => clearRequestProtocolCache(resolved.link.environmentId))),
       Effect.catchIf(
         (error) =>
           error._tag !== "SchemaError" &&
@@ -702,7 +710,12 @@ const make = Effect.gen(function* () {
           error._tag === "HttpClientError" ||
           (error._tag === "OrchestratorMcpFailure" && error.code === "orchestration_error"),
       }),
-      Effect.ensuring(Effect.sync(() => channels.delete(key))),
+      Effect.ensuring(
+        Effect.sync(() => {
+          channels.delete(key);
+          clearRequestProtocolCache(resolved.link.environmentId);
+        }),
+      ),
       Effect.ignoreCause({ log: true }),
       Effect.forkIn(lifetime),
     );
@@ -1446,6 +1459,20 @@ const make = Effect.gen(function* () {
   });
   const requireRequestProtocol: NonNullable<PeerMcpClient["Service"]["requireRequestProtocol"]> =
     Effect.fn("PeerMcpClient.requireRequestProtocol")(function* (environmentId, generation) {
+      const linkOption = yield* links.get(environmentId).pipe(Effect.mapError(fromLinkError));
+      if (Option.isSome(linkOption)) {
+        const link = linkOption.value;
+        const now = yield* DateTime.now;
+        if (
+          DateTime.isGreaterThan(link.expiresAt, now) &&
+          (generation === undefined || link.launchIdentity === generation) &&
+          channels.has(`${environmentId}:${link.launchIdentity}`)
+        ) {
+          const cacheKey = `${environmentId}\0${link.launchIdentity}\0${link.urls.join("\0")}`;
+          const cached = requestProtocolCache.get(cacheKey);
+          if (cached !== undefined) return cached;
+        }
+      }
       const resolved = yield* links.resolve(environmentId).pipe(Effect.mapError(fromLinkError));
       if (generation !== undefined && resolved.link.launchIdentity !== generation)
         return yield* new OrchestratorMcpFailure({
@@ -1474,7 +1501,7 @@ const make = Effect.gen(function* () {
           message:
             "The destination does not support durable requests v1; no mutation was forwarded.",
         });
-      return yield* decodeRequestProtocol(
+      const decoded = yield* decodeRequestProtocol(
         yield* response.text.pipe(
           Effect.mapError(
             () =>
@@ -1496,6 +1523,11 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
+      if (channels.has(`${environmentId}:${resolved.link.launchIdentity}`)) {
+        const cacheKey = `${environmentId}\0${resolved.link.launchIdentity}\0${resolved.link.urls.join("\0")}`;
+        requestProtocolCache.set(cacheKey, decoded);
+      }
+      return decoded;
     });
   const openViewer = Effect.fn("PeerMcpClient.openViewer")(
     function* (input: {
