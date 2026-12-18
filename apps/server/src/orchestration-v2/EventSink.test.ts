@@ -1355,7 +1355,8 @@ it.layer(layerTest)("EventSinkV2 streaming, guards, and atomicity", (it) => {
       );
 
       const pull = yield* Stream.toPull(
-        sink.stream({ threadId: thread.id, eventType: "run.updated" }),
+        // Fork: stored-event replay names its cursor.
+        sink.stream({ threadId: thread.id, eventType: "run.updated", afterSequence: 0 }),
       );
       assert.deepEqual(
         (yield* pull).map((stored) => stored.sequence),
