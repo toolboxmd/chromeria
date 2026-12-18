@@ -8,6 +8,7 @@ import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as Ref from "effect/Ref";
+import { purposeFromCauses } from "../orchestration-v2/ExecutionPurpose.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -52,6 +53,7 @@ import {
   instanceId,
   json,
   makeNode,
+  type Node as PeerNode,
   nativeCall,
   restoreAuthority,
   seedParent,
@@ -3767,8 +3769,158 @@ it.live(
     ),
 );
 
+const completeActive = (node: PeerNode, threadId: ThreadId, eventId: string) =>
+  Effect.gen(function* () {
+    const activeRunId = (yield* node.threads.getThreadShell(threadId))?.activeRunId;
+    if (activeRunId == null) return;
+    const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.find(
+      (candidate) => candidate.id === activeRunId,
+    );
+    if (!run) return;
+    const completedAt = yield* DateTime.now;
+    yield* node.sink.write({
+      events: [
+        {
+          id: EventId.make(eventId),
+          type: "run.updated",
+          threadId,
+          runId: run.id,
+          providerInstanceId: instanceId,
+          occurredAt: completedAt,
+          payload: { ...run, status: "completed", completedAt },
+        },
+      ],
+    });
+  });
+
 it.live(
-  "#1217: launched thread keeps device tools on live ancestor follow-up or user run after launcher ends",
+  "#1395: a local child can forward while its parent is idle and accept a local follow-up",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const a = yield* makeNode(descriptorOf("1395-a", "A", { peerAuthority: 1 }));
+        const b = yield* makeNode(descriptorOf("1395-b", "B", { peerAuthority: 1 }), "disk", {
+          productionKernel: true,
+        });
+        const c = yield* makeNode(descriptorOf("1395-c", "C", { peerAuthority: 1 }));
+        yield* linkTo(a.links, b, "full-access");
+        yield* linkTo(b.links, c, "full-access");
+        const parent = ThreadId.make("1395-source");
+        yield* seedParent(a, parent);
+        const launch = yield* nativeCall(a, parent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Delegate locally",
+          message: "Work",
+          clientRequestId: "1395-parent",
+        });
+        expect(launch.isError, json(launch.content)).not.toBe(true);
+        const target = (yield* decodeLaunchReceipt(launch.structuredContent)).threadId;
+        const destinationDb = Context.get(b.database, SqlClient.SqlClient);
+        yield* activate(b, target);
+        yield* completeActive(a, parent, "1395-source-end");
+        const delegated = yield* nativeCall(b, target, "delegate_task", {
+          task: "Keep working while the parent is idle",
+          mode: "async",
+          clientRequestId: "1395-local-child",
+          purposeIntent: {
+            version: 1,
+            intent: {
+              type: "reference",
+              reference: {
+                host: "github.com",
+                repository: "example/repo",
+                kind: "issue",
+                number: 1395,
+              },
+            },
+          },
+          target: { providerInstanceId: instanceId, model: "gpt-5.4" },
+        });
+        expect(delegated.isError, json(delegated.content)).not.toBe(true);
+        const taskId = (yield* decodeTaskReceipt(delegated.structuredContent)).taskId;
+        const child = (yield* b.threads.getThreadRecords(target, ["subagents"])).subagents.find(
+          (task) => task.id === taskId,
+        )?.childThreadId;
+        if (!child) return yield* Effect.die("Missing local child");
+        yield* completeActive(b, target, "1395-parent-idle");
+        yield* awaitAutomationPrepared(b, child);
+        expect((yield* b.threads.getThreadShell(target))?.activeRunId).toBeNull();
+        const [childStart] = yield* destinationDb<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${child} AND effect_type='provider-turn.start'`;
+        yield* b.authority.checkEffect(childStart!.effect_id, child);
+        yield* activate(b, child);
+        const edit = yield* nativeCall(b, child, "t3_thread_update", {
+          threadId: child,
+          action: "rename",
+          title: "Working independently",
+        });
+        expect(edit.isError, json(edit.content)).not.toBe(true);
+        const onward = yield* nativeCall(b, child, "t3_thread_launch", {
+          environmentId: c.environmentId,
+          projectId: c.project.id,
+          modelSelection: selection,
+          title: "Forwarded by local child",
+          message: "Work",
+          clientRequestId: "1395-onward",
+        });
+        expect(onward.isError, json(onward.content)).not.toBe(true);
+        const forwarded = (yield* decodeLaunchReceipt(onward.structuredContent)).threadId;
+        expect((yield* c.threads.getThreadShell(forwarded))?.title).toBe(
+          "Forwarded by local child",
+        );
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("1395-resume"),
+          threadId: target,
+          messageId: MessageId.make("1395-resume"),
+          text: "Follow up with the child",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(b, target);
+        yield* completeActive(b, child, "1395-child-end");
+        const followUp = yield* nativeCall(b, target, "t3_thread_send", {
+          threadId: child,
+          message: "Continue",
+          mode: "auto",
+          clientRequestId: "1395-followup",
+        });
+        expect(followUp.isError, json(followUp.content)).not.toBe(true);
+        yield* awaitAutomationPrepared(b, child);
+        const [start] = yield* destinationDb<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${child} AND effect_type='provider-turn.start' AND effect_id != ${childStart!.effect_id}`;
+        yield* b.authority.checkEffect(start!.effect_id, child);
+        yield* activate(b, child);
+        yield* b.authority.checkThread(child);
+        yield* completeActive(b, child, "1395-followup-end");
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("1395-child-unattributed"),
+          threadId: child,
+          messageId: MessageId.make("1395-child-unattributed"),
+          text: "Unattributed agent",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* activate(b, child);
+        expect((yield* Effect.result(b.authority.checkThread(child)))._tag).toBe("Failure");
+
+        yield* completeActive(b, target, "1395-parent-end");
+        expect((yield* Effect.result(b.authority.checkThread(child)))._tag).toBe("Failure");
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live(
+  "#1217 #1395: launched thread keeps tools on its first run, automated wakes and owner runs after launcher ends",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -3822,35 +3974,94 @@ it.live(
         expect(narrowLaunch.isError, json(narrowLaunch.content)).not.toBe(true);
         const narrowTarget = (yield* decodeLaunchReceipt(narrowLaunch.structuredContent)).threadId;
 
-        const completeActive = (node: typeof a, threadId: ThreadId, eventId: string) =>
-          Effect.gen(function* () {
-            const activeRunId = (yield* node.threads.getThreadShell(threadId))?.activeRunId;
-            if (activeRunId == null) return;
-            const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.find(
-              (candidate) => candidate.id === activeRunId,
-            );
-            if (!run) return;
-            const completedAt = yield* DateTime.now;
-            yield* node.sink.write({
-              events: [
-                {
-                  id: EventId.make(eventId),
-                  type: "run.updated",
-                  threadId,
-                  runId: run.id,
-                  providerInstanceId: instanceId,
-                  occurredAt: completedAt,
-                  payload: { ...run, status: "completed", completedAt },
-                },
-              ],
-            });
-          });
-
         yield* activate(b, target);
-        yield* completeActive(b, target, "dev-1217-target-r1-end");
         yield* activate(b, narrowTarget);
-        yield* completeActive(b, narrowTarget, "dev-1217-narrow-r1-end");
         yield* completeActive(a, parent, "dev-1217-launch-parent-r1-end");
+
+        const rename = (title: string) =>
+          Effect.gen(function* () {
+            const result = yield* nativeCall(b, target, "t3_thread_update", {
+              threadId: target,
+              action: "rename",
+              title,
+            });
+            expect(result.isError, json(result.content)).not.toBe(true);
+            expect((yield* b.threads.getThreadShell(target))?.title).toBe(title);
+          });
+        yield* rename("Launch run");
+        const launchScope = {
+          ...caller(b, target),
+          capabilities: new Set(["orchestration", "device"] as const),
+          authority: (yield* b.authority.checkThread(target))!,
+        };
+        yield* b.authority.recheckInvocation(launchScope, "device", target);
+        expect((yield* nativeCall(b, target, "device_list", {})).isError).not.toBe(true);
+        expect((yield* nativeCall(b, narrowTarget, "device_list", {})).isError).toBe(true);
+        const first = (yield* b.threads.getThreadRecords(target, ["runs"])).runs[0]!;
+        yield* completeActive(b, target, "dev-1217-target-r1-end");
+        yield* completeActive(b, narrowTarget, "dev-1217-narrow-r1-end");
+        const recovered = RunId.make("1395-restart");
+        yield* b.sink.writeWithEffects({
+          events: [
+            {
+              id: EventId.make("1395-restart"),
+              type: "run.created",
+              threadId: target,
+              runId: recovered,
+              providerInstanceId: instanceId,
+              occurredAt: yield* DateTime.now,
+              payload: {
+                ...first,
+                id: recovered,
+                ordinal: first.ordinal + 1,
+                restartContinuationOfRunId: first.id,
+                status: "starting",
+                rootNodeId: null,
+              },
+            },
+          ],
+          effects: [
+            {
+              id: "effect:1395-restart",
+              commandId: CommandId.make("1395-restart"),
+              threadId: target,
+              request: { type: "provider-turn.start", runId: recovered },
+            },
+          ],
+        });
+        yield* b.authority.checkEffect("effect:1395-restart", target);
+        yield* activate(b, target);
+        yield* rename("Recovered launch");
+        yield* completeActive(b, target, "1395-restart-end");
+
+        for (const wake of [
+          "delegated_completion",
+          "native_operation",
+          "storage-cleanup",
+        ] as const) {
+          const id = `wake-1395-${wake}`;
+          yield* b.threads.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId: target,
+            messageId: MessageId.make(id),
+            text: wake,
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: wake === "native_operation" ? "provider" : "server",
+            ...(wake === "storage-cleanup"
+              ? {}
+              : { purposeSource: purposeFromCauses([], [id], wake) }),
+          });
+          const [start] = yield* destinationDb<{
+            effect_id: string;
+          }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='provider-turn.start' ORDER BY rowid DESC LIMIT 1`;
+          yield* b.authority.checkEffect(start!.effect_id, target);
+          yield* activate(b, target);
+          yield* rename(wake);
+          yield* completeActive(b, target, `${id}-end`);
+        }
 
         // No live authority at all: unattributed agent run is refused.
         yield* b.threads.dispatch({
@@ -3945,6 +4156,10 @@ it.live(
           creationSource: "web",
         });
         yield* activate(b, target);
+        yield* rename("Web follow-up");
+        expect(
+          (yield* Effect.result(b.authority.recheckInvocation(launchScope, "device", target)))._tag,
+        ).toBe("Failure");
         const userList = yield* nativeCall(b, target, "device_list", {});
         expect(userList.isError, json(userList.content)).not.toBe(true);
         const userOpen = yield* nativeCall(b, target, "device_open", {
@@ -3976,6 +4191,9 @@ it.live(
         yield* activate(b, narrowTarget);
         const narrowUserList = yield* nativeCall(b, narrowTarget, "device_list", {});
         expect(narrowUserList.isError, json(narrowUserList.content)).toBe(true);
+        yield* b.authority.checkThread(narrowTarget);
+        yield* b.auth.revokeSession((yield* b.authority.grants)[0]!.sessionId);
+        expect((yield* Effect.result(b.authority.checkThread(narrowTarget)))._tag).toBe("Failure");
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
@@ -4278,16 +4496,14 @@ it.live(
         );
         expect(unrelatedInvocation._tag).toBe("Failure");
 
-        // Non-device tools on target itself keep existing checkThread gate.
+        // The owner can still edit the launched thread within created-work.
         const selfRename = yield* nativeCall(b, target, "t3_thread_update", {
           threadId: target,
           action: "rename",
-          title: "Forbidden owner self rename",
+          title: "Owner self rename",
         });
-        expect(selfRename.isError, json(selfRename.content)).toBe(true);
-        expect((yield* b.threads.getThreadShell(target))?.title).not.toBe(
-          "Forbidden owner self rename",
-        );
+        expect(selfRename.isError, json(selfRename.content)).not.toBe(true);
+        expect((yield* b.threads.getThreadShell(target))?.title).toBe("Owner self rename");
 
         // onward: false and remote forwarding stay refused during owner runs.
         const beforeC = yield* c.threads.listProjectThreads({

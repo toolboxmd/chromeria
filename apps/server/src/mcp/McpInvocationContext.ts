@@ -204,7 +204,9 @@ export interface McpInvocationScope {
   /** Frozen migration ceiling for pre-protocol linked work, without invented remote provenance. */
   readonly legacyPeerCeiling?: import("@t3tools/contracts").PeerCeiling;
   /** Server-verified durable authority, absent for legacy and ordinary local callers. */
-  readonly authority?: import("../peer/PeerAuthority.ts").Authority;
+  readonly authority?: import("../peer/PeerAuthority.ts").Authority & {
+    readonly callerRunId?: import("@t3tools/contracts").RunId | null;
+  };
   /**
    * Server-verified active owner run id pinned for local device tool invocations
    * on a peer-created thread. Never set from external headers or tool params.
