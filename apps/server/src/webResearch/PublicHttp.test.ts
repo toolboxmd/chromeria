@@ -9,6 +9,11 @@ import * as Schema from "effect/Schema";
 import * as PublicHttp from "./PublicHttp.ts";
 
 const isNetworkBlocked = Schema.is(PublicHttp.PublicNetworkBlockedError);
+const interfaces = vi.hoisted(() => vi.fn(() => ({})));
+vi.mock("node:os", async (original) => ({
+  ...(await original<typeof import("node:os")>()),
+  networkInterfaces: interfaces,
+}));
 const dns = vi.hoisted(() => ({ lookup: vi.fn() }));
 vi.mock("node:dns/promises", () => dns);
 afterEach(() => dns.lookup.mockReset());
@@ -39,12 +44,15 @@ it.effect.each([
 
 it.effect("rejects a DNS answer containing any private address", () =>
   Effect.gen(function* () {
+    interfaces.mockClear();
     dns.lookup.mockResolvedValue([
+      { address: "93.184.216.33", family: 4 },
       { address: "93.184.216.34", family: 4 },
       { address: "127.0.0.1", family: 4 },
     ]);
     const http = yield* PublicHttp.PublicHttp;
     const result = yield* Effect.result(http.get(new URL("http://mixed.example/")));
+    expect(interfaces).toHaveBeenCalledTimes(1);
     expect(result._tag).toBe("Failure");
     if (result._tag === "Failure") expect(isNetworkBlocked(result.failure)).toBe(true);
   }).pipe(Effect.provide(PublicHttp.layer)),

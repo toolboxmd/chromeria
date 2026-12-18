@@ -13,7 +13,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 
-import { isLocalAddress } from "../htmlRender/publicProxy.ts";
+import { localAddressCheck } from "../htmlRender/publicProxy.ts";
 
 const USER_AGENT = "ChromeriaResearch/1.0 (+https://github.com/toolboxmd/chromeria)";
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -75,6 +75,7 @@ const resolve = async (host: string) => {
   const addresses = family
     ? [{ address: bare, family }]
     : await NodeDnsPromises.lookup(bare, { all: true, verbatim: true });
+  const isLocalAddress = localAddressCheck();
   if (addresses.some((entry) => isLocalAddress(entry.address, entry.family)))
     throw new PublicNetworkBlockedError({ host: bare });
   if (addresses.length === 0) throw new Error("No public address.");

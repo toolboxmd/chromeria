@@ -318,10 +318,11 @@ describe("ServerBrowserContexts", () => {
         .mockResolvedValueOnce(second as unknown as BrowserContext);
       const onContextClose = vi.fn();
       let idle = false;
+      let checks = 0;
       const pool = new ServerBrowserContexts({
         ...options(),
         idleProfileCloseMs: 1_000,
-        isProfileIdle: () => idle,
+        isProfileIdle: () => idle && ++checks !== 2,
         onContextClose,
       });
 
@@ -332,8 +333,10 @@ describe("ServerBrowserContexts", () => {
       await vi.advanceTimersByTimeAsync(1_500);
       expect(first.close).not.toHaveBeenCalled();
 
-      // Once idle, the next timeout retires and closes the persistent context.
       idle = true;
+      // A borrower arrived between the first idle check and the cached context lookup.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(first.close).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1_000);
       expect(first.close).toHaveBeenCalledTimes(1);
       expect(onContextClose).toHaveBeenCalledExactlyOnceWith(first);

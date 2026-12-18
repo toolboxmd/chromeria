@@ -372,10 +372,10 @@ describe("ServerBrowserContexts", () => {
     expect(hostPlatformVersion("win32", { kernelRelease: "6.3.9600" })).toBe("0.3.0");
   });
 
-  it("drops --disable-component-update in publicContext while keeping --disable-gpu", async () => {
+  it("drops --disable-component-update in publicBrowser while keeping --disable-gpu", async () => {
     const browser = makeBrowser();
     launches.launch.mockResolvedValueOnce(browser as unknown as Browser);
-    const rendered = await ServerBrowserContexts.publicContext({
+    const rendered = await ServerBrowserContexts.publicBrowser({
       executable: "/test/chromium",
       proxyPort: 9999,
       env: {},

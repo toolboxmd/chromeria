@@ -113,7 +113,7 @@ const page = (result: McpSchema.CallToolResult) => {
 };
 
 const fixture = Effect.fnUntraced(function* (
-  robots = "User-agent: *\nAllow: /",
+  robots: string | (() => string) = "User-agent: *\nAllow: /",
   respond = (_target: URL) => response(body),
   render?: PublicRender.PublicRender["Service"]["render"],
 ) {
@@ -151,7 +151,8 @@ const fixture = Effect.fnUntraced(function* (
                   yield* Queue.offer(requests, target.pathname);
                   const invocation = yield* Effect.serviceOption(Invocation.McpInvocationContext);
                   if (Option.isSome(invocation)) yield* Queue.offer(callers, invocation.value);
-                  if (target.pathname === "/robots.txt") return response(robots);
+                  if (target.pathname === "/robots.txt")
+                    return response(typeof robots === "string" ? robots : robots());
                   yield* Deferred.await(release);
                   return respond(target);
                 }),
@@ -284,6 +285,24 @@ it.effect("returns shared subpage ownership and forwards selection through the p
     expect(yield* Queue.size(f.requests)).toBe(0);
     expect(yield* Queue.size(f.a.localRequests)).toBe(0);
     expect(yield* Queue.size(f.b.localRequests)).toBe(0);
+  }).pipe(Effect.provide(testLayers)),
+);
+
+it.effect("returns to default pacing when refreshed robots rules drop Crawl-delay", () =>
+  Effect.gen(function* () {
+    let rules = "User-agent: *\nCrawl-delay: 10";
+    const f = yield* fixture(() => rules);
+    yield* linkTo(f.a.links, f.host);
+    yield* Deferred.succeed(f.release, undefined);
+    for (const delay of [10, 3]) {
+      const work = yield* Effect.forkScoped(f.a.call({ url: url + delay, followSubpages: false }));
+      expect(yield* Queue.take(f.requests)).toBe("/robots.txt");
+      yield* TestClock.adjust("12 seconds");
+      expect(yield* Queue.take(f.requests)).toBe("/rooms" + delay);
+      expect(page(yield* Fiber.join(work)).delayMs).toBe(delay * 1000);
+      rules = "User-agent: *\nAllow: /";
+      yield* TestClock.adjust("61 minutes");
+    }
   }).pipe(Effect.provide(testLayers)),
 );
 

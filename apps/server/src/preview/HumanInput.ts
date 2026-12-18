@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/global-timers -- Promise-based page input owns its pacing waits.
 import * as NodeNet from "node:net";
 
-import { isLocalAddress } from "../htmlRender/publicProxy.ts";
+import { localAddressCheck } from "../htmlRender/publicProxy.ts";
 
 // Private names: dev servers, LAN hosts and tailnet shares, never a public site.
 // Reserved names (RFC 2606, RFC 6761) never belong to a public site either.
@@ -29,7 +29,7 @@ export const pageClass = (url: string): PageClass => {
   if (!host.includes(".") && NodeNet.isIP(host) === 0) return "local";
   if (LOCAL_SUFFIX.test(host)) return "local";
   const family = NodeNet.isIP(host);
-  return family !== 0 && isLocalAddress(host, family) ? "local" : "public";
+  return family !== 0 && localAddressCheck()(host, family) ? "local" : "public";
 };
 
 /** Randomness and waiting are injected so tests assert the plan, not elapsed time. */
@@ -181,7 +181,15 @@ export class SiteActionGate {
       () => undefined,
       () => undefined,
     );
-    site.tail = Promise.race([settled, start.then(() => this.holdExpired(MAX_HOLD_MS))]);
+    const tail = Promise.race([settled, start.then(() => this.holdExpired(MAX_HOLD_MS))]);
+    site.tail = tail;
+    void settled.then(() => {
+      if (site.tail !== tail) return;
+      const timer = setTimeout(() => {
+        if (site.tail === tail && this.sites.get(key) === site) this.sites.delete(key);
+      }, 2500);
+      timer.unref?.();
+    });
     return result;
   }
 }

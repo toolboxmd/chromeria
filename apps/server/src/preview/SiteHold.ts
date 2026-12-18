@@ -133,9 +133,6 @@ export class SiteHolds {
   }
   // Events are ordered by one counter, not the clock, so two in one millisecond keep their order.
   private sequence = 0;
-  // When a person last ended a site's hold, by browser scope and by thread: a response that
-  // arrived before that is part of what the person dismissed.
-  private readonly cleared = new Map<string, number>();
   // Responses that may be checks and are still being classified, whatever holds exist yet.
   private readonly classifying = new Set<{
     readonly scope: string;
@@ -144,6 +141,7 @@ export class SiteHolds {
     readonly tabId: string;
     readonly at: number;
     readonly since: number;
+    dismissed: boolean;
   }>();
   private readonly settled = new Set<() => void>();
   private readonly settling = new Set<{
@@ -212,7 +210,15 @@ export class SiteHolds {
 
   /** A response that may be a check holds back every release on its site until it is classified. */
   receive(scope: string, threadId: string, site: string, tabId: string) {
-    const entry = { scope, threadId, site, tabId, at: ++this.sequence, since: this.now() };
+    const entry = {
+      scope,
+      threadId,
+      site,
+      tabId,
+      at: ++this.sequence,
+      since: this.now(),
+      dismissed: false,
+    };
     this.classifying.add(entry);
     // Waiters learn when this response stops holding them back.
     // oxlint-disable-next-line effecttsgo/global-timers -- Browser callbacks run outside the Effect runtime.
@@ -221,6 +227,7 @@ export class SiteHolds {
     return {
       at: entry.at,
       done: () => {
+        clearTimeout(lapse);
         this.classifying.delete(entry);
         this.notify();
       },
@@ -237,20 +244,14 @@ export class SiteHolds {
    * cleanup keeps such a tab, so a late challenge can still hand it to the person.
    */
   verdictPendingOn(tabId: string) {
-    return [...this.classifying].some(
-      (each) =>
-        each.tabId === tabId && !this.dismissed(each.scope, each.threadId, each.site, each.at),
-    );
+    return [...this.classifying].some((each) => each.tabId === tabId && !each.dismissed);
   }
 
   /** Whether a response a tab received is still being classified or settling, not dismissed or lapsed. */
   classifyingOn(tabId: string) {
     return (
       this.settlingOn(tabId) ||
-      this.fencing().some(
-        (each) =>
-          each.tabId === tabId && !this.dismissed(each.scope, each.threadId, each.site, each.at),
-      )
+      this.fencing().some((each) => each.tabId === tabId && !each.dismissed)
     );
   }
 
@@ -271,11 +272,14 @@ export class SiteHolds {
    * keeps checks of its own.
    */
   dismissed(scope: string, threadId: string, site: string, at: number) {
-    const own = this.cleared.get(`${scope}|${site}`) ?? 0;
-    const thread = scope.startsWith("isolated:")
-      ? (this.cleared.get(`thread:${threadId}|${site}`) ?? 0)
-      : 0;
-    return at < Math.max(own, thread);
+    return [...this.classifying].some(
+      (entry) =>
+        entry.at === at &&
+        entry.scope === scope &&
+        entry.threadId === threadId &&
+        entry.site === site &&
+        entry.dismissed,
+    );
   }
 
   /** Whether a response that could hold this site again is still being classified. */
@@ -337,9 +341,14 @@ export class SiteHolds {
     sites.delete(hold.site);
     if (sites.size === 0) this.holds.delete(scope);
     if (byPerson) {
-      const at = ++this.sequence;
-      this.cleared.set(`${scope}|${hold.site}`, at);
-      this.cleared.set(`thread:${hold.threadId}|${hold.site}`, at);
+      for (const entry of this.classifying) {
+        if (
+          entry.site === hold.site &&
+          (entry.scope === scope ||
+            (entry.scope.startsWith("isolated:") && entry.threadId === hold.threadId))
+        )
+          entry.dismissed = true;
+      }
       // What the person dismissed stops fencing actions; it still counts for other holds' releases.
       this.notify();
     }

@@ -20,7 +20,7 @@ import * as Secrets from "../auth/ServerSecretStore.ts";
 import * as Config from "../config.ts";
 import * as Settings from "../serverSettings.ts";
 import { TREG_SECRET_NAME } from "./TinyFish.ts";
-import { writeFileDurably } from "./durableWrite.ts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { extract } from "./extract.ts";
 
 const TINYFISH_URL = "https://treg.to/call/tinyfish.web.search";
@@ -184,8 +184,13 @@ const make = Effect.gen(function* () {
       const filename = path.join(directory, `search-${source}-quota.json`);
       states[source].quota = quota;
       yield* fs.makeDirectory(directory, { recursive: true });
-      const encoded = new TextEncoder().encode(yield* encodeQuota(quota));
-      yield* writeFileDurably(fs, filename, encoded, 0o600);
+      yield* writeFileStringAtomically({
+        filePath: filename,
+        contents: yield* encodeQuota(quota),
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      );
     },
     Effect.mapError(
       (cause) =>

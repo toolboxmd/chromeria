@@ -124,6 +124,10 @@ it.live(
                 ),
               ),
           });
+        const launch = yield* Effect.acquireRelease(
+          Effect.sync(() => vi.spyOn(ServerBrowserContexts, "publicBrowser")),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
         const result = yield* render();
         const page = extract(result.body, result.finalUrl);
         expect(classify(page, result.httpStatus)).toBe("ok");
@@ -134,6 +138,7 @@ it.live(
         // chrome-headless-shell lists no plugins; full Chrome does.
         expect(result.body).toMatch(/data-plugins="[1-9]/);
         const second = yield* render();
+        expect(launch).toHaveBeenCalledTimes(1);
         expect(extract(second.body, second.finalUrl).text).toContain("# fresh storage");
         expect(dns.rebound).toHaveBeenCalled();
         expect(requests).toEqual([]);
@@ -189,7 +194,7 @@ it.live(
         Effect.sync(() =>
           vi.spyOn(ServerBrowserContexts, "publicContext").mockImplementation(async (input) => {
             const browser = await open(input);
-            browser.context.once("close", () => closed.resolve());
+            browser.once("close", () => closed.resolve());
             return browser;
           }),
         ),

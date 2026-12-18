@@ -399,14 +399,14 @@ export const presentAsChrome = async (cdp: CDPSession, identity: ChromeIdentity)
 };
 
 export class ServerBrowserContexts {
-  /** A research render owns its browser and fresh storage, with no route to human profiles. */
-  static async publicContext(input: {
+  /** Public research has no route to human profiles. Each render owns a fresh context. */
+  static async publicBrowser(input: {
     readonly executable: string;
     readonly proxyPort: number;
     readonly env: NodeJS.ProcessEnv;
   }) {
     const { chromium } = loadPlaywright();
-    const browser = await chromium.launch({
+    return chromium.launch({
       executablePath: input.executable,
       env: input.env,
       headless: true,
@@ -429,18 +429,15 @@ export class ServerBrowserContexts {
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
       ],
     });
-    try {
-      const context = await browser.newContext({
-        viewport: { width: 1280, height: 800 },
-        serviceWorkers: "block",
-        acceptDownloads: false,
-        userAgent: "ChromeriaResearch/1.0 (+https://github.com/toolboxmd/chromeria)",
-      });
-      return { context, close: () => browser.close() };
-    } catch (cause) {
-      await browser.close().catch(constVoid);
-      throw cause;
-    }
+  }
+
+  static publicContext(browser: Browser) {
+    return browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      serviceWorkers: "block",
+      acceptDownloads: false,
+      userAgent: "ChromeriaResearch/1.0 (+https://github.com/toolboxmd/chromeria)",
+    });
   }
 
   private readonly options: Options;
@@ -756,7 +753,8 @@ export class ServerBrowserContexts {
     if (delay === undefined || this.closing || this.endingContexts.has(context)) return;
     this.clearProfileClose(context);
     const timer = setTimeout(() => {
-      if (this.profileCloseTimers.get(context) === timer) this.profileCloseTimers.delete(context);
+      if (this.profileCloseTimers.get(context) !== timer) return;
+      this.profileCloseTimers.delete(context);
       void this.retireProfile(context);
     }, delay);
     timer.unref();
@@ -793,9 +791,11 @@ export class ServerBrowserContexts {
     if (
       this.closing ||
       this.endingContexts.has(context) ||
-      context.pages().some((open) => open !== page) ||
-      this.options.isProfileIdle?.(meta.profileId, context) === false
-    ) {
+      context.pages().some((open) => open !== page)
+    )
+      return;
+    if (this.options.isProfileIdle?.(meta.profileId, context) === false) {
+      this.scheduleProfileClose(context);
       return;
     }
     this.contexts.delete(meta.key);
@@ -846,7 +846,10 @@ export class ServerBrowserContexts {
     this.reserved.set(context, reserved);
     page.once("close", () => {
       if (this.reserved.get(context) !== reserved || this.endingContexts.has(context)) return;
-      const replacement = context.newPage().then((next) => this.keepReserved(context, next));
+      const replacement = context.newPage().then((next) => {
+        this.scheduleProfileClose(context);
+        return this.keepReserved(context, next);
+      });
       this.reserved.set(context, replacement);
       void replacement.catch(constVoid);
     });

@@ -144,16 +144,43 @@ const PAGE_TEXT_FIELDS = new Set([
  * Replaces every filled value in a browser reply's page text. What a page script returned sits
  * under a `value` key and is masked whole, object keys included.
  */
+const compileMask = (values: readonly string[]) => {
+  // Avoid constructing an unbounded pattern. V8 may also reject it lazily on first use.
+  if (values.reduce((n, value) => n + value.length, 0) > 8192) return null;
+  try {
+    const pattern = new RegExp(
+      values.map((value) => Array.from(value, characterPattern).join("")).join("|"),
+      "g",
+    );
+    pattern.test("");
+    return pattern;
+  } catch {
+    return null;
+  }
+};
+
+const masks = new WeakMap<Set<string>, { values: string[]; pattern: RegExp | null }>();
 export const maskFilledValues = <A>(result: A, values: Iterable<string>): A => {
-  // Longest first, so a value that contains another one is masked whole.
-  const patterns = [...new Set(values)]
-    .toSorted((left, right) => right.length - left.length)
-    .map((value) => Array.from(value, characterPattern).join(""));
-  if (patterns.length === 0) return result;
-  const filled = new RegExp(patterns.join("|"), "g");
+  const ordered = [...new Set(values)].filter(Boolean).toSorted((a, b) => b.length - a.length);
+  if (!ordered.length) return result;
+  const cached = values instanceof Set ? masks.get(values) : undefined;
+  const filled =
+    cached &&
+    cached.values.length === ordered.length &&
+    ordered.every((value, i) => value === cached.values[i])
+      ? cached.pattern
+      : compileMask(ordered);
+  if (values instanceof Set && (!cached || cached.pattern !== filled))
+    masks.set(values, { values: ordered, pattern: filled });
   const mask = (value: unknown, fromPage: boolean): unknown => {
-    if (typeof value === "string")
-      return fromPage ? value.replace(filled, FILLED_PLACEHOLDER) : value;
+    if (typeof value === "string") {
+      if (!fromPage) return value;
+      try {
+        return filled ? value.replace(filled, FILLED_PLACEHOLDER) : FILLED_PLACEHOLDER;
+      } catch {
+        return FILLED_PLACEHOLDER;
+      }
+    }
     if (Array.isArray(value)) return value.map((entry) => mask(entry, fromPage));
     if (typeof value !== "object" || value === null) return value;
     const prototype = Object.getPrototypeOf(value);

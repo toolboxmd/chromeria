@@ -1127,6 +1127,7 @@ const make = Effect.gen(function* () {
   const siteHolds = new SiteHolds();
   // A tab holding its site waits for the person, so no automatic cleanup closes it.
   const mayCloseSettledTab = (tab: ServerTab) =>
+    tab.desktop === null &&
     tab.control.agentId !== null &&
     tab.control.controller === null &&
     tab.viewers.size === 0 &&
@@ -5294,11 +5295,13 @@ const make = Effect.gen(function* () {
     [...filledValues.values()]
       .filter((filled) => filled.threadId === threadId)
       .map((filled) => filled.values);
-  const maskFilled = <A>(result: A, filled: ReadonlyArray<Set<string>>) =>
-    maskFilledValues(
+  const maskFilled = <A>(result: A, filled: ReadonlyArray<Set<string>>) => {
+    const groups = [...new Set(filled)].filter((group) => group.size > 0);
+    return maskFilledValues(
       result,
-      filled.flatMap((values) => [...values]),
+      groups.length === 1 ? groups[0]! : groups.flatMap((group) => [...group]),
     );
+  };
 
   const handleRequest = Effect.fn("ServerBrowser.handleRequest")(
     function* (connectionId: string, request: PreviewAutomationRequest) {

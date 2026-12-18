@@ -376,7 +376,31 @@ describe("CDP relay reconnects", () => {
         JSON.stringify({ id: 2, method: "Runtime.enable", sessionId: "t3-preview-page" }),
       );
       await settle();
-      return written.filter((m) => m["method"] === "Runtime.executionContextCreated");
+      for (const id of [3, 5]) {
+        current.receive(
+          JSON.stringify({
+            id,
+            method: "Target.attachToTarget",
+            params: { targetId: "GUEST-TARGET" },
+          }),
+        );
+        await settle();
+        const { sessionId } = written.find((m) => m["id"] === id)!["result"] as {
+          sessionId: string;
+        };
+        const start = written.length;
+        current.receive(JSON.stringify({ id: id + 1, method: "Runtime.enable", sessionId }));
+        await settle();
+        expect(written.slice(start)).toContainEqual({
+          method: "Runtime.executionContextCreated",
+          params: context,
+          sessionId,
+        });
+      }
+      return written.filter(
+        (m) =>
+          m["method"] === "Runtime.executionContextCreated" && m["sessionId"] === "t3-preview-page",
+      );
     };
     const expected = [
       {
