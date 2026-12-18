@@ -1234,7 +1234,7 @@ const make = Effect.gen(function* () {
     // The creation binding predates any descendants that inherit the same record.
     const [birth] = yield* sql<{
       thread_id: ThreadId;
-    }>`SELECT thread_id FROM peer_thread_authority WHERE record_id=${recordId} ORDER BY rowid LIMIT 1`.pipe(
+    }>`SELECT thread_id FROM peer_thread_authority WHERE record_id=${recordId} AND thread_id GLOB 'mcp:launch:*' ORDER BY rowid LIMIT 1`.pipe(
       Effect.mapError(unavailable),
     );
     if (birth === undefined) return undefined;
