@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -110,7 +111,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerSecretStor
         yield* Fiber.join(creating);
 
         assert.isTrue(Option.isNone(midWrite));
-        if (process.platform !== "win32") {
+        if ((yield* HostProcess.Platform) !== "win32") {
           assert.include(syncedEntries, "session-signing-key.bin");
           assert.isTrue(syncedEntries.some((name) => name.endsWith(".tmp")));
         }
