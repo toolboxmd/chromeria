@@ -758,14 +758,14 @@ export function WorktreeCleanupSection() {
               }
             />
             <SettingsRow
-              title={gt`Delete merged worktrees`}
+              title={gt`Delete merged or closed PR worktrees`}
               status={ruleStatus("worktreeOnMerge")}
               managedPaths={lockablePath("worktreeOnMerge")}
-              description={gt`Remove worktrees whose pull request is merged and whose commits are included in the default branch.`}
+              description={gt`Remove clean, pushed worktrees whose pull request was merged or closed without merge. Branches are kept.`}
               serverScoped={!isProjectScope}
               control={
                 <Switch
-                  aria-label={gt`Delete merged worktrees`}
+                  aria-label={gt`Delete merged or closed PR worktrees`}
                   checked={settings.worktreeOnMerge}
                   onCheckedChange={(worktreeOnMerge) => updateWorktree({ worktreeOnMerge })}
                 />
@@ -846,7 +846,7 @@ export function WorktreeCleanupSection() {
                   managedPaths={lockablePath("worktreeKeepWhen")}
                   description={
                     settings.worktreeKeepWhen === "any-local-files"
-                      ? gt`Includes ignored files, except node_modules.`
+                      ? gt`Includes ignored files, except regenerable caches and build outputs.`
                       : settings.worktreeKeepWhen === "tracked-changes"
                         ? gt`Deletes untracked and ignored files, including .env.`
                         : gt`Keeps edits and untracked files. Deletes ignored files, including .env.`
