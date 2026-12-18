@@ -1,4 +1,5 @@
 import * as Digest from "effect/crypto/Digest";
+import * as Semaphore from "effect/Semaphore";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { routineSpan } from "@t3tools/shared/observability";
 import * as RemoteSecretPersistence from "../secrets/remoteSecretPersistence.ts";
@@ -252,6 +253,7 @@ class SupersedingRunContext extends Context.Reference<SupersedingRunInfo | undef
 interface VerificationCacheState {
   readonly sessions: Map<string, OrchestratorMcpFailure | null>;
   readonly enrolled: Set<string>;
+  readonly records: Map<string, ExecutionRecord>;
   readonly validations: Map<string, Deferred.Deferred<PeerCeiling, OrchestratorMcpFailure>>;
   readonly targets: Map<string, ThreadId | undefined>;
   readonly launchedTargets: Map<string, boolean>;
@@ -418,6 +420,7 @@ export class PeerAuthority extends Context.Service<
     readonly exchange: (
       scope: Invocation.McpInvocationScope,
       input: Exchange,
+      transport?: "stream" | "poll",
     ) => Effect.Effect<typeof ExchangeResult.Type, OrchestratorMcpFailure>;
     readonly process: (
       peer: EnvironmentId,
@@ -492,6 +495,7 @@ export class PeerAuthority extends Context.Service<
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
     readonly onControlStreamOpen?: (sessionId: string) => Effect.Effect<void>;
+    readonly onControlStreamClose?: (sessionId: string) => Effect.Effect<void>;
   }
 >()("t3/peer/PeerAuthority") {}
 
@@ -580,19 +584,23 @@ const make = Effect.gen(function* () {
     digest
       .digest(Digest.sha256, new TextEncoder().encode(json(value)))
       .pipe(Effect.map(Hex.encode), Effect.orDie);
-  const recordCache = new Map<string, ExecutionRecord>();
-  const cacheRecord = (record: ExecutionRecord) => {
-    if (recordCache.size >= 2048 && !recordCache.has(record.id)) {
-      const oldest = recordCache.keys().next().value;
-      if (oldest !== undefined) recordCache.delete(oldest);
+  // Tracks content-addressed `context:<hash>` conjunction IDs already written to SQLite
+  // so repeated `forThread` reads do not run redundant `INSERT ... ON CONFLICT DO NOTHING` writes.
+  const savedConjunctionIds = new Set<string>();
+  const rememberSavedConjunction = (id: string) => {
+    if (!id.startsWith("context:")) return;
+    if (savedConjunctionIds.size >= 2048 && !savedConjunctionIds.has(id)) {
+      const oldest = savedConjunctionIds.keys().next().value;
+      if (oldest !== undefined) savedConjunctionIds.delete(oldest);
     }
-    recordCache.set(record.id, record);
+    savedConjunctionIds.add(id);
   };
   const read: (id: string) => Effect.Effect<ExecutionRecord, OrchestratorMcpFailure> = Effect.fn(
     "PeerAuthority.read",
     { attributes: routineSpan },
   )(function* (id: string) {
-    const cached = recordCache.get(id);
+    const cache = yield* VerificationCache;
+    const cached = cache?.records.get(id);
     if (cached !== undefined) return cached;
     const rows = yield* sql<{
       record_json: string;
@@ -601,13 +609,15 @@ const make = Effect.gen(function* () {
     );
     if (!rows[0]) return yield* denied("Unknown peer authority record.");
     const decoded = yield* decodeAuthority(rows[0].record_json).pipe(Effect.mapError(unavailable));
-    cacheRecord(decoded);
+    rememberSavedConjunction(decoded.id);
+    cache?.records.set(id, decoded);
     return decoded;
   });
   const save = (record: ExecutionRecord) =>
-    recordCache.has(record.id)
+    savedConjunctionIds.has(record.id)
       ? Effect.void
       : sql`INSERT INTO peer_authority_records (id, record_json) VALUES (${record.id}, ${json(record)}) ON CONFLICT DO NOTHING`.pipe(
+          Effect.tap(() => Effect.sync(() => rememberSavedConjunction(record.id))),
           Effect.asVoid,
           Effect.mapError(unavailable),
         );
@@ -739,6 +749,7 @@ const make = Effect.gen(function* () {
   const makeVerificationCacheState = (): VerificationCacheState => ({
     sessions: new Map(),
     enrolled: new Set(),
+    records: new Map(),
     validations: new Map(),
     targets: new Map(),
     launchedTargets: new Map(),
@@ -919,69 +930,96 @@ const make = Effect.gen(function* () {
   interface TransientControlFrame {
     readonly frame: Frame;
     readonly frameJson: string;
-    delivered: boolean;
+    deliveredBy: "stream" | "poll" | null;
     answer: typeof Answer.fields.result.Type | undefined;
   }
   const transientFrames = new Map<string, Map<string, TransientControlFrame>>();
-  const onControlStreamOpen: NonNullable<PeerAuthority["Service"]["onControlStreamOpen"]> =
-    Effect.fn("PeerAuthority.onControlStreamOpen")(function* (sessionId) {
-      const mailbox = transientFrames.get(sessionId);
-      if (mailbox === undefined || mailbox.size === 0) return;
-      let reset = false;
-      for (const entry of mailbox.values()) {
-        if (entry.answer === undefined && entry.delivered) {
-          entry.delivered = false;
-          reset = true;
-        }
+  const transientSemaphores = new Map<string, Semaphore.Semaphore>();
+  const transientSemaphoreFor = (sessionId: string) => {
+    let sem = transientSemaphores.get(sessionId);
+    if (sem === undefined) {
+      sem = Semaphore.makeUnsafe(24);
+      transientSemaphores.set(sessionId, sem);
+    }
+    return sem;
+  };
+  const resetTransientDelivery = Effect.fn("PeerAuthority.resetTransientDelivery")(function* (
+    sessionId: string,
+    onlyTransport?: "stream",
+  ) {
+    const mailbox = transientFrames.get(sessionId);
+    if (mailbox === undefined || mailbox.size === 0) return;
+    let reset = false;
+    for (const entry of mailbox.values()) {
+      if (
+        entry.answer === undefined &&
+        entry.deliveredBy !== null &&
+        (onlyTransport === undefined || entry.deliveredBy === onlyTransport)
+      ) {
+        entry.deliveredBy = null;
+        reset = true;
       }
-      if (reset) yield* wake(`session:${sessionId}`);
-    });
+    }
+    if (reset) yield* wake(`session:${sessionId}`);
+  });
+  const onControlStreamOpen: NonNullable<PeerAuthority["Service"]["onControlStreamOpen"]> = (
+    sessionId,
+  ) => resetTransientDelivery(sessionId);
+  const onControlStreamClose: NonNullable<PeerAuthority["Service"]["onControlStreamClose"]> = (
+    sessionId,
+  ) => resetTransientDelivery(sessionId, "stream");
   const ask = Effect.fn("PeerAuthority.ask")(function* (
     sessionId: string,
     frame: Frame,
     pendingReceipt?: unknown,
   ) {
     yield* activeSession(sessionId);
-    const responseSignal = yield* signalFor(`frame:${frame.id}`);
     if (frame.body.type === "validate" && pendingReceipt === undefined) {
       const serialized = json(frame);
-      return yield* Effect.gen(function* () {
-        let mailbox = transientFrames.get(sessionId);
-        if (mailbox === undefined) {
-          mailbox = new Map();
-          transientFrames.set(sessionId, mailbox);
-        }
-        const existing = mailbox.get(frame.id);
-        let entry: TransientControlFrame;
-        if (existing !== undefined) {
-          if (existing.frameJson !== serialized)
-            return yield* denied("The control request identity was reused with changed input.");
-          entry = existing;
-        } else {
-          if (mailbox.size >= 32) return yield* unavailable();
-          entry = { frame, frameJson: serialized, delivered: false, answer: undefined };
-          mailbox.set(frame.id, entry);
-        }
-        yield* wake(`session:${sessionId}`);
-        if (entry.answer === undefined) {
-          yield* wait(`frame:${frame.id}`, responseSignal, 25_000);
-        }
-        if (entry.answer === undefined) return yield* unavailable();
-        yield* activeSession(sessionId);
-        if (!entry.answer.ok) return yield* denied(entry.answer.message);
-        return entry.answer.value;
-      }).pipe(
-        Effect.ensuring(releaseSignal(`frame:${frame.id}`, responseSignal)),
-        Effect.ensuring(
-          Effect.sync(() => {
-            const mailbox = transientFrames.get(sessionId);
-            if (mailbox === undefined) return;
-            mailbox.delete(frame.id);
-            if (mailbox.size === 0) transientFrames.delete(sessionId);
-          }),
-        ),
+      const semaphore = transientSemaphoreFor(sessionId);
+      return yield* semaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const responseSignal = yield* signalFor(`frame:${frame.id}`);
+          return yield* Effect.gen(function* () {
+            let mailbox = transientFrames.get(sessionId);
+            if (mailbox === undefined) {
+              mailbox = new Map();
+              transientFrames.set(sessionId, mailbox);
+            }
+            const existing = mailbox.get(frame.id);
+            let entry: TransientControlFrame;
+            if (existing !== undefined) {
+              if (existing.frameJson !== serialized)
+                return yield* denied("The control request identity was reused with changed input.");
+              entry = existing;
+            } else {
+              if (mailbox.size >= 32) return yield* unavailable();
+              entry = { frame, frameJson: serialized, deliveredBy: null, answer: undefined };
+              mailbox.set(frame.id, entry);
+            }
+            yield* wake(`session:${sessionId}`);
+            if (entry.answer === undefined) {
+              yield* wait(`frame:${frame.id}`, responseSignal, 25_000);
+            }
+            if (entry.answer === undefined) return yield* unavailable();
+            yield* activeSession(sessionId);
+            if (!entry.answer.ok) return yield* denied(entry.answer.message);
+            return entry.answer.value;
+          }).pipe(
+            Effect.ensuring(releaseSignal(`frame:${frame.id}`, responseSignal)),
+            Effect.ensuring(
+              Effect.sync(() => {
+                const mailbox = transientFrames.get(sessionId);
+                if (mailbox === undefined) return;
+                mailbox.delete(frame.id);
+                if (mailbox.size === 0) transientFrames.delete(sessionId);
+              }),
+            ),
+          );
+        }),
       );
     }
+    const responseSignal = yield* signalFor(`frame:${frame.id}`);
     return yield* Effect.gen(function* () {
       yield* sql`INSERT INTO peer_control_frames (id, session_id, frame_json)
         SELECT ${frame.id}, ${sessionId}, ${json(frame)}
@@ -1034,7 +1072,7 @@ const make = Effect.gen(function* () {
     );
   });
   const exchange: PeerAuthority["Service"]["exchange"] = Effect.fn("PeerAuthority.exchange")(
-    function* (scope, input) {
+    function* (scope, input, transport = "poll") {
       if (input.answers.length > 32) return yield* denied("Too many peer control answers.");
       yield* enroll(scope, input);
       if (scope.client?.linked !== true) return yield* denied("An authenticated peer is required.");
@@ -1053,14 +1091,23 @@ const make = Effect.gen(function* () {
         yield* wake(`frame:${answer.id}`);
       }
       const skipTransientDelivery = input.wait === false && input.answers.length > 0;
+      if (!skipTransientDelivery && transport === "poll" && mailbox !== undefined) {
+        // A peer falling back from a lost or half-open SSE stream to POST polling
+        // must immediately recover any unacknowledged frames previously sent over SSE.
+        for (const entry of mailbox.values()) {
+          if (entry.answer === undefined && entry.deliveredBy === "stream") {
+            entry.deliveredBy = null;
+          }
+        }
+      }
       const takeTransient = (): Array<Frame> => {
         if (skipTransientDelivery) return [];
         const current = transientFrames.get(sessionId);
         if (current === undefined || current.size === 0) return [];
         const frames: Array<Frame> = [];
         for (const entry of current.values()) {
-          if (entry.answer === undefined && !entry.delivered) {
-            entry.delivered = true;
+          if (entry.answer === undefined && entry.deliveredBy === null) {
+            entry.deliveredBy = transport;
             frames.push(entry.frame);
             if (frames.length >= 32) break;
           }
@@ -1416,8 +1463,9 @@ const make = Effect.gen(function* () {
     status === "running" ||
     status === "waiting" ||
     (allowQueued && status === "queued");
-  // Matches direct equality or a same-peer run-inputs conjunction containing targetRecordId
-  // with no foreign-peer contributors (preserving joint A+D denial).
+  // Matches direct equality or a run-inputs conjunction where every contributor
+  // shares both the peer sessionId and originating requestOwner.namespace (preserving
+  // foreign-thread steer and joint-peer denials).
   const recordMatchesSamePeer = Effect.fn("PeerAuthority.recordMatchesSamePeer")(function* (
     ownerRecordId: string,
     targetRecordId: string,
@@ -1429,13 +1477,16 @@ const make = Effect.gen(function* () {
     const target = yield* read(targetRecordId).pipe(Effect.option);
     if (Option.isNone(target) || !("envelope" in target.value) || target.value.sessionId === null)
       return false;
+    const targetNamespace = target.value.envelope.requestOwner?.namespace;
+    if (targetNamespace === undefined) return false;
     for (const id of owner.value.context.recordIds) {
       const member = yield* read(id).pipe(Effect.option);
       if (
         Option.isNone(member) ||
         !("envelope" in member.value) ||
         member.value.context !== undefined ||
-        member.value.sessionId !== target.value.sessionId
+        member.value.sessionId !== target.value.sessionId ||
+        member.value.envelope.requestOwner?.namespace !== targetNamespace
       )
         return false;
     }
@@ -1705,7 +1756,9 @@ const make = Effect.gen(function* () {
         (coverage === undefined || coverage.size === 0)
           ? [
               record.id,
-              "certificateId" in record || record.context !== undefined ? purpose : "",
+              "certificateId" in record || record.context !== undefined || record.parentId !== null
+                ? purpose
+                : "",
               capabilityView,
               activeLaunchThreadId ?? "",
               coverage?.callerThreadId ?? "",
@@ -1716,7 +1769,7 @@ const make = Effect.gen(function* () {
               retainedForKey === undefined ? "" : json(retainedForKey),
               supersededForKey === undefined
                 ? ""
-                : `${supersededForKey.localRecordId ?? ""}:${json(supersededForKey.envelope)}`,
+                : `${supersededForKey.localRecordId ?? ""}:${supersededForKey.launchThreadId ?? ""}:${json(supersededForKey.envelope)}`,
             ].join("\0")
           : undefined;
       if (cache !== undefined && cacheKey !== undefined) {
@@ -1842,7 +1895,7 @@ const make = Effect.gen(function* () {
           Effect.flatMap(read(id), (member) =>
             validate(member, stop, accepted, nextPurpose, historical, "contributor"),
           ),
-        { concurrency: "unbounded" },
+        { concurrency: 8 },
       );
       for (const memberCeiling of memberCeilings) ceiling = intersect(ceiling, memberCeiling);
       if (
@@ -1959,7 +2012,7 @@ const make = Effect.gen(function* () {
           Effect.flatMap(read(id), (member) =>
             validate(member, stop, accepted, purpose, replacements, capabilityView),
           ).pipe(Effect.result),
-        { concurrency: "unbounded" },
+        { concurrency: 8 },
       );
       for (const result of results) {
         if (result._tag === "Failure") return yield* result.failure;
@@ -5465,6 +5518,7 @@ const make = Effect.gen(function* () {
     withVerificationCache,
     withoutVerificationCache,
     onControlStreamOpen,
+    onControlStreamClose,
     browserExportGranted,
     authorizeVault,
     authorizeBrowserExport,

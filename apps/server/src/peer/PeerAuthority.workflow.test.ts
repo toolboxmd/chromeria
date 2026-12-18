@@ -5819,7 +5819,7 @@ it.live(
         });
         expect(childRename.isError, json(childRename.content)).not.toBe(true);
 
-        // Security invariants remain enforced: foreign thread send still denied.
+        // Security invariants remain enforced: foreign thread auto send AND steer both stay denied.
         const foreignSend = yield* nativeCall(a, other, "t3_thread_send", {
           environmentId: b.environmentId,
           threadId: keyedTarget,
@@ -5832,6 +5832,29 @@ it.live(
         const foreignDenied = yield* nativeCall(b, keyedTarget, "t3_queue_resume", {});
         expect(foreignDenied.isError, json(foreignDenied.content)).toBe(true);
         expect(json(foreignDenied.content)).toContain("The originating run is no longer active.");
+
+        // Foreign thread steering into a still-running launched target must also fail once launcher exited.
+        yield* activeProvider(b, keylessTarget);
+        const foreignSteer = yield* nativeCall(
+          a,
+          other,
+          "t3_thread_send",
+          {
+            environmentId: b.environmentId,
+            threadId: keylessTarget,
+            message: "Foreign steer into active launch",
+            mode: "steer",
+            clientRequestId: "i1412-foreign-steer",
+          },
+          new Set(["orchestration", "device"]),
+        );
+        expect(foreignSteer.isError, json(foreignSteer.content)).not.toBe(true);
+        yield* completeActive(a, other, "i1412-other-end");
+        const foreignSteerDenied = yield* nativeCall(b, keylessTarget, "device_list", {});
+        expect(foreignSteerDenied.isError, json(foreignSteerDenied.content)).toBe(true);
+        expect(json(foreignSteerDenied.content)).toContain(
+          "The originating run is no longer active.",
+        );
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
@@ -5969,6 +5992,49 @@ it.live(
         // 3 distinct leaf records (launch + steer1 + steer2): checkThread should ask at most once per distinct leaf.
         yield* c.authority.checkThread(leaf);
         expect(asks).toBeLessThanOrEqual(3);
+
+        // A large conjunction (> 32 contributors, above the per-session transient mailbox cap)
+        // must still validate cleanly without overflowing the control mailbox.
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("i1412-hop-a-bulk"),
+          threadId: parent,
+          messageId: MessageId.make("i1412-hop-a-bulk"),
+          text: "Bulk steers",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(a, parent);
+        const bulkLaunch = yield* nativeCall(a, parent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Bulk steered target",
+          message: "Run bulk",
+          clientRequestId: "i1412-bulk-launch",
+        });
+        expect(bulkLaunch.isError, json(bulkLaunch.content)).not.toBe(true);
+        const bulkTarget = (yield* decodeLaunchReceipt(bulkLaunch.structuredContent)).threadId;
+        yield* activate(b, bulkTarget);
+        yield* activeProvider(b, bulkTarget);
+        for (let i = 1; i <= 33; i++) {
+          const sent = yield* nativeCall(a, parent, "t3_thread_send", {
+            environmentId: b.environmentId,
+            threadId: bulkTarget,
+            message: `Bulk steer ${i}`,
+            mode: "steer",
+            clientRequestId: `i1412-bulk-steer-${i}`,
+          });
+          expect(sent.isError, `steer ${i}: ${json(sent.content)}`).not.toBe(true);
+        }
+        yield* completeActive(a, parent, "i1412-hop-a-bulk-end");
+        const bulkChecked = yield* Effect.result(b.authority.checkThread(bulkTarget));
+        expect(
+          bulkChecked._tag,
+          `bulk checkThread: ${bulkChecked._tag === "Failure" ? bulkChecked.failure.message : ""}`,
+        ).toBe("Success");
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
