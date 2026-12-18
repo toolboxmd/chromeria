@@ -7,7 +7,12 @@ import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { useProjects } from "~/state/entities";
 import { issueLinkEnvironment } from "~/state/issueLinks";
 import { useAtomCommand } from "~/state/use-atom-command";
-import { resolveIssueProject, type StartableIssue, startThreadFromIssue } from "./issueLinks.logic";
+import {
+  indexIssueProjects,
+  resolveIndexedIssueProject,
+  type StartableIssue,
+  startThreadFromIssue,
+} from "./issueLinks.logic";
 import { environmentIdsWithCapability } from "./issueList.logic";
 
 /**
@@ -21,13 +26,12 @@ export function useStartThreadFromIssue() {
   const link = useAtomCommand(issueLinkEnvironment.link, { reportFailure: true });
   const { environments } = useEnvironments();
   // A project on a server that keeps Issue links, when there is one, so the thread links at once.
-  const preferred = (() => {
-    const keepsLinks = new Set(environmentIdsWithCapability(environments, "issueLinks"));
-    return (project: { readonly environmentId: EnvironmentId }) =>
-      keepsLinks.has(project.environmentId);
-  })();
+  const keepsLinks = new Set(environmentIdsWithCapability(environments, "issueLinks"));
+  const preferred = (project: { readonly environmentId: EnvironmentId }) =>
+    keepsLinks.has(project.environmentId);
+  const indexedProjects = indexIssueProjects(projects, preferred);
 
-  const resolve = (issue: IssueKey) => resolveIssueProject(projects, issue, preferred);
+  const resolve = (issue: IssueKey) => resolveIndexedIssueProject(indexedProjects, issue);
 
   const start = (issue: StartableIssue) =>
     startThreadFromIssue(issue, {

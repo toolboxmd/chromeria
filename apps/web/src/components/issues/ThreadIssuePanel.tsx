@@ -30,7 +30,7 @@ export function ThreadIssuePanel({ environmentId, url }: { environmentId: string
     reference === null
       ? null
       : resolveIssuePanelEnvironment(reference, environmentId as EnvironmentId, projects, {
-          issues: environmentIdsWithCapability(environments, "issues"),
+          issues: environmentIdsWithCapability(environments, "githubIssues"),
           issueLinks: [...linkEnvironments],
         });
   const cwd =

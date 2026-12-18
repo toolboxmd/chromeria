@@ -91,6 +91,7 @@ describe("issueLinkCandidate", () => {
   it("leaves every other link alone", () => {
     for (const url of [
       "https://github.com/toolboxmd/t3code/pull/40",
+      "https://github.com/toolboxmd/t3code/issues/40#issuecomment-123",
       "https://github.com/toolboxmd/t3code",
       "https://gitlab.com/acme/web/-/issues/3",
       "https://codeberg.org/acme/web/issues/3",

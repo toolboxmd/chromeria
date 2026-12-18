@@ -36,7 +36,7 @@ export function usePaletteIssueThreads(query: string): ReadonlyArray<{
     const target = paletteIssueDetailTarget(
       settled,
       projects,
-      environmentIdsWithCapability(environments, "issues"),
+      environmentIdsWithCapability(environments, "githubIssues"),
       (issue) => loaded.has(issueKey(issue)),
     );
     return target === null ? [] : [target];

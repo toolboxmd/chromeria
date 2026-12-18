@@ -11,6 +11,8 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   buildIssueTree,
   collectIssueFacets,
+  environmentIdsWithCapability,
+  flattenIssueListRows,
   issueCountCertainty,
   issueCountsTotal,
   issueCountTargets,
@@ -22,6 +24,8 @@ import {
   matchesIssueFilters,
   mergeIssueLists,
   repositoryKey,
+  sameIssueRowGrouping,
+  sameIssueRowThreads,
   sortIssues,
   staleIssueCount,
   type EnvironmentIssueEntry,
@@ -29,7 +33,6 @@ import {
   type IssueListingScope,
   type IssueListTarget,
   type IssueTreeNode,
-  environmentIdsWithCapability,
 } from "./issueList.logic";
 
 const ENV_A = "env-a" as EnvironmentId;
@@ -135,8 +138,7 @@ describe("mergeIssueLists", () => {
       targets: [listing, continuation],
       rows: "pending",
     });
-    const first = mergeIssueLists([[ENV_A, pageOne]]);
-    expect(first?.nextCursors.get(ENV_A)).toEqual({ "github.com#0": "c1" });
+    expect(mergeIssueLists([[ENV_A, pageOne]])?.entries.map((row) => row.number)).toEqual([3]);
 
     answers.set(JSON.stringify(continuation), pageTwo);
     expect(issueListPages([listing], answerOf)).toEqual({
@@ -148,7 +150,6 @@ describe("mergeIssueLists", () => {
       [ENV_A, pageTwo],
     ]);
     expect(second?.entries.map((row) => row.number)).toEqual([3, 2]);
-    expect(second?.nextCursors.has(ENV_A)).toBe(false);
   });
 
   it("reads no cursor of a search twice, and a search that repeats one is not complete", () => {
@@ -787,10 +788,10 @@ describe("buildIssueTree", () => {
     ]);
   });
 
-  it("attaches a loaded child its parent's first page left out, and survives a cycle", () => {
+  it("attaches a loaded child its parent's first page left out, subtracts distinct displayed children, and survives a cycle", () => {
     const tree = buildIssueTree(
       [
-        entry(1, { subIssues: [link(2)], subIssueCount: 60, parent: null }),
+        entry(1, { subIssues: [link(2), link(2)], subIssueCount: 60, parent: null }),
         entry(2, { parent: link(1), subIssues: [link(1)], subIssueCount: 1 }),
         entry(70, { parent: link(1) }),
       ],
@@ -800,9 +801,9 @@ describe("buildIssueTree", () => {
       {
         key: "toolboxmd/t3code#1",
         loaded: true,
-        more: 59,
+        more: 58,
         children: [
-          { key: "toolboxmd/t3code#2", loaded: true },
+          { key: "toolboxmd/t3code#2", loaded: true, more: 1 },
           { key: "toolboxmd/t3code#70", loaded: true },
         ],
       },
@@ -811,20 +812,113 @@ describe("buildIssueTree", () => {
 });
 
 describe("environmentIdsWithCapability", () => {
-  const server = (id: string, capabilities: { issues?: boolean; issueLinks?: boolean } | null) => ({
+  const server = (
+    id: string,
+    capabilities: { issues?: boolean; githubIssues?: boolean; issueLinks?: boolean } | null,
+  ) => ({
     environmentId: id as EnvironmentId,
     serverConfig: capabilities === null ? null : { environment: { capabilities } },
   });
   const environments = [
-    server("upstream", {}),
-    server("fork-b", { issues: true, issueLinks: true }),
+    server("upstream", { issues: true }),
+    server("fork-b", { githubIssues: true, issueLinks: true }),
     server("connecting", null),
-    server("fork-a", { issues: true }),
+    server("fork-a", { githubIssues: true }),
   ];
 
   it("keeps only servers that advertise the capability, sorted", () => {
-    // Upstream and older servers would answer `issues.list` with an unknown-tag error.
-    expect(environmentIdsWithCapability(environments, "issues")).toEqual(["fork-a", "fork-b"]);
+    // Upstream servers advertise `issues`, not `githubIssues`, and answer `issues.*` with an unknown-tag error.
+    expect(environmentIdsWithCapability(environments, "githubIssues")).toEqual([
+      "fork-a",
+      "fork-b",
+    ]);
     expect(environmentIdsWithCapability(environments, "issueLinks")).toEqual(["fork-b"]);
+  });
+});
+
+describe("flattenIssueListRows", () => {
+  it("flattens expanded groups and omits rows under collapsed groups", () => {
+    const a = entry(1);
+    const b = entry(2);
+    const rows = flattenIssueListRows({
+      mode: "groups",
+      groups: [
+        { group: "agents-working", entries: [a] },
+        { group: "done", entries: [b] },
+      ],
+      collapsed: new Set(["done"]),
+      formatCount: (count) => String(count),
+    });
+    expect(
+      rows.map((row) =>
+        row.kind === "entry"
+          ? `${row.kind}:${row.entry.number}`
+          : row.kind === "group-header"
+            ? `${row.kind}:${row.group}:${row.collapsed}`
+            : row.kind,
+      ),
+    ).toEqual(["group-header:agents-working:false", "entry:1", "group-header:done:true"]);
+  });
+
+  it("flattens parent trees with depths, link-only children, and unlisted-children rows", () => {
+    const projects = new Set([repositoryKey("github.com", "toolboxmd/t3code")]);
+    const tree = buildIssueTree(
+      [
+        entry(10, {
+          subIssues: [
+            {
+              host: "github.com",
+              repository: "toolboxmd/t3code",
+              number: 11,
+              title: "Child",
+              url: "https://github.com/toolboxmd/t3code/issues/11",
+              state: "open",
+            },
+          ],
+          subIssueCount: 3,
+        }),
+      ],
+      projects,
+    );
+    const rows = flattenIssueListRows({ mode: "tree", tree });
+    expect(rows.map((row) => [row.kind, row.kind === "group-header" ? 0 : row.depth])).toEqual([
+      ["entry", 0],
+      ["link-only", 1],
+      ["unlisted-children", 1],
+    ]);
+  });
+});
+
+describe("sameIssueRowGrouping and sameIssueRowThreads", () => {
+  it("compares grouping and threads structurally without relying on object identity", () => {
+    const base = {
+      group: "agents-working" as const,
+      status: "in-progress" as const,
+      reason: { kind: "status" as const, status: "in-progress" as const, openBlockerCount: 1 },
+      target: {
+        kind: "thread" as const,
+        thread: { environmentId: ENV_A, id: "t-1" as never },
+      },
+    };
+    const cloned = structuredClone(base);
+    expect(sameIssueRowGrouping(base, cloned)).toBe(true);
+    expect(
+      sameIssueRowGrouping(base, {
+        ...cloned,
+        reason: { kind: "status", status: "in-progress", openBlockerCount: 2 },
+      }),
+    ).toBe(false);
+    expect(
+      sameIssueRowThreads(
+        [{ environmentId: ENV_A, id: "t-1" as never, title: "Fix" }],
+        [{ environmentId: ENV_A, id: "t-1" as never, title: "Fix" }],
+      ),
+    ).toBe(true);
+    expect(
+      sameIssueRowThreads(
+        [{ environmentId: ENV_A, id: "t-1" as never, title: "Fix" }],
+        [{ environmentId: ENV_A, id: "t-1" as never, title: "Renamed" }],
+      ),
+    ).toBe(false);
   });
 });

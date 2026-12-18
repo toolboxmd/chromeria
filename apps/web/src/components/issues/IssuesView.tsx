@@ -1,3 +1,4 @@
+import { LegendList } from "@legendapp/list/react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   type EnvironmentId,
@@ -30,6 +31,7 @@ import { memo, useEffect, useRef, useState, type MouseEvent, type ReactNode } fr
 
 import { RelativeTime } from "~/components/RelativeTime";
 import { isElectron } from "~/env";
+import { useStableCallback } from "~/hooks/useStableCallback";
 import { useOpenChangeRequestLink } from "~/lib/openPullRequestLink";
 import { cn } from "~/lib/utils";
 import { PULL_REQUESTS_PANEL_REF } from "~/rightPanelStore";
@@ -64,19 +66,26 @@ import {
   buildIssueTree,
   collectIssueFacets,
   environmentIdsWithCapability,
+  flattenIssueListRows,
   issueCountCertainty,
   issueKey,
   issueNumbersLine,
   matchesIssueFilters,
   repositoryKey,
+  sameIssueRowGrouping,
+  sameIssueRowThreads,
   sortIssues,
   staleIssueCount,
   type EnvironmentIssueEntry,
-  type IssueTreeNode,
+  type IssueListRow,
   type MarkedIssueCount,
 } from "./issueList.logic";
 import { publishIssuePaletteSource } from "./issuePaletteStore";
-import { issueMarkdownCwd, resolveIssuePanelEnvironment } from "./issueLinks.logic";
+import {
+  issueMarkdownCwd,
+  resolveIssuePanelEnvironment,
+  runStartFromIssueEntry,
+} from "./issueLinks.logic";
 import {
   ISSUE_GROUP_PRESENTATION,
   IssueGroupGlyph,
@@ -156,6 +165,7 @@ interface SelectedIssue {
   readonly reference: GitHubIssueRef;
 }
 
+const NO_ENTRIES: ReadonlyArray<EnvironmentIssueEntry> = [];
 const NO_THREADS: ReadonlyArray<IssueRowThread> = [];
 const NO_LOGINS: ReadonlySet<string> = new Set();
 const NO_LINKED_PULL_REQUESTS: ReadonlyMap<string, IssuePullRequest> = new Map();
@@ -179,7 +189,7 @@ export function IssuesView() {
   const gt = useGT();
   const messages = useMessages();
   const { environments } = useEnvironments();
-  const environmentIds = environmentIdsWithCapability(environments, "issues");
+  const environmentIds = environmentIdsWithCapability(environments, "githubIssues");
   const capabilityKnown = environments.some((environment) => environment.serverConfig !== null);
   const projects = useProjects();
   const projectsKnown = useAllEnvironmentShellsBootstrapped();
@@ -214,7 +224,7 @@ export function IssuesView() {
       search.selectedEnvironmentId,
       projects,
       {
-        issues: environmentIdsWithCapability(environments, "issues"),
+        issues: environmentIdsWithCapability(environments, "githubIssues"),
         issueLinks: environmentIdsWithCapability(environments, "issueLinks"),
       },
     );
@@ -263,7 +273,8 @@ export function IssuesView() {
   };
 
   const linkEnvironments = new Set(environmentIdsWithCapability(environments, "issueLinks"));
-  const rowThreads = useIssueRowThreads(data?.entries ?? [], linkEnvironments);
+  const entries = data?.entries ?? NO_ENTRIES;
+  const rowThreads = useIssueRowThreads(entries, linkEnvironments);
   const { threadsByIssue, working, waiting } = rowThreads;
   // A row's group is computed from every row, the pull requests every page carries and every
   // row's threads, so a group count can move either way until all of them are read. The total
@@ -279,16 +290,18 @@ export function IssuesView() {
       : rowCertainty;
   const facts = (() => {
     const byKey = new Map<string, IssueRowFacts>();
-    for (const entry of data?.entries ?? []) {
-      const threads = threadsByIssue.get(issueKey(entry)) ?? NO_THREADS;
-      byKey.set(issueKey(entry), {
+    if (data === null) return byKey;
+    for (const entry of data.entries) {
+      const key = issueKey(entry);
+      const threads = threadsByIssue.get(key) ?? NO_THREADS;
+      byKey.set(key, {
         threads,
         grouping: issueGroupOf(
           issueGroupInputOf(entry, threads, {
             working,
             waiting,
-            linkedPullRequests: data!.linkedPullRequests,
-            trustedLogins: data!.trustedLogins.get(issueKey(entry)) ?? NO_LOGINS,
+            linkedPullRequests: data.linkedPullRequests,
+            trustedLogins: data.trustedLogins.get(key) ?? NO_LOGINS,
           }),
         ),
       });
@@ -300,7 +313,7 @@ export function IssuesView() {
 
   const visible =
     data === null
-      ? []
+      ? NO_ENTRIES
       : sortIssues(
           data.entries.filter((entry) => {
             if (!matchesIssueFilters(entry, filters)) return false;
@@ -317,45 +330,73 @@ export function IssuesView() {
     : groupIssues(visible, (entry) => factsOf(entry).grouping.group);
   // The line of numbers counts every loaded row and each repository once, whatever the filters
   // that only narrow the rows shown.
-  const openCount = (data?.entries ?? []).filter((entry) => entry.state === "open").length;
-  const staleCount = staleIssueCount(data?.entries ?? [], now);
-  const facets = collectIssueFacets(data?.entries ?? []);
+  const openCount = entries.filter((entry) => entry.state === "open").length;
+  const staleCount = staleIssueCount(entries, now);
+  const facets = collectIssueFacets(entries);
   const projectRepositories = new Set(
     (data?.repositories ?? []).map((repository) =>
       repositoryKey(repository.host, repository.repository),
     ),
   );
   const tree = preferences.groupByParent ? buildIssueTree(visible, projectRepositories) : null;
+  const flattenedRows =
+    tree === null
+      ? flattenIssueListRows({
+          mode: "groups",
+          groups: groups ?? [],
+          collapsed,
+          formatCount: (count) => marked(count, groupCertainty),
+        })
+      : flattenIssueListRows({ mode: "tree", tree });
 
-  const open = (entry: EnvironmentIssueEntry) =>
-    select({ environmentId: entry.environmentId, url: entry.url });
-  const openThread = (thread: IssueThreadRef) =>
-    void navigate({
-      to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.id)),
-    });
+  const open = useStableCallback((entry: EnvironmentIssueEntry) =>
+    select({ environmentId: entry.environmentId, url: entry.url }),
+  );
+  const openThread = useStableCallback(
+    (thread: IssueThreadRef) =>
+      void navigate({
+        to: "/$environmentId/$threadId",
+        params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.id)),
+      }),
+  );
   // The side panel's opener: the in-app panel where a server reads the pull request, else GitHub.
-  const openPullRequest = useOpenChangeRequestLink(undefined, PULL_REQUESTS_PANEL_REF);
+  const openPullRequestLatest = useOpenChangeRequestLink(undefined, PULL_REQUESTS_PANEL_REF);
+  const openPullRequest = useStableCallback((event: MouseEvent<HTMLElement>, url: string) =>
+    openPullRequestLatest(event, url),
+  );
   const { resolve: resolveStart, start: startFromIssue } = useStartThreadFromIssue();
   const readDetail = useAtomCommand(issueDetailRead, { reportFailure: false });
   // The row whose thread is being started; its button waits and repeat clicks do nothing.
   const [startingKey, setStartingKey] = useState<string | null>(null);
   const starting = useRef(false);
   // The list carries no bodies; read the one Issue, and start with title and URL if that fails.
-  const startFromEntry = async (entry: EnvironmentIssueEntry) => {
-    if (starting.current) return;
-    starting.current = true;
-    setStartingKey(issueKey(entry));
+  const startFromEntry = useStableCallback(async (entry: EnvironmentIssueEntry) => {
     const reference = { host: entry.host, repository: entry.repository, number: entry.number };
-    const detail = await readDetail({ environmentId: entry.environmentId, input: reference });
-    await startFromIssue({
-      ...reference,
-      url: entry.url,
-      title: entry.title,
-      body: detail._tag === "Success" ? detail.value.body : null,
-    }).finally(() => {
-      starting.current = false;
-      setStartingKey(null);
+    await runStartFromIssueEntry({
+      isLocked: () => starting.current,
+      lock: () => {
+        starting.current = true;
+        setStartingKey(issueKey(entry));
+      },
+      unlock: () => {
+        starting.current = false;
+        setStartingKey(null);
+      },
+      readDetail: () => readDetail({ environmentId: entry.environmentId, input: reference }),
+      startFromIssue: (body) =>
+        startFromIssue({
+          ...reference,
+          url: entry.url,
+          title: entry.title,
+          body,
+        }),
+    });
+  });
+  const toggleGroup = (group: IssueGroup) => {
+    setCollapsed((previous) => {
+      const next = new Set(previous);
+      if (!next.delete(group)) next.add(group);
+      return next;
     });
   };
   const startDisabledReason = (entry: EnvironmentIssueEntry) => {
@@ -364,6 +405,7 @@ export function IssuesView() {
   };
   const renderRow = (entry: EnvironmentIssueEntry, showGroupLabel: boolean) => {
     const { grouping, threads } = factsOf(entry);
+    const key = issueKey(entry);
     return (
       <IssueRow
         entry={entry}
@@ -371,9 +413,9 @@ export function IssuesView() {
         showGroupLabel={showGroupLabel}
         threads={threads}
         showProject={projectRepositories.size > 1}
-        selected={selectedKey === issueKey(entry)}
+        selected={selectedKey === key}
         startDisabledReason={startDisabledReason(entry)}
-        starting={startingKey === issueKey(entry)}
+        starting={startingKey === key}
         startBusy={startingKey !== null}
         onOpen={open}
         onOpenThread={openThread}
@@ -381,6 +423,79 @@ export function IssuesView() {
         onStart={startFromEntry}
       />
     );
+  };
+  const renderFlattenedRow = ({ item }: { readonly item: IssueListRow }) => {
+    switch (item.kind) {
+      case "group-header":
+        return (
+          <button
+            type="button"
+            aria-expanded={!item.collapsed}
+            className="flex w-full items-center gap-1.5 px-2 pt-3 pb-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+            onClick={() => toggleGroup(item.group)}
+          >
+            <ChevronRightIcon
+              aria-hidden
+              className={cn("size-3.5 transition-transform", !item.collapsed && "rotate-90")}
+            />
+            <IssueGroupGlyph group={item.group} className="size-3.5" />
+            <span>{messages(ISSUE_GROUP_PRESENTATION[item.group].label)}</span>
+            <span className="tabular-nums">{item.count}</span>
+          </button>
+        );
+      case "entry":
+        return (
+          <div
+            style={{
+              paddingLeft: item.depth === 0 ? undefined : `${Math.min(item.depth, 6) * 1.25}rem`,
+            }}
+          >
+            {renderRow(item.entry, item.showGroupLabel)}
+          </div>
+        );
+      case "link-only":
+        return (
+          <div
+            style={{
+              paddingLeft: item.depth === 0 ? undefined : `${Math.min(item.depth, 6) * 1.25}rem`,
+            }}
+          >
+            <a
+              href={item.link.url}
+              target="_blank"
+              rel="noreferrer"
+              className={cn(
+                PULL_REQUEST_ROW_CLASS,
+                "px-2 text-muted-foreground hover:bg-accent/50",
+              )}
+            >
+              <IssueStateGlyph state={item.link.state} className="opacity-70" />
+              <span className="min-w-0 flex-1 truncate text-sm">
+                <span className={PULL_REQUEST_ROW_NUMBER_CLASS}>
+                  {item.link.repository}#{item.link.number}
+                </span>{" "}
+                {item.link.title}
+              </span>
+              {item.outsideProjects ? (
+                <span className="shrink-0 rounded-sm border border-border px-1 text-2xs">
+                  <T>Outside your projects</T>
+                </span>
+              ) : null}
+              <ExternalLinkIcon aria-hidden className="size-3 shrink-0" />
+            </a>
+          </div>
+        );
+      case "unlisted-children":
+        return (
+          <div
+            className="flex items-center gap-1 px-2 py-1 text-2xs text-muted-foreground"
+            style={{ paddingLeft: `${Math.min(item.depth, 6) * 1.25 + 0.5}rem` }}
+          >
+            <CornerDownRightIcon aria-hidden className="size-3" />
+            {gt`${plural({ count: item.count }, { one: part`${{ count: item.count }} more sub-Issues on GitHub`, other: part`${{ count: item.count }} more sub-Issues on GitHub` })}`}
+          </div>
+        );
+    }
   };
   // The command palette searches what the page shows while it is open.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Publish visible entries to the external command-palette registry.
@@ -494,31 +609,14 @@ export function IssuesView() {
     body = (
       <>
         {numbers}
-        <ul className="flex flex-col">
-          {tree === null
-            ? (groups ?? []).map(({ group, entries }) => (
-                <IssueGroupSection
-                  key={group}
-                  group={group}
-                  count={marked(entries.length, groupCertainty)}
-                  collapsed={collapsed.has(group)}
-                  onToggle={() =>
-                    setCollapsed((previous) => {
-                      const next = new Set(previous);
-                      if (!next.delete(group)) next.add(group);
-                      return next;
-                    })
-                  }
-                >
-                  {entries.map((entry) => (
-                    <li key={issueKey(entry)}>{renderRow(entry, false)}</li>
-                  ))}
-                </IssueGroupSection>
-              ))
-            : tree.map((node) => (
-                <IssueTreeItem key={node.key} node={node} depth={0} renderRow={renderRow} />
-              ))}
-        </ul>
+        <LegendList<IssueListRow>
+          data={flattenedRows}
+          extraData={{ facts, projectRepositories, selectedKey, startingKey, resolveStart }}
+          keyExtractor={(item) => item.key}
+          renderItem={renderFlattenedRow}
+          estimatedItemSize={56}
+          className="min-h-0 flex-1"
+        />
       </>
     );
   }
@@ -540,8 +638,8 @@ export function IssuesView() {
             </div>
             <div className="min-w-0 flex-1" />
           </WorkspacePageHeader>
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            <WorkspacePageContainer width="expanded" className="min-h-full gap-4">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <WorkspacePageContainer width="expanded" className="min-h-0 flex-1 gap-4">
               <div className="flex flex-wrap items-center gap-2">
                 <InputGroup className="min-w-0 flex-1 basis-60 **:[input]:h-9 sm:**:[input]:h-8">
                   <InputGroupAddon>
@@ -695,42 +793,6 @@ function EmptyState({ children }: { children: ReactNode }) {
   );
 }
 
-function IssueGroupSection({
-  group,
-  count,
-  collapsed,
-  onToggle,
-  children,
-}: {
-  group: IssueGroup;
-  /** Marked `~` while a fact that can move a row between groups is unread. */
-  count: string;
-  collapsed: boolean;
-  onToggle: () => void;
-  children: ReactNode;
-}) {
-  const messages = useMessages();
-  return (
-    <li>
-      <button
-        type="button"
-        aria-expanded={!collapsed}
-        className="flex w-full items-center gap-1.5 px-2 pt-3 pb-1 text-xs font-medium text-muted-foreground hover:text-foreground"
-        onClick={onToggle}
-      >
-        <ChevronRightIcon
-          aria-hidden
-          className={cn("size-3.5 transition-transform", !collapsed && "rotate-90")}
-        />
-        <IssueGroupGlyph group={group} className="size-3.5" />
-        <span>{messages(ISSUE_GROUP_PRESENTATION[group].label)}</span>
-        <span className="tabular-nums">{count}</span>
-      </button>
-      {collapsed ? null : <ul className="flex flex-col">{children}</ul>}
-    </li>
-  );
-}
-
 interface IssueRowProps {
   entry: EnvironmentIssueEntry;
   grouping: IssueRowGrouping;
@@ -756,28 +818,25 @@ const ISSUE_ROW_ACTION_CLASS =
 /** Its words show only on a row wide enough for the longest translation beside the reason. */
 const ISSUE_ROW_ACTION_TEXT_CLASS = "hidden @3xl/issue-row:inline";
 
-/** What the row's own action opens: the thread or pull request its grouping names, by a key. */
-const targetKey = ({ target }: IssueRowGrouping) =>
-  target.kind === "thread"
-    ? `thread ${target.thread.environmentId} ${target.thread.id}`
-    : target.kind === "pull-request"
-      ? `pull-request ${target.pullRequest.url}`
-      : "issue";
-
 /**
  * A grouping is computed anew whenever any thread starts or stops, so rows compare what it says,
  * not which object says it: a row whose own facts did not change does not render again.
  */
 function sameIssueRow(previous: IssueRowProps, next: IssueRowProps) {
-  for (const key of Object.keys(next) as Array<keyof IssueRowProps>) {
-    if (key !== "grouping" && !Object.is(previous[key], next[key])) return false;
-  }
-  const [a, b] = [previous.grouping, next.grouping];
   return (
-    a.group === b.group &&
-    a.status === b.status &&
-    targetKey(a) === targetKey(b) &&
-    JSON.stringify(a.reason) === JSON.stringify(b.reason)
+    Object.is(previous.entry, next.entry) &&
+    previous.showGroupLabel === next.showGroupLabel &&
+    previous.showProject === next.showProject &&
+    previous.selected === next.selected &&
+    previous.startDisabledReason === next.startDisabledReason &&
+    previous.starting === next.starting &&
+    previous.startBusy === next.startBusy &&
+    Object.is(previous.onOpen, next.onOpen) &&
+    Object.is(previous.onOpenThread, next.onOpenThread) &&
+    Object.is(previous.onOpenPullRequest, next.onOpenPullRequest) &&
+    Object.is(previous.onStart, next.onStart) &&
+    sameIssueRowThreads(previous.threads, next.threads) &&
+    sameIssueRowGrouping(previous.grouping, next.grouping)
   );
 }
 
@@ -974,60 +1033,3 @@ const IssueRow = memo(function IssueRow({
     </div>
   );
 }, sameIssueRow);
-
-function IssueTreeItem({
-  node,
-  depth,
-  renderRow,
-}: {
-  node: IssueTreeNode;
-  depth: number;
-  renderRow: (entry: EnvironmentIssueEntry, showGroupLabel: boolean) => ReactNode;
-}) {
-  const gt = useGT();
-  return (
-    <li style={{ paddingLeft: depth === 0 ? undefined : `${Math.min(depth, 6) * 1.25}rem` }}>
-      {node.entry !== null ? (
-        renderRow(node.entry, true)
-      ) : (
-        // A sub-Issue the page does not hold: filtered out, not loaded, or in another repository.
-        <a
-          href={node.link.url}
-          target="_blank"
-          rel="noreferrer"
-          className={cn(PULL_REQUEST_ROW_CLASS, "px-2 text-muted-foreground hover:bg-accent/50")}
-        >
-          <IssueStateGlyph state={node.link.state} className="opacity-70" />
-          <span className="min-w-0 flex-1 truncate text-sm">
-            <span className={PULL_REQUEST_ROW_NUMBER_CLASS}>
-              {node.link.repository}#{node.link.number}
-            </span>{" "}
-            {node.link.title}
-          </span>
-          {node.outsideProjects ? (
-            <span className="shrink-0 rounded-sm border border-border px-1 text-2xs">
-              <T>Outside your projects</T>
-            </span>
-          ) : null}
-          <ExternalLinkIcon aria-hidden className="size-3 shrink-0" />
-        </a>
-      )}
-      {node.children.length > 0 || node.unlistedChildCount > 0 ? (
-        <ul className="flex flex-col">
-          {node.children.map((child) => (
-            <IssueTreeItem key={child.key} node={child} depth={depth + 1} renderRow={renderRow} />
-          ))}
-          {node.unlistedChildCount > 0 ? (
-            <li
-              className="flex items-center gap-1 px-2 py-1 text-2xs text-muted-foreground"
-              style={{ paddingLeft: `${Math.min(depth + 1, 6) * 1.25 + 0.5}rem` }}
-            >
-              <CornerDownRightIcon aria-hidden className="size-3" />
-              {gt`${plural({ count: node.unlistedChildCount }, { one: part`${{ count: node.unlistedChildCount }} more sub-Issues on GitHub`, other: part`${{ count: node.unlistedChildCount }} more sub-Issues on GitHub` })}`}
-            </li>
-          ) : null}
-        </ul>
-      ) : null}
-    </li>
-  );
-}

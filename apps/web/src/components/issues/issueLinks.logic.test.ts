@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { ThreadId, issueKeyString } from "@t3tools/contracts";
 
 import {
+  indexIssueProjects,
   issueLinkChangesMatch,
   issueMarkdownCwd,
   issueStartPrompt,
@@ -12,9 +13,12 @@ import {
   linkedIssueStates,
   openLinkedIssueCount,
   parseIssueReferenceInput,
+  resolveIndexedIssueProject,
   resolveIssuePanelEnvironment,
   resolveIssueProject,
+  runStartFromIssueEntry,
   startThreadFromIssue,
+  threadIssueLinksDerivationKey,
 } from "./issueLinks.logic";
 
 const identity = (canonicalKey: string, provider = "github") => ({
@@ -104,6 +108,98 @@ describe("resolveIssueProject", () => {
     expect(resolveIssueProject([{ repositoryIdentity: null }], issue)).toEqual({
       reason: "No project is a checkout of Acme/Web. Add one to start a thread.",
     });
+  });
+  it("resolves from a pre-indexed project map with the same preference order", () => {
+    const projects = [
+      { id: "old-server", environmentId: "old", ...identity("github.com/acme/web") },
+      { id: "links-server", environmentId: "new", ...identity("github.com/acme/web") },
+    ];
+    const indexed = indexIssueProjects(projects, (project) => project.environmentId === "new");
+    expect(resolveIndexedIssueProject(indexed, issue)).toEqual({ project: projects[1] });
+  });
+});
+
+describe("threadIssueLinksDerivationKey", () => {
+  const pullRequest = (number: number, updatedAt: string | null = null, dismissedAt?: string) => ({
+    host: "github.com",
+    repository: "acme/web",
+    number,
+    url: `https://github.com/acme/web/pull/${number}`,
+    source: "manual" as const,
+    linkedAt: "2026-01-01T00:00:00.000Z",
+    stack: null,
+    ...(dismissedAt === undefined ? {} : { dismissedAt }),
+    snapshot: updatedAt === null ? null : ({ updatedAt } as never),
+  });
+
+  it("changes when a descendant gains or updates a visible pull request while mounted", () => {
+    const thread = { branch: "main", pullRequests: [], branchPullRequest: null };
+    const before = threadIssueLinksDerivationKey(thread, [
+      { id: "child-1", branch: "feat/a", pullRequests: [], branchPullRequest: null },
+    ]);
+    const afterPr = threadIssueLinksDerivationKey(thread, [
+      {
+        id: "child-1",
+        branch: "feat/a",
+        pullRequests: [pullRequest(42, "2026-01-02T00:00:00.000Z")],
+        branchPullRequest: null,
+      },
+    ]);
+    const afterUpdate = threadIssueLinksDerivationKey(thread, [
+      {
+        id: "child-1",
+        branch: "feat/a",
+        pullRequests: [pullRequest(42, "2026-01-03T00:00:00.000Z")],
+        branchPullRequest: null,
+      },
+    ]);
+    expect(afterPr).not.toBe(before);
+    expect(afterUpdate).not.toBe(afterPr);
+  });
+});
+
+describe("runStartFromIssueEntry", () => {
+  it("releases the lock and falls back to null body when readDetail rejects", async () => {
+    let locked = false;
+    const bodies: Array<string | null> = [];
+    const ran = await runStartFromIssueEntry({
+      isLocked: () => locked,
+      lock: () => {
+        locked = true;
+      },
+      unlock: () => {
+        locked = false;
+      },
+      readDetail: async () => {
+        throw new Error("network down");
+      },
+      startFromIssue: async (body) => {
+        bodies.push(body);
+      },
+    });
+    expect(ran).toBe(true);
+    expect(locked).toBe(false);
+    expect(bodies).toEqual([null]);
+  });
+
+  it("releases the lock when startFromIssue rejects", async () => {
+    let locked = false;
+    await expect(
+      runStartFromIssueEntry({
+        isLocked: () => locked,
+        lock: () => {
+          locked = true;
+        },
+        unlock: () => {
+          locked = false;
+        },
+        readDetail: async () => ({ _tag: "Success", value: { body: "details" } }),
+        startFromIssue: async () => {
+          throw new Error("draft failed");
+        },
+      }),
+    ).rejects.toThrow("draft failed");
+    expect(locked).toBe(false);
   });
 });
 

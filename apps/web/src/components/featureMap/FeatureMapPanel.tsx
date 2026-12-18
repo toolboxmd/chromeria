@@ -96,14 +96,14 @@ export function FeatureMapPanel({
   projectId,
   threadRef,
   supported,
-  theme,
 }: {
   environmentId: EnvironmentId;
   projectId: ProjectId | null;
   threadRef: ScopedThreadRef;
   /** The server answers `featureMap.read`; an older one leaves the map unknown. */
   supported: boolean;
-  theme: "light" | "dark";
+  /** Retained optional for callers outside the featureMap surface. */
+  theme?: "light" | "dark";
 }) {
   const gt = useGT();
   const query = useFeatureMap(environmentId, supported ? projectId : null);
@@ -204,7 +204,6 @@ export function FeatureMapPanel({
       <FeatureMapBody
         map={shown.snapshot}
         threadRef={threadRef}
-        theme={theme}
         title={title}
         expanded={expanded && map !== null}
         onClose={closeExpanded}
@@ -231,14 +230,12 @@ function Message({ children }: { children: React.ReactNode }) {
 function FeatureMapBody({
   map,
   threadRef,
-  theme,
   title,
   expanded,
   onClose,
 }: {
   map: MapSnapshot;
   threadRef: ScopedThreadRef;
-  theme: "light" | "dark";
   title: string;
   expanded: boolean;
   onClose: () => void;
@@ -293,7 +290,6 @@ function FeatureMapBody({
               title={title}
               onClose={onClose}
               source={source}
-              theme={theme}
               views={views}
               onOpen={openUrl}
               onOpenThread={openThread}
@@ -309,21 +305,23 @@ function FeatureMapBody({
             </T>
           </p>
         ) : null}
-        <Suspense
-          fallback={
-            <Message>
-              <Spinner aria-label={gt`Drawing map`} />
-            </Message>
-          }
-        >
-          <FeatureMapDiagram
-            source={source}
-            theme={theme}
-            views={views}
-            onOpen={openUrl}
-            onOpenThread={openThread}
-          />
-        </Suspense>
+        {/* Avoid mounting a second Mermaid SVG behind the fullscreen expanded map. */}
+        {expanded ? null : (
+          <Suspense
+            fallback={
+              <Message>
+                <Spinner aria-label={gt`Drawing map`} />
+              </Message>
+            }
+          >
+            <FeatureMapDiagram
+              source={source}
+              views={views}
+              onOpen={openUrl}
+              onOpenThread={openThread}
+            />
+          </Suspense>
+        )}
         <PartList
           host={map.host}
           views={views}
@@ -372,7 +370,6 @@ function ExpandedMap({
   title,
   onClose,
   source,
-  theme,
   views,
   onOpen,
   onOpenThread,
@@ -380,7 +377,6 @@ function ExpandedMap({
   title: string;
   onClose: () => void;
   source: string;
-  theme: "light" | "dark";
   views: ReadonlyArray<FeatureMapPartView>;
   onOpen: (url: string) => void;
   onOpenThread: (thread: IssueRowThread) => void;
@@ -431,16 +427,20 @@ function ExpandedMap({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
+  const fitInitial = useEffectEvent(() => {
+    if (fittedRef.current) return;
+    if (fit()) fittedRef.current = true;
+  });
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fit the map to its measured DOM viewport and observe later resizes.
   useEffect(() => {
     const view = viewportRef.current;
     if (view === null) return;
-    if (!fittedRef.current && fit()) fittedRef.current = true;
+    fitInitial();
     return observeResize(view, () => {
-      if (fittedRef.current) return;
-      if (fit()) fittedRef.current = true;
+      fitInitial();
     });
-  }, [fit]);
+  }, []);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Own wheel and click listeners on the map viewport.
   useEffect(() => {
@@ -593,7 +593,6 @@ function ExpandedMap({
         >
           <FeatureMapDiagram
             source={source}
-            theme={theme}
             views={views}
             onOpen={onOpen}
             onOpenThread={onOpenThread}
@@ -615,7 +614,6 @@ function ExpandedMap({
  */
 function FeatureMapDiagram({
   source,
-  theme: _theme,
   views,
   onOpen,
   onOpenThread,
@@ -624,7 +622,6 @@ function FeatureMapDiagram({
   onContentReady,
 }: {
   source: string;
-  theme: "light" | "dark";
   views: ReadonlyArray<FeatureMapPartView>;
   onOpen: (url: string) => void;
   onOpenThread: (thread: IssueRowThread) => void;
@@ -661,7 +658,10 @@ function FeatureMapDiagram({
     };
   }, [svg]);
 
-  const workingIds = views.filter((view) => view.threads.length > 0).map((view) => view.part.id);
+  const workingKey = views
+    .filter((view) => view.threads.length > 0)
+    .map((view) => view.part.id)
+    .join("\n");
   const scale = viewport?.scale ?? 1;
   const expandedLayer = viewport !== null;
   // The expanded drawing uses its viewBox size, so fit and zoom are not capped by the window.
@@ -670,20 +670,26 @@ function FeatureMapDiagram({
     viewBox !== null && viewBox.width > 0 && viewBox.height > 0
       ? { width: viewBox.width, height: viewBox.height }
       : null;
+  const notifyContentReady = useEffectEvent(() => {
+    onContentReady?.();
+  });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Notify the parent after the expanded SVG has committed to the DOM.
   useLayoutEffect(() => {
     if (!expandedLayer || svg === null) return;
-    onContentReady?.();
-  }, [expandedLayer, onContentReady, svg]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Measure SVG node positions for the overlay and observe layout changes.
-  useEffect(() => {
-    const wrapper = wrapperRef.current;
-    if (svg === null || wrapper === null) return;
-    const place = () => {
+    notifyContentReady();
+  }, [expandedLayer, svg]);
+  // Reads the current viewport scale inside an effect event so pan/zoom ticks never re-run
+  // layout measurements or tear down the ResizeObserver.
+  const placeIcons = useEffectEvent(
+    (targetSvg: SVGSVGElement, wrapper: HTMLDivElement, currentWorkingKey: string) => {
+      const wanted = new Set(currentWorkingKey.length === 0 ? [] : currentWorkingKey.split("\n"));
+      if (wanted.size === 0) {
+        setIcons((current) => (current.length === 0 ? current : []));
+        return;
+      }
       const origin = wrapper.getBoundingClientRect();
-      const wanted = new Set(workingIds);
       const placements: Array<IconPlacement> = [];
-      for (const node of svg.querySelectorAll<SVGGElement>(FEATURE_MAP_NODE_SELECTOR)) {
+      for (const node of targetSvg.querySelectorAll<SVGGElement>(FEATURE_MAP_NODE_SELECTOR)) {
         const id = featureMapPartIdOf(node.getAttribute("data-id"), wanted);
         if (id === null) continue;
         const box = node.getBoundingClientRect();
@@ -697,12 +703,17 @@ function FeatureMapDiagram({
         });
       }
       setIcons((current) => (samePlacements(current, placements) ? current : placements));
-    };
-    place();
+    },
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Measure SVG node positions for the overlay and observe layout changes.
+  useEffect(() => {
+    const wrapper = wrapperRef.current;
+    if (svg === null || wrapper === null) return;
+    placeIcons(svg, wrapper, workingKey);
     return observeResize(wrapper, () => {
-      place();
+      placeIcons(svg, wrapper, workingKey);
     });
-  }, [scale, svg, workingIds]);
+  }, [svg, workingKey]);
 
   return (
     <div
