@@ -76,7 +76,6 @@ apps/server/src/orchestration-v2/ThreadPullRequestService.test.ts
 apps/server/src/orchestration-v2/ThreadPullRequestService.ts
 apps/server/src/orchestration-v2/ThreadStop.test.ts
 apps/server/testkit/ProviderReplayHarness.ts
-apps/server/src/orchestration-v2/testkit/ProviderSwitch.integration.test.ts
 apps/server/src/persistence/initializeV2Database.test.ts
 apps/server/src/project/RepositoryIdentityResolver.test.ts
 packages/provider-grok/src/server/driver.test.ts
@@ -91,7 +90,6 @@ apps/server/src/serverSettings.test.ts
 apps/server/src/serverSettings.ts
 apps/server/src/policy/managedSettings.ts
 apps/server/src/git/GitManager.test.ts
-apps/server/src/git/GitWorkflowService.ts
 apps/server/src/vcs/GitVcsDriver.ts
 apps/server/src/vcs/GitVcsDriverCore.test.ts
 apps/server/src/vcs/GitVcsDriverCore.ts
@@ -281,7 +279,6 @@ apps/web/src/components/sidebar/mainAppLocation.ts
 apps/web/src/routes/_chat.settings.scheduled-tasks.tsx
 docs/user/project-settings.md
 packages/client-runtime/package.json
-packages/client-runtime/src/state/server.test.ts
 packages/client-runtime/src/state/server.ts
 packages/client-runtime/src/state/environmentServers.ts
 packages/contracts/src/scheduledTask.ts
@@ -308,7 +305,6 @@ packages/provider-grok/src/server/adapter.test.ts
 packages/provider-grok/src/server/adapter.ts
 apps/web/src/components/chat/MermaidDiagram.tsx
 apps/server/src/cli/invocation.test.ts
-apps/server/src/environment/ServerEnvironment.test.ts
 apps/server/src/auth/ServerSecretStore.test.ts
 
 # Exports used by carried fork instructions and ACP regressions.
@@ -321,20 +317,17 @@ apps/web/src/components/files/BrowserDocumentFrame.tsx
 # Peer links: upstream port and fork hooks (#164, #380)
 apps/mobile/src/features/home/HomeRouteScreen.tsx
 apps/mobile/src/features/settings/SettingsEnvironmentDetailRouteScreen.tsx
-packages/client-runtime/src/state/commandPermissions.test.ts
 packages/client-runtime/stories/CommandPermissions.story.ts
 apps/server/src/auth/McpOAuth.ts
 apps/server/src/mcp/McpHttpServer.test.ts
 apps/server/src/mcp/McpInvocationContext.ts
 apps/server/src/mcp/McpToolAccess.test.ts
-apps/server/src/mcp/McpToolAccess.testkit.ts
 apps/server/src/mcp/McpToolAccess.ts
 apps/server/src/mcp/WorktreeMcpService.ts
 apps/server/src/mcp/toolkits/attachment/handlers.ts
 apps/server/src/mcp/toolkits/orchestrator/handlers.ts
 apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts
 apps/server/src/orchestration-v2/Adapters/ClaudeAdapterSupport.ts
-apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts
 apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
 apps/server/src/orchestration-v2/ProviderTurnControlService.test.ts
 apps/server/src/orchestration-v2/ThreadManagementService.test.ts
@@ -414,7 +407,6 @@ packages/client-runtime/src/authorization/remote.ts
 packages/client-runtime/src/connection/index.ts
 packages/client-runtime/src/connection/onboarding.ts
 packages/client-runtime/src/connection/resolver.ts
-packages/client-runtime/src/connection/supervisor.test.ts
 packages/client-runtime/src/connection/supervisor.ts
 packages/contracts/src/ipc.ts
 docs/user/remote-access.md
@@ -426,7 +418,6 @@ apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts
 apps/server/src/orchestration-v2/Adapters/CodexAdapterSupport.ts
 apps/server/src/orchestration-v2/ContextHandoffService.test.ts
 apps/server/src/orchestration-v2/ContextHandoffService.ts
-apps/server/src/orchestration-v2/ProjectSettingsUpgrade.integration.test.ts
 apps/server/src/orchestration-v2/ProviderSwitchService.ts
 apps/server/src/orchestration-v2/RuntimePolicy.ts
 apps/server/src/scheduledTasks/ScheduledTaskService.schedule.test.ts
@@ -452,7 +443,6 @@ apps/server/src/orchestration-v2/RunExecutionService.test.ts
 docs/user/composer.md
 packages/provider-opencode/src/server/v2/adapter.ts
 apps/server/src/orchestration-v2/Adapters/OpenCode2Adapter.test.ts
-apps/server/src/orchestration-v2/ProviderEventIngestor.test.ts
 
 # No project sidebar section (#356).
 apps/mobile/src/features/home/HomeScreen.tsx
@@ -484,14 +474,10 @@ apps/server/src/cloud/CloudLink.ts
 
 # Automatic account relay routes (#292).
 packages/client-runtime/src/connection/layer.ts
-packages/client-runtime/src/connection/onboarding.test.ts
-packages/client-runtime/src/connection/onboarding.ssh.test.ts
-packages/client-runtime/src/connection/registry.test.ts
 packages/client-runtime/stories/ConnectionLifecycle.story.ts
 packages/client-runtime/src/connection/registry.ts
 packages/client-runtime/src/relay/discovery.test.ts
 packages/client-runtime/src/relay/discovery.ts
-packages/client-runtime/src/state/threads-atoms.test.ts
 apps/web/src/components/mcp/UseInAnotherAppDialog.tsx
 apps/web/src/components/settings/EnvironmentsMap.tsx
 apps/mobile/src/features/threads/SubagentRow.tsx
@@ -528,14 +514,9 @@ apps/web/src/state/entities.ts
 apps/web/src/components/settings/ProviderSettingsPanel.environment.browser.test.tsx
 packages/client-runtime/src/state/presentation.test.ts
 
-packages/source-control-github/graphql.config.ts
 packages/source-control-github/src/server/GitHubPullRequestApi.test.ts
 packages/source-control-github/src/server/GitHubPullRequestApi.ts
 packages/source-control-github/src/server/gitHubPullRequestJson.ts
-packages/source-control-github/src/server/pullRequestBatches.graphql
-packages/source-control-github/src/server/pullRequestBatches.graphql.ts
-packages/source-control-github/src/server/pullRequestListings.graphql
-packages/source-control-github/src/server/pullRequestListings.graphql.ts
 packages/shared/src/projectSettings.ts
 
 
@@ -552,7 +533,6 @@ apps/server/src/preview/ServerBrowserContexts.ts
 
 # Legacy terminal-label boundaries (#345).
 packages/shared/src/composerContextLegacy.test.ts
-packages/shared/src/composerContextLegacy.ts
 
 # Launcher test fixture ownership (#157)
 apps/server/src/serviceLauncher.test.ts
@@ -597,9 +577,7 @@ apps/server/src/mcp/toolkits/pullRequests/handlers.ts
 packages/client-runtime/src/state/models.ts
 packages/contracts/src/threadPullRequest.ts
 packages/provider-core/src/server/ProviderContinuationRequests.ts
-packages/provider-muse/src/server/adapter.ts
 packages/provider-muse/src/server/capabilities.ts
-packages/provider-pi/src/server/adapter.ts
 packages/provider-pi/src/server/capabilities.ts
 apps/server/src/mcp/toolkits/pullRequests/handlers.test.ts
 apps/server/src/pullRequest/PullRequestWatchService.ts
@@ -625,7 +603,6 @@ apps/web/src/connection/runtime.ts
 apps/web/src/hooks/useSettings.ts
 packages/client-runtime/src/rpc/session.ts
 packages/contracts/src/browserProfile.ts
-packages/client-runtime/src/rpc/session.test.ts
 docs/user/browser-import.md
 apps/desktop/src/backend/DesktopLocalEnvironmentAuth.ts
 apps/server/src/auth/PairingGrantStore.ts
@@ -814,7 +791,6 @@ apps/server/src/storageCleanup.ts
 apps/server/src/storageCleanup.test.ts
 apps/desktop/src/app/DesktopApp.test.ts
 apps/mobile/src/features/threads/useThreadList.test.tsx
-apps/server/src/mcp/TaskCancelUsageLimit.integration.test.ts
 apps/mobile/src/features/threads/ThreadSettingsSheet.tsx
 apps/mobile/src/features/threads/new-task-flow-provider.tsx
 apps/mobile/src/i18n/translations/de.json
@@ -888,7 +864,6 @@ apps/server/src/http.test.ts
 apps/server/src/observability/OtlpEndpointCheck.test.ts
 apps/server/src/telemetry/AnalyticsService.test.ts
 apps/server/src/device/DeviceHubProxy.stream.test.ts
-apps/server/src/mcp/toolkits/environment/handlers.test.ts
 packages/client-runtime/src/load-balancing.ts
 apps/web/src/components/settings/LoadBalancingSettings.tsx
 apps/web/src/appInit.tsx
@@ -931,7 +906,6 @@ apps/server/src/workflows/WorkflowAgentThreads.ts
 apps/server/src/vcs/VcsProcess.test.ts
 apps/server/src/vcs/VcsProcess.ts
 apps/server/src/vcs/worktreeRemoval.ts
-packages/provider-muse/src/server/adapter.test.ts
 apps/web/src/hooks/useThreadActionMenu.ts
 apps/web/src/components/Sidebar.browser.test.tsx
 apps/desktop/src/preview/BrowserImport/BrowserImport.test.ts
@@ -943,7 +917,6 @@ packages/contracts/src/orchestrationV2.test.ts
 apps/server/testkit/fixtures/claude_idle_resume/output.ts
 
 # Hidden OpenCode tools and undeferred T3 tools for OpenCode 2 (#1013, #1018).
-apps/server/src/orchestration-v2/OpenCode2OrchestratorV2.integration.test.ts
 apps/server/testkit/fixtures/opencode2_fork/opencode_transcript.ndjson
 
 # Prism runs Codex on credits once its plan windows are spent (#1012).
@@ -1134,9 +1107,7 @@ apps/web/src/components/settings/AuthorizedClientsSettings.browser.test.tsx
 apps/server/src/orchestration-v2/runExecutionRouting.test.ts
 apps/server/stories/DelegatedTasks.story.ts
 apps/server/stories/QueueAndHolds.story.ts
-apps/server/src/issue/IssueService.test.ts
 apps/server/src/milestones/MilestoneEvents.test.ts
-apps/server/src/workflows/WorkflowForge.test.ts
 apps/server/src/orchestration-v2/EventSink.test.ts
 apps/server/testkit/WsRpcTestLayers.ts
 apps/server/benchmarks/transferBudgetV2.integration.test.ts
@@ -1146,11 +1117,8 @@ packages/provider-pi/src/server/mcpExtensionSource.ts
 apps/server/benchmarks/WireTransferBenchmarkLayers.integration.ts
 apps/server/src/provider/Drivers/CodexManagedProvider.ts
 apps/server/src/pullRequest/PullRequestReviewGuideService.test.ts
-apps/server/src/speech/http.test.ts
-apps/server/src/textGeneration/CodexTextGeneration.test.ts
 apps/server/src/textGeneration/CodexTextGeneration.ts
 apps/server/src/textGeneration/TextGeneration.ts
-apps/server/src/ws.test.ts
 evals/mcp-tool-use/cases/browser-routing.ndjson
 packages/provider-core/src/server/textGeneration.ts
 packages/provider-core/src/server/textGenerationOperations.ts

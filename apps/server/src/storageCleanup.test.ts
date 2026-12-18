@@ -4379,6 +4379,9 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         yield* fs.writeFileString(`${worktree}/_work/out.jsonl`, "row1\nrow2-still-writing\n");
         yield* service.runNow;
         expect(dispatchedCommands).toHaveLength(1);
+        // A stable follow-up is due since the last actual wake was a day ago.
+        yield* service.runNow;
+        expect(dispatchedCommands).toHaveLength(2);
       }),
     ),
   );

@@ -259,7 +259,9 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
     eventSink,
     ids,
   } = input;
-  const fp = yield* computeUnsavedFilesFingerprint(targets, regenerableIgnoredPaths);
+  const fp = inspectionComplete
+    ? yield* computeUnsavedFilesFingerprint(targets, regenerableIgnoredPaths)
+    : { complete: false, fingerprint: "" };
   const fingerprintComplete = inspectionComplete && fp.complete;
   const nowMs = DateTime.toEpochMillis(now);
   const prior = state[worktreeKey];
@@ -283,7 +285,7 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
       threadId,
       fingerprint: effectiveFingerprint,
       wakeCount: 0,
-      lastWakeAtMs: nowMs,
+      lastWakeAtMs: prior.lastWakeAtMs,
       escalatedAtMs: null,
       cycle: prior.cycle + 1,
     };

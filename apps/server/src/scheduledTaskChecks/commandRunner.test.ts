@@ -9,12 +9,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
-import {
-  COMMAND_OUTPUT_BYTES,
-  makeOutputTail,
-  runShellCommand,
-  startShellCommand,
-} from "./commandRunner.ts";
+import { COMMAND_OUTPUT_BYTES, makeOutputTail, startShellCommand } from "./commandRunner.ts";
 import { ScheduledTaskCheckError } from "./engine.ts";
 import { expandCheckCommand } from "./ScheduledTaskChecks.ts";
 
@@ -38,7 +33,11 @@ const alive = (pid: number) => {
     .startsWith("Z");
 };
 const run = (command: string, cwd: string, deadline: Effect.Effect<void> = Effect.never) =>
-  runShellCommand({ command, cwd, deadline }).pipe(Effect.provide(NodeServices.layer));
+  startShellCommand({ command, cwd, deadline }).pipe(
+    Effect.flatten,
+    Effect.scoped,
+    Effect.provide(NodeServices.layer),
+  );
 
 describe("scheduled command execution", () => {
   it("keeps only the last bytes, never starting mid-character", () => {

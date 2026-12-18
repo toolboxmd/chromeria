@@ -50,6 +50,7 @@ import {
   compileRegenerablePatterns,
   formatIgnoredFilesReason,
   inspectIgnoredDirectoryPruned,
+  makeIgnoredInspectionBudget,
   matchesCompiledRegenerablePath,
   mayContainRegenerableChild,
 } from "./fork/regenerableIgnoredPaths.ts";
@@ -1190,6 +1191,7 @@ const make = Effect.gen(function* () {
         complete = false;
       }
       const patterns = compileRegenerablePatterns(rules.regenerableIgnoredPaths);
+      const budget = makeIgnoredInspectionBudget();
       const seenIgnored = new Set<string>();
       const matchEntry = (entry: string) => (pathPrefix !== "" ? `${pathPrefix}/${entry}` : entry);
       const rawEntries = ignored.stdout.split("\0");
@@ -1199,8 +1201,19 @@ const make = Effect.gen(function* () {
         if (entry === "") continue;
         const matchPath = matchEntry(entry);
         if (matchesCompiledRegenerablePath(matchPath, patterns)) continue;
+        if (budget.remaining-- <= 0) {
+          complete = false;
+          ignoredPaths.push(entry);
+          break;
+        }
         if (entry.endsWith("/") && mayContainRegenerableChild(matchPath, patterns)) {
-          const pruned = yield* inspectIgnoredDirectoryPruned(cwd, entry, patterns, pathPrefix);
+          const pruned = yield* inspectIgnoredDirectoryPruned(
+            cwd,
+            entry,
+            patterns,
+            pathPrefix,
+            budget,
+          );
           if (!pruned.complete) complete = false;
           for (const item of pruned.paths) {
             if (!seenIgnored.has(item)) {

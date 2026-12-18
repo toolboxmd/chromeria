@@ -18,7 +18,8 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as RcMap from "effect/RcMap";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -231,16 +232,14 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     },
     Effect.mapError((error) => fail(error.message)),
   );
-  const locks = new Map<string, Semaphore.Semaphore>();
+  const locks = yield* RcMap.make({ lookup: (_taskId: string) => Semaphore.make(1) });
   const locked = <A, E, R>(taskId: string, body: Effect.Effect<A, E, R>) =>
-    Effect.suspend(() => {
-      let lock = locks.get(taskId);
-      if (lock === undefined) {
-        lock = Semaphore.makeUnsafe(1);
-        locks.set(taskId, lock);
-      }
-      return lock.withPermits(1)(body);
-    });
+    Effect.scopedWith((scope) =>
+      RcMap.get(locks, taskId).pipe(
+        Scope.provide(scope),
+        Effect.flatMap((lock) => lock.withPermit(body)),
+      ),
+    );
   // Command processes run outside their task lock; closing the engine's scope stops them.
   const commands = yield* FiberSet.make();
   /**

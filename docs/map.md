@@ -162,9 +162,9 @@ flowchart TD
     %% WRR: #442
     WR --- WRR
     IWM["Issues grouped by whose move"]
-    %% IWM: #1009
+    %% IWM: #1009 #1420
     IWF["Issues week flow and open total"]
-    %% IWF: #1037
+    %% IWF: #1037 #1420
 
     T3P --- PZ
     T3T --- VT
