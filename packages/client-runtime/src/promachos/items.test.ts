@@ -134,6 +134,28 @@ describe("promachosTurnItemDisposition", () => {
     }
   });
 
+  it("keeps a received mail card", () => {
+    const item: OrchestrationV2TurnItem = {
+      ...base,
+      type: "inbound_message",
+      title: "Mail",
+      inboundMessage: {
+        channel: "mail",
+        envelope: {
+          from: "vendor@example.org",
+          to: "me@example.org",
+          cc: "",
+          subject: "Invoice",
+          body: "Please pay.",
+          receivedAt: null,
+          sourceMessageId: null,
+          attachments: [],
+        },
+      },
+    };
+    expect(promachosTurnItemDisposition(item)).toBe("keep");
+  });
+
   it("keeps an MCP sign-in system_notice, shows warnings and errors as notices, and hides the rest", () => {
     const withSignIn: OrchestrationV2TurnItem = {
       ...base,

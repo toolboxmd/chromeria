@@ -8340,7 +8340,13 @@
   "82aeb2358dc16045": ["Wartet auf ", ["groups"]],
   "1bd9dfcadea4c554": ["Führt ", ["groups"], " aus"],
   "5caab9cd43475707": ["Wartet auf dich · ", ["kind"]],
-  "ece450a743ee54dc": ["Wartet auf dich · ", { "i": 1, "v": "v" }],
+  "ece450a743ee54dc": [
+    "Wartet auf dich · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "357e12a1c75e47a0": ["Aufnahme ", ["time"]],
   "3e1325a7c4923f84": "Braucht dich",
   "94d9357656f20c22": ["Wartet auf dich · ", ["tasks"]],
@@ -11782,6 +11788,9 @@
   "94085cbbb38a0351": "Bereich verbreitern",
   "d80ba0b64baf79e6": "Bereich verschmälern",
   "8451b629b604f32b": [["width"], " Punkte breit"],
+  "c3d936cb70665240": "Empfangen",
+  "793690f53e1407cd": "(Kein Betreff)",
+  "07df15a1368f7c01": "Datum",
   "239e02315a53e240": "Message",
   "f5e7433b460e2114": "Projekt nicht hinzugefügt",
   "3b89afbe41e33667": "Ordnerpfad",
@@ -14327,7 +14336,14 @@
   "9f93cd2411723c4a": "Halte einen Thread gedrückt. Wähle „Mehr“ → „Zu Gruppe hinzufügen“ oder bei gruppierten Threads „Mehr“ → „Gruppe“. Forks und vom Agenten gestartete Threads kommen automatisch dazu. Subagenten bleiben getrennt.",
   "3842b7c563d94e76": "Halte einen Thread gedrückt. Wähle unter „Mehr“ (ggf. „Organisieren“) „Zu Gruppe hinzufügen“ oder „In Gruppe verschieben“. Forks und vom Agenten gestartete Threads kommen automatisch dazu. Subagenten bleiben getrennt.",
   "47cd1f3aafc890ef": [
-    ["count", "plural", { "one": [["shown"], " Thread"], "other": [["shown"], " Threads"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["shown"], " Thread"],
+        "other": [["shown"], " Threads"]
+      }
+    ]
   ],
   "5ca008b1629ffacb": ["Pull Requests: ", ["count"]],
   "3e9a8eef15d24479": "Zeigt die Threads der Gruppe.",

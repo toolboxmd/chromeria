@@ -1,6 +1,7 @@
 import { prepareMailFiles, removeMailFiles } from "../../../promachos/OutboundMailFiles.ts";
+import { parseInboundReceivedAt } from "../../../promachos/InboundMessages.ts";
 import * as Schema from "effect/Schema";
-import { OutboundMailEnvelope } from "@t3tools/contracts";
+import { InboundMailEnvelope, OutboundMailEnvelope, TurnItemId } from "@t3tools/contracts";
 import { type ChatAttachment, MessageId, OrchestratorMcpFailure } from "@t3tools/contracts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Digest from "effect/crypto/Digest";
@@ -84,6 +85,26 @@ export function resolveAttachmentReferences(
 }
 
 const decodeMail = Schema.decodeUnknownEffect(OutboundMailEnvelope);
+const decodeInboundFields = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    from: InboundMailEnvelope.fields.from,
+    to: InboundMailEnvelope.fields.to,
+    cc: InboundMailEnvelope.fields.cc,
+    subject: InboundMailEnvelope.fields.subject,
+    body: InboundMailEnvelope.fields.body,
+    sourceMessageId: InboundMailEnvelope.fields.sourceMessageId,
+    receivedAt: InboundMailEnvelope.fields.receivedAt,
+  }),
+);
+const decodeInbound = Schema.decodeUnknownEffect(InboundMailEnvelope);
+const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
+const inboundFailure = (error: { message?: string } & object) =>
+  isOrchestratorMcpFailure(error)
+    ? error
+    : new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: error.message ?? "Could not record the mail card.",
+      });
 const mailFailure = (error: { message: string }) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message: error.message });
 const currentMail = Effect.gen(function* () {
@@ -136,6 +157,62 @@ export const layer = McpToolAccess.toLayer(
             replaces: input.replaces ? { ...input.replaces, threadId } : undefined,
           });
         }).pipe(Effect.mapError(mailFailure)),
+      ),
+      t3_inbound_message: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.requireThreadScope(
+            yield* McpInvocationContext.McpInvocationContext,
+            "Mail cards",
+          );
+          const threadId = scope.thread.threadId;
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const inbound = yield* threads.inboundMessages;
+          const commandId =
+            input.clientRequestId === undefined
+              ? yield* newCommandId()
+              : stableCommandId({
+                  scope,
+                  requestKey: input.clientRequestId,
+                  operation: "inbound-message",
+                });
+          const receivedAt = yield* parseInboundReceivedAt(input.receivedAt);
+          const fields = yield* decodeInboundFields({
+            from: input.from,
+            to: input.to ?? "",
+            cc: input.cc ?? "",
+            subject: input.subject,
+            body: input.body,
+            sourceMessageId: input.sourceMessageId ?? null,
+            receivedAt,
+          });
+          const itemId = TurnItemId.make(`inbound-mail:${commandId}`);
+          if (input.clientRequestId !== undefined) {
+            const existing = yield* inbound.find({ threadId, itemId });
+            if (existing !== null) return { itemId };
+          }
+          const files = input.attachments ?? [];
+          const staging = yield* Effect.serviceOption(Staging.AttachmentStaging);
+          for (const file of files) {
+            if (!Claims.attachmentIsPendingUpload(file))
+              return yield* mailFailure({ message: "Use this thread's pending uploads." });
+            if (
+              Option.isNone(staging) &&
+              !uploadOwners.owns(file.id, McpInvocationContext.pendingUploadOwner(scope))
+            )
+              return yield* mailFailure({ message: "Use this thread's pending uploads." });
+          }
+          const claimed = yield* Claims.claimPendingAttachments({
+            threadId,
+            commandId,
+            attachments: files,
+          });
+          return yield* Effect.gen(function* () {
+            const envelope = yield* decodeInbound({ ...fields, attachments: claimed.attachments });
+            const recorded = yield* inbound.record({ threadId, commandId, envelope });
+            if (!recorded.committed) yield* Claims.releaseClaimedAttachments(claimed.claimedPaths);
+            return { itemId: recorded.itemId };
+          }).pipe(Effect.tapError(() => Claims.releaseClaimedAttachments(claimed.claimedPaths)));
+        }).pipe(Effect.mapError(inboundFailure)),
       ),
       t3_outbound_message_read: McpToolAccess.readsAsCaller((input) =>
         Effect.gen(function* () {

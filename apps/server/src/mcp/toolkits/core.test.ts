@@ -4,6 +4,7 @@ import { expect, it } from "@effect/vitest";
 import {
   ChatImageAttachment,
   CommandId,
+  OrchestratorMcpFailure,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   EventId,
@@ -38,6 +39,11 @@ import { McpSchema, McpServer } from "effect/ai";
 
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
 import * as AssetSigner from "../../assets/AssetSigner.ts";
+import * as Staging from "../../assets/AttachmentStaging.ts";
+import { consumerAccepted } from "../../assets/AttachmentStaging.ts";
+import * as Upload from "../../assets/AttachmentUpload.ts";
+import * as CommandReceipts from "../../orchestration-v2/CommandReceiptStore.ts";
+import { stableCommandId } from "../OrchestratorMcpService.ts";
 import * as ServerConfig from "../../config.ts";
 import { CodexProviderCapabilities } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
@@ -1466,3 +1472,213 @@ it.effect("mail claim materializes only the approved body and retained uploads o
     ),
   );
 });
+
+const inboundSupport = (options: CoreSupportOptions = {}) =>
+  layerCoreSupport({
+    prefix: options.prefix ?? "t3-inbound-mail-",
+    seedThreads: options.seedThreads ?? [
+      McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: RunId.make("inbound-run") }),
+    ],
+    ...(options.wrapThreads === undefined ? {} : { wrapThreads: options.wrapThreads }),
+  });
+
+const layerInboundMail = (options: CoreSupportOptions & { readonly staging?: boolean } = {}) => {
+  const support = inboundSupport(options);
+  const registered = McpHttpServer.layerAttachmentToolkit.pipe(
+    Layer.provideMerge(McpHttpServer.layerOrchestratorToolkit),
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provideMerge(AssetSigner.layer),
+  );
+  const staged =
+    options.staging === false ? registered : registered.pipe(Layer.provideMerge(Staging.layer));
+  return staged.pipe(Layer.provideMerge(support));
+};
+
+it.effect("records a received mail card, claims its upload, and replays the same request", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const receipts = yield* CommandReceipts.CommandReceiptStoreV2;
+    const call = (name: string, args: Record<string, unknown>) =>
+      server
+        .callTool({ name, arguments: args })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const upload = { name: "invoice.png", mimeType: "image/png" as const, sizeBytes: 4 };
+    const prepared = yield* call("t3_attachment_prepare_upload", {
+      upload,
+      clientRequestId: "upload-invoice",
+    });
+    expect(prepared.isError).toBe(false);
+    const { attachmentId, relativeUrl } = prepared.structuredContent as {
+      attachmentId: string;
+      relativeUrl: string;
+    };
+    const token = relativeUrl.split("/").at(-1);
+    if (token === undefined) return yield* Effect.die("upload url missing");
+    const claims = yield* Upload.validateAttachmentUploadToken(token);
+    if (!claims) return yield* Effect.die("upload token missing");
+    expect(yield* Upload.storeAttachmentUpload(claims, new Uint8Array([1, 2, 3, 4]))).toEqual({
+      ok: true,
+    });
+    const file = { type: "image" as const, id: attachmentId, ...upload };
+    const input = {
+      from: "vendor@example.org",
+      to: "me@example.org",
+      subject: "Invoice",
+      body: "Please pay.",
+      receivedAt: "Fri, 18 Dec 2026 10:00:00 +0100 (CET)",
+      clientRequestId: "mail-1",
+      attachments: [file],
+    };
+    const recorded = yield* call("t3_inbound_message", input);
+    expect(recorded.isError).toBe(false);
+    const { itemId } = recorded.structuredContent as { itemId: TurnItemId };
+    expect((yield* call("t3_inbound_message", input)).structuredContent).toEqual({ itemId });
+    const loaded = yield* threads.getTurnItem({ threadId, itemId });
+    if (loaded.item?.type !== "inbound_message") return yield* Effect.die("mail card missing");
+    expect(loaded.item.inboundMessage.envelope).toMatchObject({
+      from: "vendor@example.org",
+      subject: "Invoice",
+      receivedAt: "2026-12-18T09:00:00.000Z",
+    });
+    expect(loaded.item.inboundMessage.envelope.attachments).toHaveLength(1);
+    const commandId = stableCommandId({
+      scope,
+      requestKey: "mail-1",
+      operation: "inbound-message",
+    });
+    expect(
+      yield* consumerAccepted(
+        receipts,
+        commandId,
+        threadId,
+        loaded.item.inboundMessage.envelope.attachments[0]!.id,
+      ),
+    ).toBe(true);
+    const read = yield* call("t3_thread_read", { threadId, view: "activity" });
+    expect(read.isError).toBe(false);
+    const page = yield* decodeThreadReadResult(read.structuredContent);
+    expect(JSON.parse(page.items.find((item) => item.itemId === itemId)?.text ?? "")).toEqual({
+      itemId,
+      from: "vendor@example.org",
+      subject: "Invoice",
+    });
+    expect(
+      declaredFailure(
+        yield* call("t3_inbound_message", {
+          from: "vendor@example.org",
+          subject: "Nope",
+          body: "x",
+          receivedAt: "2026-02-30T10:00:00Z",
+        }),
+      ),
+    ).toMatchObject({ code: "invalid_request" });
+    expect(
+      declaredFailure(
+        yield* call("t3_inbound_message", {
+          from: "vendor@example.org",
+          subject: "Nope",
+          body: "x",
+          attachments: [
+            {
+              type: "image",
+              id: "not-pending",
+              name: "x.png",
+              mimeType: "image/png",
+              sizeBytes: 4,
+            },
+          ],
+        }),
+      ),
+    ).toMatchObject({ code: "invalid_request" });
+  }).pipe(Effect.provide(layerInboundMail())),
+);
+
+it.effect("releases claimed mail files when the inbound commit does not stick", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const fs = yield* FileSystem.FileSystem;
+    const config = yield* ServerConfig.ServerConfig;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const call = (name: string, args: Record<string, unknown>) =>
+      server
+        .callTool({ name, arguments: args })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const writeUpload = (name: string) =>
+      Effect.gen(function* () {
+        const upload = { name, mimeType: "image/png" as const, sizeBytes: 4 };
+        const prepared = yield* call("t3_attachment_prepare_upload", { upload });
+        expect(prepared.isError).toBe(false);
+        const { attachmentId } = prepared.structuredContent as { attachmentId: string };
+        const pending = ChatImageAttachment.make({ ...upload, type: "image", id: attachmentId });
+        const path = resolveAttachmentPath({
+          attachmentsDir: config.attachmentsDir,
+          attachment: pending,
+        });
+        if (path === null) return yield* Effect.die("pending path missing");
+        yield* fs.makeDirectory(config.attachmentsDir, { recursive: true });
+        yield* fs.writeFileString(path, "note");
+        return { upload, attachmentId, path };
+      });
+    const first = yield* writeUpload("note.png");
+    const raced = yield* call("t3_inbound_message", {
+      from: "vendor@example.org",
+      subject: "Race",
+      body: "Again",
+      clientRequestId: "mail-race",
+      attachments: [{ type: "image", id: first.attachmentId, ...first.upload }],
+    });
+    expect(raced.isError).toBe(false);
+    const { itemId } = raced.structuredContent as { itemId: TurnItemId };
+    const loaded = yield* threads.getTurnItem({ threadId, itemId });
+    if (loaded.item?.type !== "inbound_message") return yield* Effect.die("mail card missing");
+    const claimedPath = resolveAttachmentPath({
+      attachmentsDir: config.attachmentsDir,
+      attachment: loaded.item.inboundMessage.envelope.attachments[0]!,
+    });
+    expect(claimedPath).not.toBeNull();
+    expect(yield* fs.exists(claimedPath!)).toBe(false);
+    expect(yield* fs.exists(first.path)).toBe(true);
+
+    const second = yield* writeUpload("lost.png");
+    const before = (yield* fs.readDirectory(config.attachmentsDir)).toSorted();
+    const failed = yield* call("t3_inbound_message", {
+      from: "vendor@example.org",
+      subject: "Lost",
+      body: "nope",
+      clientRequestId: "mail-lost",
+      attachments: [{ type: "image", id: second.attachmentId, ...second.upload }],
+    });
+    expect(failed.isError).toBe(true);
+    expect((yield* fs.readDirectory(config.attachmentsDir)).toSorted()).toEqual(before);
+  }).pipe(
+    Effect.provide(
+      layerInboundMail({
+        staging: false,
+        prefix: "t3-inbound-mail-race-",
+        wrapThreads: (real) => ({
+          inboundMessages: Effect.map(real.inboundMessages, (inbound) => ({
+            find: inbound.find,
+            record: (input: Parameters<typeof inbound.record>[0]) =>
+              input.commandId.includes("mail-lost")
+                ? Effect.fail(
+                    new OrchestratorMcpFailure({
+                      code: "orchestration_error",
+                      message: "commit failed",
+                    }),
+                  )
+                : inbound
+                    .record(input)
+                    .pipe(Effect.map((result) => ({ ...result, committed: false as const }))),
+          })),
+        }),
+      }),
+    ),
+  ),
+);

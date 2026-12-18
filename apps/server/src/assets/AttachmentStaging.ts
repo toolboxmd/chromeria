@@ -65,7 +65,8 @@ export const consumerAccepted = Effect.fn("AttachmentStaging.consumerAccepted")(
   if (Option.isSome(receipt))
     return (
       receipt.value.status === "accepted" &&
-      receipt.value.commandType === "message.dispatch" &&
+      (receipt.value.commandType === "message.dispatch" ||
+        receipt.value.commandType === "inbound_message") &&
       receipt.value.threadId === threadId
     );
   if (!consumer.endsWith(INITIAL_MESSAGE)) return false;

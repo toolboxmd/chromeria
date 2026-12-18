@@ -203,6 +203,67 @@ it("keeps a mail card outside the finished run's work fold", () => {
   expect(presented[2]).toMatchObject({ activities: [{ projectedItem: { item: mail } }] });
 });
 
+it("keeps a received mail card as its own activity", () => {
+  const received = {
+    ...base("inbound-mail", "2026-08-29T00:00:00.000Z", 2),
+    type: "inbound_message",
+    title: null,
+    inboundMessage: {
+      channel: "mail",
+      envelope: {
+        from: "vendor@example.org",
+        to: "",
+        cc: "",
+        subject: "Invoice",
+        body: "Please pay.",
+        receivedAt: null,
+        sourceMessageId: null,
+        attachments: [],
+      },
+    },
+  } satisfies OrchestrationV2TurnItem;
+  const activity = buildThreadFeed([projected(received, 0)]).flatMap((entry) =>
+    entry.type === "activity-group" ? entry.activities : [],
+  )[0];
+  expect(activity).toMatchObject({
+    prominent: true,
+    icon: "message",
+    summary: "Invoice",
+    detail: "Invoice",
+  });
+  const blankSubject = {
+    ...received,
+    inboundMessage: {
+      ...received.inboundMessage,
+      envelope: { ...received.inboundMessage.envelope, subject: "" },
+    },
+  } satisfies OrchestrationV2TurnItem;
+  const blank = buildThreadFeed([projected(blankSubject, 0)]).flatMap((entry) =>
+    entry.type === "activity-group" ? entry.activities : [],
+  )[0];
+  expect(blank).toMatchObject({
+    summary: "vendor@example.org",
+    detail: "vendor@example.org",
+  });
+  const presented = deriveThreadFeedPresentation(
+    buildThreadFeed([
+      projected(userMessage(), 0),
+      projected(command(), 1),
+      projected(received, 2),
+      projected(assistantMessage(), 3),
+    ]),
+    null,
+    new Set(),
+  );
+  expect(presented.map((entry) => entry.type)).toEqual([
+    "message",
+    "run-fold",
+    "activity-group",
+    "message",
+  ]);
+  expect(presented[2]).toMatchObject({ activities: [{ projectedItem: { item: received } }] });
+});
+
 it("shows a compact command as one mobile divider before, during, and after compaction", () => {
   const startedAt = "2026-06-20T00:00:01.000Z";
   const prompt = projected({ ...userMessage(), text: "/compact", idleCompaction: "onReturn" }, 0);

@@ -23,6 +23,9 @@ from it. Short form: T3.
 **Outbound message card**:
 An editable draft in a conversation. Send approves the exact version shown for the agent to deliver.
 
+**Inbound message card**:
+A read-only received message shown collapsed in a conversation so the user can expand and read the original text and attachments in place.
+
 **Promachos**:
 The one bot the user talks to: a colleague with its own personality who works
 across every Satrapy, does work itself and hands larger chunks to Drafters

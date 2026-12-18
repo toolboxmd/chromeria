@@ -5,6 +5,7 @@ import { use } from "react";
 import { V2LifecycleRow } from "./V2LifecycleRow";
 import { FeedbackRequestCard } from "./FeedbackRequestCard";
 import { HandoffRequestCard } from "./HandoffRequestCard";
+import { InboundMessageCard } from "./InboundMessageCard";
 import { LinkRequestCard } from "./LinkRequestCard";
 import { OutboundMessageCard } from "./OutboundMessageCard";
 import { SecretRequestCard } from "./SecretRequestCard";
@@ -61,6 +62,9 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
   }
   if (item.type === "outbound_message") {
     return <OutboundMessageCard environmentId={ctx.activeThreadEnvironmentId} item={item} />;
+  }
+  if (item.type === "inbound_message") {
+    return <InboundMessageCard environmentId={ctx.activeThreadEnvironmentId} item={item} />;
   }
   if (item.type === "feedback_request") {
     return (
