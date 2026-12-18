@@ -475,13 +475,9 @@ const make = Effect.gen(function* () {
           toolName === "device_commands" ||
           (toolName === "web_read" && args.useSession === true)) &&
         Option.isSome(authority);
-      if ((!readOnly && Option.isSome(requestOwner)) || stableReadIdentity) {
-        if (peers.requireRequestProtocol === undefined) return yield* unavailable();
-        requestProtocol = yield* peers.requireRequestProtocol(
-          environmentId,
-          options?.expectedLinkIdentity,
-        );
-      }
+      const needsRequestProtocol = (!readOnly && Option.isSome(requestOwner)) || stableReadIdentity;
+      if (needsRequestProtocol && peers.requireRequestProtocol === undefined)
+        return yield* unavailable();
       const carriesBare = (value: unknown): boolean =>
         Predicate.isObject(value) &&
         (("bare" in value && value.bare !== undefined) ||
@@ -494,36 +490,6 @@ const make = Effect.gen(function* () {
             Array.isArray(value.threads) &&
             value.threads.some(carriesTools)) ||
           ("colors" in value && Array.isArray(value.colors) && value.colors.some(carriesTools)));
-      if (carriesTools(args) || toolName === "t3_thread_mcp_configure") {
-        const capabilities = yield* peers.call({
-          environmentId,
-          tool: "orchestrator_capabilities",
-          arguments: {},
-          limits,
-          success: OrchestratorMcpCapabilitiesResult,
-          ...(options === undefined ? {} : { expectedLinkIdentity: options.expectedLinkIdentity }),
-        });
-        if (capabilities.toolAllowlist !== true)
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: "The destination does not advertise tool allowlists; nothing was forwarded.",
-          });
-      }
-      if (carriesBare(args)) {
-        const capabilities = yield* peers.call({
-          environmentId,
-          tool: "orchestrator_capabilities",
-          arguments: {},
-          limits,
-          success: OrchestratorMcpCapabilitiesResult,
-          ...(options === undefined ? {} : { expectedLinkIdentity: options.expectedLinkIdentity }),
-        });
-        if (capabilities.bareLaunch !== true)
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: "The destination does not advertise bare launch; nothing was forwarded.",
-          });
-      }
       if (
         toolName === "t3_thread_launch" &&
         args.prismRole === "worker" &&
@@ -537,28 +503,52 @@ const make = Effect.gen(function* () {
           message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,
         });
       }
+      const needsToolAllowlist = carriesTools(args) || toolName === "t3_thread_mcp_configure";
+      const needsBare = carriesBare(args);
       const carriesPurpose =
         args.purposeIntent !== undefined ||
         args.delegatedContinuation !== undefined ||
         (Predicate.isObject(args.delegatedFrom) &&
           "purposeLaunch" in args.delegatedFrom &&
           args.delegatedFrom.purposeLaunch !== undefined);
-      if (carriesPurpose) {
-        const capabilities = yield* peers.call({
-          environmentId,
-          tool: "orchestrator_capabilities",
-          arguments: {},
-          limits,
-          success: OrchestratorMcpCapabilitiesResult,
-          ...(options === undefined ? {} : { expectedLinkIdentity: options.expectedLinkIdentity }),
+      const needsCapabilities = needsToolAllowlist || needsBare || carriesPurpose;
+      const [protocolResult, capabilities] = yield* Effect.all(
+        [
+          needsRequestProtocol
+            ? peers.requireRequestProtocol!(environmentId, options?.expectedLinkIdentity)
+            : Effect.undefined,
+          needsCapabilities
+            ? peers.call({
+                environmentId,
+                tool: "orchestrator_capabilities",
+                arguments: {},
+                limits,
+                success: OrchestratorMcpCapabilitiesResult,
+                ...(options === undefined
+                  ? {}
+                  : { expectedLinkIdentity: options.expectedLinkIdentity }),
+              })
+            : Effect.undefined,
+        ],
+        { concurrency: "unbounded" },
+      );
+      requestProtocol = protocolResult;
+      if (needsToolAllowlist && capabilities?.toolAllowlist !== true)
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "The destination does not advertise tool allowlists; nothing was forwarded.",
         });
-        if (capabilities.executionPurposeVersions?.includes(1) !== true) {
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message:
-              "The destination does not advertise execution purpose version 1; nothing was forwarded.",
-          });
-        }
+      if (needsBare && capabilities?.bareLaunch !== true)
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "The destination does not advertise bare launch; nothing was forwarded.",
+        });
+      if (carriesPurpose && capabilities?.executionPurposeVersions?.includes(1) !== true) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message:
+            "The destination does not advertise execution purpose version 1; nothing was forwarded.",
+        });
       }
       // A pending upload lives here, so it cannot go with the call.
       const receipts = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);

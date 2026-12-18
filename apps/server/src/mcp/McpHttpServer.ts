@@ -2621,6 +2621,9 @@ const layerPeerControl = Layer.unwrap(
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const peer = yield* decodePeerSession(request.headers[PeerAuthority.LINK_HEADER]);
         yield* authority.value.enroll(scope, peer);
+        if (scope.client !== undefined && authority.value.onControlStreamOpen !== undefined) {
+          yield* authority.value.onControlStreamOpen(scope.client.sessionId);
+        }
         const encoder = new TextEncoder();
         const updates = Stream.unfold(0, (cursor) =>
           authority.value

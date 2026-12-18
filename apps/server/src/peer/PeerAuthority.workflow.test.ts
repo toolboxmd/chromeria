@@ -4238,13 +4238,10 @@ it.live(
         });
         expect(ancestorOpen.isError, json(ancestorOpen.content)).not.toBe(true);
 
-        // Ending that non-delegated ancestor send run revokes access again.
+        // Same-ancestor follow-up send keeps tools working after the sending run ends.
         yield* completeActive(a, parent, "dev-1217-launch-parent-r2-end");
         const endedAncestorList = yield* nativeCall(b, target, "device_list", {});
-        expect(endedAncestorList.isError, json(endedAncestorList.content)).toBe(true);
-        expect(json(endedAncestorList.content)).toContain(
-          "The originating run is no longer active.",
-        );
+        expect(endedAncestorList.isError, json(endedAncestorList.content)).not.toBe(true);
         yield* completeActive(b, target, "dev-1217-ancestor-end");
 
         // User-started run in the launched thread works after the launcher ended.
@@ -5578,4 +5575,400 @@ it.live("a write whose tool declares no request key still runs on a linked envir
       expect(refused.message).toBe("Every message needs a createdAt that is a date.");
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live(
+  "#1412: keyless launches, preparing/waiting runs, and same-ancestor sends keep tools and queue delivery working after origin exits",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* makeNode(descriptorOf("i1412-b", "B", { peerAuthority: 1 }), "memory", {
+          productionKernel: true,
+          attachmentRequests: true,
+          deviceOwner: true,
+        });
+        const a = yield* makeNode(descriptorOf("i1412-a", "A", { peerAuthority: 1 }), "memory", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
+        yield* linkTo(a.links, b, "full-access");
+        const parent = ThreadId.make("i1412-parent");
+        const other = ThreadId.make("i1412-other");
+        yield* seedParent(a, parent);
+        yield* seedParent(a, other);
+        yield* a.forwarding.call(
+          caller(a, parent),
+          ProjectToolkit.tools.t3_project_list,
+          b.environmentId,
+          {},
+        );
+        for (const grant of yield* b.authority.grants)
+          yield* b.authority.setGrant({ ...grant, device: true, onward: true });
+
+        // 1. Keyless remote t3_thread_launch (no clientRequestId -> mcp:<uuid>).
+        const keyless = yield* nativeCall(
+          a,
+          parent,
+          "t3_thread_launch",
+          {
+            environmentId: b.environmentId,
+            projectId: b.project.id,
+            modelSelection: selection,
+            title: "Keyless launch",
+            message: "Work keyless",
+          },
+          new Set(["orchestration", "device"]),
+        );
+        expect(keyless.isError, json(keyless.content)).not.toBe(true);
+        const keylessTarget = (yield* decodeLaunchReceipt(keyless.structuredContent)).threadId;
+
+        // 2. Keyed remote t3_thread_launch for follow-up send / queue / steer / child checks.
+        const keyed = yield* nativeCall(
+          a,
+          parent,
+          "t3_thread_launch",
+          {
+            environmentId: b.environmentId,
+            projectId: b.project.id,
+            modelSelection: selection,
+            title: "Keyed launch",
+            message: "Work keyed",
+            clientRequestId: "i1412-keyed-launch",
+          },
+          new Set(["orchestration", "device"]),
+        );
+        expect(keyed.isError, json(keyed.content)).not.toBe(true);
+        const keyedTarget = (yield* decodeLaunchReceipt(keyed.structuredContent)).threadId;
+
+        // End launcher run 1 while keyless target is still in "preparing" / "waiting" / "running".
+        yield* completeActive(a, parent, "i1412-parent-r1-end");
+
+        const keylessRun = (yield* b.threads.getThreadRecords(keylessTarget, ["runs"])).runs[0]!;
+        const now = yield* DateTime.now;
+        for (const status of ["preparing", "waiting", "running"] as const) {
+          yield* b.sink.write({
+            events: [
+              {
+                id: EventId.make(`i1412-keyless-${status}`),
+                type: "run.updated",
+                threadId: keylessTarget,
+                runId: keylessRun.id,
+                providerInstanceId: instanceId,
+                occurredAt: now,
+                payload: { ...keylessRun, status },
+              },
+            ],
+          });
+          const checked = yield* Effect.result(b.authority.checkThread(keylessTarget));
+          expect(
+            checked._tag,
+            `keyless status=${status}: ${checked._tag === "Failure" ? checked.failure.message : ""}`,
+          ).toBe("Success");
+        }
+        const keylessRename = yield* nativeCall(b, keylessTarget, "t3_thread_update", {
+          threadId: keylessTarget,
+          action: "rename",
+          title: "Keyless renamed after exit",
+        });
+        expect(keylessRename.isError, json(keylessRename.content)).not.toBe(true);
+
+        // 3. Steer keyedTarget from the same launcher, then end the launcher's run.
+        yield* activate(b, keyedTarget);
+        yield* activeProvider(b, keyedTarget);
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("i1412-parent-r2"),
+          threadId: parent,
+          messageId: MessageId.make("i1412-parent-r2"),
+          text: "Steer and queue follow-up",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(a, parent);
+        const steered = yield* nativeCall(
+          a,
+          parent,
+          "t3_thread_send",
+          {
+            environmentId: b.environmentId,
+            threadId: keyedTarget,
+            message: "Steer from launcher",
+            mode: "steer",
+            clientRequestId: "i1412-steer",
+          },
+          new Set(["orchestration", "device"]),
+        );
+        expect(steered.isError, json(steered.content)).not.toBe(true);
+        const queued = yield* nativeCall(
+          a,
+          parent,
+          "t3_thread_send",
+          {
+            environmentId: b.environmentId,
+            threadId: keyedTarget,
+            message: "Queued follow-up from launcher",
+            mode: "queue",
+            clientRequestId: "i1412-queue",
+          },
+          new Set(["orchestration", "device"]),
+        );
+        expect(queued.isError, json(queued.content)).not.toBe(true);
+
+        // Launcher finishes its turn while steered run & queued follow-up are still pending.
+        yield* completeActive(a, parent, "i1412-parent-r2-end");
+
+        // Ordinary tools keep working on the steered run after launcher exits.
+        const steeredRename = yield* nativeCall(b, keyedTarget, "t3_thread_update", {
+          threadId: keyedTarget,
+          action: "rename",
+          title: "Steered rename after exit",
+        });
+        expect(steeredRename.isError, json(steeredRename.content)).not.toBe(true);
+
+        // Hold the queue via run.interrupt(holdQueue: true) and finish run 1 cleanly.
+        const run1 = (yield* b.threads.getThreadShell(keyedTarget))!.activeRunId!;
+        yield* b.threads.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("i1412-hold-queue"),
+          threadId: keyedTarget,
+          runId: run1,
+          holdQueue: true,
+        });
+        yield* completeActive(b, keyedTarget, "i1412-run1-finish");
+        const queuedRun = (yield* b.threads.getThreadRecords(keyedTarget, ["runs"])).runs.find(
+          (candidate) => candidate.status === "queued",
+        );
+        expect(queuedRun).toBeDefined();
+        expect(queuedRun?.queueHeld).toBe(true);
+        // Start an owner run, call t3_queue_resume (while A is idle!), then complete the owner run so queuedRun promotes.
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("i1412-owner-resume-run"),
+          threadId: keyedTarget,
+          messageId: MessageId.make("i1412-owner-resume-run"),
+          text: "Resume queue",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(b, keyedTarget);
+        const resumed = yield* nativeCall(b, keyedTarget, "t3_queue_resume", {});
+        expect(resumed.isError, json(resumed.content)).not.toBe(true);
+        yield* completeActive(b, keyedTarget, "i1412-owner-resume-end");
+
+        // Wait for the queue promotion reactor to promote the queued follow-up after owner run finishes.
+        yield* b.orchestrator
+          .streamStoredEventsFrom({
+            threadId: keyedTarget,
+            afterSequence: 0,
+            eventType: "run.updated",
+          })
+          .pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "run.updated" &&
+                stored.event.payload.id === queuedRun!.id &&
+                stored.event.payload.status !== "queued",
+            ),
+            Stream.runHead,
+            Effect.flatMap(Effect.fromOption),
+          );
+        yield* b.threads.dispatch({
+          type: "thread.runtime-mode.set",
+          commandId: CommandId.make("i1412-queue-barrier"),
+          threadId: keyedTarget,
+          runtimeMode: "full-access",
+        });
+
+        // Check queued follow-up delivery (checkEffect) and ordinary tools + local child during that run.
+        const sql = Context.get(b.database, SqlClient.SqlClient);
+        const queuedEffects = yield* sql<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${keyedTarget} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
+        expect(queuedEffects[0]).toBeDefined();
+        const effectChecked = yield* Effect.result(
+          b.authority.checkEffect(queuedEffects[0]!.effect_id, keyedTarget),
+        );
+        expect(
+          effectChecked._tag,
+          `queued checkEffect: ${effectChecked._tag === "Failure" ? effectChecked.failure.message : ""}`,
+        ).toBe("Success");
+        yield* activate(b, keyedTarget);
+
+        const queuedResumeTool = yield* nativeCall(b, keyedTarget, "t3_queue_resume", {});
+        expect(queuedResumeTool.isError, json(queuedResumeTool.content)).not.toBe(true);
+        const queuedDevice = yield* nativeCall(b, keyedTarget, "device_list", {});
+        expect(queuedDevice.isError, json(queuedDevice.content)).not.toBe(true);
+
+        // Local child spawned during that same-ancestor follow-up run (owned-thread in peer_thread_authority).
+        const children = yield* nativeCall(b, keyedTarget, "create_threads", {
+          threads: [{ prompt: "Local child of follow-up run" }],
+        });
+        expect(children.isError, json(children.content)).not.toBe(true);
+        const child = (yield* decodeCreatedThreads(children.structuredContent)).threads[0]!
+          .threadId;
+        yield* activate(b, child);
+        yield* completeActive(b, keyedTarget, "i1412-keyed-r2-end");
+        const childRename = yield* nativeCall(b, child, "t3_thread_update", {
+          threadId: child,
+          action: "rename",
+          title: "Child survived launcher and parent exit",
+        });
+        expect(childRename.isError, json(childRename.content)).not.toBe(true);
+
+        // Security invariants remain enforced: foreign thread send still denied.
+        const foreignSend = yield* nativeCall(a, other, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: keyedTarget,
+          message: "Foreign follow-up",
+          mode: "auto",
+          clientRequestId: "i1412-foreign-send",
+        });
+        expect(foreignSend.isError, json(foreignSend.content)).not.toBe(true);
+        yield* activate(b, keyedTarget);
+        const foreignDenied = yield* nativeCall(b, keyedTarget, "t3_queue_resume", {});
+        expect(foreignDenied.isError, json(foreignDenied.content)).toBe(true);
+        expect(json(foreignDenied.content)).toContain("The originating run is no longer active.");
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live(
+  "#1412: multi-hop remote launch survives busy intermediate hop and avoids duplicate validation asks",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const c = yield* makeNode(
+          descriptorOf("i1412-hop-c", "C", { peerAuthority: 1 }),
+          "memory",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+          },
+        );
+        const b = yield* makeNode(
+          descriptorOf("i1412-hop-b", "B", { peerAuthority: 1 }),
+          "memory",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+          },
+        );
+        const a = yield* makeNode(
+          descriptorOf("i1412-hop-a", "A", { peerAuthority: 1 }),
+          "memory",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+          },
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* linkTo(b.links, c, "full-access");
+        const parent = ThreadId.make("i1412-hop-parent");
+        yield* seedParent(a, parent);
+        yield* a.forwarding.call(
+          caller(a, parent),
+          ProjectToolkit.tools.t3_project_list,
+          b.environmentId,
+          {},
+        );
+        for (const grant of yield* b.authority.grants)
+          yield* b.authority.setGrant({ ...grant, onward: true });
+
+        const launchB = yield* nativeCall(a, parent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Hop B",
+          message: "Launch C",
+          clientRequestId: "i1412-hop-b",
+        });
+        expect(launchB.isError, json(launchB.content)).not.toBe(true);
+        const mid = (yield* decodeLaunchReceipt(launchB.structuredContent)).threadId;
+        yield* activate(b, mid);
+
+        const launchC = yield* nativeCall(b, mid, "t3_thread_launch", {
+          environmentId: c.environmentId,
+          projectId: c.project.id,
+          modelSelection: selection,
+          title: "Hop C",
+          message: "Work on C",
+          clientRequestId: "i1412-hop-c",
+        });
+        expect(launchC.isError, json(launchC.content)).not.toBe(true);
+        const leaf = (yield* decodeLaunchReceipt(launchC.structuredContent)).threadId;
+        yield* activate(c, leaf);
+
+        // End B run 1, send a same-ancestor follow-up from A to B (making B busy on a different run), then end A.
+        yield* completeActive(b, mid, "i1412-hop-mid-r1-end");
+        const followMid = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: mid,
+          message: "Busy intermediate run",
+          mode: "auto",
+          clientRequestId: "i1412-hop-mid-r2",
+        });
+        expect(followMid.isError, json(followMid.content)).not.toBe(true);
+        yield* activate(b, mid);
+        yield* completeActive(a, parent, "i1412-hop-a-end");
+
+        // C keeps working even while intermediate hop B is busy on a different run and A is idle.
+        const leafRename = yield* nativeCall(c, leaf, "t3_thread_update", {
+          threadId: leaf,
+          action: "rename",
+          title: "Leaf survived busy intermediate hop",
+        });
+        expect(leafRename.isError, json(leafRename.content)).not.toBe(true);
+
+        // Count validate RPCs on a steered conjunction (owned-thread + run-inputs) on C (leaf, Run 1).
+        yield* activeProvider(c, leaf);
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("i1412-hop-b-r3"),
+          threadId: mid,
+          messageId: MessageId.make("i1412-hop-b-r3"),
+          text: "Steer leaf",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* completeActive(b, mid, "i1412-hop-mid-r2-end");
+        yield* activate(b, mid);
+        const steerLeaf1 = yield* nativeCall(b, mid, "t3_thread_send", {
+          environmentId: c.environmentId,
+          threadId: leaf,
+          message: "Steer leaf 1",
+          mode: "steer",
+          clientRequestId: "i1412-hop-leaf-steer-1",
+        });
+        expect(steerLeaf1.isError, json(steerLeaf1.content)).not.toBe(true);
+        const steerLeaf2 = yield* nativeCall(b, mid, "t3_thread_send", {
+          environmentId: c.environmentId,
+          threadId: leaf,
+          message: "Steer leaf 2",
+          mode: "steer",
+          clientRequestId: "i1412-hop-leaf-steer-2",
+        });
+        expect(steerLeaf2.isError, json(steerLeaf2.content)).not.toBe(true);
+        yield* completeActive(b, mid, "i1412-hop-mid-r3-end");
+
+        let asks = 0;
+        const origProcess = b.authority.process;
+        (b.authority as unknown as { process: typeof origProcess }).process = (
+          peer,
+          gen,
+          frame,
+        ) => {
+          if (frame.body.type === "validate") asks++;
+          return origProcess(peer, gen, frame);
+        };
+        // 3 distinct leaf records (launch + steer1 + steer2): checkThread should ask at most once per distinct leaf.
+        yield* c.authority.checkThread(leaf);
+        expect(asks).toBeLessThanOrEqual(3);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );

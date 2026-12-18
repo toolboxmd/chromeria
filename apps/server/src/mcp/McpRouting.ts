@@ -269,6 +269,12 @@ export const withContext: <A, E, R>(
     };
     return yield* here.pipe(Effect.provideService(Invocation.McpInvocationContext, bound));
   },
+  (effect) =>
+    Effect.flatMap(Effect.serviceOption(PeerAuthority.PeerAuthority), (owner) =>
+      Option.isSome(owner) && owner.value.withVerificationCache !== undefined
+        ? owner.value.withVerificationCache(effect)
+        : effect,
+    ),
 );
 
 const capabilityFor = (name: string): Invocation.McpCapability | undefined =>
@@ -416,7 +422,12 @@ export const invoke: <P, A, E, R>(
   const effect = yield* CurrentEffect;
   const scope = yield* Effect.serviceOption(Invocation.McpInvocationContext);
   const receipts = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
-  const run = invokeRouted(params, handle).pipe(
+  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
+  const clearCache = <B, Err, Env>(eff: Effect.Effect<B, Err, Env>) =>
+    Option.isSome(authority) && authority.value.withoutVerificationCache !== undefined
+      ? authority.value.withoutVerificationCache(eff)
+      : eff;
+  const run = clearCache(invokeRouted(params, handle)).pipe(
     Effect.provideService(
       RequestReceipts.CurrentOperation,
       tool !== undefined &&

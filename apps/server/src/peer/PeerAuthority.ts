@@ -240,13 +240,21 @@ class RetainedScheduleContext extends Context.Reference<RetainedSchedule | undef
   { defaultValue: () => undefined },
 ) {}
 /** Set only while validating a thread's creation record alongside a live same-ancestor run record. */
-class SupersedingRunContext extends Context.Reference<PeerAuthorityEnvelope | undefined>(
+interface SupersedingRunInfo {
+  readonly envelope: PeerAuthorityEnvelope;
+  readonly localRecordId?: string;
+  readonly launchThreadId?: ThreadId | undefined;
+}
+class SupersedingRunContext extends Context.Reference<SupersedingRunInfo | undefined>(
   "t3/peer/PeerAuthority/SupersedingRun",
   { defaultValue: () => undefined },
 ) {}
 interface VerificationCacheState {
   readonly sessions: Map<string, OrchestratorMcpFailure | null>;
   readonly enrolled: Set<string>;
+  readonly validations: Map<string, Deferred.Deferred<PeerCeiling, OrchestratorMcpFailure>>;
+  readonly targets: Map<string, ThreadId | undefined>;
+  readonly launchedTargets: Map<string, boolean>;
 }
 class VerificationCache extends Context.Reference<VerificationCacheState | undefined>(
   "t3/peer/PeerAuthority/VerificationCache",
@@ -480,6 +488,10 @@ export class PeerAuthority extends Context.Service<
     readonly withVerificationCache?: <A, E, R>(
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
+    readonly withoutVerificationCache?: <A, E, R>(
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
+    readonly onControlStreamOpen?: (sessionId: string) => Effect.Effect<void>;
   }
 >()("t3/peer/PeerAuthority") {}
 
@@ -512,6 +524,7 @@ const make = Effect.gen(function* () {
   yield* sql`CREATE TABLE IF NOT EXISTS peer_return_pairs (task_id TEXT PRIMARY KEY, record_id TEXT NOT NULL, pair_json TEXT NOT NULL)`;
   yield* sql`CREATE INDEX IF NOT EXISTS peer_thread_authority_by_record ON peer_thread_authority(record_id)`;
   yield* sql`CREATE TABLE IF NOT EXISTS peer_record_targets (record_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL)`;
+  yield* sql`CREATE INDEX IF NOT EXISTS peer_record_targets_by_thread ON peer_record_targets(thread_id)`;
   const controlSchema = `CREATE TABLE IF NOT EXISTS peer_control_frames (cursor INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, frame_json TEXT NOT NULL, answer_json TEXT)`;
   yield* sql.unsafe(controlSchema);
   const schema = yield* sql<{
@@ -567,23 +580,37 @@ const make = Effect.gen(function* () {
     digest
       .digest(Digest.sha256, new TextEncoder().encode(json(value)))
       .pipe(Effect.map(Hex.encode), Effect.orDie);
+  const recordCache = new Map<string, ExecutionRecord>();
+  const cacheRecord = (record: ExecutionRecord) => {
+    if (recordCache.size >= 2048 && !recordCache.has(record.id)) {
+      const oldest = recordCache.keys().next().value;
+      if (oldest !== undefined) recordCache.delete(oldest);
+    }
+    recordCache.set(record.id, record);
+  };
   const read: (id: string) => Effect.Effect<ExecutionRecord, OrchestratorMcpFailure> = Effect.fn(
     "PeerAuthority.read",
     { attributes: routineSpan },
   )(function* (id: string) {
+    const cached = recordCache.get(id);
+    if (cached !== undefined) return cached;
     const rows = yield* sql<{
       record_json: string;
     }>`SELECT record_json FROM peer_authority_records WHERE id = ${id}`.pipe(
       Effect.mapError(unavailable),
     );
     if (!rows[0]) return yield* denied("Unknown peer authority record.");
-    return yield* decodeAuthority(rows[0].record_json).pipe(Effect.mapError(unavailable));
+    const decoded = yield* decodeAuthority(rows[0].record_json).pipe(Effect.mapError(unavailable));
+    cacheRecord(decoded);
+    return decoded;
   });
   const save = (record: ExecutionRecord) =>
-    sql`INSERT INTO peer_authority_records (id, record_json) VALUES (${record.id}, ${json(record)}) ON CONFLICT DO NOTHING`.pipe(
-      Effect.asVoid,
-      Effect.mapError(unavailable),
-    );
+    recordCache.has(record.id)
+      ? Effect.void
+      : sql`INSERT INTO peer_authority_records (id, record_json) VALUES (${record.id}, ${json(record)}) ON CONFLICT DO NOTHING`.pipe(
+          Effect.asVoid,
+          Effect.mapError(unavailable),
+        );
   const readInteractive = Effect.fn("PeerAuthority.readInteractive", { attributes: routineSpan })(
     function* (id: string) {
       const record = yield* read(id);
@@ -709,17 +736,28 @@ const make = Effect.gen(function* () {
     }
   >();
   const grantCache = new Map<string, PeerGrant>();
+  const makeVerificationCacheState = (): VerificationCacheState => ({
+    sessions: new Map(),
+    enrolled: new Set(),
+    validations: new Map(),
+    targets: new Map(),
+    launchedTargets: new Map(),
+  });
   const withVerificationCache: NonNullable<PeerAuthority["Service"]["withVerificationCache"]> = (
     effect,
   ) =>
     Effect.flatMap(VerificationCache, (existing) =>
       existing !== undefined
         ? effect
-        : Effect.provideService(effect, VerificationCache, {
-            sessions: new Map(),
-            enrolled: new Set(),
-          }),
+        : Effect.provideService(effect, VerificationCache, makeVerificationCacheState()),
     );
+  const withFreshVerificationCache = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.suspend(() =>
+      Effect.provideService(effect, VerificationCache, makeVerificationCacheState()),
+    );
+  const withoutVerificationCache: NonNullable<
+    PeerAuthority["Service"]["withoutVerificationCache"]
+  > = (effect) => Effect.provideService(effect, VerificationCache, undefined);
   const activeSession = Effect.fn("PeerAuthority.activeSession", { attributes: routineSpan })(
     function* (sessionId: string) {
       const cache = yield* VerificationCache;
@@ -878,6 +916,26 @@ const make = Effect.gen(function* () {
       );
     if (enrollKey !== undefined) cache?.enrolled.add(enrollKey);
   });
+  interface TransientControlFrame {
+    readonly frame: Frame;
+    readonly frameJson: string;
+    delivered: boolean;
+    answer: typeof Answer.fields.result.Type | undefined;
+  }
+  const transientFrames = new Map<string, Map<string, TransientControlFrame>>();
+  const onControlStreamOpen: NonNullable<PeerAuthority["Service"]["onControlStreamOpen"]> =
+    Effect.fn("PeerAuthority.onControlStreamOpen")(function* (sessionId) {
+      const mailbox = transientFrames.get(sessionId);
+      if (mailbox === undefined || mailbox.size === 0) return;
+      let reset = false;
+      for (const entry of mailbox.values()) {
+        if (entry.answer === undefined && entry.delivered) {
+          entry.delivered = false;
+          reset = true;
+        }
+      }
+      if (reset) yield* wake(`session:${sessionId}`);
+    });
   const ask = Effect.fn("PeerAuthority.ask")(function* (
     sessionId: string,
     frame: Frame,
@@ -885,6 +943,45 @@ const make = Effect.gen(function* () {
   ) {
     yield* activeSession(sessionId);
     const responseSignal = yield* signalFor(`frame:${frame.id}`);
+    if (frame.body.type === "validate" && pendingReceipt === undefined) {
+      const serialized = json(frame);
+      return yield* Effect.gen(function* () {
+        let mailbox = transientFrames.get(sessionId);
+        if (mailbox === undefined) {
+          mailbox = new Map();
+          transientFrames.set(sessionId, mailbox);
+        }
+        const existing = mailbox.get(frame.id);
+        let entry: TransientControlFrame;
+        if (existing !== undefined) {
+          if (existing.frameJson !== serialized)
+            return yield* denied("The control request identity was reused with changed input.");
+          entry = existing;
+        } else {
+          if (mailbox.size >= 32) return yield* unavailable();
+          entry = { frame, frameJson: serialized, delivered: false, answer: undefined };
+          mailbox.set(frame.id, entry);
+        }
+        yield* wake(`session:${sessionId}`);
+        if (entry.answer === undefined) {
+          yield* wait(`frame:${frame.id}`, responseSignal, 25_000);
+        }
+        if (entry.answer === undefined) return yield* unavailable();
+        yield* activeSession(sessionId);
+        if (!entry.answer.ok) return yield* denied(entry.answer.message);
+        return entry.answer.value;
+      }).pipe(
+        Effect.ensuring(releaseSignal(`frame:${frame.id}`, responseSignal)),
+        Effect.ensuring(
+          Effect.sync(() => {
+            const mailbox = transientFrames.get(sessionId);
+            if (mailbox === undefined) return;
+            mailbox.delete(frame.id);
+            if (mailbox.size === 0) transientFrames.delete(sessionId);
+          }),
+        ),
+      );
+    }
     return yield* Effect.gen(function* () {
       yield* sql`INSERT INTO peer_control_frames (id, session_id, frame_json)
         SELECT ${frame.id}, ${sessionId}, ${json(frame)}
@@ -942,32 +1039,59 @@ const make = Effect.gen(function* () {
       yield* enroll(scope, input);
       if (scope.client?.linked !== true) return yield* denied("An authenticated peer is required.");
       const sessionId = scope.client.sessionId;
+      const mailbox = transientFrames.get(sessionId);
       for (const answer of input.answers) {
+        const entry = mailbox?.get(answer.id);
+        if (entry !== undefined) {
+          if (entry.answer === undefined) entry.answer = answer.result;
+          yield* wake(`frame:${answer.id}`);
+          continue;
+        }
         yield* sql`UPDATE peer_control_frames SET answer_json = ${json(answer.result)} WHERE id = ${answer.id} AND session_id = ${sessionId} AND answer_json IS NULL`.pipe(
           Effect.mapError(unavailable),
         );
         yield* wake(`frame:${answer.id}`);
       }
-      const pending = () =>
-        sql<{
-          frame_json: string;
-          cursor: number;
-        }>`SELECT rowid AS cursor, frame_json FROM peer_control_frames WHERE session_id = ${sessionId} AND answer_json IS NULL AND rowid > ${input.after ?? 0} ORDER BY rowid LIMIT 32`.pipe(
-          Effect.mapError(unavailable),
-        );
+      const skipTransientDelivery = input.wait === false && input.answers.length > 0;
+      const takeTransient = (): Array<Frame> => {
+        if (skipTransientDelivery) return [];
+        const current = transientFrames.get(sessionId);
+        if (current === undefined || current.size === 0) return [];
+        const frames: Array<Frame> = [];
+        for (const entry of current.values()) {
+          if (entry.answer === undefined && !entry.delivered) {
+            entry.delivered = true;
+            frames.push(entry.frame);
+            if (frames.length >= 32) break;
+          }
+        }
+        return frames;
+      };
+      const pending = (limit: number) =>
+        limit <= 0
+          ? Effect.succeed([] as ReadonlyArray<{ frame_json: string; cursor: number }>)
+          : sql<{
+              frame_json: string;
+              cursor: number;
+            }>`SELECT rowid AS cursor, frame_json FROM peer_control_frames WHERE session_id = ${sessionId} AND answer_json IS NULL AND rowid > ${input.after ?? 0} ORDER BY rowid LIMIT ${limit}`.pipe(
+              Effect.mapError(unavailable),
+            );
       const pendingSignal =
         input.wait === false ? undefined : yield* signalFor(`session:${sessionId}`);
       return yield* Effect.gen(function* () {
-        let rows = yield* pending();
-        if (rows.length === 0 && pendingSignal !== undefined) {
+        let transient = takeTransient();
+        let rows = yield* pending(32 - transient.length);
+        if (transient.length === 0 && rows.length === 0 && pendingSignal !== undefined) {
           yield* wait(`session:${sessionId}`, pendingSignal, 20_000);
-          rows = yield* pending();
+          transient = takeTransient();
+          rows = yield* pending(32 - transient.length);
         }
         yield* activeSession(sessionId);
+        const durableFrames = yield* Effect.forEach(rows, (row) =>
+          decodeFrame(row.frame_json).pipe(Effect.mapError(unavailable)),
+        );
         return {
-          frames: yield* Effect.forEach(rows, (row) =>
-            decodeFrame(row.frame_json).pipe(Effect.mapError(unavailable)),
-          ),
+          frames: transient.length === 0 ? durableFrames : [...transient, ...durableFrames],
           cursor: rows.at(-1)?.cursor ?? input.after ?? 0,
         };
       }).pipe(
@@ -1061,6 +1185,8 @@ const make = Effect.gen(function* () {
     readonly executions: ReadonlySet<string>;
     readonly callerThreadId?: ThreadId | undefined;
     readonly hasActiveLaunch?: boolean;
+    readonly effectId?: string | undefined;
+    readonly effectRunId?: RunId | undefined;
   };
   const emptyCoverage = (): Coverage =>
     Object.assign(new Map<string, Automation.AcceptedGraph["records"][number]>(), {
@@ -1069,8 +1195,13 @@ const make = Effect.gen(function* () {
   const coverageFor: (
     record: ExecutionRecord,
     callerThreadId?: ThreadId,
+    effectContext?: { readonly effectId: string; readonly effectRunId?: RunId | undefined },
   ) => Effect.Effect<Coverage, OrchestratorMcpFailure> = Effect.fn("PeerAuthority.coverageFor")(
-    function* (record: ExecutionRecord, callerThreadId?: ThreadId) {
+    function* (
+      record: ExecutionRecord,
+      callerThreadId?: ThreadId,
+      effectContext?: { readonly effectId: string; readonly effectRunId?: RunId | undefined },
+    ) {
       const covered = new Map<string, Automation.AcceptedGraph["records"][number]>();
       const pending = [record];
       const seen = new Set<string>();
@@ -1140,7 +1271,13 @@ const make = Effect.gen(function* () {
         if (frozen === undefined || json(frozen.record) !== json(failure.record))
           return yield* failure.error;
       }
-      return Object.assign(covered, { executions, callerThreadId });
+      return Object.assign(covered, {
+        executions,
+        callerThreadId,
+        ...(effectContext === undefined
+          ? {}
+          : { effectId: effectContext.effectId, effectRunId: effectContext.effectRunId }),
+      });
     },
   );
   const hasLiveRetainedScheduleObligation = Effect.fn(
@@ -1183,7 +1320,7 @@ const make = Effect.gen(function* () {
   const supersedingEnvelopeFor = Effect.fn("PeerAuthority.supersedingEnvelopeFor")(function* (
     created: ExecutionRecord,
     run: ExecutionRecord,
-  ): Effect.fn.Return<PeerAuthorityEnvelope | undefined, OrchestratorMcpFailure> {
+  ): Effect.fn.Return<SupersedingRunInfo | undefined, OrchestratorMcpFailure> {
     if (
       !("envelope" in created) ||
       created.sessionId === null ||
@@ -1193,10 +1330,10 @@ const make = Effect.gen(function* () {
       return undefined;
     if ("envelope" in run && run.context === undefined)
       return run.sessionId === created.sessionId && run.envelope.pair === undefined
-        ? run.envelope
+        ? { envelope: run.envelope, localRecordId: run.id }
         : undefined;
     if (run.context?.type === "run-inputs") {
-      let fallback: PeerAuthorityEnvelope | undefined;
+      let fallback: SupersedingRunInfo | undefined;
       for (const id of run.context.recordIds) {
         const member = yield* read(id);
         if (
@@ -1209,8 +1346,8 @@ const make = Effect.gen(function* () {
             created.envelope.requestOwner !== undefined &&
             member.envelope.requestOwner?.namespace === created.envelope.requestOwner.namespace
           )
-            return member.envelope;
-          fallback ??= member.envelope;
+            return { envelope: member.envelope, localRecordId: member.id };
+          fallback ??= { envelope: member.envelope, localRecordId: member.id };
         }
       }
       return fallback;
@@ -1227,15 +1364,114 @@ const make = Effect.gen(function* () {
       ((task.remoteChild?.stop !== undefined && task.remoteChild.stop.state !== "refused") ||
         ((task.remoteChild?.stopCount ?? 0) > 0 && task.remoteChild?.stop?.state !== "refused")));
   const targetThreadFor = Effect.fn("PeerAuthority.targetThreadFor")(function* (recordId: string) {
+    const cache = yield* VerificationCache;
+    if (cache !== undefined && cache.targets.has(recordId)) return cache.targets.get(recordId);
     const rows = yield* sql<{
       thread_id: ThreadId;
     }>`SELECT thread_id FROM peer_record_targets WHERE record_id = ${recordId}`.pipe(
       Effect.mapError(unavailable),
     );
-    return rows[0]?.thread_id;
+    const found = rows[0]?.thread_id;
+    cache?.targets.set(recordId, found);
+    return found;
   });
-  // The origin verifies the exact launch target. An incoming send has its own
-  // run authority and cannot borrow the destination's independent lifetime.
+  const isLaunchedTargetOf = Effect.fn("PeerAuthority.isLaunchedTargetOf")(function* (
+    record: InteractiveAuthority,
+    targetThreadId: ThreadId,
+  ) {
+    if (record.localThreadId === null || record.pair !== undefined) return false;
+    const cache = yield* VerificationCache;
+    const key = `${record.localThreadId}\0${record.peer.environmentId}\0${record.peer.generation}\0${targetThreadId}`;
+    if (cache !== undefined && cache.launchedTargets.has(key))
+      return cache.launchedTargets.get(key) === true;
+    const rows = yield* sql<{
+      record_id: string;
+    }>`SELECT record_id FROM peer_record_targets WHERE thread_id = ${targetThreadId}`.pipe(
+      Effect.mapError(unavailable),
+    );
+    let matched = false;
+    for (const row of rows) {
+      const candidate = yield* read(row.record_id).pipe(Effect.option);
+      if (
+        Option.isSome(candidate) &&
+        "envelope" in candidate.value &&
+        candidate.value.sessionId === null &&
+        candidate.value.tool === "t3_thread_launch" &&
+        candidate.value.pair === undefined &&
+        candidate.value.originRunId !== null &&
+        candidate.value.localThreadId === record.localThreadId &&
+        candidate.value.peer.environmentId === record.peer.environmentId &&
+        candidate.value.peer.generation === record.peer.generation
+      ) {
+        matched = true;
+        break;
+      }
+    }
+    cache?.launchedTargets.set(key, matched);
+    return matched;
+  });
+  const isActiveRunStatus = (status: string | undefined, allowQueued = false) =>
+    status === "preparing" ||
+    status === "starting" ||
+    status === "running" ||
+    status === "waiting" ||
+    (allowQueued && status === "queued");
+  // Matches direct equality or a same-peer run-inputs conjunction containing targetRecordId
+  // with no foreign-peer contributors (preserving joint A+D denial).
+  const recordMatchesSamePeer = Effect.fn("PeerAuthority.recordMatchesSamePeer")(function* (
+    ownerRecordId: string,
+    targetRecordId: string,
+  ) {
+    if (ownerRecordId === targetRecordId) return true;
+    const owner = yield* read(ownerRecordId).pipe(Effect.option);
+    if (Option.isNone(owner) || owner.value.context?.type !== "run-inputs") return false;
+    if (!owner.value.context.recordIds.includes(targetRecordId)) return false;
+    const target = yield* read(targetRecordId).pipe(Effect.option);
+    if (Option.isNone(target) || !("envelope" in target.value) || target.value.sessionId === null)
+      return false;
+    for (const id of owner.value.context.recordIds) {
+      const member = yield* read(id).pipe(Effect.option);
+      if (
+        Option.isNone(member) ||
+        !("envelope" in member.value) ||
+        member.value.context !== undefined ||
+        member.value.sessionId !== target.value.sessionId
+      )
+        return false;
+    }
+    return true;
+  });
+  const isRunOwnedByPeerRecord = Effect.fn("PeerAuthority.isRunOwnedByPeerRecord")(function* (
+    threadId: ThreadId,
+    runId: RunId,
+    targetRecordId: string,
+    allowQueued = false,
+  ) {
+    let run = yield* threads.getRun(threadId, runId);
+    if (!isActiveRunStatus(run?.status, allowQueued)) return false;
+    const visited = new Set<RunId>();
+    let owner: string | undefined;
+    while (run !== undefined && !visited.has(run.id)) {
+      visited.add(run.id);
+      const [mapped] = yield* sql<{
+        record_id: string;
+      }>`SELECT record_id FROM peer_run_authority WHERE run_id = ${run.id}`;
+      if (run.id === runId) {
+        if (mapped === undefined) return false;
+        if (!(yield* recordMatchesSamePeer(mapped.record_id, targetRecordId))) return false;
+        owner = mapped.record_id;
+      } else if (mapped?.record_id !== owner) {
+        return false;
+      }
+      const source = run.restartContinuationOfRunId ?? run.forkPrismContinuationSourceRunId;
+      if (source === undefined) return run.ordinal >= 1;
+      run = yield* threads.getRun(threadId, source);
+    }
+    return false;
+  }, Effect.mapError(unavailable));
+  // The origin verifies the exact launch target (including same-ancestor sends
+  // targeting a thread that ancestor launched). Unattributed runs and foreign
+  // threads still fail.
   const activeLaunch = Effect.fn("PeerAuthority.activeLaunch")(function* (
     recordId: string,
     coverage: Coverage,
@@ -1243,39 +1479,135 @@ const make = Effect.gen(function* () {
     // The creation binding predates any descendants that inherit the same record.
     const [birth] = yield* sql<{
       thread_id: ThreadId;
-    }>`SELECT thread_id FROM peer_thread_authority WHERE record_id=${recordId} AND thread_id GLOB 'mcp:launch:*' ORDER BY rowid LIMIT 1`.pipe(
+    }>`SELECT thread_id FROM peer_thread_authority WHERE record_id=${recordId} ORDER BY rowid LIMIT 1`.pipe(
       Effect.mapError(unavailable),
     );
-    if (birth === undefined) return undefined;
-    // A local child can keep working while its launcher is idle. Never borrow
-    // the activity of a parent or sibling for a known caller.
-    const threadId = coverage.callerThreadId ?? birth.thread_id;
+    if (birth !== undefined) {
+      // A local child can keep working while its launcher is idle. Never borrow
+      // the activity of a parent or sibling for a known caller.
+      const threadId = coverage.callerThreadId ?? birth.thread_id;
+      const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+      if (target === null || target.deletedAt !== null || target.archivedAt !== null)
+        return undefined;
+      const visited = new Set<ThreadId>();
+      let current = target;
+      while (current.id !== birth.thread_id) {
+        if (visited.has(current.id) || current.lineage.parentThreadId === null) return undefined;
+        visited.add(current.id);
+        const binding =
+          yield* sql`SELECT 1 FROM peer_thread_authority WHERE thread_id=${current.id} AND record_id=${recordId}`.pipe(
+            Effect.mapError(unavailable),
+          );
+        if (binding.length === 0) return undefined;
+        const parent = yield* threads
+          .getThreadShell(current.lineage.parentThreadId)
+          .pipe(Effect.mapError(unavailable));
+        if (!parent || parent.deletedAt !== null || parent.archivedAt !== null) return undefined;
+        current = parent;
+      }
+      // A verified active remote target carries activity across intermediate hops
+      // even when the intermediate hop is idle or busy on another run.
+      if (coverage.hasActiveLaunch) return { threadId: birth.thread_id, runId: null };
+      const runId =
+        coverage.effectRunId ??
+        target.activeRunId ??
+        (target.activityRunStatus === "waiting" ? target.latestRunId : null);
+      if (
+        runId === null ||
+        !(yield* isOwnerRun(threadId, runId, recordId, coverage.effectRunId !== undefined))
+      )
+        return undefined;
+      return { threadId: birth.thread_id, runId };
+    }
+    // Same-ancestor follow-up send (run/effect bound) or a local child spawned during it.
+    const threadId = coverage.callerThreadId;
+    if (threadId === undefined) return undefined;
     const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
     if (target === null || target.deletedAt !== null || target.archivedAt !== null)
       return undefined;
     const visited = new Set<ThreadId>();
     let current = target;
-    while (current.id !== birth.thread_id) {
-      if (visited.has(current.id) || current.lineage.parentThreadId === null) return undefined;
+    let childBindingRecordId: string | undefined;
+    while (!visited.has(current.id)) {
       visited.add(current.id);
-      const binding =
-        yield* sql`SELECT 1 FROM peer_thread_authority WHERE thread_id=${current.id} AND record_id=${recordId}`.pipe(
-          Effect.mapError(unavailable),
-        );
-      if (binding.length === 0) return undefined;
-      const parent = yield* threads
-        .getThreadShell(current.lineage.parentThreadId)
-        .pipe(Effect.mapError(unavailable));
+      const [binding] = yield* sql<{
+        record_id: string;
+      }>`SELECT record_id FROM peer_thread_authority WHERE thread_id=${current.id}`.pipe(
+        Effect.mapError(unavailable),
+      );
+      if (binding === undefined) break;
+      const boundRecord = yield* read(binding.record_id).pipe(Effect.option);
+      const isChildOfSend =
+        Option.isSome(boundRecord) &&
+        boundRecord.value.context?.type === "owned-thread" &&
+        boundRecord.value.context.threadId !== current.id &&
+        (yield* recordMatchesSamePeer(boundRecord.value.context.runRecordId, recordId));
+      if (!isChildOfSend) break;
+      childBindingRecordId ??= binding.record_id;
+      const nextParentId =
+        current.lineage.parentThreadId ??
+        (Option.isSome(boundRecord) && boundRecord.value.context?.type === "owned-thread"
+          ? boundRecord.value.context.threadId
+          : null);
+      if (nextParentId === null) return undefined;
+      const parent = yield* threads.getThreadShell(nextParentId).pipe(Effect.mapError(unavailable));
       if (!parent || parent.deletedAt !== null || parent.archivedAt !== null) return undefined;
       current = parent;
     }
-    const runId = target.activeRunId;
-    // An idle launcher can carry activity only from its verified remote target.
-    if (
-      runId === null ? !coverage.hasActiveLaunch : !(yield* isOwnerRun(threadId, runId, recordId))
-    )
-      return undefined;
-    return { threadId: birth.thread_id, runId };
+    const sendTargetThreadId = current.id;
+    if (coverage.hasActiveLaunch) return { threadId: sendTargetThreadId, runId: null };
+    if (childBindingRecordId !== undefined) {
+      const runId =
+        coverage.effectRunId ??
+        target.activeRunId ??
+        (target.activityRunStatus === "waiting" ? target.latestRunId : null);
+      if (
+        runId === null ||
+        !(yield* isOwnerRun(
+          threadId,
+          runId,
+          childBindingRecordId,
+          coverage.effectRunId !== undefined,
+        ))
+      )
+        return undefined;
+      return { threadId: sendTargetThreadId, runId };
+    }
+    if (coverage.effectId !== undefined) {
+      const [eff] = yield* sql<{
+        record_id: string;
+      }>`SELECT record_id FROM peer_effect_authority WHERE effect_id = ${coverage.effectId}`.pipe(
+        Effect.mapError(unavailable),
+      );
+      if (eff === undefined) return undefined;
+      let ownsEffect = yield* recordMatchesSamePeer(eff.record_id, recordId);
+      if (!ownsEffect) {
+        const effRec = yield* read(eff.record_id).pipe(Effect.option);
+        if (Option.isSome(effRec) && effRec.value.context?.type === "owned-thread") {
+          ownsEffect = yield* recordMatchesSamePeer(effRec.value.context.runRecordId, recordId);
+        }
+      }
+      if (!ownsEffect) return undefined;
+      if (coverage.effectRunId !== undefined) {
+        const run = yield* threads
+          .getRun(threadId, coverage.effectRunId)
+          .pipe(Effect.mapError(unavailable));
+        if (!isActiveRunStatus(run?.status, true)) return undefined;
+        const [mapped] = yield* sql<{
+          record_id: string;
+        }>`SELECT record_id FROM peer_run_authority WHERE run_id = ${coverage.effectRunId}`.pipe(
+          Effect.mapError(unavailable),
+        );
+        if (mapped !== undefined && !(yield* recordMatchesSamePeer(mapped.record_id, recordId)))
+          return undefined;
+      }
+      return { threadId: sendTargetThreadId, runId: coverage.effectRunId ?? null };
+    }
+    const runId =
+      target.activeRunId ?? (target.activityRunStatus === "waiting" ? target.latestRunId : null);
+    if (runId === null) return undefined;
+    if (!(yield* isRunOwnedByPeerRecord(threadId, runId, recordId, false))) return undefined;
+    return { threadId: sendTargetThreadId, runId };
   });
   const assertPinnedOwnerRun = Effect.fn("PeerAuthority.assertPinnedOwnerRun")(function* (
     threadId: ThreadId,
@@ -1315,10 +1647,10 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     runId: RunId,
     launchRecordId?: string,
+    allowQueued = false,
   ) {
     let run = yield* threads.getRun(threadId, runId);
-    if (launchRecordId !== undefined && run?.status !== "running" && run?.status !== "starting")
-      return false;
+    if (launchRecordId !== undefined && !isActiveRunStatus(run?.status, allowQueued)) return false;
     const visited = new Set<RunId>();
     // Recovery inherits the root input. Every hop must retain the same owner.
     let owner: string | undefined;
@@ -1328,7 +1660,11 @@ const make = Effect.gen(function* () {
         record_id: string;
       }>`SELECT record_id FROM peer_run_authority WHERE run_id = ${run.id}`;
       if (run.id === runId) owner = mapped?.record_id;
-      if (mapped?.record_id !== owner || (owner !== undefined && owner !== launchRecordId))
+      if (
+        mapped?.record_id !== owner ||
+        (owner !== undefined &&
+          (launchRecordId === undefined || !(yield* recordMatchesSamePeer(owner, launchRecordId))))
+      )
         return false;
       const source = run.restartContinuationOfRunId ?? run.forkPrismContinuationSourceRunId;
       if (source === undefined) {
@@ -1360,228 +1696,298 @@ const make = Effect.gen(function* () {
       capabilityView: "operation" | "contributor" = "operation",
       activeLaunchThreadId?: ThreadId,
     ) {
-      if (
-        "envelope" in record &&
-        (record.tool === "device_viewer" ||
-          record.tool === "preview_viewer" ||
-          record.tool === "attachment_read")
-      ) {
-        if (
-          record.sessionId !== null ||
-          record.originClientId === null ||
-          record.localThreadId !== null ||
-          record.parentId !== null
-        )
-          return yield* denied(
-            "Native viewing requires its original authenticated client session.",
-          );
-        yield* nativeViewerSession(
-          record.originClientId,
-          record.readOnly,
-          record.tool === "preview_viewer" ? "preview" : "device",
+      const cache = yield* VerificationCache;
+      const retainedForKey = yield* RetainedScheduleContext;
+      const supersededForKey = yield* SupersedingRunContext;
+      const cacheKey =
+        cache !== undefined &&
+        replacements.size === 0 &&
+        (coverage === undefined || coverage.size === 0)
+          ? [
+              record.id,
+              "certificateId" in record || record.context !== undefined ? purpose : "",
+              capabilityView,
+              activeLaunchThreadId ?? "",
+              coverage?.callerThreadId ?? "",
+              coverage?.hasActiveLaunch ? "1" : "0",
+              coverage?.effectId ?? "",
+              coverage?.effectRunId ?? "",
+              stop === undefined ? "" : json(stop),
+              retainedForKey === undefined ? "" : json(retainedForKey),
+              supersededForKey === undefined
+                ? ""
+                : `${supersededForKey.localRecordId ?? ""}:${json(supersededForKey.envelope)}`,
+            ].join("\0")
+          : undefined;
+      if (cache !== undefined && cacheKey !== undefined) {
+        const inflight = cache.validations.get(cacheKey);
+        if (inflight !== undefined) return yield* Deferred.await(inflight);
+        const deferred = yield* Deferred.make<PeerCeiling, OrchestratorMcpFailure>();
+        cache.validations.set(cacheKey, deferred);
+        return yield* validateUncached(
+          record,
+          stop,
+          coverage,
+          purpose,
+          replacements,
+          capabilityView,
+          activeLaunchThreadId,
+        ).pipe(
+          Effect.onExit((exit) => {
+            if (exit._tag === "Success")
+              return Deferred.succeed(deferred, exit.value).pipe(Effect.asVoid);
+            cache.validations.delete(cacheKey);
+            return Deferred.failCause(deferred, exit.cause).pipe(Effect.asVoid);
+          }),
         );
       }
-      const accepted: Coverage =
-        coverage ??
-        (purpose === "local"
-          ? yield* coverageFor(record)
-          : Object.assign(new Map<string, Automation.AcceptedGraph["records"][number]>(), {
-              executions: new Set<string>(),
-            }));
-      if ("certificateId" in record && record.kind === "automation-birth")
-        yield* automation.birth(record.certificateId);
-      const frozen = accepted.get(record.id);
-      if (frozen !== undefined) {
-        if (json(frozen.record) !== json(record))
-          return yield* denied("The accepted contributor identity changed.");
-        if (frozen.expiresAt !== null && frozen.expiresAt <= (yield* Clock.currentTimeMillis))
-          return yield* denied("An accepted automation contributor has expired.");
-        if ("envelope" in record && record.sessionId !== null) {
-          const current = yield* grant(record.sessionId);
-          return intersect(frozen.ceiling, {
-            ...frozen.ceiling,
-            resourceScope: current.resourceScope,
-            onward: current.onward,
-            capabilities: frozen.ceiling.capabilities.filter(
-              (capability) =>
-                (capability !== "preview" && capability !== "device") || current[capability],
-            ),
-          });
-        }
-        return frozen.ceiling;
+      return yield* validateUncached(
+        record,
+        stop,
+        coverage,
+        purpose,
+        replacements,
+        capabilityView,
+        activeLaunchThreadId,
+      );
+    },
+  );
+  const validateUncached = Effect.fn("PeerAuthority.validateUncached")(function* (
+    record: ExecutionRecord,
+    stop?: StopValidation,
+    coverage?: Coverage,
+    purpose: "local" | "interactive" = "local",
+    replacements: ReadonlyMap<string, Automation.AutomationCertificate> = new Map(),
+    capabilityView: "operation" | "contributor" = "operation",
+    activeLaunchThreadId?: ThreadId,
+  ): Effect.fn.Return<PeerCeiling, OrchestratorMcpFailure> {
+    if (
+      "envelope" in record &&
+      (record.tool === "device_viewer" ||
+        record.tool === "preview_viewer" ||
+        record.tool === "attachment_read")
+    ) {
+      if (
+        record.sessionId !== null ||
+        record.originClientId === null ||
+        record.localThreadId !== null ||
+        record.parentId !== null
+      )
+        return yield* denied("Native viewing requires its original authenticated client session.");
+      yield* nativeViewerSession(
+        record.originClientId,
+        record.readOnly,
+        record.tool === "preview_viewer" ? "preview" : "device",
+      );
+    }
+    const accepted: Coverage =
+      coverage ??
+      (purpose === "local"
+        ? yield* coverageFor(record)
+        : Object.assign(new Map<string, Automation.AcceptedGraph["records"][number]>(), {
+            executions: new Set<string>(),
+          }));
+    if ("certificateId" in record && record.kind === "automation-birth")
+      yield* automation.birth(record.certificateId);
+    const frozen = accepted.get(record.id);
+    if (frozen !== undefined) {
+      if (json(frozen.record) !== json(record))
+        return yield* denied("The accepted contributor identity changed.");
+      if (frozen.expiresAt !== null && frozen.expiresAt <= (yield* Clock.currentTimeMillis))
+        return yield* denied("An accepted automation contributor has expired.");
+      if ("envelope" in record && record.sessionId !== null) {
+        const current = yield* grant(record.sessionId);
+        return intersect(frozen.ceiling, {
+          ...frozen.ceiling,
+          resourceScope: current.resourceScope,
+          onward: current.onward,
+          capabilities: frozen.ceiling.capabilities.filter(
+            (capability) =>
+              (capability !== "preview" && capability !== "device") || current[capability],
+          ),
+        });
       }
-      if ("certificateId" in record) {
-        const nextPurpose =
-          record.kind === "automation-birth" && !accepted.executions.has(record.certificateId)
-            ? "interactive"
-            : purpose;
-        const certificate =
-          replacements.get(record.certificateId) ??
-          (yield* record.kind === "automation-birth"
-            ? automation.birth(record.certificateId)
-            : automation.claim(record.certificateId));
-        if (certificate.audience !== here || certificate.binding.projectId !== record.projectId)
-          return yield* denied("The automation authority belongs to another destination.");
-        let ceiling = certificate.ceiling;
-        const historical = new Map(replacements);
-        if (nextPurpose === "interactive" && certificate.binding.kind === "spectrum") {
-          for (const node of certificate.graph.records) {
-            if (node.environmentId !== here || !("certificateId" in node.record)) continue;
-            const prior = yield* automation.birth(node.record.certificateId);
-            if (
-              prior.binding.kind === "spectrum" &&
-              prior.binding.resourceId === certificate.binding.resourceId &&
-              prior.binding.workflowGeneration < certificate.binding.workflowGeneration
-            )
-              historical.set(prior.id, prior);
-          }
+      return frozen.ceiling;
+    }
+    if ("certificateId" in record) {
+      const nextPurpose =
+        record.kind === "automation-birth" && !accepted.executions.has(record.certificateId)
+          ? "interactive"
+          : purpose;
+      const certificate =
+        replacements.get(record.certificateId) ??
+        (yield* record.kind === "automation-birth"
+          ? automation.birth(record.certificateId)
+          : automation.claim(record.certificateId));
+      if (certificate.audience !== here || certificate.binding.projectId !== record.projectId)
+        return yield* denied("The automation authority belongs to another destination.");
+      let ceiling = certificate.ceiling;
+      const historical = new Map(replacements);
+      if (nextPurpose === "interactive" && certificate.binding.kind === "spectrum") {
+        for (const node of certificate.graph.records) {
+          if (node.environmentId !== here || !("certificateId" in node.record)) continue;
+          const prior = yield* automation.birth(node.record.certificateId);
+          if (
+            prior.binding.kind === "spectrum" &&
+            prior.binding.resourceId === certificate.binding.resourceId &&
+            prior.binding.workflowGeneration < certificate.binding.workflowGeneration
+          )
+            historical.set(prior.id, prior);
         }
-        // B's capability availability belongs to the operation, after local birth composition.
-        for (const id of certificate.recordIds)
-          ceiling = intersect(
-            ceiling,
-            yield* validate(
-              yield* read(id),
-              stop,
-              accepted,
-              nextPurpose,
-              historical,
-              "contributor",
-            ),
-          );
-        if (
-          nextPurpose === "interactive" &&
-          certificate.graph.legacy.some((owner) => owner.environmentId !== here)
-        ) {
-          for (const id of certificate.recordIds) {
-            const live = yield* captureRecord(
-              yield* read(id),
-              {
-                certificateId: certificate.id,
-                audience: certificate.audience,
-                binding: certificate.binding,
-                remaining: 16,
-              },
-              new Set(),
-              undefined,
-              historical,
-            );
-            for (const contributor of live.legacy)
-              ceiling = intersect(ceiling, contributor.ceiling);
-          }
-        }
-        for (const owner of certificate.graph.legacy) {
-          if (owner.environmentId !== here) continue;
-          (yield* GrantReads)?.add(owner.sessionId);
-          yield* activeSession(owner.sessionId);
-          if (nextPurpose === "interactive") {
-            const live = yield* captureLegacy(owner, {
+      }
+      // B's capability availability belongs to the operation, after local birth composition.
+      const memberCeilings = yield* Effect.forEach(
+        certificate.recordIds,
+        (id) =>
+          Effect.flatMap(read(id), (member) =>
+            validate(member, stop, accepted, nextPurpose, historical, "contributor"),
+          ),
+        { concurrency: "unbounded" },
+      );
+      for (const memberCeiling of memberCeilings) ceiling = intersect(ceiling, memberCeiling);
+      if (
+        nextPurpose === "interactive" &&
+        certificate.graph.legacy.some((owner) => owner.environmentId !== here)
+      ) {
+        for (const id of certificate.recordIds) {
+          const live = yield* captureRecord(
+            yield* read(id),
+            {
               certificateId: certificate.id,
               audience: certificate.audience,
               binding: certificate.binding,
               remaining: 16,
-            });
-            for (const contributor of live.legacy)
-              ceiling = intersect(ceiling, contributor.ceiling);
-          }
+            },
+            new Set(),
+            undefined,
+            historical,
+          );
+          for (const contributor of live.legacy) ceiling = intersect(ceiling, contributor.ceiling);
         }
-        const current = {
-          ...ceiling,
-          capabilities:
-            capabilityView === "operation"
-              ? yield* currentCapabilities(ceiling.capabilities, record.projectId)
-              : ceiling.capabilities,
-        };
+      }
+      for (const owner of certificate.graph.legacy) {
+        if (owner.environmentId !== here) continue;
+        (yield* GrantReads)?.add(owner.sessionId);
+        yield* activeSession(owner.sessionId);
+        if (nextPurpose === "interactive") {
+          const live = yield* captureLegacy(owner, {
+            certificateId: certificate.id,
+            audience: certificate.audience,
+            binding: certificate.binding,
+            remaining: 16,
+          });
+          for (const contributor of live.legacy) ceiling = intersect(ceiling, contributor.ceiling);
+        }
+      }
+      const current = {
+        ...ceiling,
+        capabilities:
+          capabilityView === "operation"
+            ? yield* currentCapabilities(ceiling.capabilities, record.projectId)
+            : ceiling.capabilities,
+      };
+      if (
+        record.kind === "automation-birth" &&
+        nextPurpose === "interactive" &&
+        json(intersect(certificate.ceiling, ceiling)) !== json(certificate.ceiling)
+      )
+        return yield* denied(
+          "An original automation birth contributor was narrowed by current policy.",
+        );
+      return current;
+    }
+    if (record.context?.type === "task-stop") {
+      const control = record.context;
+      let ceiling = record.ceiling;
+      for (const id of control.recordIds)
+        ceiling = intersect(
+          ceiling,
+          yield* validate(
+            yield* read(id),
+            control,
+            accepted,
+            purpose,
+            replacements,
+            capabilityView,
+          ),
+        );
+      for (const target of control.targets) {
+        const binding = yield* loadResource({ type: "thread", threadId: target.threadId });
+        // Archiving leaves a thread's work running, so a Stop still reaches it.
+        if (binding.type !== "thread") return yield* denied("The stop target is not a thread.");
+        for (const id of control.recordIds) {
+          const owner = yield* read(id);
+          yield* checkResource(
+            owner,
+            yield* validate(owner, control, accepted, purpose, replacements, capabilityView),
+            binding,
+            control,
+            accepted,
+          );
+        }
+        for (const id of target.recordIds) {
+          const owner = yield* read(id);
+          const current = yield* validate(
+            owner,
+            control,
+            accepted,
+            purpose,
+            replacements,
+            capabilityView,
+          );
+          yield* checkResource(owner, current, binding, control, accepted);
+          ceiling = intersect(ceiling, current);
+        }
+        const exceeded = exceededDispatchModeLimit(ceiling, binding.thread);
+        // A typed refusal: the thread there keeps running in a mode above the stop's.
+        if (exceeded !== undefined)
+          return yield* new OrchestratorMcpFailure({
+            code:
+              exceeded === "runtime"
+                ? "runtime_mode_escalation_denied"
+                : "interaction_mode_escalation_denied",
+            message: "The stop exceeds a current destination mode.",
+          });
+      }
+      return ceiling;
+    }
+    if (record.context?.type === "run-inputs") {
+      let ceiling = record.ceiling;
+      const results = yield* Effect.forEach(
+        record.context.recordIds,
+        (id) =>
+          Effect.flatMap(read(id), (member) =>
+            validate(member, stop, accepted, purpose, replacements, capabilityView),
+          ).pipe(Effect.result),
+        { concurrency: "unbounded" },
+      );
+      for (const result of results) {
+        if (result._tag === "Failure") return yield* result.failure;
+        ceiling = intersect(ceiling, result.success);
+      }
+      return ceiling;
+    }
+    if (record.context !== undefined) {
+      const contextThread = yield* threads
+        .getThreadShell(record.context.threadId)
+        .pipe(Effect.mapError(unavailable));
+      if (contextThread === null || contextThread.deletedAt !== null)
+        return yield* denied("The authority's destination context is no longer available.");
+      let ceiling = record.ceiling;
+      if (record.context.type === "legacy-thread") {
+        const imported = yield* legacy(record.context.threadId);
+        if (imported === undefined || imported.sessionId !== record.resourceSessionId)
+          return yield* denied("The legacy context is no longer available.");
+        yield* activeSession(imported.sessionId);
+        ceiling = intersect(ceiling, imported.ceiling);
+      }
+      if (record.context.type === "owned-thread") {
+        const runOwner = yield* read(record.context.runRecordId);
+        const creationOwner = yield* read(record.context.creationRecordId);
         if (
-          record.kind === "automation-birth" &&
-          nextPurpose === "interactive" &&
-          json(intersect(certificate.ceiling, ceiling)) !== json(certificate.ceiling)
-        )
-          return yield* denied(
-            "An original automation birth contributor was narrowed by current policy.",
-          );
-        return current;
-      }
-      if (record.context?.type === "task-stop") {
-        const control = record.context;
-        let ceiling = record.ceiling;
-        for (const id of control.recordIds)
-          ceiling = intersect(
-            ceiling,
-            yield* validate(
-              yield* read(id),
-              control,
-              accepted,
-              purpose,
-              replacements,
-              capabilityView,
-            ),
-          );
-        for (const target of control.targets) {
-          const binding = yield* loadResource({ type: "thread", threadId: target.threadId });
-          // Archiving leaves a thread's work running, so a Stop still reaches it.
-          if (binding.type !== "thread") return yield* denied("The stop target is not a thread.");
-          for (const id of control.recordIds) {
-            const owner = yield* read(id);
-            yield* checkResource(
-              owner,
-              yield* validate(owner, control, accepted, purpose, replacements, capabilityView),
-              binding,
-              control,
-              accepted,
-            );
-          }
-          for (const id of target.recordIds) {
-            const owner = yield* read(id);
-            const current = yield* validate(
-              owner,
-              control,
-              accepted,
-              purpose,
-              replacements,
-              capabilityView,
-            );
-            yield* checkResource(owner, current, binding, control, accepted);
-            ceiling = intersect(ceiling, current);
-          }
-          const exceeded = exceededDispatchModeLimit(ceiling, binding.thread);
-          // A typed refusal: the thread there keeps running in a mode above the stop's.
-          if (exceeded !== undefined)
-            return yield* new OrchestratorMcpFailure({
-              code:
-                exceeded === "runtime"
-                  ? "runtime_mode_escalation_denied"
-                  : "interaction_mode_escalation_denied",
-              message: "The stop exceeds a current destination mode.",
-            });
-        }
-        return ceiling;
-      }
-      if (record.context?.type === "run-inputs") {
-        let ceiling = record.ceiling;
-        for (const id of record.context.recordIds)
-          ceiling = intersect(
-            ceiling,
-            yield* validate(yield* read(id), stop, accepted, purpose, replacements, capabilityView),
-          );
-        return ceiling;
-      }
-      if (record.context !== undefined) {
-        const contextThread = yield* threads
-          .getThreadShell(record.context.threadId)
-          .pipe(Effect.mapError(unavailable));
-        if (contextThread === null || contextThread.deletedAt !== null)
-          return yield* denied("The authority's destination context is no longer available.");
-        let ceiling = record.ceiling;
-        if (record.context.type === "legacy-thread") {
-          const imported = yield* legacy(record.context.threadId);
-          if (imported === undefined || imported.sessionId !== record.resourceSessionId)
-            return yield* denied("The legacy context is no longer available.");
-          yield* activeSession(imported.sessionId);
-          ceiling = intersect(ceiling, imported.ceiling);
-        }
-        if (record.context.type === "owned-thread") {
-          const runOwner = yield* read(record.context.runRecordId);
+          runOwner.context?.type === "run-inputs" &&
+          runOwner.context.recordIds.includes(creationOwner.id)
+        ) {
           const runCeiling = yield* validate(
             runOwner,
             stop,
@@ -1590,206 +1996,211 @@ const make = Effect.gen(function* () {
             replacements,
             capabilityView,
           ).pipe(Effect.provideService(SupersedingRunContext, undefined));
-          ceiling = intersect(ceiling, runCeiling);
-          const creationOwner = yield* read(record.context.creationRecordId);
-          const supersededBy =
-            stop === undefined ? yield* supersedingEnvelopeFor(creationOwner, runOwner) : undefined;
-          const creationCeiling = yield* validate(
-            creationOwner,
-            stop,
-            accepted,
+          return intersect(ceiling, runCeiling);
+        }
+        const supersededBy =
+          stop === undefined ? yield* supersedingEnvelopeFor(creationOwner, runOwner) : undefined;
+        const [runResult, creationResult] = yield* Effect.all(
+          [
+            validate(runOwner, stop, accepted, purpose, replacements, capabilityView).pipe(
+              Effect.provideService(SupersedingRunContext, undefined),
+              Effect.result,
+            ),
+            validate(creationOwner, stop, accepted, purpose, replacements, capabilityView).pipe(
+              Effect.provideService(SupersedingRunContext, supersededBy),
+              Effect.result,
+            ),
+          ],
+          { concurrency: "unbounded" },
+        );
+        if (runResult._tag === "Failure") return yield* runResult.failure;
+        if (creationResult._tag === "Failure") return yield* creationResult.failure;
+        return intersect(intersect(ceiling, runResult.success), creationResult.success);
+      }
+      // Keep the immutable owners and their live chains. Resource eligibility
+      // belongs to the actual operation target, which may be a new joint child.
+      const owner = yield* read(record.context.runRecordId);
+      const current = yield* validate(owner, stop, accepted, purpose, replacements, capabilityView);
+      return intersect(ceiling, current);
+    }
+    if (!("envelope" in record)) return yield* denied("Invalid local authority context.");
+    if (record.sessionId !== null) {
+      const current = yield* grant(record.sessionId);
+      const retainedSchedule = yield* RetainedScheduleContext;
+      const supersededBy = yield* SupersedingRunContext;
+      const launchRecordId =
+        stop === undefined && retainedSchedule === undefined && record.envelope.pair === undefined
+          ? supersededBy === undefined
+            ? record.id
+            : supersededBy.localRecordId
+          : undefined;
+      const launch =
+        launchRecordId !== undefined ? yield* activeLaunch(launchRecordId, accepted) : undefined;
+      const upstream = yield* ask(record.sessionId, {
+        id: `validate:${record.id}:${yield* crypto.uuidV4().pipe(Effect.orDie)}`,
+        body: {
+          type: "validate",
+          envelope: record.envelope,
+          ...(stop === undefined ||
+          record.envelope.environmentId !== stop.pair.parentEnvironmentId ||
+          here !== stop.pair.childEnvironmentId
+            ? {}
+            : {
+                stop: {
+                  pair: stop.pair,
+                  requestId: stop.requestId,
+                  ...(stop.reason === undefined ? {} : { reason: stop.reason }),
+                },
+              }),
+          ...(launch === undefined ? {} : { activeLaunchThreadId: launch.threadId }),
+          ...(retainedSchedule === undefined ? {} : { retainedSchedule }),
+          ...(supersededBy === undefined ? {} : { supersededBy: supersededBy.envelope }),
+        },
+      });
+      if (
+        launch !== undefined &&
+        launchRecordId !== undefined &&
+        (yield* activeLaunch(launchRecordId, accepted))?.runId !== launch.runId
+      )
+        return yield* denied("The launched run is no longer active.");
+      return intersect(
+        record.ceiling,
+        intersect(yield* decodeCeiling(upstream).pipe(Effect.mapError(unavailable)), {
+          ...record.ceiling,
+          resourceScope: current.resourceScope,
+          onward: current.onward,
+          capabilities: record.ceiling.capabilities.filter(
+            (c) => (c !== "preview" && c !== "device") || current[c],
+          ),
+        }),
+      );
+    }
+    const link = yield* links.get(record.peer.environmentId).pipe(Effect.mapError(unavailable));
+    if (
+      Option.isNone(link) ||
+      link.value.launchIdentity !== record.peer.generation ||
+      DateTime.toEpochMillis(link.value.expiresAt) <= (yield* Clock.currentTimeMillis)
+    )
+      return yield* denied("The originating link generation is no longer authorized.");
+    if (record.localThreadId === null) {
+      if (record.originClientId === null)
+        return yield* denied("A forwarding action requires its originating actor.");
+      yield* activeSession(record.originClientId);
+      if (record.requestClientSessionId !== undefined)
+        yield* requireClient(record.requestClientSessionId, record.readOnly);
+      if (record.parentId === null) return record.ceiling;
+      const parent = yield* validate(
+        yield* read(record.parentId),
+        stop,
+        accepted,
+        purpose,
+        replacements,
+        capabilityView,
+      ).pipe(Effect.provideService(SupersedingRunContext, undefined));
+      if (!parent.onward)
+        return yield* denied("The originating grant does not permit onward delegation.");
+      return intersect(record.ceiling, parent);
+    }
+    const thread = yield* threads
+      .getThreadShell(record.localThreadId)
+      .pipe(Effect.mapError(unavailable));
+    if (thread === null || thread.deletedAt !== null)
+      return yield* denied("The originating thread is no longer available.");
+    const launched =
+      activeLaunchThreadId !== undefined &&
+      record.originRunId !== null &&
+      thread.archivedAt === null &&
+      (yield* targetThreadFor(record.id)) === activeLaunchThreadId &&
+      (record.tool === "t3_thread_launch" ||
+        ((record.tool === "t3_thread_send" || record.tool === "t3_thread_send_attachments") &&
+          (yield* isLaunchedTargetOf(record, activeLaunchThreadId))));
+    const stoppedOrigin =
+      stop !== undefined &&
+      record.localThreadId === stop.pair.parentThreadId &&
+      record.peer.environmentId === stop.pair.childEnvironmentId &&
+      (record.pair === undefined || record.pair.taskId === stop.pair.taskId);
+    const superseded = yield* SupersedingRunContext;
+    let supersededLive = false;
+    if (record.pair !== undefined) {
+      const parent = yield* threads
+        .getThreadRecords(record.pair.parentThreadId, ["subagents"])
+        .pipe(Effect.mapError(unavailable));
+      const task = parent.subagents.find((task) => task.id === record.pair?.taskId);
+      if (task === undefined || (!stoppedOrigin && isDelegatedTaskStopped(task)))
+        return yield* denied("The originating delegated job was stopped or retired.");
+    } else if (record.originRunId === null && record.originClientId !== null) {
+      // Idle voice-bound thread forward: tied to both the unarchived thread and the live revocable session.
+      if (!stoppedOrigin) {
+        if (thread.archivedAt !== null) {
+          return yield* denied("The originating thread is archived.");
+        }
+        yield* requireClient(record.originClientId, record.readOnly);
+      }
+    } else if (
+      !stoppedOrigin &&
+      (!record.readOnly || record.tool === "t3_attachment_inspect") &&
+      (record.originRunId === null ||
+        thread.activeRunId !== record.originRunId ||
+        thread.archivedAt !== null)
+    ) {
+      const retained = yield* RetainedScheduleContext;
+      const retainedLive =
+        retained !== undefined &&
+        (yield* hasLiveRetainedScheduleContributor(record, thread, retained));
+      supersededLive = superseded !== undefined && thread.archivedAt === null;
+      if (!retainedLive && !supersededLive && !launched)
+        return yield* denied("The originating run is no longer active.");
+    }
+    const current = {
+      ...record.ceiling,
+      capabilities:
+        capabilityView === "operation"
+          ? yield* currentCapabilities(record.ceiling.capabilities, thread.projectId)
+          : record.ceiling.capabilities,
+      runtimeMode: thread.runtimeMode,
+      interactionMode: thread.interactionMode,
+    };
+    const parent = record.parentId === null ? undefined : yield* read(record.parentId);
+    const launchPropagated =
+      launched || (supersededLive && superseded?.launchThreadId !== undefined);
+    // Each forwarding hop validates its own source thread, including callbacks
+    // from the destination after the original prepare call has returned.
+    const sourceCoverage =
+      parent === undefined ||
+      (accepted.callerThreadId === thread.id &&
+        (accepted.hasActiveLaunch ?? false) === launchPropagated)
+        ? accepted
+        : Object.assign(new Map(accepted), {
+            executions: accepted.executions,
+            callerThreadId: thread.id,
+            hasActiveLaunch: launchPropagated,
+          });
+    const ceiling =
+      parent === undefined
+        ? record.ceiling
+        : yield* validate(
+            parent,
+            stop?.upstream ?? stop,
+            sourceCoverage,
             purpose,
             replacements,
             capabilityView,
-          ).pipe(Effect.provideService(SupersedingRunContext, supersededBy));
-          return intersect(ceiling, creationCeiling);
-        }
-        // Keep the immutable owners and their live chains. Resource eligibility
-        // belongs to the actual operation target, which may be a new joint child.
-        const owner = yield* read(record.context.runRecordId);
-        const current = yield* validate(
-          owner,
-          stop,
-          accepted,
-          purpose,
-          replacements,
-          capabilityView,
-        );
-        return intersect(ceiling, current);
-      }
-      if (!("envelope" in record)) return yield* denied("Invalid local authority context.");
-      if (record.sessionId !== null) {
-        const current = yield* grant(record.sessionId);
-        const retainedSchedule = yield* RetainedScheduleContext;
-        const supersededBy = yield* SupersedingRunContext;
-        const launch =
-          stop === undefined &&
-          retainedSchedule === undefined &&
-          supersededBy === undefined &&
-          record.envelope.pair === undefined
-            ? yield* activeLaunch(record.id, accepted)
-            : undefined;
-        const upstream = yield* ask(record.sessionId, {
-          id: `validate:${record.id}:${yield* crypto.uuidV4().pipe(Effect.orDie)}`,
-          body: {
-            type: "validate",
-            envelope: record.envelope,
-            ...(stop === undefined ||
-            record.envelope.environmentId !== stop.pair.parentEnvironmentId ||
-            here !== stop.pair.childEnvironmentId
-              ? {}
-              : {
-                  stop: {
-                    pair: stop.pair,
-                    requestId: stop.requestId,
-                    ...(stop.reason === undefined ? {} : { reason: stop.reason }),
-                  },
-                }),
-            ...(launch === undefined ? {} : { activeLaunchThreadId: launch.threadId }),
-            ...(retainedSchedule === undefined ? {} : { retainedSchedule }),
-            ...(supersededBy === undefined ? {} : { supersededBy }),
-          },
-        });
-        if (
-          launch !== undefined &&
-          (yield* activeLaunch(record.id, accepted))?.runId !== launch.runId
-        )
-          return yield* denied("The launched run is no longer active.");
-        return intersect(
-          record.ceiling,
-          intersect(yield* decodeCeiling(upstream).pipe(Effect.mapError(unavailable)), {
-            ...record.ceiling,
-            resourceScope: current.resourceScope,
-            onward: current.onward,
-            capabilities: record.ceiling.capabilities.filter(
-              (c) => (c !== "preview" && c !== "device") || current[c],
-            ),
-          }),
-        );
-      }
-      const link = yield* links.get(record.peer.environmentId).pipe(Effect.mapError(unavailable));
-      if (
-        Option.isNone(link) ||
-        link.value.launchIdentity !== record.peer.generation ||
-        DateTime.toEpochMillis(link.value.expiresAt) <= (yield* Clock.currentTimeMillis)
-      )
-        return yield* denied("The originating link generation is no longer authorized.");
-      if (record.localThreadId === null) {
-        if (record.originClientId === null)
-          return yield* denied("A forwarding action requires its originating actor.");
-        yield* activeSession(record.originClientId);
-        if (record.requestClientSessionId !== undefined)
-          yield* requireClient(record.requestClientSessionId, record.readOnly);
-        if (record.parentId === null) return record.ceiling;
-        const parent = yield* validate(
-          yield* read(record.parentId),
-          stop,
-          accepted,
-          purpose,
-          replacements,
-          capabilityView,
-        ).pipe(Effect.provideService(SupersedingRunContext, undefined));
-        if (!parent.onward)
-          return yield* denied("The originating grant does not permit onward delegation.");
-        return intersect(record.ceiling, parent);
-      }
-      const thread = yield* threads
-        .getThreadShell(record.localThreadId)
-        .pipe(Effect.mapError(unavailable));
-      if (thread === null || thread.deletedAt !== null)
-        return yield* denied("The originating thread is no longer available.");
-      const launched =
-        activeLaunchThreadId !== undefined &&
-        record.tool === "t3_thread_launch" &&
-        record.originRunId !== null &&
-        thread.archivedAt === null &&
-        (yield* targetThreadFor(record.id)) === activeLaunchThreadId;
-      const stoppedOrigin =
-        stop !== undefined &&
-        record.localThreadId === stop.pair.parentThreadId &&
-        record.peer.environmentId === stop.pair.childEnvironmentId &&
-        (record.pair === undefined || record.pair.taskId === stop.pair.taskId);
-      if (record.pair !== undefined) {
-        const parent = yield* threads
-          .getThreadRecords(record.pair.parentThreadId, ["subagents"])
-          .pipe(Effect.mapError(unavailable));
-        const task = parent.subagents.find((task) => task.id === record.pair?.taskId);
-        if (task === undefined || (!stoppedOrigin && isDelegatedTaskStopped(task)))
-          return yield* denied("The originating delegated job was stopped or retired.");
-      } else if (record.originRunId === null && record.originClientId !== null) {
-        // Idle voice-bound thread forward: tied to both the unarchived thread and the live revocable session.
-        if (!stoppedOrigin) {
-          if (thread.archivedAt !== null) {
-            return yield* denied("The originating thread is archived.");
-          }
-          yield* requireClient(record.originClientId, record.readOnly);
-        }
-      } else if (
-        !stoppedOrigin &&
-        (!record.readOnly || record.tool === "t3_attachment_inspect") &&
-        (record.originRunId === null ||
-          thread.activeRunId !== record.originRunId ||
-          thread.archivedAt !== null)
-      ) {
-        const retained = yield* RetainedScheduleContext;
-        const retainedLive =
-          retained !== undefined &&
-          (yield* hasLiveRetainedScheduleContributor(record, thread, retained));
-        const supersededLive =
-          (yield* SupersedingRunContext) !== undefined &&
-          thread.archivedAt === null &&
-          thread.activeRunId !== null;
-        if (!retainedLive && !supersededLive && !launched)
-          return yield* denied("The originating run is no longer active.");
-      }
-      const current = {
-        ...record.ceiling,
-        capabilities:
-          capabilityView === "operation"
-            ? yield* currentCapabilities(record.ceiling.capabilities, thread.projectId)
-            : record.ceiling.capabilities,
-        runtimeMode: thread.runtimeMode,
-        interactionMode: thread.interactionMode,
-      };
-      const parent = record.parentId === null ? undefined : yield* read(record.parentId);
-      // Each forwarding hop validates its own source thread, including callbacks
-      // from the destination after the original prepare call has returned.
-      const sourceCoverage =
-        parent === undefined ||
-        (accepted.callerThreadId === thread.id && (accepted.hasActiveLaunch ?? false) === launched)
-          ? accepted
-          : Object.assign(new Map(accepted), {
-              executions: accepted.executions,
-              callerThreadId: thread.id,
-              hasActiveLaunch: launched,
-            });
-      const ceiling =
-        parent === undefined
-          ? record.ceiling
-          : yield* validate(
-              parent,
-              stop?.upstream ?? stop,
-              sourceCoverage,
-              purpose,
-              replacements,
-              capabilityView,
-            ).pipe(Effect.provideService(SupersedingRunContext, undefined));
-      if (parent !== undefined) {
-        if (!ceiling.onward)
-          return yield* denied("The originating grant does not permit onward delegation.");
-        // A forwarded action still depends on permission for its actual source
-        // thread, even when its owners were inherited from an older context.
-        yield* checkResource(
-          parent,
-          ceiling,
-          { type: "thread", thread },
-          stop?.upstream ?? stop,
-          sourceCoverage,
-        );
-      }
-      return intersect(current, intersect(record.ceiling, ceiling));
-    },
-  );
+          ).pipe(Effect.provideService(SupersedingRunContext, undefined));
+    if (parent !== undefined) {
+      if (!ceiling.onward)
+        return yield* denied("The originating grant does not permit onward delegation.");
+      // A forwarded action still depends on permission for its actual source
+      // thread, even when its owners were inherited from an older context.
+      yield* checkResource(
+        parent,
+        ceiling,
+        { type: "thread", thread },
+        stop?.upstream ?? stop,
+        sourceCoverage,
+      );
+    }
+    return intersect(current, intersect(record.ceiling, ceiling));
+  });
   /**
    * Local work keeps its creation ceiling and current grants after the launcher exits.
    */
@@ -2179,6 +2590,12 @@ const make = Effect.gen(function* () {
             );
         yield* checkResource(runOwner, runCeiling, target, stop, accepted, ownerLocal);
         const creationOwner = yield* read(context.creationRecordId);
+        if (
+          runOwner.context?.type === "run-inputs" &&
+          runOwner.context.recordIds.includes(creationOwner.id)
+        ) {
+          return;
+        }
         const supersededBy =
           ownerLocal || stop !== undefined
             ? undefined
@@ -2231,66 +2648,72 @@ const make = Effect.gen(function* () {
   });
   const checkThread: PeerAuthority["Service"]["checkThread"] = Effect.fn(
     "PeerAuthority.checkThread",
-  )(function* (threadId) {
-    const record = yield* forThread(threadId);
-    if (record !== undefined) {
-      const coverage = yield* coverageFor(record, threadId);
-      const ceiling = yield* validate(record, undefined, coverage);
-      const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
-      if (target === null || target.deletedAt !== null)
-        return yield* denied("The destination thread is no longer available.");
-      yield* checkResource(
-        record,
-        ceiling,
-        { type: "thread", thread: target },
-        undefined,
-        coverage,
-      );
-      return {
-        ...record,
-        ceiling,
-        ...("envelope" in record &&
-        record.envelope.pair === undefined &&
-        record.context === undefined
-          ? { callerRunId: target.activeRunId }
-          : {}),
-      };
-    }
-    const migrated = yield* legacy(threadId);
-    if (migrated !== undefined) yield* activeSession(migrated.sessionId);
-    return undefined;
-  });
-  const checkDeviceThread: PeerAuthority["Service"]["checkDeviceThread"] = Effect.fn(
-    "PeerAuthority.checkDeviceThread",
-  )(function* (threadId) {
-    const created = yield* permanentForThread(threadId);
-    if (created !== undefined) {
-      const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
-      if (
-        target !== null &&
-        target.deletedAt === null &&
-        target.archivedAt === null &&
-        target.activeRunId !== null &&
-        (yield* isOwnerRun(threadId, target.activeRunId))
-      ) {
-        const ownerRunId = target.activeRunId;
-        const coverage = yield* coverageFor(created);
-        const ceiling = yield* validateOwnerLocal(created, coverage);
+  )(
+    function* (threadId) {
+      const record = yield* forThread(threadId);
+      if (record !== undefined) {
+        const coverage = yield* coverageFor(record, threadId);
+        const ceiling = yield* validate(record, undefined, coverage);
+        const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+        if (target === null || target.deletedAt !== null)
+          return yield* denied("The destination thread is no longer available.");
         yield* checkResource(
-          created,
+          record,
           ceiling,
           { type: "thread", thread: target },
           undefined,
           coverage,
-          true,
         );
-        // Reverify after async upstream validation so a run change or peer steer cannot sneak through.
-        yield* assertPinnedOwnerRun(threadId, ownerRunId, created.id);
-        return { record: { ...created, ceiling }, ownerRunId };
+        return {
+          ...record,
+          ceiling,
+          ...("envelope" in record &&
+          record.envelope.pair === undefined &&
+          record.context === undefined
+            ? { callerRunId: target.activeRunId }
+            : {}),
+        };
       }
-    }
-    return { record: yield* checkThread(threadId), ownerRunId: undefined };
-  });
+      const migrated = yield* legacy(threadId);
+      if (migrated !== undefined) yield* activeSession(migrated.sessionId);
+      return undefined;
+    },
+    (effect) => withVerificationCache(effect),
+  );
+  const checkDeviceThread: PeerAuthority["Service"]["checkDeviceThread"] = Effect.fn(
+    "PeerAuthority.checkDeviceThread",
+  )(
+    function* (threadId) {
+      const created = yield* permanentForThread(threadId);
+      if (created !== undefined) {
+        const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+        if (
+          target !== null &&
+          target.deletedAt === null &&
+          target.archivedAt === null &&
+          target.activeRunId !== null &&
+          (yield* isOwnerRun(threadId, target.activeRunId))
+        ) {
+          const ownerRunId = target.activeRunId;
+          const coverage = yield* coverageFor(created);
+          const ceiling = yield* validateOwnerLocal(created, coverage);
+          yield* checkResource(
+            created,
+            ceiling,
+            { type: "thread", thread: target },
+            undefined,
+            coverage,
+            true,
+          );
+          // Reverify after async upstream validation so a run change or peer steer cannot sneak through.
+          yield* assertPinnedOwnerRun(threadId, ownerRunId, created.id);
+          return { record: { ...created, ceiling }, ownerRunId };
+        }
+      }
+      return { record: yield* checkThread(threadId), ownerRunId: undefined };
+    },
+    (effect) => withVerificationCache(effect),
+  );
   const prepare: PeerAuthority["Service"]["prepare"] = Effect.fn("PeerAuthority.prepare")(
     function* (
       scope,
@@ -2437,6 +2860,7 @@ const make = Effect.gen(function* () {
       yield* validate(record, undefined, undefined, "interactive");
       return envelope;
     },
+    (effect) => withVerificationCache(effect),
   );
   const prepareAttachmentRead: PeerAuthority["Service"]["prepareAttachmentRead"] = Effect.fn(
     "PeerAuthority.prepareAttachmentRead",
@@ -2483,7 +2907,7 @@ const make = Effect.gen(function* () {
       },
     };
     yield* save(record);
-    yield* validate(record);
+    yield* withFreshVerificationCache(validate(record));
     return envelope;
   });
   const recheckAttachmentRead: PeerAuthority["Service"]["recheckAttachmentRead"] = Effect.fn(
@@ -2568,7 +2992,7 @@ const make = Effect.gen(function* () {
       originRunId: null,
     };
     yield* save(record);
-    yield* validate(record);
+    yield* withFreshVerificationCache(validate(record));
     return envelope;
   });
   const recheckViewer = Effect.fn("PeerAuthority.recheckViewer")(function* (
@@ -2647,6 +3071,7 @@ const make = Effect.gen(function* () {
       const frozen = yield* readInteractive(record.id);
       return { ...frozen, ceiling: intersect(frozen.ceiling, record.ceiling) };
     },
+    (effect) => withFreshVerificationCache(effect),
   );
   const browserExportGranted: PeerAuthority["Service"]["browserExportGranted"] = (scope) =>
     scope.client?.linked === true
@@ -2661,9 +3086,11 @@ const make = Effect.gen(function* () {
     "PeerAuthority.authorizeVault",
   )(function* (scope) {
     const links = new Set<string>();
-    const walked = yield* checkInvocation(scope, "preview", scope.thread.threadId, {
-      type: "run",
-    }).pipe(Effect.provideService(GrantReads, links), Effect.result);
+    const walked = yield* withFreshVerificationCache(
+      checkInvocation(scope, "preview", scope.thread.threadId, {
+        type: "run",
+      }).pipe(Effect.provideService(GrantReads, links)),
+    ).pipe(Effect.result);
     const linked =
       links.size > 0 ||
       scope.client?.linked === true ||
@@ -2706,7 +3133,7 @@ const make = Effect.gen(function* () {
     // forwards for another environment, never carries export consent.
     if (record.envelope.descendant)
       return yield* denied("Linked work cannot export this environment's browser logins.");
-    yield* validate(record);
+    yield* withFreshVerificationCache(validate(record));
     if (!(yield* grant(record.sessionId)).browserExport)
       return yield* denied(
         "grant_off: This environment does not share browser logins with this link. The user can turn on Share browser logins for it in Connections settings.",
@@ -2844,7 +3271,7 @@ const make = Effect.gen(function* () {
   });
   const actorForRecord: (record: Authority) => Effect.Effect<PendingActor, OrchestratorMcpFailure> =
     Effect.fn("PeerAuthority.actorForRecord")(function* (record: Authority) {
-      yield* validate(record);
+      yield* withFreshVerificationCache(validate(record));
       if (record.sessionId !== null) {
         return yield* decodePendingActor(
           yield* ask(record.sessionId, {
@@ -4033,7 +4460,7 @@ const make = Effect.gen(function* () {
           (yield* hasLiveRetainedScheduleObligation(record, frame.body.retainedSchedule))
             ? frame.body.retainedSchedule
             : undefined;
-        let verifiedSuperseding: PeerAuthorityEnvelope | undefined;
+        let verifiedSuperseding: SupersedingRunInfo | undefined;
         if (
           frame.body.supersededBy !== undefined &&
           record.localThreadId !== null &&
@@ -4066,12 +4493,24 @@ const make = Effect.gen(function* () {
                 undefined,
                 undefined,
                 "interactive",
+                undefined,
+                "operation",
+                frame.body.activeLaunchThreadId === replacementTarget
+                  ? replacementTarget
+                  : undefined,
               ).pipe(
                 Effect.provideService(SupersedingRunContext, undefined),
                 Effect.provideService(RetainedScheduleContext, undefined),
                 Effect.isSuccess,
               );
-              if (live) verifiedSuperseding = frame.body.supersededBy;
+              if (live)
+                verifiedSuperseding = {
+                  envelope: frame.body.supersededBy,
+                  launchThreadId:
+                    frame.body.activeLaunchThreadId === replacementTarget
+                      ? replacementTarget
+                      : undefined,
+                };
             }
           }
         }
@@ -4082,7 +4521,7 @@ const make = Effect.gen(function* () {
           "interactive",
           undefined,
           "operation",
-          frame.body.activeLaunchThreadId,
+          frame.body.supersededBy !== undefined ? undefined : frame.body.activeLaunchThreadId,
         ).pipe(
           Effect.provideService(RetainedScheduleContext, verifiedRetained),
           Effect.provideService(SupersedingRunContext, verifiedSuperseding),
@@ -4128,7 +4567,7 @@ const make = Effect.gen(function* () {
       return delivered;
     },
     (effect, peer, generation, frame) =>
-      effect.pipe(
+      withFreshVerificationCache(effect).pipe(
         Effect.map((value) => ({ id: frame.id, result: { ok: true as const, value } })),
         Effect.catch((error) =>
           Effect.succeed({ id: frame.id, result: { ok: false as const, message: error.message } }),
@@ -4313,173 +4752,193 @@ const make = Effect.gen(function* () {
   const checkEffect: PeerAuthority["Service"]["checkEffect"] = Effect.fn(
     "PeerAuthority.checkEffect",
     { attributes: routineSpan },
-  )(function* (effectId, threadId) {
-    const rows = yield* sql<{
-      record_id: string;
-    }>`SELECT record_id FROM peer_effect_authority WHERE effect_id = ${effectId}`.pipe(
-      Effect.mapError(unavailable),
-    );
-    const created = yield* permanentForThread(threadId);
-    const migrated = created === undefined ? yield* legacy(threadId) : undefined;
-    // Bounded agent and peer input always maps an effect row, so unmapped input
-    // a person sent is the owner's own work: it keeps the creation ceiling but
-    // not the creator's live origin checks.
-    if (
-      rows[0] === undefined &&
-      (created !== undefined || migrated !== undefined) &&
-      (yield* isOwnerInput(effectId, threadId))
-    ) {
+  )(
+    function* (effectId, threadId) {
+      const rows = yield* sql<{
+        record_id: string;
+      }>`SELECT record_id FROM peer_effect_authority WHERE effect_id = ${effectId}`.pipe(
+        Effect.mapError(unavailable),
+      );
+      const created = yield* permanentForThread(threadId);
+      const migrated = created === undefined ? yield* legacy(threadId) : undefined;
+      // Bounded agent and peer input always maps an effect row, so unmapped input
+      // a person sent is the owner's own work: it keeps the creation ceiling but
+      // not the creator's live origin checks.
+      if (
+        rows[0] === undefined &&
+        (created !== undefined || migrated !== undefined) &&
+        (yield* isOwnerInput(effectId, threadId))
+      ) {
+        const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+        if (target === null || target.deletedAt !== null)
+          return yield* denied("The destination thread is no longer available.");
+        const bound = created?.ceiling ?? migrated?.ceiling;
+        if (bound !== undefined && exceededDispatchModeLimit(bound, target) !== undefined)
+          return yield* denied(
+            "The destination effect exceeds the current originating authority ceiling.",
+          );
+        return undefined;
+      }
+      const record =
+        rows[0] === undefined
+          ? created
+          : yield* stopRecordFor(yield* read(rows[0].record_id), threadId);
+      const effectRows =
+        record === undefined
+          ? []
+          : yield* sql<{
+              run_id: string | null;
+            }>`SELECT json_extract(payload_json, '$.runId') AS run_id FROM orchestration_v2_effect_outbox WHERE effect_id = ${effectId}`.pipe(
+              Effect.mapError(unavailable),
+            );
+      const effectRunId =
+        effectRows[0]?.run_id != null ? RunId.make(effectRows[0].run_id) : undefined;
+      const coverage =
+        record === undefined
+          ? undefined
+          : yield* coverageFor(record, threadId, { effectId, effectRunId });
+      if (record?.context?.type === "task-stop") {
+        const effects = yield* sql<{
+          effect_type: string;
+        }>`SELECT effect_type FROM orchestration_v2_effect_outbox WHERE effect_id=${effectId}`.pipe(
+          Effect.mapError(unavailable),
+        );
+        if (
+          !effects[0] ||
+          !["provider-turn.interrupt", "provider-session.detach", "delegated-tasks.stop"].includes(
+            effects[0].effect_type,
+          )
+        )
+          return yield* denied("A stop obligation cannot authorize general work.");
+      }
+      if (record === undefined && migrated === undefined) return;
+      if (migrated !== undefined) yield* activeSession(migrated.sessionId);
+      const ceiling =
+        record !== undefined
+          ? yield* validate(record, undefined, coverage)
+          : migrated !== undefined
+            ? migrated.ceiling
+            : yield* unavailable();
       const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
       if (target === null || target.deletedAt !== null)
         return yield* denied("The destination thread is no longer available.");
-      const bound = created?.ceiling ?? migrated?.ceiling;
-      if (bound !== undefined && exceededDispatchModeLimit(bound, target) !== undefined)
+      if (record !== undefined)
+        yield* checkResource(
+          record,
+          ceiling,
+          { type: "thread", thread: target },
+          undefined,
+          coverage,
+        );
+      let effective = migrated === undefined ? ceiling : intersect(ceiling, migrated.ceiling);
+      if (created !== undefined && created.id !== record?.id) {
+        const supersededBy =
+          record === undefined || record.context?.type === "task-stop"
+            ? undefined
+            : yield* supersedingEnvelopeFor(created, record);
+        const creationCeiling = yield* validate(
+          created,
+          record?.context?.type === "task-stop" ? record.context : undefined,
+          coverage,
+        ).pipe(Effect.provideService(SupersedingRunContext, supersededBy));
+        yield* checkResource(
+          created,
+          creationCeiling,
+          { type: "thread", thread: target },
+          record?.context?.type === "task-stop" ? record.context : undefined,
+          coverage,
+        );
+        effective = intersect(effective, creationCeiling);
+      }
+      if (exceededDispatchModeLimit(effective, target) !== undefined)
         return yield* denied(
           "The destination effect exceeds the current originating authority ceiling.",
         );
-      return undefined;
-    }
-    const record =
-      rows[0] === undefined
-        ? created
-        : yield* stopRecordFor(yield* read(rows[0].record_id), threadId);
-    const coverage = record === undefined ? undefined : yield* coverageFor(record, threadId);
-    if (record?.context?.type === "task-stop") {
-      const effects = yield* sql<{
-        effect_type: string;
-      }>`SELECT effect_type FROM orchestration_v2_effect_outbox WHERE effect_id=${effectId}`.pipe(
-        Effect.mapError(unavailable),
-      );
+      if (record === undefined) return undefined;
+      let owner = record;
+      if (created !== undefined && created.id !== record.id) {
+        const context = {
+          type: "owned-thread" as const,
+          threadId,
+          creationRecordId: created.id,
+          runRecordId: record.id,
+        };
+        owner = conjunction(`context:${yield* hash(context)}`, context, [created, record]);
+        yield* save(owner);
+      } else if (migrated !== undefined && record.context?.type !== "legacy-thread") {
+        const context = { type: "legacy-thread" as const, threadId, runRecordId: record.id };
+        owner = conjunction(
+          `context:${yield* hash(context)}`,
+          context,
+          [record],
+          AuthSessionId.make(migrated.sessionId),
+        );
+        yield* save(owner);
+      }
+      return { ...owner, ceiling: effective };
+    },
+    (effect) => withFreshVerificationCache(effect),
+  );
+  const checkBinding = Effect.fn("PeerAuthority.checkBinding")(
+    function* (
+      scope: Invocation.McpInvocationScope,
+      bindingEffect: Effect.Effect<ResourceBinding, OrchestratorMcpFailure>,
+    ) {
+      const record =
+        scope.client === undefined && scope.thread !== undefined
+          ? yield* checkThread(scope.thread.threadId)
+          : scope.authority === undefined
+            ? undefined
+            : yield* read(scope.authority.id);
+      const migrated =
+        record === undefined && scope.thread !== undefined
+          ? yield* legacy(scope.thread.threadId)
+          : undefined;
+      const sessionId =
+        migrated?.sessionId ?? (scope.client?.linked === true ? scope.client.sessionId : undefined);
+      if (record === undefined && sessionId === undefined)
+        return scope.client === undefined
+          ? scope.legacyPeerCeiling
+          : Invocation.clientModeCeiling(scope.client);
+      const binding = yield* bindingEffect;
+      const coverage =
+        record === undefined
+          ? undefined
+          : yield* coverageFor(
+              record,
+              scope.client === undefined ? scope.thread?.threadId : undefined,
+            );
+      const ceiling =
+        record === undefined ? undefined : yield* validate(record, undefined, coverage);
+      if (record === undefined) {
+        if (sessionId === undefined) return yield* unavailable();
+        yield* activeSession(sessionId);
+      }
+      const modes =
+        scope.client === undefined && ceiling !== undefined
+          ? ceiling
+          : Invocation.intersectModes(Invocation.clientModeCeiling(scope.client), ceiling);
+      const directFull =
+        scope.thread === undefined &&
+        scope.client?.linked === true &&
+        (record === undefined || ("envelope" in record && record.envelope.descendant !== true)) &&
+        modes.runtimeMode === "full-access" &&
+        modes.interactionMode === "default";
+      // Preserve the legacy direct exception for environment operations and
+      // unstamped schedules. It never covers descendants or other-link threads.
       if (
-        !effects[0] ||
-        !["provider-turn.interrupt", "provider-session.detach", "delegated-tasks.stop"].includes(
-          effects[0].effect_type,
-        )
+        directFull &&
+        (binding.type === "environment" ||
+          (binding.type === "schedule" && binding.linkOrigin === undefined))
       )
-        return yield* denied("A stop obligation cannot authorize general work.");
-    }
-    if (record === undefined && migrated === undefined) return;
-    if (migrated !== undefined) yield* activeSession(migrated.sessionId);
-    const ceiling =
-      record !== undefined
-        ? yield* validate(record, undefined, coverage)
-        : migrated !== undefined
-          ? migrated.ceiling
-          : yield* unavailable();
-    const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
-    if (target === null || target.deletedAt !== null)
-      return yield* denied("The destination thread is no longer available.");
-    if (record !== undefined)
-      yield* checkResource(
-        record,
-        ceiling,
-        { type: "thread", thread: target },
-        undefined,
-        coverage,
-      );
-    let effective = migrated === undefined ? ceiling : intersect(ceiling, migrated.ceiling);
-    if (created !== undefined && created.id !== record?.id) {
-      const supersededBy =
-        record === undefined || record.context?.type === "task-stop"
-          ? undefined
-          : yield* supersedingEnvelopeFor(created, record);
-      const creationCeiling = yield* validate(
-        created,
-        record?.context?.type === "task-stop" ? record.context : undefined,
-        coverage,
-      ).pipe(Effect.provideService(SupersedingRunContext, supersededBy));
-      yield* checkResource(
-        created,
-        creationCeiling,
-        { type: "thread", thread: target },
-        record?.context?.type === "task-stop" ? record.context : undefined,
-        coverage,
-      );
-      effective = intersect(effective, creationCeiling);
-    }
-    if (exceededDispatchModeLimit(effective, target) !== undefined)
-      return yield* denied(
-        "The destination effect exceeds the current originating authority ceiling.",
-      );
-    if (record === undefined) return undefined;
-    let owner = record;
-    if (created !== undefined && created.id !== record.id) {
-      const context = {
-        type: "owned-thread" as const,
-        threadId,
-        creationRecordId: created.id,
-        runRecordId: record.id,
-      };
-      owner = conjunction(`context:${yield* hash(context)}`, context, [created, record]);
-      yield* save(owner);
-    } else if (migrated !== undefined && record.context?.type !== "legacy-thread") {
-      const context = { type: "legacy-thread" as const, threadId, runRecordId: record.id };
-      owner = conjunction(
-        `context:${yield* hash(context)}`,
-        context,
-        [record],
-        AuthSessionId.make(migrated.sessionId),
-      );
-      yield* save(owner);
-    }
-    return { ...owner, ceiling: effective };
-  });
-  const checkBinding = Effect.fn("PeerAuthority.checkBinding")(function* (
-    scope: Invocation.McpInvocationScope,
-    bindingEffect: Effect.Effect<ResourceBinding, OrchestratorMcpFailure>,
-  ) {
-    const record =
-      scope.client === undefined && scope.thread !== undefined
-        ? yield* checkThread(scope.thread.threadId)
-        : scope.authority === undefined
-          ? undefined
-          : yield* read(scope.authority.id);
-    const migrated =
-      record === undefined && scope.thread !== undefined
-        ? yield* legacy(scope.thread.threadId)
-        : undefined;
-    const sessionId =
-      migrated?.sessionId ?? (scope.client?.linked === true ? scope.client.sessionId : undefined);
-    if (record === undefined && sessionId === undefined)
-      return scope.client === undefined
-        ? scope.legacyPeerCeiling
-        : Invocation.clientModeCeiling(scope.client);
-    const binding = yield* bindingEffect;
-    const coverage =
-      record === undefined
-        ? undefined
-        : yield* coverageFor(
-            record,
-            scope.client === undefined ? scope.thread?.threadId : undefined,
-          );
-    const ceiling = record === undefined ? undefined : yield* validate(record, undefined, coverage);
-    if (record === undefined) {
-      if (sessionId === undefined) return yield* unavailable();
-      yield* activeSession(sessionId);
-    }
-    const modes =
-      scope.client === undefined && ceiling !== undefined
-        ? ceiling
-        : Invocation.intersectModes(Invocation.clientModeCeiling(scope.client), ceiling);
-    const directFull =
-      scope.thread === undefined &&
-      scope.client?.linked === true &&
-      (record === undefined || ("envelope" in record && record.envelope.descendant !== true)) &&
-      modes.runtimeMode === "full-access" &&
-      modes.interactionMode === "default";
-    // Preserve the legacy direct exception for environment operations and
-    // unstamped schedules. It never covers descendants or other-link threads.
-    if (
-      directFull &&
-      (binding.type === "environment" ||
-        (binding.type === "schedule" && binding.linkOrigin === undefined))
-    )
+        return modes;
+      if (record !== undefined && ceiling !== undefined)
+        yield* checkResource(record, ceiling, binding, undefined, coverage);
+      else if (sessionId !== undefined) yield* checkCreated(sessionId, binding);
       return modes;
-    if (record !== undefined && ceiling !== undefined)
-      yield* checkResource(record, ceiling, binding, undefined, coverage);
-    else if (sessionId !== undefined) yield* checkCreated(sessionId, binding);
-    return modes;
-  });
+    },
+    (effect) => withVerificationCache(effect),
+  );
   const checkInvocation = Effect.fn("PeerAuthority.checkInvocation")(function* (
     scope: Invocation.McpThreadInvocationScope,
     intent: "device" | "preview" | "thread-resource",
@@ -4592,7 +5051,7 @@ const make = Effect.gen(function* () {
     scope,
     intent,
     threadId,
-  ) => checkInvocation(scope, intent, threadId, { type: "run" });
+  ) => withFreshVerificationCache(checkInvocation(scope, intent, threadId, { type: "run" }));
   const acquirePreviewWatchAuthority: PeerAuthority["Service"]["acquirePreviewWatchAuthority"] =
     Effect.fn("PeerAuthority.acquirePreviewWatchAuthority")(function* (scope) {
       const checked = yield* recheckInvocation(scope, "preview", scope.thread.threadId);
@@ -4623,88 +5082,94 @@ const make = Effect.gen(function* () {
   });
   const nativePreflight: NativeAuthorityValidation["Service"]["preflight"] = Effect.fn(
     "PeerAuthority.nativePreflight",
-  )(function* (ownerIds, threadIds) {
-    const grants = () =>
-      sql`SELECT session_id,generation,grant_json FROM peer_authority_sessions ORDER BY session_id`.pipe(
-        Effect.mapError(unavailable),
-      );
-    const expected = requestDigest(yield* grants());
-    const roots: ExecutionRecord[] = [];
-    let stoppable: Effect.Effect<ReadonlySet<ThreadId>> | undefined;
-    for (const id of ownerIds) {
-      const rows = yield* sql<{
-        record_json: string;
-      }>`SELECT record_json FROM peer_authority_records WHERE id=${id}`.pipe(
-        Effect.mapError(unavailable),
-      );
-      // New fork-plan owners are persisted in the atomic commit and checked there.
-      if (rows[0] === undefined) continue;
-      const root = yield* decodeAuthority(rows[0].record_json).pipe(Effect.mapError(unavailable));
-      if (root.context?.type !== "task-stop") {
-        roots.push(root);
-        continue;
+  )(
+    function* (ownerIds, threadIds) {
+      const grants = () =>
+        sql`SELECT session_id,generation,grant_json FROM peer_authority_sessions ORDER BY session_id`.pipe(
+          Effect.mapError(unavailable),
+        );
+      const expected = requestDigest(yield* grants());
+      const roots: ExecutionRecord[] = [];
+      let stoppable: Effect.Effect<ReadonlySet<ThreadId>> | undefined;
+      for (const id of ownerIds) {
+        const rows = yield* sql<{
+          record_json: string;
+        }>`SELECT record_json FROM peer_authority_records WHERE id=${id}`.pipe(
+          Effect.mapError(unavailable),
+        );
+        // New fork-plan owners are persisted in the atomic commit and checked there.
+        if (rows[0] === undefined) continue;
+        const root = yield* decodeAuthority(rows[0].record_json).pipe(Effect.mapError(unavailable));
+        if (root.context?.type !== "task-stop") {
+          roots.push(root);
+          continue;
+        }
+        // Refused before the commit, so a thread that keeps running is never recorded as stopped.
+        const stop = yield* stopRecordFor(root, threadIds[0]!);
+        yield* validate(stop);
+        roots.push(stop);
+        stoppable = Effect.filter(
+          root.context.targets.map((target) => target.threadId),
+          (threadId) =>
+            stopRecordFor(root, threadId).pipe(Effect.flatMap(validate), Effect.isSuccess),
+        ).pipe(Effect.map((ids) => new Set(ids)));
       }
-      // Refused before the commit, so a thread that keeps running is never recorded as stopped.
-      const stop = yield* stopRecordFor(root, threadIds[0]!);
-      yield* validate(stop);
-      roots.push(stop);
-      stoppable = Effect.filter(
-        root.context.targets.map((target) => target.threadId),
-        (threadId) =>
-          stopRecordFor(root, threadId).pipe(Effect.flatMap(validate), Effect.isSuccess),
-      ).pipe(Effect.map((ids) => new Set(ids)));
-    }
-    const pending = [...roots];
-    const seen = new Set<string>();
-    const births = new Set<string>();
-    while (pending.length !== 0) {
-      const record = pending.pop()!;
-      if (seen.has(record.id)) continue;
-      seen.add(record.id);
-      if (seen.size > 256) return yield* denied("The native birth contributor bound was exceeded.");
-      if ("certificateId" in record) {
-        if (record.kind === "automation-birth") births.add(record.id);
-        continue;
+      const pending = [...roots];
+      const seen = new Set<string>();
+      const births = new Set<string>();
+      while (pending.length !== 0) {
+        const record = pending.pop()!;
+        if (seen.has(record.id)) continue;
+        seen.add(record.id);
+        if (seen.size > 256)
+          return yield* denied("The native birth contributor bound was exceeded.");
+        if ("certificateId" in record) {
+          if (record.kind === "automation-birth") births.add(record.id);
+          continue;
+        }
+        const context = record.context;
+        if (context === undefined || context.type === "task-stop") continue;
+        for (const id of context.type === "run-inputs"
+          ? context.recordIds
+          : context.type === "owned-thread"
+            ? [context.creationRecordId, context.runRecordId]
+            : [context.runRecordId])
+          pending.push(yield* read(id));
       }
-      const context = record.context;
-      if (context === undefined || context.type === "task-stop") continue;
-      for (const id of context.type === "run-inputs"
-        ? context.recordIds
-        : context.type === "owned-thread"
-          ? [context.creationRecordId, context.runRecordId]
-          : [context.runRecordId])
-        pending.push(yield* read(id));
-    }
-    if (births.size !== 0) {
-      const covered = new Map<string, Automation.AcceptedGraph["records"][number]>();
-      const executions = new Set<string>();
-      for (const root of roots) {
-        const coverage = yield* coverageFor(root);
-        for (const [id, node] of coverage) covered.set(id, node);
-        for (const id of coverage.executions) executions.add(id);
-      }
-      const coverage = Object.assign(covered, { executions });
-      for (const root of roots) {
-        const ceiling = yield* validate(root, undefined, coverage);
-        for (const threadId of threadIds) {
-          const thread = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
-          if (thread !== null) {
-            yield* checkResource(root, ceiling, { type: "thread", thread }, undefined, coverage);
-            if (exceededDispatchModeLimit(ceiling, thread) !== undefined)
-              return yield* denied("The native follow-up exceeds current destination modes.");
+      if (births.size !== 0) {
+        const covered = new Map<string, Automation.AcceptedGraph["records"][number]>();
+        const executions = new Set<string>();
+        for (const root of roots) {
+          const coverage = yield* coverageFor(root);
+          for (const [id, node] of coverage) covered.set(id, node);
+          for (const id of coverage.executions) executions.add(id);
+        }
+        const coverage = Object.assign(covered, { executions });
+        for (const root of roots) {
+          const ceiling = yield* validate(root, undefined, coverage);
+          for (const threadId of threadIds) {
+            const thread = yield* threads
+              .getThreadShell(threadId)
+              .pipe(Effect.mapError(unavailable));
+            if (thread !== null) {
+              yield* checkResource(root, ceiling, { type: "thread", thread }, undefined, coverage);
+              if (exceededDispatchModeLimit(ceiling, thread) !== undefined)
+                return yield* denied("The native follow-up exceeds current destination modes.");
+            }
           }
         }
       }
-    }
-    return {
-      births,
-      ...(stoppable === undefined ? {} : { stoppable }),
-      check: Effect.gen(function* () {
-        if (births.size !== 0 && requestDigest(yield* grants()) !== expected)
-          return yield* denied("An original contributor changed before native commit.");
-      }),
-    };
-  });
+      return {
+        births,
+        ...(stoppable === undefined ? {} : { stoppable }),
+        check: Effect.gen(function* () {
+          if (births.size !== 0 && requestDigest(yield* grants()) !== expected)
+            return yield* denied("An original contributor changed before native commit.");
+        }),
+      };
+    },
+    (effect) => withFreshVerificationCache(effect),
+  );
   return PeerAuthority.of({
     prepareAttachmentRead,
     recheckAttachmentRead,
@@ -4757,7 +5222,7 @@ const make = Effect.gen(function* () {
         const certificate = yield* automation.claim(certificateId);
         const record = executionRecord(certificate, actionId);
         yield* save(record);
-        yield* validate(record);
+        yield* withFreshVerificationCache(validate(record));
         return record;
       },
     ),
@@ -4998,6 +5463,8 @@ const make = Effect.gen(function* () {
     registerPair,
     bindTargetThread,
     withVerificationCache,
+    withoutVerificationCache,
+    onControlStreamOpen,
     browserExportGranted,
     authorizeVault,
     authorizeBrowserExport,
