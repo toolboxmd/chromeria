@@ -1,9 +1,26 @@
 import * as Schema from "effect/Schema";
 import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
-import type { ThreadId } from "@t3tools/contracts";
+import type { RunId, ThreadId } from "@t3tools/contracts";
 import type * as SqlClient from "effect/sql/SqlClient";
 
 const encodeThreadIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+
+export const openDeliveryRuns = (sql: SqlClient.SqlClient, threadId: ThreadId) => sql<{
+  owner_id: RunId;
+  wake_id: RunId | null;
+  message_id: string;
+}>`
+  SELECT owner.run_id AS owner_id, message.run_id AS wake_id,
+    json_extract(owner.payload_json, '$.delegatedCompletion.delivery.messageId') AS message_id
+  FROM orchestration_v2_projection_runs owner
+  LEFT JOIN orchestration_v2_projection_messages message
+    ON message.message_id = json_extract(owner.payload_json, '$.delegatedCompletion.delivery.messageId')
+    AND message.thread_id = owner.thread_id
+  WHERE owner.thread_id = ${threadId}
+    AND CASE WHEN json_valid(owner.payload_json)
+      THEN json_type(owner.payload_json, '$.delegatedCompletion.delivery') = 'object'
+      ELSE 0 END
+`;
 
 /** Existing result recovery reads untransferred requested turns, including completed jobs. */
 export const delegatedFollowupRecoveryQuery = (sql: SqlClient.SqlClient) => sql`

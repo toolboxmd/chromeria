@@ -2,6 +2,7 @@ import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import { TOOL_POLICY_MODE_ERROR } from "@t3tools/provider-core/server/toolPolicy";
 import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
+import { openDeliveryRuns } from "../childThreads/delegatedFollowupQueries.ts";
 import { pendingResponseAdmission } from "../childThreads/pendingResponseAdmission.ts";
 import { ForkCommandInterceptor } from "../fork/ForkCommandInterceptor.ts";
 import * as ExecutionPurpose from "./ExecutionPurpose.ts";
@@ -13213,7 +13214,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? [event.payload]
             : [],
         )
-        .at(-1) ?? (yield* projectionStore.getRun(command.threadId, message.runId));
+        .at(-1) ??
+      (yield* projectionStore.getThreadRecords(command.threadId, ["runs"])).runs.find(
+        (row) => row.id === message.runId,
+      );
     if (run === undefined) return;
     const emitEvent = emit(events, command);
     yield* emitEvent({
@@ -15126,12 +15130,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadRecords(
           command.threadId,
           ["runs", "nodes", "turnItems", "attempts", "providerTurns"],
-          {
-            runIds: [command.runId],
-            nodeIds: [command.nodeId],
-            turnItemTypes: ["feedback_request"],
-            messageRoles: [],
-          },
+          { turnItemTypes: ["feedback_request"], messageRoles: [] },
         )
         .pipe(
           Effect.mapError(
@@ -15220,12 +15219,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadRecords(
           command.threadId,
           ["runs", "nodes", "turnItems", "attempts", "providerTurns"],
-          {
-            runIds: [command.runId],
-            nodeIds: [command.nodeId],
-            turnItemTypes: ["handoff_request"],
-            messageRoles: [],
-          },
+          { turnItemTypes: ["handoff_request"], messageRoles: [] },
         )
         .pipe(
           Effect.mapError(
@@ -15711,9 +15705,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (providerSessionId !== null && (yield* DispatchModeLimit) !== undefined) {
         // The answer goes into the turn that asked, which keeps the modes it started with.
         const live = yield* projectionStore
-          .getThreadRecords(command.threadId, ["runs", "attempts"], {
-            runIds: context.node?.runId == null ? [] : [context.node.runId],
-          })
+          .getThreadRecords(command.threadId, ["runs", "attempts"])
           .pipe(
             Effect.mapError(
               (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
@@ -18339,11 +18331,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
-    const projection = yield* loadProjectionForCommand(
-      command,
-      ["runs", "subagents", "providerThreads", "providerTurns"],
-      { runIds: [command.runId], subagentIds: [command.subagentId] },
-    );
+    const projection = yield* loadProjectionForCommand(command, [
+      "runs",
+      "subagents",
+      "providerThreads",
+      "providerTurns",
+    ]);
     const run = projection.runs.find((candidate) => candidate.id === command.runId);
     const subagent = projection.subagents.find((candidate) => candidate.id === command.subagentId);
     // User Stop cancels app-owned tasks with no bound child run unless they are the child's
@@ -23933,37 +23926,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               .withLock(
                 threadId,
                 Effect.gen(function* () {
-                  const projection = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
-                  // Only the current delivery's run can settle its cohort; revisiting historical delivery runs repeatedly reloads the thread.
-                  const openDeliveryMessageIds = new Set(
-                    projection.runs.flatMap((run) =>
-                      run.delegatedCompletion?.delivery == null
-                        ? []
-                        : [run.delegatedCompletion.delivery.messageId],
-                    ),
+                  const deliveries = yield* openDeliveryRuns(forkSql, threadId);
+                  const wakeIds = deliveries.flatMap((row) =>
+                    row.wake_id === null ? [] : [row.wake_id],
                   );
-                  const terminalDeliveryRunIds = projection.runs
-                    .filter(
-                      (run) =>
+                  if (wakeIds.length > 0) {
+                    const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+                      runIds: wakeIds,
+                    });
+                    const messages = new Set(deliveries.map((row) => row.message_id));
+                    for (const run of runs) {
+                      if (
                         delegatedTaskTerminalStatus(run.status) !== null &&
-                        openDeliveryMessageIds.has(run.userMessageId),
-                    )
-                    .map((run) => run.id);
-                  for (const runId of terminalDeliveryRunIds) {
-                    yield* finalizeDelegatedCompletionDelivery(threadId, runId);
-                  }
-                  const refreshed =
-                    terminalDeliveryRunIds.length === 0
-                      ? projection
-                      : yield* projectionStore.getThreadRecords(threadId, ["runs"]);
-                  for (const run of refreshed.runs) {
-                    if (
-                      run.delegatedCompletion?.delivery !== null &&
-                      run.delegatedCompletion !== undefined
-                    ) {
-                      yield* offerDelegatedCompletionDelivery(threadId, run.id);
+                        messages.has(run.userMessageId)
+                      )
+                        yield* finalizeDelegatedCompletionDelivery(threadId, run.id);
                     }
                   }
+                  // Each offer re-reads its owner after finalization, including any successor delivery.
+                  for (const row of deliveries)
+                    yield* offerDelegatedCompletionDelivery(threadId, row.owner_id);
                 }),
               )
               .pipe(

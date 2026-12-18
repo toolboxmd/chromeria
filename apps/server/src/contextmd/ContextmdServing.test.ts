@@ -186,7 +186,7 @@ const makeHarness = (
         const statement: SqlStatement.Statement<unknown> = Reflect.apply(target, thisArg, args);
         if (
           String(args[0]?.[0]).includes("FROM orchestration_v2_projection_run_attempts") &&
-          String(args[0]?.[0]).includes("$.nativeThreadId")
+          String(args[0]?.[0]).includes("$.nativeThreadId') =")
         )
           joins.push(statement.compile());
         if (String(args[0]?.[0]).includes("SELECT ordinal, type, payload_json")) transcriptReads++;
