@@ -381,6 +381,7 @@ function ExpandedMap({
 }) {
   const gt = useGT();
   const viewportRef = useRef<HTMLDivElement>(null);
+  const bounds = useRef<DOMRect | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const fittedRef = useRef(false);
@@ -434,10 +435,12 @@ function ExpandedMap({
   useEffect(() => {
     const view = viewportRef.current;
     if (view === null) return;
-    fitInitial();
-    return observeResize(view, () => {
+    const measure = () => {
+      bounds.current = view.getBoundingClientRect();
       fitInitial();
-    });
+    };
+    measure();
+    return observeResize(view, measure);
   }, []);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Own wheel and click listeners on the map viewport.
@@ -446,7 +449,8 @@ function ExpandedMap({
     if (view === null) return;
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
-      const rect = view.getBoundingClientRect();
+      const rect = bounds.current;
+      if (rect === null) return;
       const deltaMode = event.deltaMode === 1 || event.deltaMode === 2 ? event.deltaMode : 0;
       const anchor = { x: event.clientX - rect.left, y: event.clientY - rect.top };
       setViewport((current) =>
@@ -468,7 +472,7 @@ function ExpandedMap({
   }, []);
 
   const zoomAtCenter = (direction: "in" | "out") => {
-    const rect = viewportRef.current?.getBoundingClientRect();
+    const rect = bounds.current;
     const anchor = { x: (rect?.width ?? 0) / 2, y: (rect?.height ?? 0) / 2 };
     setViewport((current) =>
       zoomMapViewport(current, anchor, stepMapScale(current.scale, direction)),

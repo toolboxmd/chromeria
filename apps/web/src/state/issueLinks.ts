@@ -94,6 +94,8 @@ export const issueLinkEnvironment = {
     label: "environment-data:issue-links:threads-for-issues",
     tag: ISSUE_LINKS_WS_METHODS.threadsForIssues,
     staleTimeMs: 30_000,
+    // Derived branch and PR links have no stored-link push while this list stays mounted.
+    refreshIntervalMs: 30_000,
     refreshTrigger: ({ environmentId, input }) => signalFor(environmentId, null, input.issues),
   }),
   link: createEnvironmentRpcCommand(connectionAtomRuntime, {
