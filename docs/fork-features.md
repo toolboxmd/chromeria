@@ -4382,7 +4382,10 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/issues/806",
     "https://github.com/toolboxmd/chromeria/issues/1414"
   ],
-  "prs": ["https://github.com/toolboxmd/chromeria/pull/817"],
+  "prs": [
+    "https://github.com/toolboxmd/chromeria/pull/817",
+    "https://github.com/toolboxmd/chromeria/pull/1416"
+  ],
   "newFiles": [],
   "upstreamFiles": [
     "packages/provider-opencode/src/server/OpenCodeServerOwner.ts",
