@@ -112,7 +112,6 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/web/src/components/settings/SpectrumSettings.logic.ts",
     "apps/web/src/components/settings/SpectrumSettings.tsx",
     "apps/web/src/components/settings/SpectrumSettings.browser.test.tsx",
-    "apps/web/src/routes/settings.spectrum.tsx",
     "packages/contracts/src/spectrumSettings.test.ts",
     "packages/contracts/src/spectrumSettings.ts",
     "apps/server/src/spectrum/registrationPlan.integration.test.ts",
@@ -389,6 +388,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     ".github/workflows/mobile-fingerprint-check.yml",
     "AGENTS.md",
     "apps/server/src/auth/PairingGrantStore.test.ts",
+    "apps/server/src/project/RepositoryIdentityResolver.test.ts",
+    "packages/shared/src/composerContextLegacy.test.ts",
     "apps/server/src/testUtils/shardWeights.json",
     "apps/server/src/vcs/GitVcsDriverCore.test.ts",
     "knip.jsonc",
@@ -398,16 +399,11 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "scripts/check-changed.test.ts",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
-    "packages/source-control-github/graphql.config.ts",
     "packages/source-control-github/src/server/GitHubPullRequestApi.test.ts",
     "packages/source-control-github/src/server/GitHubPullRequestApi.ts",
     "packages/source-control-github/src/server/gitHubPullRequestJson.ts",
     "apps/web/src/components/pullRequest/PullRequestDetailPanel.tsx",
     "apps/web/src/components/pullRequest/usePullRequestActions.ts",
-    "packages/source-control-github/src/server/pullRequestBatches.graphql",
-    "packages/source-control-github/src/server/pullRequestBatches.graphql.ts",
-    "packages/source-control-github/src/server/pullRequestListings.graphql",
-    "packages/source-control-github/src/server/pullRequestListings.graphql.ts",
     "apps/web/src/components/device/DeviceSetup.test.ts",
     "apps/web/src/components/device/DeviceSetup.tsx",
     "apps/server/src/device/DeviceService.ts",
@@ -506,8 +502,7 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/orchestration-v2/SteeringCompletion.integration.test.ts",
     "docs/user/composer.md",
     "packages/provider-opencode/src/server/v2/adapter.ts",
-    "apps/server/src/orchestration-v2/Adapters/OpenCode2Adapter.test.ts",
-    "apps/server/src/orchestration-v2/ProviderEventIngestor.test.ts"
+    "apps/server/src/orchestration-v2/Adapters/OpenCode2Adapter.test.ts"
   ],
   "sharedFiles": [
     "packages/provider-opencode/src/server/adapter.test.ts",
@@ -570,21 +565,6 @@ only when that file set changes; this is not an exhaustive history of follow-ups
 }
 ```
 
-## partial-clone-remotes
-
-```json
-{
-  "id": "partial-clone-remotes",
-  "purpose": "Parse `git remote -v` lines that end with a partial-clone filter such as `[blob:none]`, so partial clones keep repository identity and remote lookup.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/135"],
-  "prs": ["https://github.com/toolboxmd/chromeria/compare/main...fix/partial-clone-identity"],
-  "newFiles": [],
-  "upstreamFiles": ["apps/server/src/project/RepositoryIdentityResolver.test.ts"],
-  "sharedFiles": ["apps/server/src/vcs/GitVcsDriverCore.test.ts"],
-  "keywords": ["partial clone", "blob:none", "partialclonefilter", "git remote -v"]
-}
-```
-
 ## provider-auto-update
 
 ```json
@@ -634,7 +614,6 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/persistence/forkV1Backfills.ts",
     "apps/server/src/persistence/forkV1Snapshot.testFixtures.ts",
     "apps/server/src/pullRequest/forkRepositoryIdentity.ts",
-    "packages/contracts/src/forkSettings.ts",
     "apps/server/src/persistence/forkV1Migrations.ts",
     "apps/server/src/ws.fork.test.ts"
   ],
@@ -1131,7 +1110,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestratorMcp.ts",
     "packages/provider-core/src/server/subagentProjection.ts",
-    "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts",
     "apps/server/src/orchestration-v2/RestartContinuation.test.ts",
     "apps/server/src/orchestration-v2/RestartContinuation.ts",
     "apps/server/src/orchestration-v2/SubagentProjection.test.ts",
@@ -1143,7 +1121,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
   ],
   "sharedFiles": [
     "apps/server/src/persistence/forkV1Backfills.ts",
-    "apps/server/src/mcp/toolkits/worktree/registration.test.ts",
     "apps/server/src/ws.ts",
     "apps/server/src/orchestration-v2/ProjectionStore.ts",
     "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts",
@@ -1530,7 +1507,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/settings/PromachosSettings.logic.ts",
     "apps/web/src/components/settings/PromachosSettings.logic.test.ts",
     "apps/web/src/components/settings/usePrismSettingsSave.ts",
-    "apps/web/src/routes/settings.promachos.tsx",
     "apps/web/src/components/settings/ColorPicker.logic.test.ts",
     "apps/web/src/components/settings/ColorPicker.browser.test.tsx",
     "apps/web/src/components/settings/ColorPicker.logic.ts",
@@ -1542,7 +1518,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/settings/PrismSettings.state.test.ts",
     "apps/web/src/components/settings/PrismSettings.state.ts",
     "apps/web/src/components/settings/PrismSettings.tsx",
-    "apps/web/src/routes/settings.prism.tsx",
     "apps/web/src/routes/_chat.settings.prism.tsx",
     "apps/web/src/routes/_chat.settings.promachos.tsx",
     "scripts/scenarios/prism-all-environments-names-offline-machine.e2e.ts"
@@ -2125,7 +2100,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/routes/_chat.settings.scheduled-tasks.tsx",
     "docs/user/project-settings.md",
     "packages/client-runtime/package.json",
-    "packages/client-runtime/src/state/server.test.ts",
     "packages/client-runtime/src/state/server.ts",
     "packages/client-runtime/src/state/environmentServers.ts",
     "packages/contracts/src/scheduledTask.ts"
@@ -2298,8 +2272,7 @@ sources and reasons.
   "sharedFiles": [
     "apps/server/src/orchestration-v2/ProviderTurnStartService.bare.test.ts",
     "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts",
-    "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
-    "apps/server/src/orchestration-v2/testkit/ProviderTurnStartMemory.fixture.mjs"
+    "apps/server/src/orchestration-v2/ProviderTurnStartService.ts"
   ],
   "keywords": ["isCurrentAttemptInStatus", "shouldFinalizeRun", "runIds"]
 }
@@ -2316,7 +2289,6 @@ sources and reasons.
   "newFiles": [],
   "upstreamFiles": [
     "apps/server/testkit/story/Runner.ts",
-    "apps/server/src/orchestration-v2/testkit/ProviderSwitch.integration.test.ts",
     "apps/server/src/relay/AgentAwarenessRelay.test.ts",
     "apps/server/replays/AcpRegistry.replay.test.ts",
     "apps/server/src/orchestration-v2/EventSink.test.ts"
@@ -2391,10 +2363,7 @@ sources and reasons.
   "issues": ["https://github.com/toolboxmd/chromeria/issues/246"],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/262"],
   "newFiles": [],
-  "upstreamFiles": [
-    "apps/server/src/cli/invocation.test.ts",
-    "apps/server/src/environment/ServerEnvironment.test.ts"
-  ],
+  "upstreamFiles": ["apps/server/src/cli/invocation.test.ts"],
   "sharedFiles": [],
   "keywords": ["realPath", "/private/var", "npm-global"]
 }
@@ -2493,7 +2462,6 @@ sources and reasons.
     "apps/server/src/persistence/forkScheduledTaskOriginsSchema.test.ts",
     "apps/web/src/components/chat/V2LifecycleRow.remote.browser.test.tsx",
     "apps/web/src/state/entities.remoteRelationships.test.ts",
-    "apps/web/src/components/chat/V2LifecycleRow.remote.test.tsx",
     "apps/server/src/assets/AttachmentStaging.test.ts",
     "apps/server/src/assets/AttachmentStaging.ts",
     "apps/server/src/mcp/McpRequestReceipts.test.ts",
@@ -2549,9 +2517,7 @@ sources and reasons.
     "apps/server/src/orchestration-v2/ProjectionStore.fork.test.ts"
   ],
   "upstreamFiles": [
-    "apps/server/src/issue/IssueService.test.ts",
     "apps/server/src/milestones/MilestoneEvents.test.ts",
-    "apps/server/src/workflows/WorkflowForge.test.ts",
     "apps/mobile/src/features/keyboard/CommandPalette.tsx",
     "apps/web/src/components/CommandPaletteThreadItems.tsx",
     "apps/web/src/components/CommandPalette.logic.ts",
@@ -2584,7 +2550,6 @@ sources and reasons.
     "apps/web/src/state/entities.ts",
     "packages/client-runtime/src/state/subagentRuntime.ts",
     "apps/mobile/src/features/settings/SettingsEnvironmentDetailRouteScreen.tsx",
-    "packages/client-runtime/src/state/commandPermissions.test.ts",
     "packages/client-runtime/stories/CommandPermissions.story.ts",
     "apps/server/src/auth/McpOAuth.ts",
     "apps/server/src/mcp/McpHttpServer.test.ts",
@@ -2733,7 +2698,6 @@ sources and reasons.
     "apps/mobile/vite.config.ts",
     "apps/web/src/components/chat/ThreadLineageWorkflowRow.tsx",
     "apps/web/src/components/chat/useThreadLifecycle.browser.test.tsx",
-    "apps/server/src/mcp/toolkits/environment/handlers.test.ts",
     "packages/client-runtime/src/load-balancing.ts",
     "apps/web/src/components/settings/LoadBalancingSettings.tsx",
     "apps/web/src/appInit.tsx",
@@ -2785,7 +2749,6 @@ sources and reasons.
     "apps/server/src/mcp/toolkits/project/handlers.test.ts",
     "apps/server/src/mcp/toolkits/project/handlers.ts",
     "apps/server/src/mcp/toolkits/project/tools.ts",
-    "apps/server/src/mcp/toolkits/worktree/registration.test.ts",
     "apps/server/src/observability/RpcInstrumentation.ts",
     "apps/server/src/orchestration-v2/DelegatedCompletionDelivery.test.ts",
     "apps/server/src/orchestration-v2/Orchestrator.ts",
@@ -2831,8 +2794,6 @@ sources and reasons.
     "apps/web/src/components/Sidebar.logic.test.ts",
     "apps/web/src/components/Sidebar.tsx",
     "apps/mobile/src/features/home/HomeScreen.tsx",
-    "apps/web/src/components/promachos/promachosConversations.ts",
-    "apps/web/src/components/promachos/promachosConversations.test.ts",
     "apps/server/src/auth/RpcAuthorization.test.ts",
     "apps/web/src/components/chat/MessagesTimeline.tsx",
     "apps/web/src/rightPanelStore.test.ts",
@@ -2855,24 +2816,6 @@ sources and reasons.
     "T3-Mode-Limit",
     "delegatedFrom"
   ]
-}
-```
-
-## nested-cli-startup
-
-```json
-{
-  "id": "nested-cli-startup",
-  "purpose": "Carry upstream's connected-IPC gate so t3 in agent shells ignores an ancestor's launcher context. Drop this port when upstream PR #14263 is absorbed.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/295"],
-  "prs": [
-    "https://github.com/toolboxmd/chromeria/pull/303",
-    "https://github.com/pingdotgg/t3code/pull/14263"
-  ],
-  "newFiles": [],
-  "upstreamFiles": [],
-  "sharedFiles": [],
-  "keywords": ["T3_SERVICE_LAUNCHER_CONTEXT", "resolveStartup", "ipc-unavailable"]
 }
 ```
 
@@ -2935,7 +2878,6 @@ sources and reasons.
     "packages/client-runtime/src/connection/index.ts",
     "packages/client-runtime/src/connection/onboarding.ts",
     "packages/client-runtime/src/connection/resolver.ts",
-    "packages/client-runtime/src/connection/supervisor.test.ts",
     "packages/client-runtime/src/connection/supervisor.ts",
     "packages/contracts/src/ipc.ts",
     "apps/server/src/feedback/FeedbackReport.ts"
@@ -3079,7 +3021,6 @@ sources and reasons.
     "apps/server/src/orchestration-v2/Adapters/CodexAdapterSupport.ts",
     "apps/server/src/orchestration-v2/ContextHandoffService.test.ts",
     "apps/server/src/orchestration-v2/ContextHandoffService.ts",
-    "apps/server/src/orchestration-v2/ProjectSettingsUpgrade.integration.test.ts",
     "apps/server/src/orchestration-v2/ProviderSwitchService.ts",
     "apps/server/src/orchestration-v2/RuntimePolicy.test.ts",
     "apps/server/src/orchestration-v2/RuntimePolicy.ts",
@@ -3105,7 +3046,6 @@ sources and reasons.
     "packages/provider-opencode/src/server/driver.ts",
     "apps/server/src/orchestration-v2/Adapters/OpenCode2Adapter.testkit.ts",
     "apps/server/src/scheduledTasks/ScheduledTaskService.interval.test.ts",
-    "apps/server/src/mcp/TaskCancelUsageLimit.integration.test.ts",
     "apps/mobile/src/features/threads/ThreadSettingsSheet.tsx",
     "apps/mobile/src/features/threads/new-task-flow-provider.tsx",
     "apps/mobile/src/i18n/translations/de.json",
@@ -3149,7 +3089,6 @@ sources and reasons.
     "apps/server/src/mcp/toolkits/project/tools.ts",
     "apps/server/src/mcp/toolkits/thread/handlers.ts",
     "apps/server/src/mcp/toolkits/thread/tools.ts",
-    "apps/server/src/mcp/toolkits/worktree/registration.test.ts",
     "apps/server/src/orchestration-v2/Adapters/AcpAdapter.test.ts",
     "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.test.ts",
     "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts",
@@ -3158,7 +3097,6 @@ sources and reasons.
     "apps/server/src/orchestration-v2/CheckpointRollbackService.ts",
     "apps/server/src/orchestration-v2/ClaudeAutomaticDelivery.integration.test.ts",
     "apps/server/src/orchestration-v2/DelegatedCompletionDelivery.test.ts",
-    "apps/server/src/orchestration-v2/OpenCode2OrchestratorV2.live.test.ts",
     "apps/server/src/orchestration-v2/Orchestrator.ts",
     "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts",
     "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
@@ -3172,7 +3110,6 @@ sources and reasons.
     "apps/server/src/orchestration-v2/runtimeLayer.test.ts",
     "apps/server/src/orchestration-v2/runtimeLayer.ts",
     "apps/server/testkit/ProviderReplayHarness.ts",
-    "apps/server/src/orchestration-v2/testkit/ProviderTurnStartMemory.fixture.mjs",
     "apps/server/src/peer/PeerForwarding.test.ts",
     "apps/server/src/peer/PeerForwarding.ts",
     "apps/server/src/peer/RemoteDelegation.test.ts",
@@ -3269,6 +3206,7 @@ sources and reasons.
     "apps/mobile/src/features/threads/useThreadList.test.tsx",
     "apps/web/src/hooks/useThreadActionMenu.ts",
     "apps/web/src/components/Sidebar.browser.test.tsx",
+    "packages/client-runtime/src/state/threadList.test.ts",
     "packages/client-runtime/src/state/threadList.ts",
     "packages/client-runtime/src/state/threadListLayout.ts",
     "packages/client-runtime/src/state/threadOrderHold.ts"
@@ -3338,14 +3276,10 @@ sources and reasons.
     "packages/client-runtime/src/relay/managedRelayState.test.ts",
     "packages/client-runtime/src/relay/managedRelayState.ts",
     "packages/client-runtime/src/connection/layer.ts",
-    "packages/client-runtime/src/connection/onboarding.test.ts",
-    "packages/client-runtime/src/connection/onboarding.ssh.test.ts",
-    "packages/client-runtime/src/connection/registry.test.ts",
     "packages/client-runtime/stories/ConnectionLifecycle.story.ts",
     "packages/client-runtime/src/connection/registry.ts",
     "packages/client-runtime/src/relay/discovery.test.ts",
     "packages/client-runtime/src/relay/discovery.ts",
-    "packages/client-runtime/src/state/threads-atoms.test.ts",
     "apps/web/src/components/settings/AddEnvironmentDialog.tsx",
     "apps/web/src/components/mcp/UseInAnotherAppDialog.tsx",
     "apps/web/src/components/settings/EnvironmentsMap.tsx"
@@ -3470,7 +3404,6 @@ sources and reasons.
     "apps/server/src/mcp/McpHttpServer.ts",
     "apps/server/src/mcp/McpRouting.ts",
     "apps/server/src/mcp/McpToolAccess.ts",
-    "apps/server/src/mcp/toolkits/worktree/registration.test.ts",
     "apps/server/src/auth/RpcAuthorization.test.ts",
     "apps/server/src/serverSettings.test.ts",
     "docs/map.md",
@@ -3510,24 +3443,6 @@ sources and reasons.
   ],
   "sharedFiles": [],
   "keywords": ["LOGIN_SHELL_CAPTURE_TIMEOUT_MS", "shellEnvironmentPrepared", "login-shell"]
-}
-```
-
-## legacy-terminal-labels
-
-```json
-{
-  "id": "legacy-terminal-labels",
-  "purpose": "Preserve embedded legacy terminal labels after supplementary Unicode letters across Node runtimes.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/345"],
-  "prs": ["https://github.com/toolboxmd/chromeria/pull/412"],
-  "newFiles": [],
-  "upstreamFiles": [
-    "packages/shared/src/composerContextLegacy.test.ts",
-    "packages/shared/src/composerContextLegacy.ts"
-  ],
-  "sharedFiles": [],
-  "keywords": ["upgradeLegacyContextMessage", "supplementary Unicode", "terminal labels"]
 }
 ```
 
@@ -3650,7 +3565,6 @@ sources and reasons.
   ],
   "upstreamFiles": [
     "apps/server/src/orchestration-v2/ThreadCommandExecutor.ts",
-    "apps/server/src/mcp/McpToolAccess.testkit.ts",
     "apps/mobile/src/features/threads/useStartSideChat.ts",
     "apps/server/src/provider/ClaudeTurnTokenUsage.ts",
     "apps/server/src/provider/CodexTurnTokenUsage.ts",
@@ -3669,9 +3583,7 @@ sources and reasons.
     "apps/mobile/src/state/thread-task-permissions.test.ts",
     "packages/contracts/src/threadPullRequest.ts",
     "packages/provider-core/src/server/ProviderContinuationRequests.ts",
-    "packages/provider-muse/src/server/adapter.ts",
     "packages/provider-muse/src/server/capabilities.ts",
-    "packages/provider-pi/src/server/adapter.ts",
     "packages/provider-pi/src/server/capabilities.ts"
   ],
   "sharedFiles": [
@@ -3736,7 +3648,6 @@ sources and reasons.
     "apps/server/src/scheduledTasks/ScheduledTaskService.schedule.test.ts",
     "apps/server/src/scheduledTasks/ScheduledTaskService.ts",
     "apps/server/src/scheduledTasks/ScheduledTaskService.webhook.test.ts",
-    "apps/server/src/scheduling/Scheduler.integration.test.ts",
     "apps/server/src/ws.ts",
     "apps/server/src/ws.fork.test.ts",
     "apps/web/src/components/ChatView.tsx",
@@ -3861,7 +3772,6 @@ sources and reasons.
     "apps/web/src/hooks/useSettings.ts",
     "apps/web/vite.config.ts",
     "docs/user/browser-import.md",
-    "packages/client-runtime/src/rpc/session.test.ts",
     "packages/client-runtime/src/rpc/session.ts",
     "packages/contracts/src/browserProfile.ts",
     "packages/shared/src/authScopeOptions.ts",
@@ -4349,7 +4259,7 @@ sources and reasons.
 ```json
 {
   "id": "opencode-deferred-tools",
-  "purpose": "OpenCode 1.x and OpenCode 2 register the T3 MCP server with deferred tool exposure, so a new thread lists the core tools plus tool_search instead of every schema. A bare launch that names individual T3 tools keeps them listed upfront. Normal OpenCode 2 threads allow execute, so Code Mode keeps MCP tools off the direct request list and the deferred header only limits the catalog. Session rules still hide OpenCode's desktop-only browser tools and skill and its keyless websearch. Drop when upstream sends the exposure header from the OpenCode adapter or replaces deferred listing.",
+  "purpose": "OpenCode 1.x and OpenCode 2 register the T3 MCP server with deferred tool exposure, so a new thread lists the core tools plus tool_search instead of every schema. A bare launch that names individual T3 tools keeps them listed upfront. Normal OpenCode 2 threads allow execute, so Code Mode keeps MCP tools off the direct request list and the deferred header only limits the catalog. Session rules hide native tools only when the T3 MCP server provides replacements. External servers keep native tools. Drop when upstream sends the exposure header from the OpenCode adapter or replaces deferred listing.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/778",
     "https://github.com/toolboxmd/chromeria/issues/1013",
@@ -4361,10 +4271,7 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/pull/1017"
   ],
   "newFiles": [],
-  "upstreamFiles": [
-    "apps/server/src/orchestration-v2/OpenCode2OrchestratorV2.integration.test.ts",
-    "apps/server/testkit/fixtures/opencode2_fork/opencode_transcript.ndjson"
-  ],
+  "upstreamFiles": [],
   "sharedFiles": [
     "apps/server/src/orchestration-v2/Adapters/OpenCode2Adapter.test.ts",
     "packages/provider-opencode/src/server/adapter.ts",
@@ -4392,6 +4299,7 @@ sources and reasons.
   "newFiles": [],
   "upstreamFiles": [
     "packages/provider-opencode/src/server/OpenCodeServerOwner.ts",
+    "packages/provider-opencode/src/server/OpenCodeServerLedger.test.ts",
     "packages/provider-opencode/src/server/OpenCodeServerOwner.test.ts",
     "packages/provider-opencode/src/server/v2/OpenCode2Server.ts",
     "packages/provider-opencode/src/server/v2/OpenCode2Server.test.ts"
@@ -4515,12 +4423,11 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/pull/950",
     "https://github.com/pingdotgg/t3code/pull/38855"
   ],
-  "newFiles": ["packages/provider-muse/src/server/adapter.fork.test.ts"],
-  "upstreamFiles": ["packages/provider-muse/src/server/adapter.test.ts"],
+  "newFiles": [],
+  "upstreamFiles": [],
   "sharedFiles": [
     "apps/server/src/orchestration-v2/Adapters/GrokAdapterV2.test.ts",
     "packages/provider-grok/src/server/adapter.ts",
-    "packages/provider-muse/src/server/adapter.ts",
     "packages/provider-opencode/src/server/adapter.test.ts",
     "packages/provider-opencode/src/server/adapter.ts",
     "packages/provider-opencode/src/server/v2/OpenCode2Server.test.ts",
@@ -4564,7 +4471,6 @@ sources and reasons.
     "packages/contracts/src/settings.ts",
     "packages/contracts/src/server.ts",
     "packages/client-runtime/src/state/server.ts",
-    "packages/client-runtime/src/state/server.test.ts",
     "apps/server/src/provider/ProviderRegistry.test.ts",
     "apps/server/src/provider/codexUsageLimits.ts",
     "apps/web/src/components/usage/UsageLimitsPooled.tsx",
@@ -4745,7 +4651,6 @@ sources and reasons.
     "apps/server/src/mcp/RunGroups.integration.test.ts",
     "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.test.ts",
     "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts",
-    "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts",
     "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts",
     "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
     "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
@@ -4997,7 +4902,6 @@ sources and reasons.
     "apps/server/src/fork/worktreeUnsavedWake.ts"
   ],
   "upstreamFiles": [
-    "apps/server/src/git/GitWorkflowService.ts",
     "apps/server/src/vcs/GitVcsDriver.ts",
     "apps/server/src/vcs/GitVcsDriverCore.ts",
     "apps/server/src/vcs/worktreeRemoval.ts",
@@ -5097,11 +5001,8 @@ sources and reasons.
   "upstreamFiles": [
     "apps/server/src/provider/Drivers/CodexManagedProvider.ts",
     "apps/server/src/pullRequest/PullRequestReviewGuideService.test.ts",
-    "apps/server/src/speech/http.test.ts",
-    "apps/server/src/textGeneration/CodexTextGeneration.test.ts",
     "apps/server/src/textGeneration/CodexTextGeneration.ts",
     "apps/server/src/textGeneration/TextGeneration.ts",
-    "apps/server/src/ws.test.ts",
     "evals/mcp-tool-use/cases/browser-routing.ndjson",
     "packages/provider-core/src/server/textGeneration.ts",
     "packages/provider-core/src/server/textGenerationOperations.ts",

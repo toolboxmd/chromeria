@@ -164,11 +164,7 @@ const desktopBrowserRules = [
   ...hiddenNativeActions.map((action) => ({ action, resource: "*", effect: "deny" as const })),
   { action: "skill", resource: "browser", effect: "deny" as const },
 ];
-const t3Rules = [
-  { action: "*", resource: "*", effect: "allow" },
-  ...mcpRules,
-  ...desktopBrowserRules,
-];
+const t3Rules = [{ action: "*", resource: "*", effect: "allow" }, ...mcpRules];
 const TITLE = "Prime check";
 const sessionInfo = (overrides: Record<string, unknown> = {}) => ({
   id: SESSION,
@@ -240,27 +236,17 @@ const withInstructions = (
         "rpc.call",
       ].includes(String(entry.frame.type)),
   );
-  const after = entries.findIndex(
-    (entry, index) =>
-      index < first &&
-      entry.type === "emit_inbound" &&
-      typeof entry.frame === "object" &&
-      entry.frame !== null &&
-      "operation" in entry.frame &&
-      entry.frame.operation === "mcp.add",
-  );
-  const at = after < 0 ? first : after + 1;
   return first < 0
     ? entries
     : [
-        ...entries.slice(0, at),
+        ...entries.slice(0, first),
         out("session.instructions.entry.put", {
           sessionID: SESSION,
           key: "t3-code",
           value: "<any>",
         }),
         reply("session.instructions.entry.put", null),
-        ...entries.slice(at),
+        ...entries.slice(first),
       ];
 };
 
@@ -1511,7 +1497,6 @@ it.layer(Layer.merge(McpProviderSessions.layer, NodeCrypto.layer))(
                     { action: "t3-code-*", resource: "*", effect: "deny" },
                     { action: "t3-code_*", resource: "*", effect: "allow" },
                     { action: "t3u-*", resource: "*", effect: "deny" },
-                    ...desktopBrowserRules,
                   ],
                 }),
               ),
@@ -1530,6 +1515,17 @@ it.layer(Layer.merge(McpProviderSessions.layer, NodeCrypto.layer))(
                 },
               }),
               reply("mcp.add", null),
+              out("session.update", {
+                sessionID: SESSION,
+                permissions: [
+                  { action: "*", resource: "*", effect: "allow" },
+                  { action: "t3-code-*", resource: "*", effect: "deny" },
+                  { action: "t3-code_*", resource: "*", effect: "allow" },
+                  { action: "t3u-*", resource: "*", effect: "deny" },
+                  ...desktopBrowserRules,
+                ],
+              }),
+              reply("session.update", null),
               out("session.prompt", { sessionID: SESSION, text: "<any>" }),
               promptAccepted,
               event("session.execution.succeeded", { sessionID: SESSION }),

@@ -6,11 +6,13 @@ import {
   type IssueStateEntry,
   type IssueTarget,
   type ThreadGitHubIssueLinkSource,
+  type ThreadPullRequestLink,
   ISSUE_STATES_MAX,
   gitHubRepositoryOf,
   issueKeyString,
   parseIssueUrl,
 } from "@t3tools/contracts";
+import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import type { AsyncResult } from "effect/reactivity";
 
 export const ISSUE_LINK_SOURCE_LABELS: Record<ThreadGitHubIssueLinkSource, string> = {
@@ -64,6 +66,43 @@ interface ProjectCandidate {
 }
 
 /**
+ * Indexes projects by lowercase `host repository` for O(1) Issue lookup. Within each repository,
+ * the first project `preferred` accepts wins over earlier non-preferred projects.
+ */
+export function indexIssueProjects<P extends ProjectCandidate>(
+  projects: ReadonlyArray<P>,
+  preferred?: (project: P) => boolean,
+): ReadonlyMap<string, P> {
+  const indexed = new Map<string, P>();
+  const preferredKeys = new Set<string>();
+  for (const candidate of projects) {
+    const repository = gitHubRepositoryOf(candidate.repositoryIdentity);
+    if (repository === null) continue;
+    const key = `${repository.host} ${repository.repository}`;
+    if (preferredKeys.has(key)) continue;
+    const isPreferred = preferred !== undefined && preferred(candidate);
+    if (isPreferred) {
+      indexed.set(key, candidate);
+      preferredKeys.add(key);
+    } else if (!indexed.has(key)) {
+      indexed.set(key, candidate);
+    }
+  }
+  return indexed;
+}
+
+/** Looks up the resolved project for an Issue from a pre-indexed project map. */
+export function resolveIndexedIssueProject<P extends ProjectCandidate>(
+  indexed: ReadonlyMap<string, P>,
+  issue: IssueKey,
+): { readonly project: P } | { readonly reason: string } {
+  const project = indexed.get(`${issue.host.toLowerCase()} ${issue.repository.toLowerCase()}`);
+  return project === undefined
+    ? { reason: `No project is a checkout of ${issue.repository}. Add one to start a thread.` }
+    : { project };
+}
+
+/**
  * The first project checked out from the Issue's repository, or why none can start a thread.
  * Projects `preferred` accepts win, e.g. ones on servers that keep Issue links, so the new
  * thread can be linked at once.
@@ -73,18 +112,76 @@ export function resolveIssueProject<P extends ProjectCandidate>(
   issue: IssueKey,
   preferred?: (project: P) => boolean,
 ): { readonly project: P } | { readonly reason: string } {
-  const checkouts = projects.filter((candidate) => {
-    const repository = gitHubRepositoryOf(candidate.repositoryIdentity);
-    return (
-      repository !== null &&
-      repository.host === issue.host.toLowerCase() &&
-      repository.repository === issue.repository.toLowerCase()
-    );
-  });
-  const project = (preferred === undefined ? undefined : checkouts.find(preferred)) ?? checkouts[0];
-  return project === undefined
-    ? { reason: `No project is a checkout of ${issue.repository}. Add one to start a thread.` }
-    : { project };
+  return resolveIndexedIssueProject(indexIssueProjects(projects, preferred), issue);
+}
+
+/**
+ * Serializes every thread and descendant field that derives Issue links on the server (branches,
+ * visible pull requests, and branch pull requests), so a mounted panel refreshes whenever any
+ * derived link input changes.
+ */
+export function threadIssueLinksDerivationKey(
+  thread: {
+    readonly branch: string | null;
+    readonly pullRequests: ReadonlyArray<ThreadPullRequestLink>;
+    readonly branchPullRequest?: { readonly url: string } | null;
+  } | null,
+  descendants: ReadonlyArray<{
+    readonly id: string;
+    readonly branch: string | null;
+    readonly pullRequests: ReadonlyArray<ThreadPullRequestLink>;
+    readonly branchPullRequest?: { readonly url: string } | null;
+  }>,
+): string | null {
+  if (thread === null) return null;
+  const pullRequestsOf = (
+    pullRequests: ReadonlyArray<ThreadPullRequestLink>,
+    branchPullRequest?: { readonly url: string } | null,
+  ) => [
+    visibleThreadPullRequests(pullRequests).map((link) => [
+      link.host,
+      link.repository,
+      link.number,
+      link.snapshot?.updatedAt ?? null,
+    ]),
+    branchPullRequest?.url ?? null,
+  ];
+  return JSON.stringify([
+    thread.branch,
+    pullRequestsOf(thread.pullRequests, thread.branchPullRequest),
+    descendants.map((descendant) => [
+      descendant.id,
+      descendant.branch,
+      pullRequestsOf(descendant.pullRequests, descendant.branchPullRequest),
+    ]),
+  ]);
+}
+
+/**
+ * Runs a single-flight "Start thread" from an Issue list row, always releasing the lock even if
+ * reading the Issue detail or starting the thread rejects.
+ */
+export async function runStartFromIssueEntry(input: {
+  readonly isLocked: () => boolean;
+  readonly lock: () => void;
+  readonly unlock: () => void;
+  readonly readDetail: () => Promise<
+    | { readonly _tag: "Success"; readonly value: { readonly body: string | null } }
+    | { readonly _tag: string }
+  >;
+  readonly startFromIssue: (body: string | null) => Promise<unknown>;
+}): Promise<boolean> {
+  if (input.isLocked()) return false;
+  input.lock();
+  try {
+    const detail = await input.readDetail().catch(() => null);
+    const body =
+      detail !== null && detail._tag === "Success" && "value" in detail ? detail.value.body : null;
+    await input.startFromIssue(body);
+    return true;
+  } finally {
+    input.unlock();
+  }
 }
 
 /**

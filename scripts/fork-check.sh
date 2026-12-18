@@ -55,32 +55,7 @@ COUNT="$(git rev-list --count "$BASE"..HEAD)"
 echo "fork-check: stack: $COUNT commit(s) on top of base."
 git log --oneline "$BASE"..HEAD || true
 
-# Files changed across the stack, classified against the base: a changed path
-# that does not exist in the base is a new fork-only file (always fine).
-# Anything else (modified or deleted upstream file) must be allowlisted.
-ALLOW="$ROOT/scripts/fork-upstream-edits.txt"
-ALLOWLIST="$(grep -v '^\s*#' "$ALLOW" | grep -v '^\s*$' || true)"
-FAIL=0
-while IFS= read -r path; do
-  [[ -z "$path" ]] && continue
-  if git cat-file -e "$BASE:$path" 2>/dev/null; then
-    if grep -qxF "$path" <<< "$ALLOWLIST"; then
-      echo "fork-check: modified (allowlisted): $path"
-    else
-      echo "fork-check: FAIL: upstream file modified but not allowlisted: $path" >&2
-      FAIL=1
-    fi
-  else
-    echo "fork-check: new fork file: $path"
-  fi
-done < <(git diff --no-renames --name-only "$BASE"..HEAD)
-
-if [[ "$FAIL" -ne 0 ]]; then
-  echo "fork-check: FAIL: list the file in scripts/fork-upstream-edits.txt and assign its owner in docs/fork-features.md, or move the change to a new file." >&2
-  exit 1
-fi
-
-node "$(dirname "$0")/fork-features.mjs" check
+node "$(dirname "$0")/fork-features.mjs" check "$BASE"
 node "$(dirname "$0")/fork-consolidate.mjs" check "$BASE" HEAD
 node "$(dirname "$0")/browser-doc-check.mjs"
 

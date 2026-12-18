@@ -107,10 +107,3 @@ export const startShellCommand = Effect.fnUntraced(function* (input: {
       Effect.catch((error) => Effect.succeed(Effect.succeed(notStarted(error)))),
     );
 });
-
-/** Runs `command` to its end, as `startShellCommand` starts it. */
-export const runShellCommand = (input: {
-  readonly command: string;
-  readonly cwd: string;
-  readonly deadline: Effect.Effect<void>;
-}) => startShellCommand(input).pipe(Effect.flatten, Effect.scoped);

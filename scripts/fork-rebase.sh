@@ -96,16 +96,14 @@ if [[ "$PROOF" -eq 1 ]]; then
   # Run the proof in a host-neutral subshell. Upstream tests assume CI's Linux
   # host: an inherited ELECTRON_RUN_AS_NODE (T3 Code desktop leaks it into
   # agent shells) changes spawned command environments, macOS's /var ->
-  # /private/var TMPDIR symlink breaks path equality, and a Homebrew `brew`
-  # on PATH adds extra provider probes.
+  # /private/var TMPDIR symlink breaks path equality.
   (
     unset ELECTRON_RUN_AS_NODE
     TMPDIR="$(cd "${TMPDIR:-/tmp}" && pwd -P)/"
-    PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '^/opt/homebrew' | paste -sd: -)"
-    export TMPDIR PATH
+    export TMPDIR
     pnpm install --frozen-lockfile
     pnpm exec vp run -r typecheck
-    pnpm exec vp lint
+    pnpm exec vp run check
     pnpm exec vp run -r test
     pnpm exec vp fmt --check
   )

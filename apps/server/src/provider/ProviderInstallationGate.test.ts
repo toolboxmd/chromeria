@@ -154,6 +154,42 @@ it.effect("waits while another server on the machine replaces the installation i
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("publishes and bounds marker waits without learning the wait as startup time", () =>
+  Effect.gen(function* () {
+    let installing = true;
+    const gate = ProviderInstallationGate.make({
+      isInstalling: () => Effect.sync(() => installing),
+      hold: () => Effect.void,
+    });
+    yield* gate.setInstallationResolver(() => Effect.succeed({ provider: PI, location: null }));
+    const log: string[] = [];
+    const start = () =>
+      gate
+        .execute(
+          INSTANCE_ID,
+          Effect.sync(() => log.push("opened")),
+          (permit) => Effect.sync(() => log.push("waiting")).pipe(Effect.andThen(permit)),
+        )
+        .pipe(Effect.result, Effect.forkScoped({ startImmediately: true }));
+    const first = yield* start();
+    assert.deepStrictEqual(log, ["waiting"]);
+    yield* TestClock.adjust("30 seconds");
+    installing = false;
+    yield* TestClock.adjust("1 second");
+    yield* Fiber.join(first);
+    installing = true;
+    const next = yield* start();
+    yield* TestClock.adjust("45 seconds");
+    assert.isDefined(next.pollUnsafe());
+    assert.equal((yield* Fiber.join(next))._tag, "Failure");
+    const stopped = yield* start();
+    yield* Fiber.interrupt(stopped);
+    installing = false;
+    yield* TestClock.adjust("1 second");
+    assert.deepStrictEqual(log, ["waiting", "opened", "waiting", "waiting"]);
+  }),
+);
+
 it.effect("expires only a blocked startup and never launches it after the update exits", () =>
   Effect.gen(function* () {
     const gate = yield* ProviderInstallationGate.ProviderInstallationGate;

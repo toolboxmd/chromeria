@@ -365,11 +365,13 @@ describe("AcpAdapter (fork)", () => {
           directory: root,
           name: "grok-root-echo",
           source: `
+            import { writeFileSync } from "node:fs";
             import { createInterface } from "node:readline";
             if (process.argv.includes("inspect")) {
               console.log(JSON.stringify({ skills: [], plugins: [], hooks: [] }));
               process.exit(0);
             }
+            writeFileSync("thread-id", process.env.T3CODE_THREAD_ID ?? "");
             const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\\n");
             const update = (sessionId, meta) => send({ method: "session/update", params: {
               sessionId,
@@ -423,6 +425,7 @@ describe("AcpAdapter (fork)", () => {
           settings: { ...DEFAULT_GROK_SETTINGS, binaryPath: binary },
           environment: {
             HOME: root,
+            T3CODE_THREAD_ID: "stale-parent-thread",
             GROK_HOME: `${root}/native`,
             PATH: (yield* HostProcess.Environment).PATH,
           },
@@ -443,6 +446,7 @@ describe("AcpAdapter (fork)", () => {
           modelSelection: selection,
           runtimePolicy: policy,
         });
+        if (bare) assert.equal(yield* fs.readFileString(`${root}/thread-id`), threadId);
         const providerThread = yield* runtime.ensureThread({
           threadId,
           modelSelection: selection,

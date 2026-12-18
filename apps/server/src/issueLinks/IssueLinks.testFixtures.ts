@@ -66,6 +66,7 @@ export const v2Stores = <E, R>(database: Layer.Layer<SqlClient.SqlClient, E, R>)
 export const readLayer = (
   identities: Readonly<Record<string, RepositoryIdentity>>,
   cachedIdentities = identities,
+  unavailable?: string,
 ) => {
   const enrich = (project: OrchestrationProjectShell): OrchestrationProjectShell => ({
     ...project,
@@ -73,8 +74,15 @@ export const readLayer = (
   });
   return Layer.mergeAll(
     Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
-      resolve: Effect.fn("RepositoryIdentityResolver.RepositoryIdentityResolver.resolve")((cwd) =>
-        Effect.succeed(identities[cwd] ?? null),
+      resolve: Effect.fn("RepositoryIdentityResolver.RepositoryIdentityResolver.resolve")(
+        function* (cwd: string) {
+          if (cwd === unavailable) {
+            return yield* new RepositoryIdentityResolver.RepositoryIdentityUnavailableError({
+              cwd,
+            });
+          }
+          return identities[cwd] ?? null;
+        },
       ),
     }),
     Layer.unwrap(

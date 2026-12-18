@@ -270,7 +270,12 @@ export function featureMapDiagramSource(
   const byClass = new Map<string, Array<string>>();
   for (const view of views) {
     const { name } = featureMapClassOf(view);
-    byClass.set(name, [...(byClass.get(name) ?? []), view.part.id]);
+    let ids = byClass.get(name);
+    if (ids === undefined) {
+      ids = [];
+      byClass.set(name, ids);
+    }
+    ids.push(view.part.id);
   }
   const lines = Object.values(FEATURE_MAP_CLASSES).flatMap(({ name, style }) => {
     const ids = byClass.get(name);

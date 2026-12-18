@@ -71,6 +71,7 @@ const serviceWith = (
           credential: () =>
             Effect.succeed({ token: Redacted.make("token"), fingerprint: "account" }),
           graphql,
+          rest: ({ path }) => Effect.die(new Error(`Unexpected write to ${path}`)),
         }),
       ),
       Layer.provide(
@@ -85,7 +86,93 @@ const serviceWith = (
     ),
   );
 
+describe("IssueService.comment", () => {
+  it.effect("rejects malformed repository segments before sending a write", () =>
+    Effect.gen(function* () {
+      const issues = yield* serviceWith(projects, () => Effect.die("unexpected request"));
+      for (const repository of [
+        "../repo",
+        "acme/.",
+        "acme/..",
+        "acme//repo",
+        "a/b/c",
+        "acme/%2e%2e",
+      ]) {
+        const error = yield* Effect.flip(
+          issues.comment({ host: "github.com", repository, number: 1, body: "test" }),
+        );
+        expect(error.operation).toBe("comment");
+      }
+    }),
+  );
+});
+
 describe("IssueService.list", () => {
+  it.effect("follows label cursors without advancing the search page", () =>
+    Effect.gen(function* () {
+      const labels = Array.from({ length: 22 }, (_, i) => ({ name: String(i), color: "abcdef" }));
+      const issues = yield* serviceWith(projects.slice(0, 1), ({ variables }) => {
+        const after = variables?.after;
+        if (after === "a" || after === "b") {
+          return Effect.succeed(
+            JSON.stringify({
+              data: {
+                repository: {
+                  issue: {
+                    labels: {
+                      nodes: after === "a" ? [labels[20]] : [labels[21]],
+                      pageInfo: {
+                        hasNextPage: after === "a",
+                        endCursor: after === "a" ? "b" : null,
+                      },
+                    },
+                  },
+                },
+              },
+            }),
+          );
+        }
+        return Effect.succeed(
+          JSON.stringify({
+            data: {
+              viewer: { login: "viewer" },
+              search: {
+                issueCount: 2,
+                pageInfo: { hasNextPage: true, endCursor: "search" },
+                nodes: [
+                  {
+                    number: 1,
+                    title: "Test",
+                    url: "https://github.com/acme/repo-0/issues/1",
+                    state: "OPEN",
+                    stateReason: null,
+                    repository: { nameWithOwner: "acme/repo-0" },
+                    createdAt: projects[0]!.createdAt,
+                    updatedAt: projects[0]!.updatedAt,
+                    author: null,
+                    labels: {
+                      nodes: labels.slice(0, 20),
+                      pageInfo: { hasNextPage: true, endCursor: "a" },
+                    },
+                    milestone: null,
+                    comments: { totalCount: 0 },
+                    parent: null,
+                    subIssues: { totalCount: 0, nodes: [] },
+                    issueDependenciesSummary: { blockedBy: 0 },
+                    closedByPullRequestsReferences: { nodes: [] },
+                  },
+                ],
+              },
+            },
+          }),
+        );
+      });
+      const result = yield* issues.list({ state: "open" });
+      expect(result.entries[0]?.labels).toEqual(labels);
+      expect(result.nextCursors).toEqual({ "github.com#0": "search" });
+    }),
+  );
+
   it.effect("reads one search page per call and carries on from the cursor it returned", () =>
     Effect.gen(function* () {
       const requests = yield* Ref.make<ReadonlyArray<unknown>>([]);
@@ -434,6 +521,43 @@ describe("IssueService.readFeatureMap", () => {
       );
       const snapshot = yield* issues.readFeatureMap({ projectId: contextmd.id });
       expect(snapshot).toMatchObject({ _tag: "NoMap", reason: "missing", commit: "3f2a1c0abc" });
+    }),
+  );
+
+  it.effect("keeps reading refs without repeating exhausted or capped open Issues", () =>
+    Effect.gen(function* () {
+      const refs = Array.from({ length: 501 }, (_, i) => `#${i + 1}`).join(" ");
+      const largeMap = map.replace("#7 PR #22", refs);
+      for (const capped of [false, true]) {
+        const pages = capped ? 5 : 1;
+        const requests = yield* Ref.make<ReadonlyArray<GitHubApi.GitHubGraphQlInput>>([]);
+        const issues = yield* serviceWith([contextmd], (input) => {
+          if (input.operation === "featureMapHead") return Effect.succeed(head);
+          if (input.operation === "featureMapFile") return Effect.succeed(blob(largeMap));
+          return Ref.updateAndGet(requests, (all) => [...all, input]).pipe(
+            Effect.map(({ length }) =>
+              JSON.stringify({
+                data: input.query.includes("issues(states: OPEN")
+                  ? issuesPage([length], capped ? `cursor-${length}` : null)
+                  : { ref0: { ...openIssue, url: input.variables?.ref0_url } },
+              }),
+            ),
+          );
+        });
+        const snapshot = yield* issues.readFeatureMap({ projectId: contextmd.id });
+        const sent = yield* Ref.get(requests);
+        expect(sent).toHaveLength(6);
+        for (const request of sent.slice(pages)) {
+          expect(request.query).not.toMatch(/issues\(states: OPEN|\$(owner|name|after)\b/u);
+          expect(
+            Object.keys(request.variables ?? {}).every((key) => /^ref\d+_url$/u.test(key)),
+          ).toBe(true);
+        }
+        if (snapshot._tag !== "Map") throw new Error("expected map");
+        expect(snapshot.openIssuesPartial).toBe(capped);
+        expect(snapshot.openIssues).toHaveLength(pages);
+        expect(snapshot.facts.at(-1)).toMatchObject({ number: 501, fact: { kind: "issue" } });
+      }
     }),
   );
 

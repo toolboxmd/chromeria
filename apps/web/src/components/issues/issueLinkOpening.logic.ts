@@ -12,10 +12,15 @@ import {
 } from "@t3tools/client-runtime/change-request-links";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 
+export function isIssueFragmentLink(url: string): boolean {
+  return url.includes("#") && parseIssueUrl(url) !== null;
+}
+
 /**
  * The pull request a GitHub `/issues/N` link may be, and where to read it, or null when it is no
- * GitHub Issue URL or the server reads no Issues. GitHub numbers Issues and pull requests together
- * and redirects between them, so the link alone cannot tell.
+ * GitHub Issue URL, carries a fragment (e.g. `#issuecomment-…`), or the server reads no Issues.
+ * GitHub numbers Issues and pull requests together and redirects between them, so the link alone
+ * cannot tell.
  */
 export function issueLinkCandidate({
   url,
@@ -38,7 +43,9 @@ export function issueLinkCandidate({
   readonly pullRequestUrl: string;
   readonly pullRequestTarget: { environmentId: EnvironmentId; input: PullRequestRef } | null;
 } | null {
-  if (!issues || environmentId === null || parseIssueUrl(url) === null) return null;
+  if (!issues || environmentId === null || url.includes("#") || parseIssueUrl(url) === null) {
+    return null;
+  }
   const pullRequestUrl = sourceControlClients.changeRequestUrlFromReferenceAutolink(url);
   if (pullRequestUrl === null) return null;
   const exact = resolvePullRequestPreviewTarget({
@@ -47,7 +54,7 @@ export function issueLinkCandidate({
     pullRequestsEnabled: pullRequests,
     url: pullRequestUrl,
   });
-  if (exact !== null || !pullRequests || !threadPullRequests || environmentId === null) {
+  if (exact !== null || !pullRequests || !threadPullRequests) {
     return { pullRequestUrl, pullRequestTarget: exact };
   }
   const parsed = sourceControlClients.parseChangeRequestUrl(pullRequestUrl)?.link ?? null;

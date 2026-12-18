@@ -47,6 +47,7 @@ import type { PdfViewState } from "./PdfViewer";
 import { useOpenLink } from "~/browser/useOpenLink";
 import { ExpandedImageDialog } from "~/components/chat/ExpandedImageDialog";
 import type { ExpandedImagePreview } from "~/components/chat/ExpandedImagePreview";
+import { isIssueFragmentLink } from "~/components/issues/issueLinkOpening.logic";
 import { useOpenIssueOrPullRequestLink } from "~/components/issues/useOpenIssueOrPullRequestLink";
 import { useHtmlRenderTheme } from "~/hooks/useHtmlRenderTheme";
 import { shortcutConflictKey } from "~/keybindings";
@@ -450,6 +451,10 @@ export function HtmlRenderDocument(props: {
       void readLocalApi()
         ?.shell.openExternal(url)
         .catch((cause: unknown) => console.error(cause));
+      return;
+    }
+    if (isIssueFragmentLink(url)) {
+      void openLink(url, { event: modifiers }).catch((cause: unknown) => console.error(cause));
       return;
     }
     if (openIssueOrPullRequestLink(url, props.threadRef?.environmentId ?? null) !== null) {

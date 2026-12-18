@@ -496,6 +496,31 @@ describe("Promachos real-time voice call UI", () => {
 
       expect(stopSpy).toHaveBeenCalledTimes(1);
       expect(closeSpy).toHaveBeenCalled();
+      using _resume = vi.spyOn(AudioContext.prototype, "resume").mockResolvedValue(undefined);
+      _addModule.mockResolvedValue(undefined);
+      const open = () =>
+        startPromachosDuplexAudio({
+          resolve: mSource,
+          speed: 1,
+          deviceId: "preferred",
+          callbacks: { onCapturePcm16: () => {}, onLevels: () => {}, onError: () => {} },
+        });
+      for (const name of ["NotAllowedError", "AbortError"]) {
+        const error = new DOMException("cancelled", name);
+        _getUserMedia.mockClear().mockRejectedValueOnce(error);
+        await expect(open()).rejects.toBe(error);
+        expect(_getUserMedia).toHaveBeenCalledTimes(1);
+      }
+      Object.defineProperty(fakeTrack, "readyState", { configurable: true, value: "ended" });
+      _getUserMedia.mockClear().mockRejectedValueOnce(new DOMException("gone", "NotFoundError"));
+      await expect(open()).rejects.toThrow("The microphone disconnected.");
+      expect(_getUserMedia).toHaveBeenCalledTimes(2);
+      expect(fakeTrack.addEventListener).not.toHaveBeenCalled();
+      Object.defineProperty(fakeTrack, "readyState", { value: "live", configurable: true });
+      vi.mocked(fakeTrack.addEventListener).mockImplementationOnce(() => {
+        Object.defineProperty(fakeTrack, "readyState", { value: "ended" });
+      });
+      await expect(open()).rejects.toThrow("The microphone disconnected.");
     } finally {
       closeSpy.mockRestore();
     }

@@ -172,12 +172,37 @@ if (process.argv[1] && import.meta.url === NodeURL.pathToFileURL(process.argv[1]
     const [command, ...args] = process.argv.slice(2);
     const root = git("rev-parse", "--show-toplevel").trim();
     const features = loadFeatures(root);
-    if (command === "check" && args.length === 0) {
+    if (command === "check" && args.length <= 1) {
+      if (args.length === 1) {
+        const allowed = new Set(features.flatMap((feature) => feature.upstreamFiles));
+        // Without rename detection, only additions lack an upstream path.
+        const changes = git(
+          "diff",
+          "--no-renames",
+          "--name-status",
+          "-z",
+          args[0],
+          "HEAD",
+          "--",
+        ).split("\0");
+        const missing = [];
+        for (let i = 0; i < changes.length - 1; i += 2) {
+          const path = changes[i + 1];
+          if (changes[i] === "A") continue;
+          if (allowed.has(path)) console.log(`fork-check: modified (allowlisted): ${path}`);
+          else missing.push(path);
+        }
+        if (missing.length) {
+          throw new Error(`upstream file modified but not allowlisted: ${missing.join(", ")}`);
+        }
+      }
       console.log(`fork-features: OK (${features.length} features).`);
     } else if (command === "report" && args.length === 2) {
       report(features, ...args);
     } else {
-      throw new Error("usage: node scripts/fork-features.mjs check | report <base> <target>");
+      throw new Error(
+        "usage: node scripts/fork-features.mjs check [base] | report <base> <target>",
+      );
     }
   } catch (error) {
     console.error(`fork-features: FAIL: ${error.message}`);

@@ -1,9 +1,10 @@
 import type {
   EnvironmentId,
+  IssueGroup,
+  IssueGroupReason,
   IssueLink,
   GitHubIssueCountsInput,
   GitHubIssueCountsResult,
-  GitHubIssueListCursors,
   GitHubIssueListEntry,
   GitHubIssueListInput,
   IssueListRepository,
@@ -12,6 +13,7 @@ import type {
   GitHubIssueListState,
   IssuePullRequest,
 } from "@t3tools/contracts";
+import type { IssueRowGrouping, IssueRowThread } from "./issueStatus.logic";
 
 export interface EnvironmentIssueEntry extends GitHubIssueListEntry {
   /** The server that read the row, which is also the one its actions go to. */
@@ -32,8 +34,6 @@ export interface MergedIssueList {
     readonly host: string;
     readonly message: string;
   }>;
-  /** The newest continuation per server; absent once a server has nothing more. */
-  readonly nextCursors: ReadonlyMap<EnvironmentId, GitHubIssueListCursors>;
   /** Thread-linked pull requests any server read, by `issueKey`. */
   readonly linkedPullRequests: ReadonlyMap<string, IssuePullRequest>;
   /**
@@ -62,11 +62,11 @@ export function environmentIdsWithCapability(
     readonly environmentId: EnvironmentId;
     readonly serverConfig: {
       readonly environment: {
-        readonly capabilities: { readonly issues?: boolean; readonly issueLinks?: boolean };
+        readonly capabilities: { readonly githubIssues?: boolean; readonly issueLinks?: boolean };
       };
     } | null;
   }>,
-  capability: "issues" | "issueLinks",
+  capability: "githubIssues" | "issueLinks",
 ): ReadonlyArray<EnvironmentId> {
   return environments
     .filter(
@@ -173,7 +173,6 @@ export function mergeIssueLists(
   const unsupported = new Map<string, number>();
   const unsupportedSeen = new Set<string>();
   const errors: Array<MergedIssueList["errors"][number]> = [];
-  const nextCursors = new Map<EnvironmentId, GitHubIssueListCursors>();
   const linkedPullRequests = new Map<string, IssuePullRequest>();
   const trustedLogins = new Map<string, Set<string>>();
   for (const [environmentId, result] of values) {
@@ -205,18 +204,12 @@ export function mergeIssueLists(
       unsupported.set(host.toLowerCase(), (unsupported.get(host.toLowerCase()) ?? 0) + 1);
     }
     for (const error of result.errors) errors.push({ environmentId, ...error });
-    if (Object.keys(result.nextCursors).length > 0) {
-      nextCursors.set(environmentId, result.nextCursors);
-    } else {
-      nextCursors.delete(environmentId);
-    }
   }
   return {
     entries: [...entries.values()],
     repositories: [...repositories.values()],
     unsupported: [...unsupported].map(([host, repositoryCount]) => ({ host, repositoryCount })),
     errors,
-    nextCursors,
     linkedPullRequests,
     trustedLogins,
   };
@@ -483,14 +476,25 @@ export function sortIssues<Entry extends GitHubIssueListEntry>(
   entries: ReadonlyArray<Entry>,
   sort: GitHubIssueListSort,
 ): ReadonlyArray<Entry> {
-  const time = (entry: Entry) => Date.parse(sort === "updated" ? entry.updatedAt : entry.createdAt);
-  return entries.toSorted((left, right) => {
-    const primary =
-      sort === "number" ? right.number - left.number : (time(right) || 0) - (time(left) || 0);
+  if (sort === "number") {
+    return entries.toSorted((left, right) => {
+      const primary = right.number - left.number;
+      if (primary !== 0) return primary;
+      return left.repository.localeCompare(right.repository);
+    });
+  }
+  // Precompute timestamps once in O(n) instead of parsing ISO strings on every comparison.
+  const keyed = entries.map((entry) => ({
+    entry,
+    time: Date.parse(sort === "updated" ? entry.updatedAt : entry.createdAt) || 0,
+  }));
+  keyed.sort((left, right) => {
+    const primary = right.time - left.time;
     if (primary !== 0) return primary;
-    const repository = left.repository.localeCompare(right.repository);
-    return repository !== 0 ? repository : right.number - left.number;
+    const repository = left.entry.repository.localeCompare(right.entry.repository);
+    return repository !== 0 ? repository : right.entry.number - left.entry.number;
   });
+  return keyed.map((item) => item.entry);
 }
 
 export interface IssueFacets {
@@ -598,11 +602,169 @@ export function buildIssueTree(
       link: entry ?? link,
       outsideProjects: outside(link),
       children,
-      unlistedChildCount: Math.max(0, (entry?.subIssueCount ?? 0) - (entry?.subIssues.length ?? 0)),
+      unlistedChildCount: Math.max(0, (entry?.subIssueCount ?? 0) - children.length),
     };
   };
 
   return entries
     .filter((entry) => entry.parent === null || !byKey.has(issueKey(entry.parent)))
     .map((entry) => build(entry, new Set()));
+}
+
+/** A single row in the virtualized Issues list, in either status-grouped or parent-tree mode. */
+export type IssueListRow =
+  | {
+      readonly kind: "group-header";
+      readonly key: string;
+      readonly group: IssueGroup;
+      readonly count: string;
+      readonly collapsed: boolean;
+    }
+  | {
+      readonly kind: "entry";
+      readonly key: string;
+      readonly entry: EnvironmentIssueEntry;
+      readonly showGroupLabel: boolean;
+      readonly depth: number;
+    }
+  | {
+      readonly kind: "link-only";
+      readonly key: string;
+      readonly link: IssueLink;
+      readonly outsideProjects: boolean;
+      readonly depth: number;
+    }
+  | {
+      readonly kind: "unlisted-children";
+      readonly key: string;
+      readonly count: number;
+      readonly depth: number;
+    };
+
+/** Flattens grouped Issues or a parent tree into one virtualizable row sequence. */
+export function flattenIssueListRows(
+  input:
+    | {
+        readonly mode: "groups";
+        readonly groups: ReadonlyArray<{
+          readonly group: IssueGroup;
+          readonly entries: ReadonlyArray<EnvironmentIssueEntry>;
+        }>;
+        readonly collapsed: ReadonlySet<IssueGroup>;
+        readonly formatCount: (count: number) => string;
+      }
+    | {
+        readonly mode: "tree";
+        readonly tree: ReadonlyArray<IssueTreeNode>;
+      },
+): ReadonlyArray<IssueListRow> {
+  const rows: Array<IssueListRow> = [];
+  if (input.mode === "groups") {
+    for (const { group, entries } of input.groups) {
+      const isCollapsed = input.collapsed.has(group);
+      rows.push({
+        kind: "group-header",
+        key: `group:${group}`,
+        group,
+        count: input.formatCount(entries.length),
+        collapsed: isCollapsed,
+      });
+      if (isCollapsed) continue;
+      for (const entry of entries) {
+        rows.push({
+          kind: "entry",
+          key: `entry:${issueKey(entry)}`,
+          entry,
+          showGroupLabel: false,
+          depth: 0,
+        });
+      }
+    }
+    return rows;
+  }
+  const visit = (nodes: ReadonlyArray<IssueTreeNode>, depth: number, prefix: string) => {
+    for (const node of nodes) {
+      const pathKey = prefix.length === 0 ? node.key : `${prefix}>${node.key}`;
+      if (node.entry !== null) {
+        rows.push({
+          kind: "entry",
+          key: `tree:${pathKey}`,
+          entry: node.entry,
+          showGroupLabel: true,
+          depth,
+        });
+      } else {
+        rows.push({
+          kind: "link-only",
+          key: `link:${pathKey}`,
+          link: node.link,
+          outsideProjects: node.outsideProjects,
+          depth,
+        });
+      }
+      if (node.children.length > 0) visit(node.children, depth + 1, pathKey);
+      if (node.unlistedChildCount > 0) {
+        rows.push({
+          kind: "unlisted-children",
+          key: `unlisted:${pathKey}`,
+          count: node.unlistedChildCount,
+          depth: depth + 1,
+        });
+      }
+    }
+  };
+  visit(input.tree, 0, "");
+  return rows;
+}
+
+const groupingTargetKey = ({ target }: IssueRowGrouping) =>
+  target.kind === "thread"
+    ? `thread ${target.thread.environmentId} ${target.thread.id}`
+    : target.kind === "pull-request"
+      ? `pull-request ${target.pullRequest.url}`
+      : "issue";
+
+function sameIssueGroupReason(a: IssueGroupReason | null, b: IssueGroupReason | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "status":
+      return (
+        b.kind === "status" && a.status === b.status && a.openBlockerCount === b.openBlockerCount
+      );
+    case "blocked":
+      return b.kind === "blocked" && a.openBlockerCount === b.openBlockerCount;
+    default:
+      return true;
+  }
+}
+
+export function sameIssueRowGrouping(a: IssueRowGrouping, b: IssueRowGrouping): boolean {
+  if (a === b) return true;
+  return (
+    a.group === b.group &&
+    a.status === b.status &&
+    groupingTargetKey(a) === groupingTargetKey(b) &&
+    sameIssueGroupReason(a.reason, b.reason)
+  );
+}
+
+export function sameIssueRowThreads(
+  a: ReadonlyArray<Pick<IssueRowThread, "environmentId" | "id" | "title">>,
+  b: ReadonlyArray<Pick<IssueRowThread, "environmentId" | "id" | "title">>,
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    const left = a[index]!;
+    const right = b[index]!;
+    if (
+      left.environmentId !== right.environmentId ||
+      left.id !== right.id ||
+      left.title !== right.title
+    ) {
+      return false;
+    }
+  }
+  return true;
 }

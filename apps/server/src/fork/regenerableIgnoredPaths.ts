@@ -123,25 +123,29 @@ export function isRegenerableIgnoredPath(
   return matchesCompiledRegenerablePath(entry, compileRegenerablePatterns(extraPatterns));
 }
 
-/**
- * True when an ignored directory does not match a pattern itself, yet a
- * pattern could match paths nested inside it (so the caller should inspect
- * its contents before treating the whole directory as non-regenerable).
- */
+// Only a rooted pattern warrants expanding an otherwise protected ignored directory.
+// Unanchored names still match at any depth during an inspection.
 export function mayContainRegenerableChild(
   dirEntry: string,
   patterns: ReadonlyArray<CompiledPattern>,
 ): boolean {
   const normalized = normalizeEntry(dirEntry);
   if (!normalized.endsWith("/")) return false;
-  for (const pattern of patterns) {
-    if (!pattern.anchored) return true;
-    if (pattern.body.startsWith(normalized) || pattern.body.includes("**")) return true;
-  }
-  return false;
+  const segments = normalized.slice(0, -1).split("/");
+  return patterns.some((pattern) => {
+    if (!pattern.anchored) return false;
+    const parts = pattern.body.split("/");
+    for (const [index, segment] of segments.entries()) {
+      const part = parts[index];
+      if (!part) return false;
+      if (part.includes("**")) return true;
+      if (!new RegExp(`^${globToRegexSource(part)}$`).test(segment)) return false;
+    }
+    return parts.length > segments.length;
+  });
 }
 
-const MAX_PRUNED_WALK_ENTRIES = 5_000;
+export const makeIgnoredInspectionBudget = () => ({ remaining: 5_000 });
 const MAX_PRUNED_WALK_DEPTH = 16;
 
 /**
@@ -154,7 +158,8 @@ export const inspectIgnoredDirectoryPruned = Effect.fn(
   worktreePath: string,
   dirEntry: string,
   patterns: ReadonlyArray<CompiledPattern>,
-  matchPrefix = "",
+  matchPrefix: string,
+  budget: ReturnType<typeof makeIgnoredInspectionBudget>,
 ) {
   const normalizedDir = normalizeEntry(dirEntry);
   const normalizedPrefix = matchPrefix.replace(/^\/+|\/+$/g, "");
@@ -162,12 +167,11 @@ export const inspectIgnoredDirectoryPruned = Effect.fn(
     normalizedPrefix !== "" ? `${normalizedPrefix}/${rel}` : rel;
   const nonRegenerable: string[] = [];
   let sawRegenerable = false;
-  let visited = 0;
   let complete = true;
 
   const walk = async (relDir: string, depth: number): Promise<void> => {
     if (!complete) return;
-    if (depth > MAX_PRUNED_WALK_DEPTH || visited >= MAX_PRUNED_WALK_ENTRIES) {
+    if (depth > MAX_PRUNED_WALK_DEPTH || budget.remaining <= 0) {
       complete = false;
       return;
     }
@@ -182,8 +186,7 @@ export const inspectIgnoredDirectoryPruned = Effect.fn(
     dirents.sort((a, b) => a.name.localeCompare(b.name));
     for (const dirent of dirents) {
       if (!complete) return;
-      visited++;
-      if (visited > MAX_PRUNED_WALK_ENTRIES) {
+      if (--budget.remaining < 0) {
         complete = false;
         return;
       }

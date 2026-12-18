@@ -329,7 +329,12 @@ interface ThreadState {
   /** Prompts other clients queued while no T3 turn ran, shown once delivered; `leads` the next wake if no report preceded it. */
   readonly externalPrompts: Map<string, { readonly text: string; leads: boolean }>;
   mcp:
-    | { readonly name: string; readonly directory: string; readonly credential: string }
+    | {
+        readonly name: string;
+        readonly directory: string;
+        readonly credential: string;
+        readonly available: boolean;
+      }
     | undefined;
   /** The user's MCP servers OpenCode may hold for this thread, kept until a removal succeeds. */
   userMcp: Array<{ readonly name: string; readonly directory: string }>;
@@ -482,6 +487,7 @@ const HIDDEN_NATIVE_ACTIONS = [
 ] as const;
 
 interface UserToolRules {
+  readonly t3Available: boolean;
   /** Registered names of the thread's MCP servers. */
   readonly mcpServers: ReadonlyArray<string>;
   /** Registered names OpenCode may still hold that settings no longer give the thread. */
@@ -521,8 +527,12 @@ const sessionRules = (
   // These follow full access and saved grants, and user MCP allows still win after them.
   // Glob and grep stay. `edit` also gates write, patch, and opencode_worktree_remove.
   // Skill deny names only `browser`. `task` is the alias of `subagent`.
-  ...HIDDEN_NATIVE_ACTIONS.map((action) => rule(action, "deny")),
-  { action: "skill", resource: "browser", effect: "deny" },
+  ...(userTools.t3Available
+    ? [
+        ...HIDDEN_NATIVE_ACTIONS.map((action) => rule(action, "deny")),
+        { action: "skill", resource: "browser", effect: "deny" as const },
+      ]
+    : []),
   ...userMcpRules(userTools.mcpServers, userTools.staleMcpServers),
   // Skills the user switched off follow every allow, including saved grants.
   ...userTools.disabledSkills.map((name): Rule => ({
@@ -4977,6 +4987,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       policy: RulesPolicy,
       appThreadId: string | null,
       registered: ReadonlyArray<{ readonly name: string }> = [],
+      t3Available = false,
     ) {
       const plan = policy.interactionMode === "plan";
       const paths =
@@ -5001,6 +5012,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         policy.runtimeMode === "full-access" ? [] : thread.grants,
         mcpServerName,
         {
+          t3Available,
           mcpServers,
           staleMcpServers: registered
             .map((mcp) => mcp.name)
@@ -5013,7 +5025,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
 
     const writeRules = Effect.fnUntraced(function* (state: ThreadState, policy: RulesPolicy) {
       const root = rootOf(state);
-      const rules = yield* rulesFor(state, policy, root.providerThread.appThreadId, root.userMcp);
+      const rules = yield* rulesFor(
+        state,
+        policy,
+        root.providerThread.appThreadId,
+        root.userMcp,
+        root.mcp?.available,
+      );
       if (!sameRules(state.rules, rules)) {
         yield* client.session.update({
           sessionID: Session.ID.make(state.sessionId),
@@ -5485,12 +5503,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
               ),
             ),
           );
-        if (mcpAvailable) state.mcp = wanted;
+        if (mcpAvailable || !fresh) state.mcp = { ...wanted, available: mcpAvailable };
         // Before 2.2.6, OpenCode loads a new server's tools 100 ms after it connects, and a prompt sent sooner lacks them.
         if (mcpAvailable && fresh && compareSemverVersions(connection.version, "2.2.6") < 0) {
           yield* Effect.sleep(MCP_TOOL_RELOAD_SETTLE);
         }
       }
+      yield* writeRules(state, turnInput.runtimePolicy);
       yield* prepareUserMcp(state, turnInput.threadId, directory, mcpSession);
       const instructions = [
         buildRuntimeInstructions({
@@ -6180,21 +6199,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
                 });
                 state.agent = agent;
               }
-              // Refresh stale mode rules; running subagent updates are best effort because they outlive this turn.
-              yield* writeRules(state, turnInput.runtimePolicy);
               // A root thread's seed or generated title is left to OpenCode, which titles the session itself.
               if (
                 turnInput.appThread.titleRenamed === true ||
                 turnInput.appThread.lineage.parentThreadId !== null
               ) {
                 yield* writeTitle(state, turnInput.appThread.title).pipe(
-                  Effect.timeout(REQUEST_REPLY_TIMEOUT),
-                  Effect.ignore({ log: true }),
-                );
-              }
-              for (const call of runningCalls(state)) {
-                if (call.child === undefined) continue;
-                yield* writeRules(call.child, turnInput.runtimePolicy).pipe(
                   Effect.timeout(REQUEST_REPLY_TIMEOUT),
                   Effect.ignore({ log: true }),
                 );
@@ -6207,6 +6217,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
               yield* cancelStrandedSteers(state);
               if (stagedReverts.has(sessionId)) yield* clearRevert(sessionId);
               yield* prepareTurn(sessionId, state, turnInput);
+              for (const call of runningCalls(state)) {
+                if (call.child === undefined) continue;
+                yield* writeRules(call.child, turnInput.runtimePolicy).pipe(
+                  Effect.timeout(REQUEST_REPLY_TIMEOUT),
+                  Effect.ignore({ log: true }),
+                );
+              }
               const turn = yield* begin;
               turn.unsent = true;
               yield* lock.withPermit(takeRunningWake(state));

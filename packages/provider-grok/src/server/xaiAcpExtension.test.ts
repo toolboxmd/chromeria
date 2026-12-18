@@ -767,6 +767,24 @@ describe("XAiAcpExtension", () => {
     expect(extractXAiAcpSubagentUpdate(toolCall)).toBeUndefined();
   });
 
+  it("matches command polls without a result id to the request", () => {
+    const taskId = "call-7c835a60-7bf5-4284-a5c7-cf42a4212ece-29";
+    expect(
+      extractXAiBackgroundTaskCompletion({
+        toolCallId: "call-poll",
+        title: "get_command_or_subagent_output",
+        status: "completed",
+        data: {
+          rawInput: { variant: "TaskOutput", task_ids: [taskId] },
+          rawOutput: {
+            type: "TaskOutput",
+            Result: { status: "completed", exit_code: 0, output: "done" },
+          },
+        },
+      }),
+    ).toEqual([{ taskId, status: "completed", appendOutput: "done" }]);
+  });
+
   it("keeps the normal tool frame for a command result from a mixed-ID poll", () => {
     // Oracle: review 4325739061 requires the result ID to override requested subagent IDs.
     const toolCall: AcpToolCallState = {

@@ -54,7 +54,10 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))(
             grokSettings: { binaryPath: binary },
             cwd: root,
             clientInfo: { name: "grok-metadata-test", version: "1" },
-            environment: { GROK_TEST_REQUEST_LOG: logPath },
+            environment: {
+              PATH: (yield* HostProcess.Environment).PATH,
+              GROK_TEST_REQUEST_LOG: logPath,
+            },
             runtimeMode: "full-access",
             ...(bare ? { bare: true, sessionMeta: grokBareSessionMeta(true) } : {}),
           });

@@ -1,8 +1,12 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import { describe, expect, it } from "@effect/vitest";
 import {
   BUILTIN_REGENERABLE_IGNORED_PATHS,
   compileRegenerablePatterns,
   formatIgnoredFilesReason,
+  inspectIgnoredDirectoryPruned,
   isRegenerableIgnoredPath,
   mayContainRegenerableChild,
 } from "./regenerableIgnoredPaths.ts";
@@ -64,8 +68,33 @@ describe("regenerableIgnoredPaths", () => {
     const patterns = compileRegenerablePatterns(["apps/web/out/"]);
     expect(mayContainRegenerableChild("apps/", patterns)).toBe(true);
     expect(mayContainRegenerableChild("apps/web/", patterns)).toBe(true);
+    expect(mayContainRegenerableChild("unrelated/", patterns)).toBe(false);
+    expect(
+      mayContainRegenerableChild("apps/mobile/", compileRegenerablePatterns(["apps/*/out/"])),
+    ).toBe(true);
     expect(mayContainRegenerableChild("plain-file.txt", patterns)).toBe(false);
   });
+
+  it.effect("protects the next ignored directory when earlier walks consumed the budget", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const patterns = compileRegenerablePatterns(["*/build/"]);
+      const budget = { remaining: 1 };
+      for (const dir of ["a", "b"]) {
+        yield* fs.makeDirectory(`${root}/${dir}/build`, { recursive: true });
+      }
+      yield* fs.writeFileString(`${root}/b/draft`, "keep");
+      expect(yield* inspectIgnoredDirectoryPruned(root, "a/", patterns, "", budget)).toEqual({
+        complete: true,
+        paths: [],
+      });
+      expect(yield* inspectIgnoredDirectoryPruned(root, "b/", patterns, "", budget)).toEqual({
+        complete: false,
+        paths: ["b/"],
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 
   it("formats a concise report reason without dumping a full path list", () => {
     expect(formatIgnoredFilesReason(["_work/"])).toBe("has ignored files (_work/)");

@@ -274,7 +274,7 @@ export function partitionThreadList<T extends PartitionableThread>(
       );
   const workingThreads = adjacentGroupMembers(sortWorkingThreadsBySend(working), true);
   const promachosThreads = adjacentGroupMembers(
-    sortActiveThreadsByOrderKey(promachos, input.threadSortOrder),
+    sortActiveThreadsByOrderKey(promachos, input.threadSortOrder, visibleThreads),
     true,
   );
   const snoozedByWake = sortSnoozedThreads(snoozed);

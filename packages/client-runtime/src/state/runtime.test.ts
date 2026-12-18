@@ -2312,6 +2312,29 @@ describe("environment query lifecycle", () => {
     }),
   );
 
+  it.effect("does not start another read when the query registry is disposed", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const stopped = yield* Deferred.make<void>();
+      let executions = 0;
+      const harness = yield* makeEnvironmentQueryHarness(
+        Effect.suspend(() => {
+          executions++;
+          return Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.ensuring(Deferred.succeed(stopped, undefined)),
+          );
+        }),
+      );
+      const registry = AtomRegistry.make();
+      registry.mount(harness.atom);
+      yield* Deferred.await(started);
+      registry.dispose();
+      yield* Deferred.await(stopped);
+      expect(executions).toBe(1);
+    }),
+  );
+
   it.effect("reads again when the server interrupts a query this client did not cancel", () =>
     Effect.scoped(
       Effect.gen(function* () {

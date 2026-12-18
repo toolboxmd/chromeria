@@ -44,8 +44,12 @@ import {
   parseFeatureMapFile,
 } from "./featureMap.ts";
 import * as GitHubApi from "./IssueGitHubApi.ts";
-import { type GraphQlDocument, readGraphQlPages } from "./gitHubDocuments.ts";
+import type { GraphQlDocument } from "./gitHubDocuments.ts";
 import {
+  decodeIssueLabelsJson,
+  ISSUE_LABELS_QUERY,
+  isIssueRepository,
+  type GitHubIssueSearchNode,
   decodeIssueCountsJson,
   decodeIssueDetailJson,
   decodeIssueStatesJson,
@@ -151,11 +155,15 @@ const failure = (operation: string, cause: unknown, fallback: string) =>
       cause instanceof Error && cause.message.trim().length > 0 ? cause.message.trim() : fallback,
   });
 
-/** A repository as it may appear in a REST path: `owner/name` with each part encoded. */
-const restRepository = (repository: string) => {
-  const { owner, name } = repositoryParts(repository);
-  return `${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
-};
+const requireRepository = (repository: string, operation: string) =>
+  isIssueRepository(repository)
+    ? Effect.succeed(repository)
+    : Effect.fail(
+        new GitHubIssueOperationError({
+          operation,
+          detail: "Expected a repository in owner/name form.",
+        }),
+      );
 
 /** The searches that read `repositories`: per host, chunks of what one search names. */
 const searchesOf = (repositories: ReadonlyArray<WorkspaceRepository>): ReadonlyArray<Search> => {
@@ -285,6 +293,41 @@ const make = Effect.gen(function* () {
         }),
       );
 
+  const completeLabels = Effect.fn("IssueService.completeLabels")(function* (
+    host: string,
+    node: GitHubIssueSearchNode,
+  ) {
+    const nodes = [...node.labels.nodes];
+    let page = node.labels;
+    const seen = new Set<string>();
+    while (page.pageInfo.hasNextPage) {
+      const after = page.pageInfo.endCursor;
+      if (after === null || seen.has(after)) {
+        return yield* new GitHubIssueOperationError({
+          operation: "issueLabels",
+          detail: "GitHub did not advance the label cursor.",
+        });
+      }
+      seen.add(after);
+      const answer = yield* graphqlRead({
+        host,
+        operation: "issueLabels",
+        document: {
+          query: ISSUE_LABELS_QUERY,
+          variables: {
+            ...repositoryParts(node.repository.nameWithOwner),
+            number: node.number,
+            after,
+          },
+        },
+        decode: decodeIssueLabelsJson,
+      });
+      page = answer.data.repository.issue.labels;
+      nodes.push(...page.nodes);
+    }
+    return nodes;
+  });
+
   /**
    * Only hosts of this environment's GitHub projects are read or written: a request names its
    * host itself, and the server's GitHub credential must never go to a host the client chose.
@@ -383,34 +426,22 @@ const make = Effect.gen(function* () {
             pinned(
               search.host,
               // One page per call, from the client's cursor: "Load more" asks for the next.
-              readGraphQlPages(
-                (from) =>
-                  graphqlRead({
-                    host: search.host,
-                    operation: "searchIssues",
-                    document: issueSearchGraphQlDocument({
-                      rows: limit,
-                      q,
-                      after: from ?? undefined,
-                      linkedPullRequests: candidates,
-                      host: search.host,
-                    }),
-                    decode: (raw) =>
-                      Result.map(decodeIssueSearchJson(raw), (rows) => ({
-                        rows,
-                        linked:
-                          candidates.length === 0 ? [] : linkedPullRequestsOf(search.host, raw),
-                      })),
-                  }),
-                {
-                  from: after ?? null,
-                  maxPages: 1,
-                  nextCursor: ({ rows }) =>
-                    rows.data.search.pageInfo.hasNextPage
-                      ? rows.data.search.pageInfo.endCursor
-                      : null,
-                },
-              ).pipe(Effect.map(({ pages }) => pages[0]!)),
+              graphqlRead({
+                host: search.host,
+                operation: "searchIssues",
+                document: issueSearchGraphQlDocument({
+                  rows: limit,
+                  q,
+                  after,
+                  linkedPullRequests: candidates,
+                  host: search.host,
+                }),
+                decode: (raw) =>
+                  Result.map(decodeIssueSearchJson(raw), (rows) => ({
+                    rows,
+                    linked: candidates.length === 0 ? [] : linkedPullRequestsOf(search.host, raw),
+                  })),
+              }),
             ),
           ),
           Effect.map(({ rows, linked }) => ({ search, rows, linked, error: null })),
@@ -473,12 +504,20 @@ const make = Effect.gen(function* () {
             repository.repository.toLowerCase() === node.repository.nameWithOwner.toLowerCase(),
         );
         if (owner === undefined) continue;
+        const labels = node.labels.pageInfo.hasNextPage
+          ? yield* pinned(search.host, completeLabels(search.host, node)).pipe(
+              Effect.catch((error) => {
+                errors.push({ host: search.host, message: error.detail });
+                return Effect.succeed(node.labels.nodes);
+              }),
+            )
+          : node.labels.nodes;
         entries.push({
           ...issueLinkOf(search.host, node),
           projectId: owner.projectId,
           projectTitle: owner.projectTitle,
           author: node.author?.login || null,
-          labels: node.labels.nodes.filter((label) => label.name.trim().length > 0),
+          labels: labels.filter((label) => label.name.trim().length > 0),
           milestone: node.milestone?.title.trim() || null,
           commentCount: node.comments.totalCount,
           createdAt: node.createdAt,
@@ -513,7 +552,9 @@ const make = Effect.gen(function* () {
   const detail: IssueService["Service"]["detail"] = Effect.fn("IssueService.detail")(
     function* (input) {
       const host = yield* requireHost(input.host, "issueDetail");
-      const { owner, name } = repositoryParts(input.repository);
+      const { owner, name } = repositoryParts(
+        yield* requireRepository(input.repository, "issueDetail"),
+      );
       const answer = yield* graphqlRead({
         host,
         operation: "issueDetail",
@@ -642,14 +683,15 @@ const make = Effect.gen(function* () {
       readonly body: Record<string, unknown>;
     },
   ) =>
-    requireHost(input.host, operation).pipe(
+    requireRepository(input.repository, operation).pipe(
+      Effect.andThen(requireHost(input.host, operation)),
       Effect.flatMap((host) =>
         api
           .rest({
             host,
             operation,
             method: request.method,
-            path: `repos/${restRepository(input.repository)}/issues/${input.number}${request.path}`,
+            path: `repos/${input.repository}/issues/${input.number}${request.path}`,
             body: request.body,
             // A user acting on an Issue is not refused because a background read spent the quota.
             allowReserve: true,
@@ -778,17 +820,22 @@ const make = Effect.gen(function* () {
           start += FEATURE_MAP_REFS_PER_READ
         ) {
           const chunk = refs.slice(start, start + FEATURE_MAP_REFS_PER_READ);
+          const readIssues = moreIssues && issuePages < FEATURE_MAP_OPEN_ISSUE_PAGES;
           const answer: {
             readonly openIssues: OpenIssuePage | null;
             readonly aliases: Readonly<Record<string, unknown>>;
           } = yield* graphqlRead({
             host,
             operation: "featureMapFacts",
-            document: featureMapFactsDocument({ refs: chunk, repository, after }),
-            decode: decodeFeatureMapFactsJson,
+            document: featureMapFactsDocument({
+              refs: chunk,
+              repository,
+              after: readIssues ? after : undefined,
+            }),
+            decode: (raw) => decodeFeatureMapFactsJson(raw, readIssues),
           });
           facts.push(...featureMapFactsOf(chunk, answer.aliases));
-          if (!moreIssues || issuePages >= FEATURE_MAP_OPEN_ISSUE_PAGES) continue;
+          if (!readIssues) continue;
           issuePages++;
           const page = answer.openIssues;
           for (const issue of page?.nodes ?? []) if (issue !== null) openIssues.push(issue);

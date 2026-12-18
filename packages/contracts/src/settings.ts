@@ -10,7 +10,6 @@ import {
   DEFAULT_SPECTRUM_SETTINGS,
 } from "./spectrumSettings.ts";
 import { WebResearchSettings, WebResearchSettingsPatch } from "./webResearch.ts";
-import { forkOpaqueSettingsFields } from "./forkSettings.ts";
 import { CredentialVaultSettings, DEFAULT_CREDENTIAL_VAULT_SETTINGS } from "./previewCredential.ts";
 import { PrismProjectRoleKits, PrismRoleKits, PrismRoleKitsPatch } from "./prism.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
@@ -1332,7 +1331,6 @@ export type ProjectProviderInstanceOverride = typeof ProjectProviderInstanceOver
  * `providerInstances` keeps the settings.json shape but overrides per `ProviderInstanceId`.
  */
 export const ProjectSettingsOverrides = Schema.Struct({
-  ...forkOpaqueSettingsFields,
   worktreeCleanup: Schema.optionalKey(WorktreeCleanup),
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
@@ -1530,8 +1528,8 @@ export const ServerSettings = Schema.Struct({
   providerModelPreferences: Schema.NullOr(ProviderModelPreferences).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
-  ...forkOpaqueSettingsFields,
-  // Saved `wightModes` stays opaque above; the settings service moves it here on load.
+  wightModes: Schema.optionalKey(Schema.Unknown),
+  // The settings service migrates saved Wight activations on load.
   threadIdleModes: Schema.Record(ThreadId, ThreadIdleMode).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),

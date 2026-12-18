@@ -231,16 +231,24 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     },
     Effect.mapError((error) => fail(error.message)),
   );
-  const locks = new Map<string, Semaphore.Semaphore>();
+  // Scheduler reconstruction closes the service scope while callers can still use the old handle.
+  // Count waiters as well as holders so they always serialize on the same semaphore.
+  const locks = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>();
   const locked = <A, E, R>(taskId: string, body: Effect.Effect<A, E, R>) =>
-    Effect.suspend(() => {
-      let lock = locks.get(taskId);
-      if (lock === undefined) {
-        lock = Semaphore.makeUnsafe(1);
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const lock = locks.get(taskId) ?? { semaphore: Semaphore.makeUnsafe(1), users: 0 };
         locks.set(taskId, lock);
-      }
-      return lock.withPermits(1)(body);
-    });
+        lock.users++;
+        return lock;
+      }),
+      (lock) => lock.semaphore.withPermit(body),
+      (lock) =>
+        Effect.sync(() => {
+          lock.users--;
+          if (lock.users === 0) locks.delete(taskId);
+        }),
+    );
   // Command processes run outside their task lock; closing the engine's scope stops them.
   const commands = yield* FiberSet.make();
   /**

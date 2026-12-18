@@ -1,5 +1,3 @@
-import * as Effect from "effect/Effect";
-
 /** GraphQL variables by name, each with the type it is declared as and the value it carries. */
 export type GraphQlVariables = Readonly<Record<string, readonly [type: string, value: unknown]>>;
 
@@ -53,46 +51,3 @@ export function aliasedGraphQlDocument<Item, Variables extends GraphQlVariables>
     variables,
   };
 }
-
-/**
- * Reads a GraphQL connection's pages from `from` until none remain, `until` holds or `maxPages` is
- * reached; `read` sees the pages so far. `truncated` says pages remained, including when GitHub
- * repeats a cursor, which would otherwise page forever.
- */
-export const readGraphQlPages: <Page, E, R>(
-  read: (after: string | null, pages: ReadonlyArray<Page>) => Effect.Effect<Page, E, R>,
-  options: {
-    readonly nextCursor: (page: NoInfer<Page>) => string | null;
-    readonly from?: string | null;
-    readonly maxPages?: number;
-    readonly until?: (pages: ReadonlyArray<NoInfer<Page>>) => boolean;
-  },
-) => Effect.Effect<{ readonly pages: ReadonlyArray<Page>; readonly truncated: boolean }, E, R> =
-  Effect.fn("gitHubDocuments.readGraphQlPages")(function* <Page, E, R>(
-    read: (after: string | null, pages: ReadonlyArray<Page>) => Effect.Effect<Page, E, R>,
-    options: {
-      readonly nextCursor: (page: NoInfer<Page>) => string | null;
-      readonly from?: string | null;
-      readonly maxPages?: number;
-      readonly until?: (pages: ReadonlyArray<NoInfer<Page>>) => boolean;
-    },
-  ) {
-    const pages: Page[] = [];
-    const seen = new Set<string>();
-    let after = options.from ?? null;
-    while (true) {
-      const page: Page = yield* read(after, pages);
-      pages.push(page);
-      const next = options.nextCursor(page);
-      if (next === null) return { pages, truncated: false };
-      if (
-        seen.has(next) ||
-        pages.length >= (options.maxPages ?? Infinity) ||
-        options.until?.(pages) === true
-      ) {
-        return { pages, truncated: true };
-      }
-      seen.add(next);
-      after = next;
-    }
-  });
