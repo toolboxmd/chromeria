@@ -93,7 +93,7 @@ function lineTime(input: string, locale: string, today: string, yesterday: strin
   return `${at.toLocaleDateString(locale, { month: "short", day: "numeric" })} ${time}`;
 }
 
-/** A gray line between groups: centered timestamps, or left-aligned events without a message. */
+/** A centered gray line between groups: timestamps, or events without a message. */
 export function PromachosLine(
   props: { kind: "time"; at: string } | { kind: "notice"; label: string },
 ) {
@@ -104,7 +104,7 @@ export function PromachosLine(
       className={
         props.kind === "time"
           ? "flex min-w-0 max-w-full items-center justify-center py-2 text-muted-foreground/80 text-xs"
-          : "flex min-w-0 max-w-full items-center justify-start px-4 py-2 text-muted-foreground/80 text-xs"
+          : "flex min-w-0 max-w-full items-center justify-center px-4 py-2 text-muted-foreground/80 text-xs"
       }
     >
       <span className="min-w-0 truncate">
@@ -121,41 +121,10 @@ export function PromachosLine(
   );
 }
 
-function PromachosAgentBadgeMark({ tone }: { tone: PromachosNoticeTone }) {
-  const { cx, cy, r } = AGENT.badge;
-  switch (tone) {
-    case "running":
-      return (
-        <>
-          <circle cx={cx} cy={cy} r={r} fill={AGENT.running.fill} />
-          {AGENT.running.dotsX.map((x) => (
-            <circle key={x} cx={x} cy={cy} r={AGENT.running.dotR} fill={AGENT.running.dot} />
-          ))}
-        </>
-      );
-    case "completed":
-    case "warning":
-      return (
-        <>
-          <circle cx={cx} cy={cy} r={r} fill={AGENT[tone].fill} />
-          <path d={AGENT[tone].path} stroke={AGENT.badgeMark} />
-        </>
-      );
-    case "failed":
-      return (
-        <>
-          <circle cx={cx} cy={cy} r={r} fill={AGENT.failed.fill} />
-          <path d={AGENT.failed.path} stroke={AGENT.badgeMark} />
-          <circle cx={cx} cy={AGENT.failed.dotY} r={1} fill={AGENT.badgeMark} />
-        </>
-      );
-    case "neutral":
-      return null;
-  }
-}
-
-/** The robot head that marks another agent's work, badged with how that work stands. */
+/** The soft visor-and-headphones robot head that marks another agent's work, with a status dot. */
 function PromachosAgentIndicator({ tone }: { tone: PromachosNoticeTone }) {
+  const dotFill =
+    tone === "neutral" ? null : tone === "running" ? "var(--foreground)" : AGENT.tones[tone];
   return (
     <svg
       aria-hidden="true"
@@ -164,19 +133,20 @@ function PromachosAgentIndicator({ tone }: { tone: PromachosNoticeTone }) {
       height={AGENT.size}
       viewBox={AGENT.viewBox}
       fill="none"
-      strokeWidth={AGENT.strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
       overflow="visible"
       className="shrink-0 text-muted-foreground"
     >
-      <rect {...AGENT.head} stroke="currentColor" />
-      <path d={AGENT.ears} stroke="currentColor" />
-      <path d={AGENT.eyes} stroke="currentColor" />
-      {tone === "neutral" ? null : (
-        <circle {...AGENT.badge} stroke="var(--background)" strokeWidth={3} />
+      {AGENT.ears.map((ear) => (
+        <rect key={ear.x} {...ear} fill="currentColor" />
+      ))}
+      <rect {...AGENT.head} fill="currentColor" stroke="currentColor" />
+      <rect {...AGENT.visor} fill="currentColor" />
+      {AGENT.eyes.map((eye) => (
+        <rect key={eye.x} {...eye} fill="var(--background)" />
+      ))}
+      {dotFill === null ? null : (
+        <circle {...AGENT.dot} fill={dotFill} stroke="var(--background)" />
       )}
-      <PromachosAgentBadgeMark tone={tone} />
     </svg>
   );
 }
@@ -210,7 +180,7 @@ function PromachosNoticeRowContent({
 }) {
   return (
     <div
-      className="flex min-w-0 max-w-full items-center justify-start px-1 py-1 text-muted-foreground/80 text-xs"
+      className="flex min-w-0 max-w-full items-center justify-center px-1 py-1 text-muted-foreground/80 text-xs"
       data-promachos-notice-line=""
       data-promachos-notice-tone={notice.tone}
     >
@@ -331,7 +301,7 @@ function PromachosVoiceReceiptNoticeLine({
   return (
     <>
       <div
-        className="flex min-w-0 max-w-full items-center justify-start px-1 py-1 text-muted-foreground/80 text-xs"
+        className="flex min-w-0 max-w-full items-center justify-center px-1 py-1 text-muted-foreground/80 text-xs"
         data-promachos-notice-line=""
         data-promachos-notice-tone={notice.tone}
       >

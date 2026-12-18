@@ -360,6 +360,14 @@ export function promachosTimelineRows(
           if (presented.kind === "hidden") {
             break;
           }
+          if (
+            row.suppressEmptyResponse &&
+            presented.kind === "text" &&
+            presented.text.trim().length === 0 &&
+            !replyOptions.hasAttachments
+          ) {
+            break;
+          }
           push(row);
           break;
         }

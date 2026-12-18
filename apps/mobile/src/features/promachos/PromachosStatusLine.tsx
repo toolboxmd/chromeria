@@ -11,7 +11,7 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useGT, useLocale } from "gt-react-native";
 import { use } from "react";
 import { Pressable, View, type ColorValue } from "react-native";
-import Svg, { Circle, Path, Rect } from "react-native-svg";
+import Svg, { Circle, Rect } from "react-native-svg";
 import { useResolveClassNames, withUniwind } from "uniwind";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -100,65 +100,37 @@ export function PromachosLine(
 
 const ThemedSvg = withUniwind(Svg);
 
-function PromachosAgentBadgeMark({ tone }: { readonly tone: PromachosNoticeTone }) {
-  const { cx, cy, r } = AGENT.badge;
-  switch (tone) {
-    case "running":
-      return (
-        <>
-          <Circle cx={cx} cy={cy} r={r} fill={AGENT.running.fill} />
-          {AGENT.running.dotsX.map((x) => (
-            <Circle key={x} cx={x} cy={cy} r={AGENT.running.dotR} fill={AGENT.running.dot} />
-          ))}
-        </>
-      );
-    case "completed":
-    case "warning":
-      return (
-        <>
-          <Circle cx={cx} cy={cy} r={r} fill={AGENT[tone].fill} />
-          <Path d={AGENT[tone].path} stroke={AGENT.badgeMark} />
-        </>
-      );
-    case "failed":
-      return (
-        <>
-          <Circle cx={cx} cy={cy} r={r} fill={AGENT.failed.fill} />
-          <Path d={AGENT.failed.path} stroke={AGENT.badgeMark} />
-          <Circle cx={cx} cy={AGENT.failed.dotY} r={1} fill={AGENT.badgeMark} />
-        </>
-      );
-    case "neutral":
-      return null;
-  }
-}
-
-/** The robot head that marks another agent's work, badged with how that work stands. */
+/** The soft visor-and-headphones robot head that marks another agent's work, with a status dot. */
 function PromachosAgentIndicator({ tone }: { readonly tone: PromachosNoticeTone }) {
   const page = useResolveClassNames("bg-screen").backgroundColor;
+  const foreground = useResolveClassNames("text-foreground").color;
+  const backgroundColor = page === undefined ? undefined : String(page);
+  const dotFill =
+    tone === "neutral"
+      ? null
+      : tone === "running"
+        ? foreground === undefined
+          ? "currentColor"
+          : String(foreground)
+        : AGENT.tones[tone];
   return (
     <ThemedSvg
       width={AGENT.size}
       height={AGENT.size}
       viewBox={AGENT.viewBox}
       fill="none"
-      strokeWidth={AGENT.strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
       style={{ overflow: "visible" }}
       colorClassName="accent-foreground-tertiary"
     >
-      <Rect {...AGENT.head} stroke="currentColor" />
-      <Path d={AGENT.ears} stroke="currentColor" />
-      <Path d={AGENT.eyes} stroke="currentColor" />
-      {tone === "neutral" ? null : (
-        <Circle
-          {...AGENT.badge}
-          stroke={page === undefined ? undefined : String(page)}
-          strokeWidth={3}
-        />
-      )}
-      <PromachosAgentBadgeMark tone={tone} />
+      {AGENT.ears.map((ear) => (
+        <Rect key={ear.x} {...ear} fill="currentColor" />
+      ))}
+      <Rect {...AGENT.head} fill="currentColor" stroke="currentColor" />
+      <Rect {...AGENT.visor} fill="currentColor" />
+      {AGENT.eyes.map((eye) => (
+        <Rect key={eye.x} {...eye} fill={backgroundColor} />
+      ))}
+      {dotFill === null ? null : <Circle {...AGENT.dot} fill={dotFill} stroke={backgroundColor} />}
     </ThemedSvg>
   );
 }
