@@ -1136,6 +1136,7 @@ const make = Effect.gen(function* () {
     /** Reuse the streamed index listing when submodule inspection follows. */
     gitlinks?: Gitlink[],
   ) {
+    const inspectIgnored = rules.worktreeKeepWhen === "any-local-files";
     const status = yield* git.execute({
       operation: "StorageCleanup.localChanges",
       cwd,
@@ -1144,14 +1145,17 @@ const make = Effect.gen(function* () {
         "--porcelain=v1",
         "-z",
         "--ignore-submodules=none",
+        // Matching reports apps/mobile/build/ instead of collapsing it to apps/.
+        ...(inspectIgnored ? ["--ignored=matching"] : []),
         rules.worktreeKeepWhen === "tracked-changes"
           ? "--untracked-files=no"
           : "--untracked-files=normal",
       ],
-      maxOutputBytes: 64 * 1024,
+      maxOutputBytes: inspectIgnored ? 16 * 1024 * 1024 : 64 * 1024,
       appendTruncationMarker: true,
     });
-    const statusDigest = NodeCrypto.createHash("sha256").update(status.stdout).digest("hex");
+    const statusHash = NodeCrypto.createHash("sha256");
+    const ignoredEntries: string[] = [];
     let complete = !status.stdoutTruncated;
     const rawRecords = status.stdout.split("\0");
     // Drop the trailing partial record when stdout was truncated mid-entry.
@@ -1160,10 +1164,16 @@ const make = Effect.gen(function* () {
     for (let i = 0; i < records.length; i++) {
       const record = records[i]!;
       const filePath = record.slice(3);
+      if (record.startsWith("!! ")) {
+        ignoredEntries.push(filePath);
+        continue;
+      }
+      statusHash.update(record).update("\0");
       if (record[0] === " " && nestedCheckouts.has(filePath)) continue;
       uncommittedPaths.push(filePath);
-      if (/^[RC]|^.[RC]/.test(record)) i++;
+      if (/^[RC]|^.[RC]/.test(record)) statusHash.update(records[++i] ?? "").update("\0");
     }
+    const statusDigest = statusHash.digest("hex");
     const hidden = yield* hiddenTrackedChange(
       cwd,
       rules.worktreeKeepWhen === "tracked-changes" ? undefined : gitlinks,
@@ -1171,34 +1181,12 @@ const make = Effect.gen(function* () {
     if (hidden !== null && !hidden.complete) complete = false;
     const hiddenPaths = hidden?.paths ?? [];
     const ignoredPaths: string[] = [];
-    if (rules.worktreeKeepWhen === "any-local-files") {
-      const ignored = yield* git.execute({
-        operation: "StorageCleanup.ignoredFiles",
-        cwd,
-        args: [
-          "ls-files",
-          "--others",
-          "--ignored",
-          "--exclude-standard",
-          "--directory",
-          "--no-empty-directory",
-          "-z",
-        ],
-        maxOutputBytes: 16 * 1024 * 1024,
-        appendTruncationMarker: true,
-      });
-      if (ignored.stdoutTruncated) {
-        complete = false;
-      }
+    if (inspectIgnored) {
       const patterns = compileRegenerablePatterns(rules.regenerableIgnoredPaths);
       const budget = makeIgnoredInspectionBudget();
       const seenIgnored = new Set<string>();
       const matchEntry = (entry: string) => (pathPrefix !== "" ? `${pathPrefix}/${entry}` : entry);
-      const rawEntries = ignored.stdout.split("\0");
-      // Drop the trailing partial record when stdout was truncated mid-entry.
-      const entriesToParse = ignored.stdoutTruncated ? rawEntries.slice(0, -1) : rawEntries;
-      for (const entry of entriesToParse) {
-        if (entry === "") continue;
+      for (const entry of ignoredEntries) {
         const matchPath = matchEntry(entry);
         if (matchesCompiledRegenerablePath(matchPath, patterns)) continue;
         if (budget.remaining-- <= 0) {
@@ -1221,13 +1209,13 @@ const make = Effect.gen(function* () {
               ignoredPaths.push(item);
             }
           }
-          if (ignored.stdoutTruncated && ignoredPaths.length >= 25) break;
+          if (status.stdoutTruncated && ignoredPaths.length >= 25) break;
           continue;
         }
         if (!seenIgnored.has(entry)) {
           seenIgnored.add(entry);
           ignoredPaths.push(entry);
-          if (ignored.stdoutTruncated && ignoredPaths.length >= 25) break;
+          if (status.stdoutTruncated && ignoredPaths.length >= 25) break;
         }
       }
     }
