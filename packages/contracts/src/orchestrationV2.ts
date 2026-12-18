@@ -70,6 +70,7 @@ import {
 } from "./baseSchemas.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
 import { AssetImageDimensions } from "./assets.ts";
+import { InboundMessage } from "./inboundMessage.ts";
 import { OutboundMessage } from "./outboundMessage.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
@@ -2526,6 +2527,11 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       ...base,
       type: Schema.Literal("outbound_message"),
       outboundMessage: OutboundMessage,
+    }),
+    Schema.Struct({
+      ...base,
+      type: Schema.Literal("inbound_message"),
+      inboundMessage: InboundMessage,
     }),
     Schema.Struct({
       ...base,

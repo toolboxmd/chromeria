@@ -61,6 +61,7 @@ import { LinkRequestCard } from "./LinkRequestCard";
 import { FeedbackRequestCard } from "./FeedbackRequestCard";
 import { HandoffRequestCard } from "./HandoffRequestCard";
 import { SecretRequestCard } from "./SecretRequestCard";
+import { InboundMailCard } from "../mail/InboundMailCard";
 import { OutboundMailCard } from "../mail/OutboundMailCard";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import {
@@ -2887,6 +2888,21 @@ function renderFeedEntryRow(
         threadId={item.threadId}
         itemId={item.id}
         message={item.outboundMessage}
+        onPressPreview={props.onPressPreview}
+      />
+    );
+  }
+
+  if (
+    entry.type === "activity-group" &&
+    entry.activities.length === 1 &&
+    entry.activities[0]!.projectedItem.item.type === "inbound_message"
+  ) {
+    const { item } = entry.activities[0]!.projectedItem;
+    return (
+      <InboundMailCard
+        environmentId={props.environmentId}
+        message={item.inboundMessage}
         onPressPreview={props.onPressPreview}
       />
     );

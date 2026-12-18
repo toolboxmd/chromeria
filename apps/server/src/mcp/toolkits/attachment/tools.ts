@@ -1,6 +1,7 @@
 import * as McpRouting from "../../McpRouting.ts";
 import { McpAttachmentInput } from "./input.ts";
 import {
+  InboundMailEnvelope,
   OutboundMailEnvelope,
   OutboundMailChips,
   OutboundMessage,
@@ -149,6 +150,26 @@ const draftTool = Tool.make("t3_outbound_message", {
 })
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+const inboundTool = Tool.make("t3_inbound_message", {
+  ...shared,
+  dependencies: [...shared.dependencies, DocumentText.DocumentText],
+  description:
+    "Show every received mail you report or reply to here, as a collapsed read-only card, not pasted in chat. Upload attachments first with t3_attachment_prepare_upload. Mail only; drafts use t3_outbound_message.",
+  parameters: Schema.Struct({
+    from: InboundMailEnvelope.fields.from,
+    to: Schema.optional(InboundMailEnvelope.fields.to),
+    cc: Schema.optional(InboundMailEnvelope.fields.cc),
+    subject: InboundMailEnvelope.fields.subject,
+    receivedAt: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
+    body: InboundMailEnvelope.fields.body,
+    sourceMessageId: Schema.optional(InboundMailEnvelope.fields.sourceMessageId),
+    attachments: Schema.optional(Schema.Array(McpAttachmentInput).check(Schema.isMaxLength(8))),
+    ...McpRouting.compactFields,
+  }),
+  success: Schema.Struct({ itemId: TurnItemId }),
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 const readMailTool = Tool.make("t3_outbound_message_read", {
   ...shared,
   description: "Read a mail's latest fields.",
@@ -191,6 +212,7 @@ const resultMailTool = Tool.make("t3_outbound_message_result", {
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 export const AttachmentToolkit = Toolkit.make(
   draftTool,
+  inboundTool,
   readMailTool,
   claimMailTool,
   resultMailTool,

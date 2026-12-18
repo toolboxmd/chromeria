@@ -303,6 +303,7 @@ const STANDALONE_V2_ITEM_TYPES = new Set<OrchestrationV2ProjectedTurnItem["item"
   "handoff_request",
   "link_request",
   "outbound_message",
+  "inbound_message",
   "subagent",
 ]);
 
@@ -315,6 +316,7 @@ const PERSISTENT_RESOURCE_V2_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"
   "handoff_request",
   "link_request",
   "outbound_message",
+  "inbound_message",
 ]);
 
 export function timelineEntryIsPersistentResourceCard(entry: TimelineEntry): boolean {

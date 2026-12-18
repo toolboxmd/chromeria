@@ -9,23 +9,13 @@ import {
   AuthOrchestrationReadScope,
   type EnvironmentId,
   type OrchestrationV2TurnItem,
-  type OutboundMailEnvelope,
   type OutboundMailFields,
   type OutboundMessage,
 } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
-import {
-  ChevronDownIcon,
-  ChevronUpIcon,
-  FileIcon,
-  PaperclipIcon,
-  SendIcon,
-  XIcon,
-} from "lucide-react";
-import { lazy, Suspense, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { ChevronDownIcon, ChevronUpIcon, PaperclipIcon, SendIcon } from "lucide-react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
-import { useAssetUrls } from "../../assets/assetUrls";
-import { formatBytes } from "../../lib/formatBytes";
 import { cn } from "../../lib/utils";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
@@ -33,14 +23,10 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Textarea } from "../ui/textarea";
+import { MailAppGlyph, MailAttachments, MailRow } from "./MailCardParts";
 import { outboundMailTransport, outboundMessageWatch } from "./outboundMessageRpc";
 
-const PdfFirstPage = lazy(() => import("../files/PdfFirstPage"));
-
-const THUMBNAIL_WIDTH = 104;
-
 type OutboundMessageItem = Extract<OrchestrationV2TurnItem, { type: "outbound_message" }>;
-type Attachment = OutboundMailEnvelope["attachments"][number];
 
 const STATUS_BADGE = {
   draft: "outline",
@@ -285,100 +271,5 @@ export function OutboundMessageCard(props: {
         </div>
       ) : null}
     </section>
-  );
-}
-
-/** A white envelope whose flap stays visible; lucide's Mail draws its flap under the body, so a filled body hides it. */
-function MailAppGlyph() {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden className="size-5.5">
-      <rect x="2" y="4.5" width="20" height="15" rx="2.5" className="fill-white" />
-      <path
-        d="m3 6.5 9 6.25 9-6.25"
-        fill="none"
-        className="stroke-info"
-        strokeWidth="1.75"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
-function MailRow(props: { readonly label: string; readonly children: ReactNode }) {
-  return (
-    <div className="flex min-w-0 items-center gap-3 border-b border-border/60 py-1.5 last:border-b-0">
-      <span className="w-10 shrink-0 text-muted-foreground">{props.label}</span>
-      <div className="flex min-w-0 flex-1">{props.children}</div>
-    </div>
-  );
-}
-
-function MailAttachments(props: {
-  readonly environmentId: EnvironmentId;
-  readonly attachments: ReadonlyArray<Attachment>;
-  readonly onRemove: ((id: string) => void) | undefined;
-}) {
-  const gt = useGT();
-  const urls = useAssetUrls(
-    props.environmentId,
-    props.attachments.map((attachment) => ({
-      _tag: "attachment" as const,
-      attachmentId: attachment.id,
-      fileName: attachment.name,
-      mimeType: attachment.mimeType,
-      ...(attachment.type === "image" ? { disposition: "inline" as const } : {}),
-    })),
-  );
-  return (
-    <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1">
-      {props.attachments.map((attachment, index) => {
-        const url = urls[index] ?? null;
-        const isPdf = attachment.mimeType === "application/pdf";
-        const fallback = <FileIcon aria-hidden className="size-6 text-muted-foreground" />;
-        return (
-          <div
-            key={attachment.id}
-            className="relative flex h-32 w-26 shrink-0 flex-col overflow-hidden rounded-lg border border-border/60 bg-background"
-          >
-            <div className="flex min-h-0 flex-1 items-start justify-center overflow-hidden bg-muted">
-              {url === null ? (
-                <div className="flex size-full items-center justify-center">{fallback}</div>
-              ) : attachment.type === "image" ? (
-                <img src={url} alt="" className="size-full object-cover" />
-              ) : isPdf ? (
-                <Suspense fallback={null}>
-                  <PdfFirstPage
-                    src={url}
-                    width={THUMBNAIL_WIDTH}
-                    sizeBytes={attachment.sizeBytes}
-                    fallback={
-                      <div className="flex size-full items-center justify-center">{fallback}</div>
-                    }
-                  />
-                </Suspense>
-              ) : (
-                <div className="flex size-full items-center justify-center">{fallback}</div>
-              )}
-            </div>
-            <div className="min-w-0 px-1.5 py-1">
-              <p className="truncate text-xs font-medium">{attachment.name}</p>
-              <p className="text-2xs text-muted-foreground">{formatBytes(attachment.sizeBytes)}</p>
-            </div>
-            {props.onRemove ? (
-              <Button
-                size="icon-micro"
-                variant="media-close"
-                className="absolute end-1 top-1"
-                aria-label={gt`Remove ${{ name: attachment.name }}`}
-                onClick={() => props.onRemove?.(attachment.id)}
-              >
-                <XIcon aria-hidden />
-              </Button>
-            ) : null}
-          </div>
-        );
-      })}
-    </div>
   );
 }

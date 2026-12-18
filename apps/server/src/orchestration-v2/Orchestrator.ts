@@ -36,6 +36,7 @@ import {
 } from "../childThreads/delegatedFollowups.ts";
 import * as Accounting from "../prism/executionAccounting.ts";
 import * as PrismRecovery from "../prism/RecoveryHooks.ts";
+import { makeInboundMessages, type InboundMessages } from "../promachos/InboundMessages.ts";
 import { makeOutboundMessages, type OutboundMessages } from "../promachos/OutboundMessages.ts";
 import { ForkDispatchPlans } from "../fork/ForkDispatchPlans.ts";
 import type {
@@ -585,6 +586,7 @@ export interface OrchestratorV2DispatchResult {
 
 export interface OrchestratorV2Shape {
   readonly outboundMessages: Effect.Effect<OutboundMessages>;
+  readonly inboundMessages: Effect.Effect<InboundMessages>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   /** Settles one delegated child; sourceRunId also releases a declined restart continuation. */
@@ -2114,6 +2116,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const projectionStore = yield* ProjectionStoreV2;
   const outboundMessages = yield* makeOutboundMessages(
     forkSql,
+    projectionStore,
+    eventSink,
+    idAllocator.allocate,
+  );
+  const inboundMessages = yield* makeInboundMessages(
     projectionStore,
     eventSink,
     idAllocator.allocate,
@@ -24356,6 +24363,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     ),
     outboundMessages: Effect.succeed(outboundMessages),
+    inboundMessages: Effect.succeed(inboundMessages),
     getTurnItem: Effect.fn("OrchestratorV2.getTurnItem")(function (input) {
       return projectionStore
         .getTurnItem(input)
