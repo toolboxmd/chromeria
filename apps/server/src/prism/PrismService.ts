@@ -21,7 +21,7 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+import { exhaustedUsageWindow, resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -35,7 +35,6 @@ import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRe
 import {
   blockingUsageLimitFailures,
   clearRefilled,
-  exhaustedWindow,
   initializeResetRedemptions,
   limitRestarted,
   limitShowsRoom,
@@ -268,7 +267,7 @@ function usageBlock(
   );
   if (balance)
     return `run ${balance.run_id} exhausted the Grok usage balance (402) at ${balance.failed_at}`;
-  const window = exhaustedWindow(provider, now, slug);
+  const window = exhaustedUsageWindow(provider, now, slug);
   if (window)
     return `${window.label} usage window is exhausted ${window.resetsAt ? `until ${window.resetsAt}` : "with no reported reset"}`;
   const failure = failures
