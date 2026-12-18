@@ -147,7 +147,9 @@ export const readLatestRequest = Effect.fn("KeepWarm.readLatestRequest")(functio
  * live child, or settled with a child working again. Each delegation time is a start that remote
  * observations never move, so the 24-hour cap holds.
  */
-export const readDelegatingThreads = Effect.fn("KeepWarm.readDelegatingThreads")(function* () {
+export const readDelegatingThreads = Effect.fn("KeepWarm.readDelegatingThreads")(function* (
+  threadId?: ThreadId,
+) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ readonly id: string; readonly delegatedAt: string }>`
     SELECT open.thread_id AS "id", MAX(open.delegated_at) AS "delegatedAt" FROM (
@@ -206,6 +208,7 @@ export const readDelegatingThreads = Effect.fn("KeepWarm.readDelegatingThreads")
           OR json_extract(task.payload_json, '$.completionDelivery.disposedBy') = 'stop'
         )
     ) AS open
+    ${threadId === undefined ? sql`` : sql`WHERE open.thread_id = ${threadId}`}
     GROUP BY open.thread_id
   `;
   return rows.map((row): DelegatingThread => ({
@@ -218,13 +221,16 @@ export const readDelegatingThreads = Effect.fn("KeepWarm.readDelegatingThreads")
  * Threads with an enabled bound non-fresh-session timer scheduled task, and the earliest future
  * run time per thread. Webhook schedules and `fresh_session` / `new_thread` modes are excluded.
  */
-export const readScheduledThreads = Effect.fn("KeepWarm.readScheduledThreads")(function* () {
+export const readScheduledThreads = Effect.fn("KeepWarm.readScheduledThreads")(function* (
+  threadId?: ThreadId,
+) {
   const sql = yield* SqlClient.SqlClient;
   const now = iso(yield* Clock.currentTimeMillis);
   const rows = yield* sql<{ readonly id: string; readonly nextRunAt: string }>`
     SELECT thread_id AS "id", MIN(next_run_at) AS "nextRunAt"
     FROM scheduled_tasks
     WHERE enabled = 1
+      ${threadId === undefined ? sql`` : sql`AND thread_id = ${threadId}`}
       AND thread_id IS NOT NULL
       AND thread_mode = 'continue'
       AND next_run_at IS NOT NULL
@@ -289,8 +295,10 @@ const make = Effect.gen(function* () {
   >({
     settings: settings.getSettings,
     providers: registry.getProviders,
-    delegating: readDelegatingThreads().pipe(Effect.provideService(SqlClient.SqlClient, sql)),
-    scheduled: readScheduledThreads().pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+    delegating: (id) =>
+      readDelegatingThreads(id).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+    scheduled: (id) =>
+      readScheduledThreads(id).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
     retired: (id) =>
       isThreadRetired(id).pipe(
         Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
@@ -334,11 +342,14 @@ const make = Effect.gen(function* () {
         );
     }),
   });
-  const reconcile = runtime
-    .reconcile()
-    .pipe(
-      Effect.catchCause((cause) => Effect.logWarning("Keep-warm reconciliation failed", { cause })),
-    );
+  const reconcileThread = (threadId?: ThreadId) =>
+    runtime
+      .reconcile(threadId)
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Keep-warm reconciliation failed", { cause }),
+        ),
+      );
 
   const set = Effect.fn("KeepWarm.set")(function* (threadId: ThreadId, enabled: boolean) {
     const current = (yield* settings.getSettings).threadIdleModes[threadId];
@@ -375,14 +386,19 @@ const make = Effect.gen(function* () {
       : { enabled: false, stoppedReason: mode.stopped.reason };
   });
 
+  const reconcile = reconcileThread();
   const changes = yield* settings.subscribeChanges;
   yield* forkParked(
     Stream.mergeAll(
       [
-        changes.pipe(Stream.map(() => undefined)),
-        registry.streamChanges.pipe(Stream.map(() => undefined)),
+        changes.pipe(Stream.map((): ThreadId | undefined => undefined)),
+        registry.streamChanges.pipe(Stream.map((): ThreadId | undefined => undefined)),
         ...(Option.isSome(scheduledTasks) && scheduledTasks.value.streamChanges !== undefined
-          ? [scheduledTasks.value.streamChanges]
+          ? [
+              scheduledTasks.value.streamChanges.pipe(
+                Stream.map((): ThreadId | undefined => undefined),
+              ),
+            ]
           : []),
         threads.streamDomainEvents.pipe(
           Stream.filter(
@@ -390,17 +406,18 @@ const make = Effect.gen(function* () {
               event.type === "run.updated" ||
               event.type === "run.created" ||
               event.type === "subagent.updated" ||
+              event.type === "thread.metadata-updated" ||
               event.type === "thread.archived" ||
               event.type === "thread.deleted" ||
               event.type === "thread.settled" ||
               event.type === "thread.provider-switched" ||
               event.type === "runtime-request.updated",
           ),
-          Stream.map(() => undefined),
+          Stream.map((event) => event.threadId),
         ),
       ],
       { concurrency: "unbounded" },
-    ).pipe(Stream.runForEach(() => reconcile)),
+    ).pipe(Stream.runForEach(reconcileThread)),
   );
   yield* forkParked(reconcile);
   return { reconcile, read, set };

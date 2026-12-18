@@ -8,14 +8,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import * as Schema from "effect/Schema";
-import {
-  acceptReply,
-  barrierComplete,
-  bindRun,
-  continueRun,
-  fallBack,
-  nextRound,
-} from "./barrier.ts";
+import { acceptReply, barrierComplete, bindRun, fallBack, nextRound } from "./barrier.ts";
 import { makeMessage, makeRun, makeState } from "./testFixtures.ts";
 import { APPEND } from "./testFixtures.ts";
 import { SpectrumState, type SpectrumRound } from "./state.ts";
@@ -46,7 +39,6 @@ function complete(round: SpectrumRound): SpectrumRound {
       generation: round.generation,
       run,
       messages: [makeMessage(run, `Answer from ${slot.threadId}`)],
-      recoveryPending: false,
     });
     expect(result.type).toBe("accepted");
     if (result.type === "accepted") round = result.round;
@@ -67,7 +59,6 @@ describe("Spectrum barriers", () => {
       generation: 0,
       run: blue,
       messages: [makeMessage(blue, "A")],
-      recoveryPending: false,
     });
     expect(result.type).toBe("accepted");
     if (result.type === "accepted") round = result.round;
@@ -81,7 +72,6 @@ describe("Spectrum barriers", () => {
       generation: 0,
       run: red,
       messages: [makeMessage(red, "B")],
-      recoveryPending: false,
     });
     if (redResult.type === "accepted") round = redResult.round;
     expect(barrierComplete(round)).toBe(true);
@@ -189,7 +179,6 @@ describe("Spectrum barriers", () => {
         generation: 0,
         run: { ...run, id: RunId.make("newer-run") },
         messages: [makeMessage(run, "late")],
-        recoveryPending: false,
       }),
     ).toEqual({ type: "ignored" });
     expect(
@@ -197,7 +186,6 @@ describe("Spectrum barriers", () => {
         generation: 1,
         run,
         messages: [makeMessage(run, "late")],
-        recoveryPending: false,
       }),
     ).toEqual({ type: "ignored" });
   });
@@ -215,19 +203,18 @@ describe("Spectrum barriers", () => {
       generation: 0,
       run,
       messages: [...messages, makeMessage(run, "exclude", { runId: RunId.make("other") })],
-      recoveryPending: false,
     });
     expect(result.type).toBe("accepted");
     if (result.type === "accepted") {
       expect(result.messages).toEqual(messages);
       expect(result.round.slots[0]!.replyIds).toEqual(["first", "second"]);
-      expect(
-        acceptReply(result.round, { generation: 0, run, messages, recoveryPending: false }),
-      ).toEqual({ type: "ignored" });
+      expect(acceptReply(result.round, { generation: 0, run, messages })).toEqual({
+        type: "ignored",
+      });
     }
   });
 
-  it("waits on partial replies and pending recovery, then follows only the named retry", () => {
+  it("waits on partial replies", () => {
     let round = nextRound(makeState())!;
     const slot = round.slots[0]!;
     const run = makeRun(slot);
@@ -237,41 +224,8 @@ describe("Spectrum barriers", () => {
         generation: 0,
         run,
         messages: [makeMessage(run, "partial", { streaming: true })],
-        recoveryPending: false,
       }),
     ).toEqual({ type: "waiting" });
-    expect(
-      acceptReply(round, {
-        generation: 0,
-        run: { ...run, status: "failed" },
-        messages: [],
-        recoveryPending: true,
-      }),
-    ).toEqual({ type: "waiting" });
-    const retry = makeRun(slot, {
-      id: RunId.make("retry"),
-      userMessageId: MessageId.make("retry-input"),
-    });
-    expect(
-      continueRun(round, { generation: 0, sourceRunId: RunId.make("unrelated"), run: retry }),
-    ).toBe(round);
-    round = continueRun(round, { generation: 0, sourceRunId: run.id, run: retry });
-    expect(
-      acceptReply(round, {
-        generation: 0,
-        run,
-        messages: [makeMessage(run, "stale")],
-        recoveryPending: false,
-      }),
-    ).toEqual({ type: "ignored" });
-    expect(
-      acceptReply(round, {
-        generation: 0,
-        run: retry,
-        messages: [makeMessage(retry, "eventual")],
-        recoveryPending: false,
-      }).type,
-    ).toBe("accepted");
   });
 
   it("fails completed empty replies and unrecoverable interrupted work", () => {
@@ -279,15 +233,15 @@ describe("Spectrum barriers", () => {
     const slot = round.slots[0]!;
     const run = makeRun(slot);
     round = bindRun(round, { generation: 0, commandId: slot.commandId, run });
-    expect(
-      acceptReply(round, { generation: 0, run, messages: [], recoveryPending: false }),
-    ).toEqual({ type: "failed", reason: "missing-reply" });
+    expect(acceptReply(round, { generation: 0, run, messages: [] })).toEqual({
+      type: "failed",
+      reason: "missing-reply",
+    });
     expect(
       acceptReply(round, {
         generation: 0,
         run: { ...run, status: "interrupted" },
         messages: [makeMessage(run, "unfinished")],
-        recoveryPending: false,
       }),
     ).toEqual({ type: "failed", reason: "run-ended" });
   });

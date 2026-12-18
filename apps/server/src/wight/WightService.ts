@@ -73,17 +73,19 @@ const make = Effect.gen(function* () {
         );
     }),
   });
-  const reconcile = runtime
-    .reconcile()
-    .pipe(
-      Effect.catchCause((cause) => Effect.logWarning("Wight reconciliation failed", { cause })),
-    );
+  const reconcileThread = (threadId?: ThreadId) =>
+    runtime
+      .reconcile(threadId)
+      .pipe(
+        Effect.catchCause((cause) => Effect.logWarning("Wight reconciliation failed", { cause })),
+      );
+  const reconcile = reconcileThread();
   const changes = yield* settings.subscribeChanges;
   yield* forkParked(
     Stream.mergeAll(
       [
-        changes.pipe(Stream.map(() => undefined)),
-        registry.streamChanges.pipe(Stream.map(() => undefined)),
+        changes.pipe(Stream.map((): ThreadId | undefined => undefined)),
+        registry.streamChanges.pipe(Stream.map((): ThreadId | undefined => undefined)),
         threads.streamDomainEvents.pipe(
           Stream.filter(
             (event) =>
@@ -92,11 +94,11 @@ const make = Effect.gen(function* () {
               event.type === "thread.metadata-updated" ||
               event.type === "runtime-request.updated",
           ),
-          Stream.map(() => undefined),
+          Stream.map((event) => event.threadId),
         ),
       ],
       { concurrency: "unbounded" },
-    ).pipe(Stream.runForEach(() => reconcile)),
+    ).pipe(Stream.runForEach(reconcileThread)),
   );
   yield* forkParked(reconcile);
   return WightMode.of({ reconcile });

@@ -102,8 +102,8 @@ const harness = (initial: ServerSettings, initialThread = thread()) =>
     const runtime = yield* makeKeepWarm({
       settings: Effect.sync(() => settings),
       providers: Effect.sync(() => providers),
-      delegating: Effect.sync(() => delegating),
-      scheduled: Effect.sync(() => scheduled),
+      delegating: () => Effect.sync(() => delegating),
+      scheduled: () => Effect.sync(() => scheduled),
       retired: () => Effect.sync(() => isRetired),
       thread: () => Effect.sync(() => current),
       end: (_id, mode, reason) =>
@@ -156,6 +156,10 @@ describe("Keep cache warm", () => {
   it.effect("pings 55 minutes after the latest request, once per due time", () =>
     Effect.gen(function* () {
       const h = yield* harness(withMode(warm()));
+      yield* h.reconcile(ThreadId.make("unrelated"));
+      yield* TestClock.adjust(KEEP_WARM_INTERVAL_MS);
+      expect(h.pings).toHaveLength(0);
+      yield* TestClock.setTime(0);
       yield* h.reconcile();
       yield* TestClock.adjust(KEEP_WARM_INTERVAL_MS - 1);
       expect(h.pings).toHaveLength(0);

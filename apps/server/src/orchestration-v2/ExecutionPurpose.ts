@@ -242,9 +242,11 @@ export const purposeForRuntimeRequest = Effect.fnUntraced(function* (
   request: OrchestrationV2RuntimeRequest,
 ) {
   const projections = yield* ProjectionStoreV2;
-  const records = yield* projections.getThreadRecords(threadId, ["nodes", "runs"]);
-  const node = records.nodes.find((node) => node.id === request.nodeId);
-  const run = records.runs.find((run) => run.id === node?.runId);
+  const { nodes } = yield* projections.getThreadRecords(threadId, ["nodes"], {
+    nodeIds: [request.nodeId],
+  });
+  const runId = nodes[0]?.runId;
+  const run = runId == null ? undefined : yield* projections.getRun(threadId, runId);
   return run === undefined
     ? purposeFromCauses([undefined], [request.id])
     : {

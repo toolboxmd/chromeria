@@ -16,6 +16,8 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FiberMap from "effect/FiberMap";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -403,30 +405,40 @@ const make = Effect.gen(function* () {
     string,
     { readonly library: Store.Library; readonly expiresAtMs: number }
   >();
-  const watchedStoreDirs = new Set<string>();
+  const watchers = yield* FiberMap.make<string>();
   const recentJoinedRuns = new Map<
     string,
     { readonly runId: string; readonly threadId: string; readonly seenAtMs: number }
   >();
-  const watchStoreDir = (directory: string) => {
-    if (watchedStoreDirs.has(directory)) return Effect.void;
-    watchedStoreDirs.add(directory);
-    return fileSystem.watch(directory).pipe(
-      Stream.runForEach(() =>
-        Effect.sync(() => {
-          storeCache.clear();
-          headCommitCache.clear();
-        }),
-      ),
-      Effect.catchCause(() =>
-        Effect.sync(() => {
-          watchedStoreDirs.delete(directory);
-        }),
-      ),
-      Effect.forkIn(serviceScope),
-      Effect.asVoid,
+  const pruneStore = Effect.fnUntraced(function* (changed?: string) {
+    const now = clock.currentTimeMillisUnsafe();
+    const retained = new Set<string>();
+    for (const [key, { library, expiresAtMs }] of storeCache) {
+      if (expiresAtMs <= now || (changed !== undefined && Object.hasOwn(library.owners, changed))) {
+        storeCache.delete(key);
+      } else {
+        for (const root of Object.keys(library.owners)) retained.add(root);
+      }
+    }
+    for (const file of parsed.keys()) {
+      if (!retained.has(path.dirname(file))) parsed.delete(file);
+    }
+    // The watcher that received the event ends itself after this first notification.
+    const obsolete = [...watchers].flatMap(([root, fiber]) =>
+      root === changed || retained.has(root) ? [] : [fiber],
     );
-  };
+    yield* Fiber.interruptAll(obsolete);
+  });
+  const watchStoreDir = (root: string) =>
+    fileSystem.watch(root).pipe(
+      Stream.take(1),
+      Stream.runForEach(() => {
+        headCommitCache.delete(root);
+        return pruneStore(root);
+      }),
+      Effect.ignore,
+      FiberMap.run(watchers, root, { onlyIfMissing: true }),
+    );
   const cachedLibraryDir = Effect.fnUntraced(function* (directory: string) {
     const nowMs = clock.currentTimeMillisUnsafe();
     const hit = libraryDirCache.get(directory);
@@ -452,19 +464,24 @@ const make = Effect.gen(function* () {
     return value;
   });
   const cachedLoadStore = Effect.fnUntraced(function* (sources: ReadonlyArray<Store.Source>) {
-    if (storeCacheTtlMs <= 0) return yield* Store.load(sources, parsed);
+    if (storeCacheTtlMs <= 0) return yield* Store.load(sources, new Map());
     const nowMs = clock.currentTimeMillisUnsafe();
     const key = sources.map((s) => `${s.registered ? "1" : "0"}:${s.directory}`).join("\0");
     const hit = storeCache.get(key);
     if (hit !== undefined && nowMs < hit.expiresAtMs) return hit.library;
     const library = yield* Store.load(sources, parsed);
+    storeCache.delete(key);
     if (storeCache.size >= 64) {
       const oldest = storeCache.keys().next().value;
       if (oldest !== undefined) storeCache.delete(oldest);
     }
-    storeCache.set(key, { library, expiresAtMs: nowMs + storeCacheTtlMs });
+    storeCache.set(key, {
+      library,
+      expiresAtMs: clock.currentTimeMillisUnsafe() + storeCacheTtlMs,
+    });
+    yield* pruneStore();
     for (const root of Object.keys(library.owners)) {
-      yield* watchStoreDir(root);
+      if (!FiberMap.hasUnsafe(watchers, root)) yield* watchStoreDir(root);
     }
     return library;
   });
@@ -473,19 +490,15 @@ const make = Effect.gen(function* () {
     string,
     { readonly runId: string; readonly ready: Deferred.Deferred<void> }
   >();
-  // One client per Cue service URL, so its availability is shared by every moment on this machine.
-  const cueClients = new Map<string, CueClient>();
+  let activeCue: { url: string; client: CueClient } | undefined;
   const cueClient = (url: string) => {
-    let client = cueClients.get(url);
-    if (client === undefined) {
-      // A previous process may already have seen this URL fail. Start skipped until health returns.
-      const nowMs = () => clock.currentTimeMillisUnsafe();
-      client = new CueClient(httpTransport(url), nowMs, !state.cueDown(url), (available) => {
-        if (available) state.clearCueDown(url);
-        else state.markCueDown(url, nowMs() / 1000);
-      });
-      cueClients.set(url, client);
-    }
+    if (activeCue?.url === url) return activeCue.client;
+    const nowMs = () => clock.currentTimeMillisUnsafe();
+    const client = new CueClient(httpTransport(url), nowMs, !state.cueDown(url), (available) => {
+      if (available) state.clearCueDown(url);
+      else state.markCueDown(url, nowMs() / 1000);
+    });
+    activeCue = { url, client };
     return client;
   };
   const servingConfig = yield* Select.configFile;
@@ -855,11 +868,6 @@ const make = Effect.gen(function* () {
 
   yield* ServerActivation.forkParked(
     Effect.gen(function* () {
-      yield* sql`CREATE INDEX IF NOT EXISTS contextmd_running_native_thread_idx
-        ON orchestration_v2_projection_run_attempts (json_extract(payload_json, '$.nativeThreadId'))
-        WHERE status = 'running'`.pipe(
-        Effect.catchCause((cause) => Effect.logWarning("ContextMD index not created", { cause })),
-      );
       let lastPrunedAt = 0;
       let pruneBacklog = false;
       yield* nowSeconds.pipe(
@@ -874,19 +882,24 @@ const make = Effect.gen(function* () {
             }
           }),
         ),
+        Effect.andThen(pruneStore()),
         Effect.repeat(Schedule.spaced("30 seconds")),
       );
     }),
   );
   // An unavailable Cue service is probed until it answers again.
   yield* ServerActivation.forkParked(
-    Effect.suspend(() =>
-      Effect.forEach(
-        [...cueClients.values()].filter((c) => !c.isAvailable()),
-        (c) => Effect.promise(() => c.probe()),
-        { discard: true },
-      ),
-    ).pipe(
+    Effect.gen(function* () {
+      const current = activeCue;
+      if (!current || current.client.isAvailable()) return;
+      const config = yield* Select.loadConfig(servingConfig, configCache);
+      if (current !== activeCue) return;
+      if (config.cueUrl !== current.url) {
+        activeCue = undefined;
+        return;
+      }
+      yield* Effect.promise(() => current.client.probe());
+    }).pipe(
       Effect.catchCause((cause) => Effect.logWarning("ContextMD Cue probe failed", { cause })),
       Effect.repeat(Schedule.spaced(`${PROBE_SECONDS} seconds`)),
     ),
@@ -907,7 +920,7 @@ const make = Effect.gen(function* () {
     function* (session: string, kind?: string) {
       const rows = yield* sql<{ readonly run_id: string; readonly thread_id: string }>`
         SELECT DISTINCT run_id, thread_id FROM orchestration_v2_projection_run_attempts
-        WHERE status = 'running' AND json_extract(payload_json, '$.nativeThreadId') = ${session}`;
+        WHERE json_valid(payload_json) AND status = 'running' AND json_extract(payload_json, '$.nativeThreadId') = ${session}`;
       if (rows.length > 1) return { type: "ambiguous" } as RunJoin;
       if (rows.length === 1) {
         rememberJoinedRun(session, rows[0]!.run_id, rows[0]!.thread_id);
@@ -938,13 +951,11 @@ const make = Effect.gen(function* () {
           readonly completed_at: string | null;
         }>`
           SELECT run_id, thread_id, json_extract(payload_json, '$.completedAt') AS completed_at
-          FROM (
-            SELECT run_id, thread_id, payload_json
-            FROM orchestration_v2_projection_run_attempts
-            ORDER BY rowid DESC
-            LIMIT 64
-          )
-          WHERE json_extract(payload_json, '$.nativeThreadId') = ${session}
+          FROM orchestration_v2_projection_run_attempts
+          WHERE json_valid(payload_json) AND json_extract(payload_json, '$.nativeThreadId') = ${session}
+            AND json_extract(payload_json, '$.completedAt') IS NOT NULL
+          ORDER BY rowid DESC
+          LIMIT 64
         `;
         const inGrace = recentAttempts.filter(
           (row) =>
@@ -1118,6 +1129,14 @@ const make = Effect.gen(function* () {
         reply = yield* Effect.promise(() => client.collect(key, wait));
       } else {
         if (m.kind === "tool_failure") client.drop(key);
+        if (!client.isAvailable()) {
+          const skipped = { status: "not_called", ms: null, waitMs: 0 } as const;
+          const reply =
+            m.kind === "pre_tool"
+              ? client.start(key, { items: [], entries: [], moment: { kind: m.kind } })
+              : skipped;
+          return { moment: { reply, candidates: [] }, owners: library.owners };
+        }
         const req = yield* request(m.kind);
         if (!req.items.some(([kind]) => kind === "user")) {
           // Nothing to score: the thread has no user message (a session started outside Chromeria).

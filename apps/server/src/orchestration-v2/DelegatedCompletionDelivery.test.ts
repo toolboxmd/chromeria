@@ -2608,6 +2608,14 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         });
         yield* orchestrator.recoverDelegatedTasks.pipe(Effect.withTracer(tracer));
         assert.isFalse(statements.some((query) => query.includes("MIN(ordinal)")));
+        const runReads = statements.filter((query) =>
+          /SELECT\s+payload_json\s+FROM\s+orchestration_v2_projection_runs\b/.test(query),
+        );
+        assert.isNotEmpty(runReads);
+        assert.isFalse(
+          runReads.some((query) => !query.includes("run_id IN") && !query.includes("run_id =")),
+          runReads.join("\n"),
+        );
         // Shell metadata can reference messages without loading conversation payloads.
         const messageReads = statements.filter((query) =>
           /SELECT\s+payload_json\s+FROM\s+orchestration_v2_projection_messages/.test(query),

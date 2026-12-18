@@ -79,32 +79,36 @@ const make = Effect.gen(function* () {
         const temp = `${file}.tmp`;
         yield* fs.writeFileString(temp, Base64.encode(bytes), { mode: 0o600 });
         yield* fs.rename(temp, file);
-        const existing = (yield* fs.exists(publicPath))
-          ? yield* decodeCommitments(yield* fs.readFileString(publicPath))
-          : { stateDir, entries: [] };
-        const slots = [
-          ...input.value.provisional,
-          ...(input.value.active ? [input.value.active] : []),
-        ];
-        const commitments = [
-          ...existing.entries.filter((row) => row.key !== input.key),
-          ...slots.map((slot) => ({
-            key: input.key,
-            environmentId: slot.environmentId,
-            origin: slot.origin,
-            epoch: slot.epoch,
-            commitment: renewalCommitment(slot.current),
-          })),
-        ];
-        yield* fs.writeFileString(
-          `${publicPath}.tmp`,
-          yield* encodeCommitments({
-            stateDir,
-            entries: commitments,
-          }),
-          { mode: 0o600 },
+        yield* Effect.gen(function* () {
+          const existing = (yield* fs.exists(publicPath))
+            ? yield* decodeCommitments(yield* fs.readFileString(publicPath))
+            : { stateDir, entries: [] };
+          const slots = [
+            ...input.value.provisional,
+            ...(input.value.active ? [input.value.active] : []),
+          ];
+          const commitments = [
+            ...existing.entries.filter((row) => row.key !== input.key),
+            ...slots.map((slot) => ({
+              key: input.key,
+              environmentId: slot.environmentId,
+              origin: slot.origin,
+              epoch: slot.epoch,
+              commitment: renewalCommitment(slot.current),
+            })),
+          ];
+          yield* fs.writeFileString(
+            `${publicPath}.tmp`,
+            yield* encodeCommitments({
+              stateDir,
+              entries: commitments,
+            }),
+            { mode: 0o600 },
+          );
+          yield* fs.rename(`${publicPath}.tmp`, publicPath);
+        }).pipe(
+          Effect.catch(() => Effect.logWarning("Could not refresh desktop renewal commitments.")),
         );
-        yield* fs.rename(`${publicPath}.tmp`, publicPath);
         return true;
       }).pipe(Effect.mapError((cause) => new DesktopRenewalStorageError({ cause }))),
     );

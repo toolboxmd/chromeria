@@ -88,34 +88,40 @@ export const makeWightMode = Effect.fnUntraced(function* <E, R>(deps: {
   const lock = yield* Semaphore.make(1);
   let deadline: number | null = null;
   let timer: Fiber.Fiber<void, never> | undefined;
-  const reconcile = Effect.fn("WightMode.reconcile")(function* (): Effect.fn.Return<void, E, R> {
+  const reconcileUnlocked = Effect.fn("WightMode.reconcile")(function* (
+    threadId?: ThreadId,
+  ): Effect.fn.Return<void, E, R> {
     const settings = yield* deps.settings;
     const now = yield* Clock.currentTimeMillis;
-    const activations = wightActivations(settings);
-    const nextDeadline = activations
-      .flatMap(([, mode]) =>
-        mode.expiresAt !== null && mode.expiresAt > now ? [mode.expiresAt] : [],
-      )
-      .reduce<number | null>(
-        (earliest, time) => (earliest === null ? time : Math.min(earliest, time)),
-        null,
-      );
-    if (deadline !== nextDeadline) {
-      deadline = nextDeadline;
-      if (timer) yield* Fiber.interrupt(timer);
-      timer = undefined;
-      if (nextDeadline !== null) {
-        timer = yield* Effect.sleep(nextDeadline - now).pipe(
-          Effect.andThen(
-            Effect.sync(() => {
-              deadline = null;
-              timer = undefined;
-            }),
-          ),
-          Effect.andThen(Effect.suspend(() => reconcile())),
-          Effect.catchCause((cause) => Effect.logWarning("Wight timer failed", { cause })),
-          Effect.forkIn(scope),
+    const selected = threadId === undefined ? undefined : wightActivation(settings, threadId);
+    const activations: Array<readonly [string, WightMode]> =
+      threadId === undefined ? wightActivations(settings) : selected ? [[threadId, selected]] : [];
+    if (threadId === undefined) {
+      const nextDeadline = activations
+        .flatMap(([, mode]) =>
+          mode.expiresAt !== null && mode.expiresAt > now ? [mode.expiresAt] : [],
+        )
+        .reduce<number | null>(
+          (earliest, time) => (earliest === null ? time : Math.min(earliest, time)),
+          null,
         );
+      if (deadline !== nextDeadline) {
+        deadline = nextDeadline;
+        if (timer) yield* Fiber.interrupt(timer);
+        timer = undefined;
+        if (nextDeadline !== null) {
+          timer = yield* Effect.sleep(nextDeadline - now).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                deadline = null;
+                timer = undefined;
+              }),
+            ),
+            Effect.andThen(Effect.suspend(() => reconcile())),
+            Effect.catchCause((cause) => Effect.logWarning("Wight timer failed", { cause })),
+            Effect.forkIn(scope),
+          );
+        }
       }
     }
     if (activations.length === 0) return;
@@ -174,6 +180,8 @@ export const makeWightMode = Effect.fnUntraced(function* <E, R>(deps: {
         }),
       );
     }
-  }, lock.withPermits(1));
+  });
+  const reconcile = (id?: ThreadId): Effect.Effect<void, E, R> =>
+    lock.withPermits(1)(reconcileUnlocked(id));
   return { reconcile };
 });

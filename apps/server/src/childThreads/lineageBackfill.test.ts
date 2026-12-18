@@ -25,7 +25,7 @@ import {
   forkV1SnapshotLayer,
   vacuumForkV1Snapshot,
 } from "../persistence/forkV1Snapshot.testFixtures.ts";
-import { importedLineageRepairs } from "./lineageBackfill.ts";
+import { backfillImportedLineage, importedLineageRepairs } from "./lineageBackfill.ts";
 
 it.effect(
   "repairs imported descendants after partial failure without hydrating transcripts or linking orphans",
@@ -143,6 +143,10 @@ it.effect(
           yield* sql`SELECT imported_message_count FROM orchestration_v2_legacy_imports WHERE thread_id = 'sub.root.child'`,
           [{ imported_message_count: 1 }],
         );
+
+        // An unrelated projected thread need not be decodable for lineage repair.
+        yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = '{}' WHERE thread_id = 'ordinary'`;
+        yield* backfillImportedLineage();
 
         // A proposed imported link must not close an existing native cycle.
         const root = yield* projections.getThread(ThreadId.make("root"));

@@ -624,7 +624,9 @@ const make = Effect.gen(function* () {
       let source = input.purposeSource;
       if (input.purposeIntent?.intent.type === "inherit" && input.purposeParentRun !== undefined) {
         const parent = yield* threads
-          .getThreadRecords(input.purposeParentRun.threadId, ["runs"])
+          .getThreadRecords(input.purposeParentRun.threadId, ["runs"], {
+            runIds: [input.purposeParentRun.runId],
+          })
           .pipe(Effect.mapError(mapError(input, "read-receipt", threadId)));
         const parentRun = parent.runs.find(
           (candidate) => candidate.id === input.purposeParentRun?.runId,
@@ -1815,7 +1817,7 @@ const make = Effect.gen(function* () {
       ) {
         const source = input.purposeParentRun;
         const parent = yield* threads
-          .getThreadRecords(source.threadId, ["runs"])
+          .getThreadRecords(source.threadId, ["runs"], { runIds: [source.runId] })
           .pipe(Effect.mapError(mapError(input, "dispatch-message")));
         const run = parent.runs.find((candidate) => candidate.id === source.runId);
         if (run === undefined) {

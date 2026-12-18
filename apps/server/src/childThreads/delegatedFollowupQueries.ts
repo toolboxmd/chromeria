@@ -1,40 +1,65 @@
 import * as Schema from "effect/Schema";
 import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
-import type { ThreadId } from "@t3tools/contracts";
+import type { RunId, ThreadId } from "@t3tools/contracts";
 import type * as SqlClient from "effect/sql/SqlClient";
 
 const encodeThreadIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
+export const openDeliveryRuns = (sql: SqlClient.SqlClient, threadId: ThreadId) => sql<{
+  owner_id: RunId;
+  wake_id: RunId | null;
+  message_id: string;
+}>`
+  SELECT owner.run_id AS owner_id, message.run_id AS wake_id,
+    json_extract(owner.payload_json, '$.delegatedCompletion.delivery.messageId') AS message_id
+  FROM orchestration_v2_projection_runs owner
+  LEFT JOIN orchestration_v2_projection_messages message
+    ON message.message_id = json_extract(owner.payload_json, '$.delegatedCompletion.delivery.messageId')
+    AND message.thread_id = owner.thread_id
+  WHERE owner.thread_id = ${threadId}
+    AND CASE WHEN json_valid(owner.payload_json)
+      THEN json_type(owner.payload_json, '$.delegatedCompletion.delivery') = 'object'
+      ELSE 0 END
+`;
+
 /** Existing result recovery reads untransferred requested turns, including completed jobs. */
 export const delegatedFollowupRecoveryQuery = (sql: SqlClient.SqlClient) => sql`
   WITH subagent_children AS MATERIALIZED (
-    SELECT child.thread_id, child.payload_json
+    SELECT child.thread_id, json_extract(child.payload_json, '$.lineage.parentThreadId') AS parent_id
     FROM orchestration_v2_projection_threads AS child
+      INDEXED BY orchestration_v2_projection_threads_subagent_result_idx
     WHERE CASE WHEN json_valid(child.payload_json) THEN
       json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
       AND json_extract(child.payload_json, '$.lineage.parentThreadId') IS NOT NULL
       AND json_extract(child.payload_json, '$.forkedFrom.type') = 'node'
       ELSE 0 END
-  ), requested_work AS MATERIALIZED (
-    -- Task-tagged runs come from the delegated-task index; only untagged legacy runs need the rest.
-    SELECT requested.* FROM orchestration_v2_projection_runs AS requested
+  ), requested_runs AS (
+    SELECT thread_id, run_id, status, ordinal, payload_json FROM orchestration_v2_projection_runs
       INDEXED BY orchestration_v2_projection_runs_delegated_task_idx
-    WHERE requested.thread_id IN (SELECT thread_id FROM subagent_children)
-      AND json_valid(requested.payload_json)
-      AND json_extract(requested.payload_json, '$.delegatedTaskId') IS NOT NULL
-      AND json_extract(requested.payload_json, '$.restartCut.reason') IS NOT ${RESTART_CUT_REASONS.TASK_SETTLED}
-      AND requested.status IN ('completed', 'interrupted', 'failed', 'cancelled')
+    WHERE thread_id IN (SELECT thread_id FROM subagent_children)
+      AND json_valid(payload_json) AND json_extract(payload_json, '$.delegatedTaskId') IS NOT NULL
+      AND status IN ('completed', 'interrupted', 'failed', 'cancelled')
     UNION ALL
-    SELECT requested.* FROM orchestration_v2_projection_runs AS requested
-    WHERE requested.thread_id IN (SELECT thread_id FROM subagent_children)
-      AND NOT (json_valid(requested.payload_json)
-        AND json_extract(requested.payload_json, '$.delegatedTaskId') IS NOT NULL)
+    SELECT thread_id, run_id, status, ordinal, payload_json FROM orchestration_v2_projection_runs
+    WHERE thread_id IN (SELECT thread_id FROM subagent_children)
+      AND NOT (json_valid(payload_json) AND json_extract(payload_json, '$.delegatedTaskId') IS NOT NULL)
+      AND status IN ('completed', 'interrupted', 'failed', 'cancelled')
+  ), requested_work AS MATERIALIZED (
+    SELECT requested.* FROM requested_runs requested
+    JOIN subagent_children child ON child.thread_id = requested.thread_id
+    WHERE NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_context_transfers AS result
+      WHERE result.source_thread_id = child.thread_id
+        AND result.target_thread_id = child.parent_id
+        AND result.type = 'subagent_result'
+        AND (json_extract(result.payload_json, '$.sourcePoint.runId') = requested.run_id
+          OR json_extract(result.payload_json, '$.sourcePoint.runId') IS NULL)
+    )
       AND json_extract(requested.payload_json, '$.restartCut.reason') IS NOT ${RESTART_CUT_REASONS.TASK_SETTLED}
-      AND requested.status IN ('completed', 'interrupted', 'failed', 'cancelled')
   )
   SELECT DISTINCT child.thread_id
-  FROM subagent_children AS child
-  JOIN requested_work AS requested ON requested.thread_id = child.thread_id
+  FROM requested_work AS requested
+  JOIN orchestration_v2_projection_threads AS child ON child.thread_id = requested.thread_id
   JOIN orchestration_v2_projection_subagents AS task
     ON task.child_thread_id = child.thread_id
     AND (
@@ -70,14 +95,6 @@ export const delegatedFollowupRecoveryQuery = (sql: SqlClient.SqlClient) => sql`
       WHERE continuation.effect_id = 'effect:restart-continuation:' || requested.run_id
         AND continuation.status IN ('pending', 'running')
     )
-    AND NOT EXISTS (
-      SELECT 1 FROM orchestration_v2_projection_context_transfers AS result
-      WHERE result.source_thread_id = child.thread_id
-        AND result.target_thread_id = task.thread_id
-        AND result.type = 'subagent_result'
-        AND (json_extract(result.payload_json, '$.sourcePoint.runId') = requested.run_id
-          OR json_extract(result.payload_json, '$.sourcePoint.runId') IS NULL)
-    )
   UNION
   -- Native first-result recovery also covers children whose task metadata is absent.
   SELECT child.thread_id FROM subagent_children AS child
@@ -85,7 +102,7 @@ export const delegatedFollowupRecoveryQuery = (sql: SqlClient.SqlClient) => sql`
   WHERE NOT EXISTS (
     SELECT 1 FROM orchestration_v2_projection_context_transfers AS result
     WHERE result.source_thread_id = child.thread_id
-      AND result.target_thread_id = json_extract(child.payload_json, '$.lineage.parentThreadId')
+      AND result.target_thread_id = child.parent_id
       AND result.type = 'subagent_result'
   )
   AND (SELECT status FROM orchestration_v2_projection_runs AS latest
@@ -139,7 +156,7 @@ export const delegatedFollowupRecoveryQuery = (sql: SqlClient.SqlClient) => sql`
       AND NOT EXISTS (
         SELECT 1 FROM orchestration_v2_projection_context_transfers AS transfer
         WHERE transfer.source_thread_id = child.thread_id
-          AND transfer.target_thread_id = json_extract(child.payload_json, '$.lineage.parentThreadId')
+          AND transfer.target_thread_id = child.parent_id
           AND transfer.type = 'subagent_result'
           AND json_extract(transfer.payload_json, '$.sourcePoint.runId') = result.run_id
       )

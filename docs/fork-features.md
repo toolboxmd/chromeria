@@ -608,6 +608,7 @@ only when that file set changes; this is not an exhaustive history of follow-ups
   "issues": ["https://github.com/toolboxmd/chromeria/issues/167"],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/fork/v2...port/167-foundation"],
   "newFiles": [
+    "apps/server/src/persistence/Migrations/162_ThreadRecoveryIndexes.ts",
     "apps/server/src/orchestration-v2/forkProjectionCompaction.test.ts",
     "apps/server/src/orchestration-v2/forkProjectionCompaction.ts",
     "apps/server/src/persistence/forkV1Backfills.test.ts",
@@ -621,6 +622,9 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/mobile/src/persistence/mobile-database.test.ts",
     "apps/mobile/src/persistence/mobile-database.ts",
     "apps/server/src/orchestration-v2/ProjectionMaintenance.ts",
+    "apps/server/src/orchestration-v2/ProjectionRecovery.test.ts",
+    "apps/server/src/persistence/Migrations.ts",
+    "apps/server/src/persistence/reconcileV2PreviewMigration.test.ts",
     "apps/server/src/persistence/initializeV2Database.test.ts",
     "apps/server/src/config.ts",
     "apps/server/src/orchestration-v2/ThreadPullRequestService.test.ts",
@@ -2391,7 +2395,10 @@ sources and reasons.
   "issues": ["https://github.com/toolboxmd/chromeria/issues/249"],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/261"],
   "newFiles": [],
-  "upstreamFiles": ["apps/server/src/auth/ServerSecretStore.test.ts"],
+  "upstreamFiles": [
+    "apps/server/src/auth/ServerSecretStore.test.ts",
+    "apps/server/src/auth/ServerSecretStore.ts"
+  ],
   "sharedFiles": [],
   "keywords": ["getOrCreateRandom", "fileSystem.link", "half-written secret"]
 }

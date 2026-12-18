@@ -48,14 +48,12 @@ export function makeStaleTurnDetectorState() {
       const wake =
         previousTick !== undefined &&
         (Math.abs(now - previousTick.wall - (monotonic - previousTick.monotonic)) > 1_000 ||
-          monotonic - previousTick.monotonic > 2_500 ||
           now < previousTick.wall);
       previousTick = { wall: now, monotonic };
       const active = new Set(lives.map((live) => live.threadId));
       for (const threadId of watched.keys()) if (!active.has(threadId)) watched.delete(threadId);
       for (const live of lives) {
         const state = watch(live);
-        // Host sleep or a suspended event loop is not evidence of provider silence.
         if (wake || live.openTool !== null) state.silenceFrom = now;
       }
     },

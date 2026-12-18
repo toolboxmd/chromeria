@@ -3,7 +3,6 @@ import {
   MessageId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
-  type RunId,
 } from "@t3tools/contracts";
 
 import { memberOf, whiteOf, type SpectrumRound, type SpectrumState } from "./state.ts";
@@ -122,29 +121,6 @@ export function bindRun(
   };
 }
 
-/** Prism's persisted retry relation is the only authority to replace a binding. */
-export function continueRun(
-  round: SpectrumRound,
-  input: {
-    readonly generation: number;
-    readonly sourceRunId: RunId;
-    readonly run: OrchestrationV2Run;
-  },
-): SpectrumRound {
-  if (input.generation !== round.generation) return round;
-  const index = round.slots.findIndex(
-    (slot) =>
-      slot.threadId === input.run.threadId &&
-      slot.runId === input.sourceRunId &&
-      slot.replyIds === null,
-  );
-  if (index === -1) return round;
-  return {
-    ...round,
-    slots: round.slots.map((slot, i) => (i === index ? { ...slot, runId: input.run.id } : slot)),
-  };
-}
-
 /** Caller supplies full run-scoped records, with source order retained by the read. */
 export function acceptReply(
   round: SpectrumRound,
@@ -152,7 +128,6 @@ export function acceptReply(
     readonly generation: number;
     readonly run: OrchestrationV2Run;
     readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
-    readonly recoveryPending: boolean;
   },
 ):
   | { readonly type: "ignored" | "waiting" }
@@ -168,7 +143,6 @@ export function acceptReply(
       slot.threadId === input.run.threadId && slot.runId === input.run.id && slot.replyIds === null,
   );
   if (index === -1) return { type: "ignored" };
-  if (input.recoveryPending) return { type: "waiting" };
   const outcome = runOutcome(input.run);
   if (["failed", "interrupted", "cancelled", "rolled_back"].includes(outcome)) {
     return { type: "failed", reason: "run-ended" };

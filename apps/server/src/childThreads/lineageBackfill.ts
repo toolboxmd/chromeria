@@ -10,6 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
 import { ForkV1BackfillStepError } from "../persistence/forkV1Backfills.ts";
 
+const encodeThreadIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodeThread = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadJson),
 );
@@ -68,16 +69,33 @@ export const backfillImportedLineage = Effect.fn("childThreads.backfillImportedL
   function* () {
     const sql = yield* SqlClient.SqlClient;
     const sink = yield* EventSinkV2;
-    const rows = yield* sql<{
-      payload_json: string;
-    }>`SELECT payload_json FROM orchestration_v2_projection_threads`;
-    const threads = yield* Effect.forEach(rows, (row) =>
+    const candidates = yield* sql<{ payload_json: string }>`
+      SELECT payload_json FROM orchestration_v2_projection_threads
+      WHERE thread_id GLOB 'sub.*.*' AND json_valid(payload_json)
+        AND json_extract(payload_json, '$.historyOrigin') = 'v1_import'
+        AND json_extract(payload_json, '$.lineage.parentThreadId') IS NULL
+    `;
+    if (candidates.length === 0) return;
+    const decode = (row: { payload_json: string }) =>
       decodeThread(row.payload_json).pipe(
         Effect.mapError(
           (cause) => new ForkV1BackfillStepError({ cause, backfillId: lineageBackfillId }),
         ),
-      ),
-    );
+      );
+    const threads = yield* Effect.forEach(candidates, decode);
+    const parents = [...new Set(threads.map(importedParentId).filter((id) => id !== null))];
+    if (parents.length === 0) return;
+    const ancestors = yield* sql<{ payload_json: string }>`
+      WITH RECURSIVE ancestry(thread_id) AS (
+        SELECT value FROM json_each(${encodeThreadIds(parents)})
+        UNION
+        SELECT json_extract(t.payload_json, '$.lineage.parentThreadId')
+        FROM ancestry a JOIN orchestration_v2_projection_threads t ON t.thread_id = a.thread_id
+        WHERE json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+      )
+      SELECT t.payload_json FROM ancestry a JOIN orchestration_v2_projection_threads t ON t.thread_id = a.thread_id
+    `;
+    threads.push(...(yield* Effect.forEach(ancestors, decode)));
     for (const thread of importedLineageRepairs(threads)) {
       yield* sink.write({
         events: [

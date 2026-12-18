@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -63,6 +64,7 @@ const layerConcurrentCreateSecretStore = () =>
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerSecretStore.layer", (it) => {
   it.effect("never exposes a secret before its bytes are written", () =>
     Effect.gen(function* () {
+      let syncedEntries: ReadonlyArray<string> = [];
       const writing = yield* Deferred.make<void>();
       const readDone = yield* Deferred.make<void>();
       const layerPausedWriteFileSystem = Layer.effect(
@@ -74,15 +76,25 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerSecretStor
             ...fileSystem,
             open: (path, options) =>
               fileSystem.open(path, options).pipe(
-                Effect.map((file) =>
-                  Object.assign(Object.create(file) as FileSystem.File, {
+                Effect.map((file) => {
+                  if (!path.endsWith(".tmp")) {
+                    return Object.defineProperty(file, "sync", {
+                      value: file.sync.pipe(
+                        Effect.andThen(fileSystem.readDirectory(path)),
+                        Effect.map((entries) => {
+                          syncedEntries = entries;
+                        }),
+                      ),
+                    });
+                  }
+                  return Object.assign(Object.create(file) as FileSystem.File, {
                     writeAll: (buffer: Uint8Array) =>
                       Deferred.succeed(writing, void 0).pipe(
                         Effect.andThen(Deferred.await(readDone)),
                         Effect.andThen(file.writeAll(buffer)),
                       ),
-                  }),
-                ),
+                  });
+                }),
               ),
           } satisfies FileSystem.FileSystem;
         }),
@@ -99,6 +111,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerSecretStor
         yield* Fiber.join(creating);
 
         assert.isTrue(Option.isNone(midWrite));
+        if ((yield* HostProcess.Platform) !== "win32") {
+          assert.include(syncedEntries, "session-signing-key.bin");
+          assert.isTrue(syncedEntries.some((name) => name.endsWith(".tmp")));
+        }
         const persisted = Option.getOrThrow(yield* secretStore.get("session-signing-key"));
         assert.deepEqual(Array.from(persisted), Array.from(value));
       }).pipe(

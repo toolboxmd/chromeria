@@ -306,6 +306,7 @@ packages/provider-grok/src/server/adapter.ts
 apps/web/src/components/chat/MermaidDiagram.tsx
 apps/server/src/cli/invocation.test.ts
 apps/server/src/auth/ServerSecretStore.test.ts
+apps/server/src/auth/ServerSecretStore.ts
 
 # Exports used by carried fork instructions and ACP regressions.
 packages/shared/package.json
@@ -509,6 +510,9 @@ packages/shared/src/orchestrationV2PendingBackgroundWork.test.ts
 packages/shared/src/orchestrationV2PendingBackgroundWork.ts
 
 apps/server/src/orchestration-v2/ProjectionMaintenance.ts
+apps/server/src/orchestration-v2/ProjectionRecovery.test.ts
+apps/server/src/persistence/Migrations.ts
+apps/server/src/persistence/reconcileV2PreviewMigration.test.ts
 packages/source-control-github/package.json
 apps/server/src/sourceControl/builtInDrivers.ts
 apps/web/src/components/chat/RightPanelSurfaceContent.tsx

@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Statement from "effect/sql/Statement";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -336,7 +337,26 @@ it.effect(
         `;
       }
 
-      assert.equal(yield* compactSettledToolOutputs(sql, now), 2);
+      const replaceOutput = sql`
+        UPDATE orchestration_v2_projection_turn_items SET payload_json = '{"output":"newer"}'
+        WHERE turn_item_id = 'eligible-1'
+      `.pipe(Effect.orDie, Effect.asVoid);
+      const cursor = {};
+      assert.equal(yield* compactSettledToolOutputs(sql, now, Effect.void, cursor), 0);
+      const race: Statement.Transformer = (statement) =>
+        statement.compile()[0].includes("UPDATE orchestration_v2_projection_turn_items")
+          ? replaceOutput.pipe(
+              Effect.provideService(Statement.CurrentTransformer, (s) => Effect.succeed(s)),
+              Effect.as(statement),
+            )
+          : Effect.succeed(statement);
+      const count = yield* compactSettledToolOutputs(sql, now, Effect.void, cursor).pipe(
+        Effect.provideService(Statement.CurrentTransformer, race),
+      );
+      assert.equal(count, 1);
+      const [saved] =
+        yield* sql`SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'eligible-1'`;
+      assert.equal(saved?.payload_json, '{"output":"newer"}');
       assert.equal(yield* compactSettledToolOutputs(sql, now), 0);
     }).pipe(Effect.provide(Sqlite.layerMemory)),
 );

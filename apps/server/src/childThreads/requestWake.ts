@@ -5,9 +5,10 @@ import {
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2Subagent,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Option from "effect/Option";
 import { CommandReceiptStoreV2 } from "../orchestration-v2/CommandReceiptStore.ts";
 
@@ -33,8 +34,6 @@ export const reconcileChildRequests = Effect.fn("childThreads.reconcileRequests"
   const serialization = yield* ThreadCommandExecutor;
   const receiptsStore = yield* CommandReceiptStoreV2;
   const child = yield* projections.getThreadRecords(childId, ["runtimeRequests"]);
-  // Startup runs this for every subagent thread; without requests to deliver,
-  // loading the ancestors only reads large parent threads once per child.
   if (child.runtimeRequests.every(isUndeliveredKind)) return;
   const ancestors: Array<ThreadId> = [];
   const seen = new Set<ThreadId>([childId]);
@@ -137,6 +136,17 @@ export const reconcileChildRequests = Effect.fn("childThreads.reconcileRequests"
   }
 });
 
+export const childRequestHistory = Effect.fn("childThreads.requestHistory")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  return yield* sql<{ thread_id: string }>`
+      SELECT child.thread_id
+      FROM (SELECT DISTINCT thread_id FROM orchestration_v2_projection_runtime_requests) history
+      CROSS JOIN orchestration_v2_projection_threads child ON child.thread_id = history.thread_id
+      WHERE child.deleted_at IS NULL AND json_valid(child.payload_json)
+        AND json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+    `;
+});
+
 export const reconcilePendingChildRequests = Effect.fn("childThreads.reconcilePendingRequests")(
   function* <E>(
     dispatch: (command: OrchestrationV2ServerCommand) => Effect.Effect<unknown, E>,
@@ -145,12 +155,13 @@ export const reconcilePendingChildRequests = Effect.fn("childThreads.reconcilePe
       request: OrchestrationV2RuntimeRequest,
     ) => Effect.Effect<unknown, E>,
   ) {
-    const projections = yield* ProjectionStoreV2;
-    const snapshot = yield* projections.getShellSnapshot();
-    for (const thread of [...snapshot.threads, ...snapshot.archivedThreads]) {
-      if (thread.lineage.relationshipToParent === "subagent")
-        yield* reconcileChildRequests(thread.id, dispatch, reconcileNativeQuestion);
-    }
+    const children = yield* childRequestHistory();
+    for (const child of children)
+      yield* reconcileChildRequests(
+        ThreadId.make(child.thread_id),
+        dispatch,
+        reconcileNativeQuestion,
+      );
   },
 );
 
