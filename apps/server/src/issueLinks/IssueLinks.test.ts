@@ -73,7 +73,7 @@ const servicesOver = <E, R>(database: Layer.Layer<SqlClient.SqlClient, E, R>) =>
 const services = servicesOver(SqlitePersistence.layerMemory);
 const coldServices = IssueLinks.layer.pipe(
   Layer.provide(closingReferences),
-  Layer.provideMerge(readLayer(IDENTITIES, {})),
+  Layer.provideMerge(readLayer(IDENTITIES, {}, "/work/offline")),
   Layer.provideMerge(v2Stores(SqlitePersistence.layerMemory)),
 );
 
@@ -147,6 +147,7 @@ describe("IssueLinks", () => {
   it.effect("finds branch-linked threads while project identity caches are cold", () =>
     Effect.gen(function* () {
       yield* seed;
+      yield* insertProject("offline", "/work/offline");
       expect(yield* threadsFor(issue(28), issue(28, "acme/api"))).toEqual([
         [[THREAD, ["branch"]]],
         [["thread-api", ["branch"]]],

@@ -111,25 +111,18 @@ interface StoredRow {
   readonly linkedAt: string;
 }
 
-/**
- * A thread as Issue links read it, straight from the V2 thread projection the
- * way upstream's `pullRequest/linkedThreads.ts` reads it: one pass over the table instead of a
- * shell snapshot per read.
- */
 interface ThreadRow {
   readonly threadId: string;
   readonly projectId: string;
   readonly title: string;
   readonly archivedAt: string | null;
-  readonly deletedAt: string | null;
   readonly updatedAt: string;
   readonly branch: string | null;
-  readonly parentThreadId: string | null;
-  readonly relationshipToParent: string | null;
   readonly pullRequestsJson: string | null;
   readonly linkedPullRequestJson: string | null;
 }
 
+const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodePullRequests = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(ThreadPullRequestLink)),
 );
@@ -193,35 +186,6 @@ const storedOf = (row: StoredRow): StoredIssueLink => ({
   linkedAt: row.linkedAt,
 });
 
-/**
- * Threads `threadId` spawned, directly or through other spawned threads, in spawn order. Only
- * unbroken subagent links count: a conversation fork and anything below it are not the thread's
- * work. This is the V1 fork's rule, which rolled up only `sub.<parent>.<suffix>` threads the
- * threads toolkit spawned (`isDescendantThreadId`); V1 had no conversation forks.
- */
-function descendantRowsOf(rows: ReadonlyArray<ThreadRow>, threadId: string): Array<ThreadRow> {
-  const children = groupBy(
-    rows.filter((row) => row.relationshipToParent === "subagent" && row.parentThreadId !== null),
-    (row) => row.parentThreadId!,
-  );
-  const descendants: ThreadRow[] = [];
-  const seen = new Set([threadId]);
-  const queue = [threadId];
-  while (queue.length > 0) {
-    for (const child of children.get(queue.shift()!) ?? []) {
-      if (seen.has(child.threadId)) continue;
-      seen.add(child.threadId);
-      if (child.deletedAt === null) descendants.push(child);
-      queue.push(child.threadId);
-    }
-  }
-  // Rows arrive in creation order, so this keeps spawn order across depths.
-  const order = new Map(rows.map((row, index) => [row.threadId, index]));
-  return descendants.toSorted(
-    (left, right) => order.get(left.threadId)! - order.get(right.threadId)!,
-  );
-}
-
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -254,20 +218,32 @@ const make = Effect.gen(function* () {
       WHERE thread_id = ${threadId}
     `.pipe(Effect.map((rows) => rows.map(storedOf)));
 
-  const threadRows = (includeDeleted: boolean) => sql<ThreadRow>`
+  // Match the recursive CTE's text affinity so SQLite seeks the parent index at each step.
+  const parentId = sql`CAST(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.parentThreadId') END AS TEXT)`;
+  const subagent = sql`(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.relationshipToParent') END) = 'subagent'`;
+  const taskBranch = sql`(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.branch') END) GLOB '*/[0-9]*-*'`;
+  // Migration 064 canonicalizes legacy links. Match the partial index in migration 124.
+  const hasPullRequest = sql`(CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.pullRequests[0]') END) IS NOT NULL`;
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS idx_fork_issue_subagents
+    ON orchestration_v2_projection_threads(${parentId}) WHERE ${subagent}
+  `;
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS idx_fork_issue_branches
+    ON orchestration_v2_projection_threads(project_id, thread_id)
+    WHERE deleted_at IS NULL AND ${taskBranch}
+  `;
+
+  const threadRows = sql<ThreadRow>`
     SELECT thread_id AS "threadId", project_id AS "projectId", title,
-      archived_at AS "archivedAt", deleted_at AS "deletedAt", updated_at AS "updatedAt",
+      archived_at AS "archivedAt", updated_at AS "updatedAt",
       json_extract(payload_json, '$.branch') AS branch,
-      json_extract(payload_json, '$.lineage.parentThreadId') AS "parentThreadId",
-      json_extract(payload_json, '$.lineage.relationshipToParent') AS "relationshipToParent",
       json_extract(payload_json, '$.pullRequests') AS "pullRequestsJson",
       json_extract(payload_json, '$.linkedPullRequest') AS "linkedPullRequestJson"
     FROM orchestration_v2_projection_threads
-    WHERE ${includeDeleted ? sql`1` : sql`deleted_at IS NULL`}
-    ORDER BY created_at, thread_id
+    WHERE deleted_at IS NULL
   `;
-  /** Every live thread, archived ones included, oldest first. */
-  const liveThreads = threadRows(false);
+  const pullRequestThreads = sql<ThreadRow>`${threadRows} AND ${hasPullRequest}`;
 
   /** Each active project's GitHub repository (a fork checkout's own), by project id. */
   const projectRepositories = projects.listShells().pipe(
@@ -278,7 +254,9 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const identity =
               project.repositoryIdentity ??
-              (yield* repositoryIdentities.resolve(project.workspaceRoot));
+              (yield* repositoryIdentities
+                .resolve(project.workspaceRoot)
+                .pipe(Effect.orElseSucceed(() => null)));
             return [project.id as string, gitHubRepositoryOf(identity)] as const;
           }),
         { concurrency: 16 },
@@ -309,7 +287,17 @@ const make = Effect.gen(function* () {
    */
   const descendantLinks = Effect.fn("IssueLinks.descendantLinks")(function* (threadId: ThreadId) {
     // Deleted threads still connect living descendants to their ancestors, as in Stop traversal.
-    const descendants = descendantRowsOf(yield* threadRows(true), threadId);
+    const descendants = yield* sql<ThreadRow>`
+      WITH RECURSIVE tree(id) AS (
+        SELECT ${threadId}
+        UNION
+        SELECT thread_id FROM tree JOIN orchestration_v2_projection_threads
+          ON ${parentId} = tree.id
+        WHERE ${subagent}
+      )
+      ${threadRows} AND thread_id IN (SELECT id FROM tree) AND thread_id != ${threadId}
+      ORDER BY created_at, thread_id
+    `;
     if (descendants.length === 0) return [];
     const storedRows = yield* sql<StoredRow & { readonly threadId: string }>`
       SELECT thread_id AS "threadId", host, repository, number, url, source,
@@ -389,12 +377,13 @@ const make = Effect.gen(function* () {
     const cutoff = DateTime.formatIso(DateTime.makeUnsafe(now - STALE_LINK_TTL_MS));
     yield* sql`
       DELETE FROM fork_thread_issue_links
-      WHERE thread_id IN (
-          SELECT thread_id FROM orchestration_v2_projection_threads
-          WHERE deleted_at IS NOT NULL AND deleted_at < ${cutoff}
-        )
-        OR (linked_at < ${cutoff}
-          AND thread_id NOT IN (SELECT thread_id FROM orchestration_v2_projection_threads))
+      WHERE EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_threads t
+        WHERE t.thread_id = fork_thread_issue_links.thread_id AND t.deleted_at < ${cutoff}
+      ) OR (linked_at < ${cutoff} AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_threads t
+        WHERE t.thread_id = fork_thread_issue_links.thread_id
+      ))
     `;
   });
 
@@ -423,8 +412,7 @@ const make = Effect.gen(function* () {
       return created;
     };
 
-    const threads = yield* liveThreads;
-    const threadsById = new Map(threads.map((row) => [row.threadId, row]));
+    const storedByThread = new Map<string, StoredIssueLink[]>();
 
     const repositories = groupBy(issues, ({ key }) => `${key.host}\0${key.repository}`);
     for (const group of repositories.values()) {
@@ -437,9 +425,9 @@ const make = Effect.gen(function* () {
         WHERE host = ${host} AND repository = ${repository} AND ${sql.in("number", numbers)}
       `;
       for (const stored of storedRows) {
-        const row = threadsById.get(stored.threadId);
-        if (row === undefined) continue;
-        entry({ host, repository, number: stored.number }, row)?.stored.push(storedOf(stored));
+        const links = storedByThread.get(stored.threadId) ?? [];
+        links.push(storedOf(stored));
+        storedByThread.set(stored.threadId, links);
       }
     }
 
@@ -456,7 +444,28 @@ const make = Effect.gen(function* () {
       ),
       (pullRequest) => `${pullRequest.host}/${pullRequest.repository}#${pullRequest.number}`,
     );
+    const threads = yield* sql<ThreadRow>`
+      ${threadRows} AND thread_id IN (
+        SELECT value FROM json_each(${encodeIds([...storedByThread.keys()])})
+        UNION ALL
+        SELECT thread_id FROM orchestration_v2_projection_threads
+        WHERE deleted_at IS NULL AND ${taskBranch}
+          AND project_id IN (SELECT value FROM json_each(${encodeIds([...repositoryProjects.keys()])}))
+        ${
+          closingByPullRequest.size === 0
+            ? sql``
+            : sql`
+          UNION ALL
+          SELECT thread_id FROM orchestration_v2_projection_threads
+          WHERE deleted_at IS NULL AND ${hasPullRequest}
+        `
+        }
+      )
+    `;
     for (const row of threads) {
+      for (const stored of storedByThread.get(row.threadId) ?? []) {
+        entry(stored.key, row)?.stored.push(stored);
+      }
       const project = repositoryProjects.get(row.projectId);
       const number = project === undefined ? null : issueNumberFromBranch(row.branch);
       if (project !== undefined && number !== null) {
@@ -516,7 +525,7 @@ const make = Effect.gen(function* () {
         WHERE host = ${normalizedHost} AND source != 'dismissed'
       `).map((row) => row.threadId),
     );
-    const candidates = (yield* liveThreads).flatMap((row) =>
+    const candidates = (yield* pullRequestThreads).flatMap((row) =>
       storedThreads.has(row.threadId) || issueNumberFromBranch(row.branch) !== null
         ? pullRequestKeysOf(row).filter((pullRequest) => pullRequest.host === normalizedHost)
         : [],

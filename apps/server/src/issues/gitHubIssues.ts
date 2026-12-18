@@ -36,7 +36,13 @@ const REVIEW_MARK_CONTEXT = "review/independent";
 // which keeps them private; the Issues search quotes typed text exactly the same way.
 
 /** What a repository selector may hold before it goes into a search as itself. */
-const SEARCH_REPOSITORY = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+export function isIssueRepository(repository: string): boolean {
+  const segments = repository.split("/");
+  return (
+    segments.length === 2 &&
+    segments.every((part) => part !== "." && part !== ".." && /^[A-Za-z0-9._-]+$/u.test(part))
+  );
+}
 
 /** The reader's words as one literal phrase, so nothing typed becomes a qualifier. */
 function searchPhrase(query: string): string {
@@ -73,7 +79,7 @@ export function issueSearchQuery(input: {
 }): string | null {
   if (input.repositories.length === 0) return null;
   const repositories = input.repositories.map((repository) => repository.trim());
-  if (!repositories.every((repository) => SEARCH_REPOSITORY.test(repository))) return null;
+  if (!repositories.every(isIssueRepository)) return null;
   const query = input.query?.trim() ?? "";
   return [
     "is:issue",
@@ -102,7 +108,7 @@ export function issueCountsGraphQlDocument(input: {
   readonly since: string;
 }): GraphQlDocument | null {
   const chunks = input.chunks.map((chunk) => chunk.map((repository) => repository.trim()));
-  if (!chunks.flat().every((repository) => SEARCH_REPOSITORY.test(repository))) return null;
+  if (!chunks.flat().every(isIssueRepository)) return null;
   return aliasedGraphQlDocument({
     operation: "query",
     name: "IssueCounts",
@@ -142,6 +148,13 @@ export function issueCountsOf(
   return totals;
 }
 
+const LABEL_FIELDS = "pageInfo { hasNextPage endCursor } nodes { name color }";
+export const ISSUE_LABELS_QUERY = `query IssueLabels($owner: String!, $name: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) { labels(first: 100, after: $after) { ${LABEL_FIELDS} } }
+  }
+}`;
+
 const LINK_FIELDS = "number title url state stateReason repository { nameWithOwner }";
 
 const STATE_COUNTS = "{ state count }";
@@ -158,7 +171,7 @@ const PULL_REQUEST_FIELDS = `number url state isDraft headRefName headRefOid rep
 /** An Issue's or pull request's URL, or null when a part could not name a real one. */
 function resourceUrl(host: string, repository: string, kind: "issues" | "pull", number: number) {
   return /^[a-z0-9.-]+(?::\d+)?$/iu.test(host) &&
-    SEARCH_REPOSITORY.test(repository) &&
+    isIssueRepository(repository) &&
     Number.isSafeInteger(number) &&
     number >= 1
     ? `https://${host}/${repository}/${kind}/${number}`
@@ -343,7 +356,7 @@ export function issueSearchGraphQlDocument(input: {
         createdAt
         updatedAt
         author { login }
-        labels(first: 20) { nodes { name color } }
+        labels(first: 20) { ${LABEL_FIELDS} }
         milestone { title }
         comments { totalCount }
         parent { ${LINK_FIELDS} }
@@ -436,14 +449,30 @@ const ClosingPullRequestNode = Schema.Struct({
 });
 type ClosingPullRequestNode = typeof ClosingPullRequestNode.Type;
 
+const PageInfo = Schema.Struct({
+  hasNextPage: Schema.Boolean,
+  endCursor: Schema.NullOr(Schema.String),
+});
+const Labels = Schema.Struct({
+  pageInfo: PageInfo,
+  nodes: Schema.Array(Schema.Struct({ name: Schema.String, color: Schema.String })),
+});
+export const decodeIssueLabelsJson = Schema.decodeUnknownResult(
+  Schema.fromJsonString(
+    Schema.Struct({
+      data: Schema.Struct({
+        repository: Schema.Struct({ issue: Schema.Struct({ labels: Labels }) }),
+      }),
+    }),
+  ),
+);
+
 const SearchNode = Schema.Struct({
   ...LinkNode.fields,
   createdAt: Schema.String,
   updatedAt: Schema.String,
   author: Actor,
-  labels: Schema.Struct({
-    nodes: Schema.Array(Schema.Struct({ name: Schema.String, color: Schema.String })),
-  }),
+  labels: Labels,
   milestone: Schema.NullOr(Schema.Struct({ title: Schema.String })),
   comments: Schema.Struct({ totalCount: Schema.Number }),
   parent: Schema.NullOr(LinkNode),
@@ -460,10 +489,7 @@ const IssueSearchJson = Schema.Struct({
     viewer: Schema.Struct({ login: Schema.String }),
     search: Schema.Struct({
       issueCount: Schema.Number,
-      pageInfo: Schema.Struct({
-        hasNextPage: Schema.Boolean,
-        endCursor: Schema.NullOr(Schema.String),
-      }),
+      pageInfo: PageInfo,
       // `is:issue` keeps pull requests out, so every node is an Issue.
       nodes: Schema.Array(SearchNode),
     }),
