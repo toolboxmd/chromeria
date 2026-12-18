@@ -1060,6 +1060,7 @@ const make = Effect.gen(function* () {
   type Coverage = ReadonlyMap<string, Automation.AcceptedGraph["records"][number]> & {
     readonly executions: ReadonlySet<string>;
     readonly callerThreadId?: ThreadId | undefined;
+    readonly hasActiveLaunch?: boolean;
   };
   const emptyCoverage = (): Coverage =>
     Object.assign(new Map<string, Automation.AcceptedGraph["records"][number]>(), {
@@ -1237,7 +1238,7 @@ const make = Effect.gen(function* () {
   // run authority and cannot borrow the destination's independent lifetime.
   const activeLaunch = Effect.fn("PeerAuthority.activeLaunch")(function* (
     recordId: string,
-    callerThreadId?: ThreadId,
+    coverage: Coverage,
   ) {
     // The creation binding predates any descendants that inherit the same record.
     const [birth] = yield* sql<{
@@ -1248,9 +1249,9 @@ const make = Effect.gen(function* () {
     if (birth === undefined) return undefined;
     // A local child can keep working while its launcher is idle. Never borrow
     // the activity of a parent or sibling for a known caller.
-    const threadId = callerThreadId ?? birth.thread_id;
+    const threadId = coverage.callerThreadId ?? birth.thread_id;
     const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
-    if (target?.activeRunId == null || target.deletedAt !== null || target.archivedAt !== null)
+    if (target === null || target.deletedAt !== null || target.archivedAt !== null)
       return undefined;
     const visited = new Set<ThreadId>();
     let current = target;
@@ -1269,7 +1270,11 @@ const make = Effect.gen(function* () {
       current = parent;
     }
     const runId = target.activeRunId;
-    if (!(yield* isOwnerRun(threadId, runId, recordId))) return undefined;
+    // An idle launcher can carry activity only from its verified remote target.
+    if (
+      runId === null ? !coverage.hasActiveLaunch : !(yield* isOwnerRun(threadId, runId, recordId))
+    )
+      return undefined;
     return { threadId: birth.thread_id, runId };
   });
   const assertPinnedOwnerRun = Effect.fn("PeerAuthority.assertPinnedOwnerRun")(function* (
@@ -1622,7 +1627,7 @@ const make = Effect.gen(function* () {
           retainedSchedule === undefined &&
           supersededBy === undefined &&
           record.envelope.pair === undefined
-            ? yield* activeLaunch(record.id, coverage?.callerThreadId)
+            ? yield* activeLaunch(record.id, accepted)
             : undefined;
         const upstream = yield* ask(record.sessionId, {
           id: `validate:${record.id}:${yield* crypto.uuidV4().pipe(Effect.orDie)}`,
@@ -1647,7 +1652,7 @@ const make = Effect.gen(function* () {
         });
         if (
           launch !== undefined &&
-          (yield* activeLaunch(record.id, coverage?.callerThreadId))?.runId !== launch.runId
+          (yield* activeLaunch(record.id, accepted))?.runId !== launch.runId
         )
           return yield* denied("The launched run is no longer active.");
         return intersect(
@@ -1693,6 +1698,12 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(unavailable));
       if (thread === null || thread.deletedAt !== null)
         return yield* denied("The originating thread is no longer available.");
+      const launched =
+        activeLaunchThreadId !== undefined &&
+        record.tool === "t3_thread_launch" &&
+        record.originRunId !== null &&
+        thread.archivedAt === null &&
+        (yield* targetThreadFor(record.id)) === activeLaunchThreadId;
       const stoppedOrigin =
         stop !== undefined &&
         record.localThreadId === stop.pair.parentThreadId &&
@@ -1728,12 +1739,6 @@ const make = Effect.gen(function* () {
           (yield* SupersedingRunContext) !== undefined &&
           thread.archivedAt === null &&
           thread.activeRunId !== null;
-        const launched =
-          activeLaunchThreadId !== undefined &&
-          record.tool === "t3_thread_launch" &&
-          record.originRunId !== null &&
-          thread.archivedAt === null &&
-          (yield* targetThreadFor(record.id)) === activeLaunchThreadId;
         if (!retainedLive && !supersededLive && !launched)
           return yield* denied("The originating run is no longer active.");
       }
@@ -1750,11 +1755,13 @@ const make = Effect.gen(function* () {
       // Each forwarding hop validates its own source thread, including callbacks
       // from the destination after the original prepare call has returned.
       const sourceCoverage =
-        parent === undefined || accepted.callerThreadId === thread.id
+        parent === undefined ||
+        (accepted.callerThreadId === thread.id && (accepted.hasActiveLaunch ?? false) === launched)
           ? accepted
           : Object.assign(new Map(accepted), {
               executions: accepted.executions,
               callerThreadId: thread.id,
+              hasActiveLaunch: launched,
             });
       const ceiling =
         parent === undefined
