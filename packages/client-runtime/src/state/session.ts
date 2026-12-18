@@ -16,14 +16,20 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { AsyncResult, Atom } from "effect/reactivity";
 
+import { isHostCredentialRefusal } from "../connection/errors.ts";
+import {
+  ConnectionBlockedError,
+  type PreparedConnection,
+  type SupervisorConnectionState,
+} from "../connection/model.ts";
 import type * as EnvironmentRegistry from "../connection/registry.ts";
-import type { PreparedConnection } from "../connection/model.ts";
 import {
   RemoteEnvironmentAuthFetchError,
   RemoteEnvironmentAuthUndeclaredStatusError,
 } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
+  connectionChanges,
   EnvironmentSessions,
   initialConfigChanges,
   loadEnvironmentSessionState,
@@ -48,16 +54,39 @@ const SESSION_STATE_RETRY_MAX_MS = 60_000;
 export const sessionStateRetryDelayMs = (failures: number) =>
   Math.min(SESSION_STATE_RETRY_BASE_MS * 2 ** failures, SESSION_STATE_RETRY_MAX_MS);
 
-const isSessionRejectionError = Schema.is(
-  Schema.Union([
-    EnvironmentAuthInvalidError,
-    EnvironmentScopeRequiredError,
-    EnvironmentOperationForbiddenError,
-  ]),
+const isEnvironmentAuthInvalidError = Schema.is(EnvironmentAuthInvalidError);
+const isSessionPermissionError = Schema.is(
+  Schema.Union([EnvironmentScopeRequiredError, EnvironmentOperationForbiddenError]),
 );
 const isSessionResponse = Schema.is(AuthSessionState);
+const isConnectionBlockedError = Schema.is(ConnectionBlockedError);
 const isUndeclaredStatusError = Schema.is(RemoteEnvironmentAuthUndeclaredStatusError);
 const isAuthFetchError = Schema.is(RemoteEnvironmentAuthFetchError);
+
+/**
+ * True only when the host itself refused the credential or scope, never on a network drop
+ * or clock-skew renewal error. Shared by session-scope checks and voice-startup fallbacks.
+ */
+export function isEnvironmentHostRejection(error: unknown): boolean {
+  if (isUndeclaredStatusError(error)) {
+    return error.status === 401 || error.status === 403;
+  }
+  if (isConnectionBlockedError(error)) {
+    return isHostCredentialRefusal(error);
+  }
+  if (isEnvironmentAuthInvalidError(error)) {
+    return error.dpopFailureReason !== "time_window";
+  }
+  // A twice-rejected relay credential arrives wrapping `authenticated: false`; a DPoP renewal
+  // refusal arrives wrapping a server-hop `ConnectionBlockedError`.
+  if (isAuthFetchError(error)) {
+    return (
+      isSessionResponse(error.cause) ||
+      (isConnectionBlockedError(error.cause) && isHostCredentialRefusal(error.cause))
+    );
+  }
+  return isSessionPermissionError(error);
+}
 
 /**
  * True only when the host said no: its session lacks the scope, or it rejected the credential.
@@ -72,13 +101,7 @@ export function sessionDeniesScope(
 }
 
 function isSessionRejection(cause: Cause.Cause<unknown>): boolean {
-  const error = Option.getOrNull(Cause.findErrorOption(cause));
-  if (isUndeclaredStatusError(error)) {
-    return error.status === 401 || error.status === 403;
-  }
-  // A twice-rejected relay credential arrives wrapping the `authenticated: false` response.
-  if (isAuthFetchError(error)) return isSessionResponse(error.cause);
-  return isSessionRejectionError(error);
+  return isEnvironmentHostRejection(Option.getOrNull(Cause.findErrorOption(cause)));
 }
 
 const sharedOrDirectSessionStream = <A>(
@@ -148,25 +171,55 @@ function makeEnvironmentSessionAtoms<R, E>(
     ),
   );
 
+  const connectionStateAtom = Atom.family((environmentId: EnvironmentId) =>
+    runtime.atom(connectionChanges(environmentId).pipe(Stream.map(([state]) => state)), {
+      initialValue: null as SupervisorConnectionState | null,
+    }),
+  );
+
+  const blockedHostRefusalAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get): Option.Option<ConnectionBlockedError> => {
+      const state = AsyncResult.getOrElse(get(connectionStateAtom(environmentId)), () => null);
+      return state?.phase === "blocked" &&
+        state.lastFailure !== null &&
+        isConnectionBlockedError(state.lastFailure) &&
+        isHostCredentialRefusal(state.lastFailure)
+        ? Option.some(state.lastFailure)
+        : Option.none();
+    }).pipe(Atom.withLabel(`environment-blocked-host-refusal:${environmentId}`)),
+  );
+
   const sessionStateAtom = Atom.family((environmentId: EnvironmentId) => {
     let consecutiveFailures = 0;
     let backoffConnection: RpcSession | null = null;
     return runtime
       .atom((get) => {
-        const prepared = Option.getOrNull(get(preparedConnectionValueAtom(environmentId)));
-        // Each established connection fetches anew, and a failure retries while it stays up,
-        // so a fetch that failed mid-reconnect cannot outlive the socket that recovered.
-        const connection = AsyncResult.getOrElse(get(transportSessionAtom(environmentId)), () =>
-          Option.none(),
-        );
-        if (prepared === null || Option.isNone(connection)) {
-          return Effect.never;
+        // A host credential refusal blocks reconnect before any socket opens, so report it
+        // directly instead of hanging behind the missing transport.
+        const blockedRefusal = get(blockedHostRefusalAtom(environmentId));
+        let read: Effect.Effect<
+          AuthSessionState,
+          Effect.Error<ReturnType<typeof loadEnvironmentSessionState>> | ConnectionBlockedError
+        >;
+        if (Option.isSome(blockedRefusal)) {
+          read = Effect.fail(blockedRefusal.value);
+        } else {
+          const prepared = Option.getOrNull(get(preparedConnectionValueAtom(environmentId)));
+          // Each established connection fetches anew, and a failure retries while it stays up,
+          // so a fetch that failed mid-reconnect cannot outlive the socket that recovered.
+          const connection = AsyncResult.getOrElse(get(transportSessionAtom(environmentId)), () =>
+            Option.none(),
+          );
+          if (prepared === null || Option.isNone(connection)) {
+            return Effect.never;
+          }
+          if (connection.value !== backoffConnection) {
+            backoffConnection = connection.value;
+            consecutiveFailures = 0;
+          }
+          read = loadEnvironmentSessionState(prepared);
         }
-        if (connection.value !== backoffConnection) {
-          backoffConnection = connection.value;
-          consecutiveFailures = 0;
-        }
-        return loadEnvironmentSessionState(prepared).pipe(
+        return read.pipe(
           Effect.tap(() =>
             Effect.sync(() => {
               consecutiveFailures = 0;

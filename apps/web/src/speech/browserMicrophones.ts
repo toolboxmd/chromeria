@@ -40,12 +40,22 @@ export function updateMicrophoneOrder(
   return next;
 }
 
-/** Remembers newly seen microphones and returns the device id to record from, empty for System default. */
+/** Returns the device id to record from, empty for System default, and remembers new microphones. */
 export async function chooseRecordingMicrophone(): Promise<string> {
   // Rejects where the browser has no media devices, such as plain HTTP.
-  const devices = await listAudioInputs().catch(() => []);
-  return preferredMicrophoneId(
-    updateMicrophoneOrder((order) => rememberMicrophones(order, devices)),
-    devices,
-  );
+  const discovered = listAudioInputs()
+    .catch(() => [])
+    .then((devices) =>
+      preferredMicrophoneId(
+        updateMicrophoneOrder((order) => rememberMicrophones(order, devices)),
+        devices,
+      ),
+    );
+  if (isClientSettingsHydrated()) {
+    const [first, second] = microphoneOrder(getClientSettings());
+    // Opening a missing microphone already falls back to System default, so discovery can't change this choice.
+    if (first && (first.kind === "default" || second?.kind === "default"))
+      return first.kind === "device" ? first.deviceId : "";
+  }
+  return discovered;
 }
