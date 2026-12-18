@@ -3793,84 +3793,188 @@ const completeActive = (node: PeerNode, threadId: ThreadId, eventId: string) =>
     });
   });
 
+const launchFromLocalChild = Effect.gen(function* () {
+  const a = yield* makeNode(descriptorOf("1395-a", "A", { peerAuthority: 1 }));
+  const b = yield* makeNode(descriptorOf("1395-b", "B", { peerAuthority: 1 }), "disk", {
+    productionKernel: true,
+  });
+  const c = yield* makeNode(descriptorOf("1395-c", "C", { peerAuthority: 1 }), "disk", {
+    productionKernel: true,
+    attachmentRequests: true,
+    deviceOwner: true,
+  });
+  yield* linkTo(a.links, b, "full-access");
+  yield* linkTo(b.links, c, "full-access");
+  const parent = ThreadId.make("1395-source");
+  yield* seedParent(a, parent);
+  const launch = yield* nativeCall(a, parent, "t3_thread_launch", {
+    environmentId: b.environmentId,
+    projectId: b.project.id,
+    modelSelection: selection,
+    title: "Delegate locally",
+    message: "Work",
+    clientRequestId: "1395-parent",
+  });
+  expect(launch.isError, json(launch.content)).not.toBe(true);
+  const target = (yield* decodeLaunchReceipt(launch.structuredContent)).threadId;
+  const destinationDb = Context.get(b.database, SqlClient.SqlClient);
+  yield* activate(b, target);
+  yield* completeActive(a, parent, "1395-source-end");
+  const delegated = yield* nativeCall(b, target, "delegate_task", {
+    task: "Keep working while the parent is idle",
+    mode: "async",
+    clientRequestId: "1395-local-child",
+    purposeIntent: {
+      version: 1,
+      intent: {
+        type: "reference",
+        reference: {
+          host: "github.com",
+          repository: "example/repo",
+          kind: "issue",
+          number: 1395,
+        },
+      },
+    },
+    target: { providerInstanceId: instanceId, model: "gpt-5.4" },
+  });
+  expect(delegated.isError, json(delegated.content)).not.toBe(true);
+  const taskId = (yield* decodeTaskReceipt(delegated.structuredContent)).taskId;
+  const child = (yield* b.threads.getThreadRecords(target, ["subagents"])).subagents.find(
+    (task) => task.id === taskId,
+  )?.childThreadId;
+  if (!child) return yield* Effect.die("Missing local child");
+  yield* completeActive(b, target, "1395-parent-idle");
+  yield* awaitAutomationPrepared(b, child);
+  expect((yield* b.threads.getThreadShell(target))?.activeRunId).toBeNull();
+  const [childStart] = yield* destinationDb<{
+    effect_id: string;
+  }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${child} AND effect_type='provider-turn.start'`;
+  yield* b.authority.checkEffect(childStart!.effect_id, child);
+  yield* activate(b, child);
+  const edit = yield* nativeCall(b, child, "t3_thread_update", {
+    threadId: child,
+    action: "rename",
+    title: "Working independently",
+  });
+  expect(edit.isError, json(edit.content)).not.toBe(true);
+  const onward = yield* nativeCall(b, child, "t3_thread_launch", {
+    environmentId: c.environmentId,
+    projectId: c.project.id,
+    modelSelection: selection,
+    title: "Forwarded by local child",
+    message: "Work",
+    clientRequestId: "1395-onward",
+  });
+  expect(onward.isError, json(onward.content)).not.toBe(true);
+  const forwarded = (yield* decodeLaunchReceipt(onward.structuredContent)).threadId;
+  expect((yield* c.threads.getThreadShell(forwarded))?.title).toBe("Forwarded by local child");
+
+  return { a, b, c, parent, target, child, forwarded, destinationDb, childStart };
+});
+
+it.live("#1408: a remote launch keeps its grants through idle local ancestors", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, b, c, child, forwarded } = yield* launchFromLocalChild;
+      yield* activate(c, forwarded);
+      yield* completeActive(b, child, "1408-end");
+      const list = () => nativeCall(c, forwarded, "device_list", {});
+      const result = yield* list();
+      expect(result.isError, json(result.content)).not.toBe(true);
+      const upstream = (yield* b.authority.grants).find(
+        (g) => g.environmentId === a.environmentId,
+      )!;
+      const downstream = (yield* c.authority.grants).find(
+        (g) => g.environmentId === b.environmentId,
+      )!;
+      yield* b.authority.setGrant({ ...upstream, onward: false });
+      expect((yield* list()).isError).toBe(true);
+      yield* b.authority.setGrant({ ...upstream, device: false });
+      expect((yield* list()).isError).toBe(true);
+      yield* b.authority.setGrant(upstream);
+      yield* c.authority.setGrant({ ...downstream, device: false });
+      expect((yield* list()).isError).toBe(true);
+      yield* c.authority.setGrant(downstream);
+      expect((yield* list()).isError).not.toBe(true);
+      yield* completeActive(c, forwarded, "1408-leaf-end");
+      yield* c.threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("1408-unattributed"),
+        threadId: forwarded,
+        messageId: MessageId.make("1408-unattributed"),
+        text: "Unattributed agent",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* activate(c, forwarded);
+      expect((yield* list()).isError).toBe(true);
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live.each(["upstream", "downstream"] as const)(
+  "#1408: revoking the %s link blocks the remote launch",
+  (hop) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { a, b, c, child, forwarded } = yield* launchFromLocalChild;
+        yield* activate(c, forwarded);
+        yield* completeActive(b, child, "1408-end");
+        const [source, destination] = hop === "upstream" ? [a, b] : [b, c];
+        const grant = (yield* destination.authority.grants).find(
+          (g) => g.environmentId === source.environmentId,
+        )!;
+        expect((yield* nativeCall(c, forwarded, "device_list", {})).isError).not.toBe(true);
+        yield* destination.auth.revokeSession(grant.sessionId);
+        expect((yield* nativeCall(c, forwarded, "device_list", {})).isError).toBe(true);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live.each(["parent", "target", "child"] as const)(
+  "#1408: archiving or deleting the %s blocks the remote launch",
+  (ancestor) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const chain = yield* launchFromLocalChild;
+        const { a, b, c, child, forwarded } = chain;
+        yield* activate(c, forwarded);
+        yield* completeActive(b, child, "1408-end");
+        const list = () => nativeCall(c, forwarded, "device_list", {});
+        const node = ancestor === "parent" ? a : b;
+        const threadId = chain[ancestor];
+        expect((yield* list()).isError).not.toBe(true);
+        yield* node.threads.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("1408-archive"),
+          threadId,
+        });
+        expect((yield* list()).isError).toBe(true);
+        yield* node.threads.dispatch({
+          type: "thread.unarchive",
+          commandId: CommandId.make("1408-unarchive"),
+          threadId,
+        });
+        expect((yield* list()).isError).not.toBe(true);
+        yield* node.threads.dispatch({
+          type: "thread.delete",
+          commandId: CommandId.make("1408-delete"),
+          threadId,
+        });
+        expect((yield* list()).isError).toBe(true);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
 it.live(
   "#1395: a local child can forward while its parent is idle and accept a local follow-up",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(descriptorOf("1395-a", "A", { peerAuthority: 1 }));
-        const b = yield* makeNode(descriptorOf("1395-b", "B", { peerAuthority: 1 }), "disk", {
-          productionKernel: true,
-        });
-        const c = yield* makeNode(descriptorOf("1395-c", "C", { peerAuthority: 1 }));
-        yield* linkTo(a.links, b, "full-access");
-        yield* linkTo(b.links, c, "full-access");
-        const parent = ThreadId.make("1395-source");
-        yield* seedParent(a, parent);
-        const launch = yield* nativeCall(a, parent, "t3_thread_launch", {
-          environmentId: b.environmentId,
-          projectId: b.project.id,
-          modelSelection: selection,
-          title: "Delegate locally",
-          message: "Work",
-          clientRequestId: "1395-parent",
-        });
-        expect(launch.isError, json(launch.content)).not.toBe(true);
-        const target = (yield* decodeLaunchReceipt(launch.structuredContent)).threadId;
-        const destinationDb = Context.get(b.database, SqlClient.SqlClient);
-        yield* activate(b, target);
-        yield* completeActive(a, parent, "1395-source-end");
-        const delegated = yield* nativeCall(b, target, "delegate_task", {
-          task: "Keep working while the parent is idle",
-          mode: "async",
-          clientRequestId: "1395-local-child",
-          purposeIntent: {
-            version: 1,
-            intent: {
-              type: "reference",
-              reference: {
-                host: "github.com",
-                repository: "example/repo",
-                kind: "issue",
-                number: 1395,
-              },
-            },
-          },
-          target: { providerInstanceId: instanceId, model: "gpt-5.4" },
-        });
-        expect(delegated.isError, json(delegated.content)).not.toBe(true);
-        const taskId = (yield* decodeTaskReceipt(delegated.structuredContent)).taskId;
-        const child = (yield* b.threads.getThreadRecords(target, ["subagents"])).subagents.find(
-          (task) => task.id === taskId,
-        )?.childThreadId;
-        if (!child) return yield* Effect.die("Missing local child");
-        yield* completeActive(b, target, "1395-parent-idle");
-        yield* awaitAutomationPrepared(b, child);
-        expect((yield* b.threads.getThreadShell(target))?.activeRunId).toBeNull();
-        const [childStart] = yield* destinationDb<{
-          effect_id: string;
-        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${child} AND effect_type='provider-turn.start'`;
-        yield* b.authority.checkEffect(childStart!.effect_id, child);
-        yield* activate(b, child);
-        const edit = yield* nativeCall(b, child, "t3_thread_update", {
-          threadId: child,
-          action: "rename",
-          title: "Working independently",
-        });
-        expect(edit.isError, json(edit.content)).not.toBe(true);
-        const onward = yield* nativeCall(b, child, "t3_thread_launch", {
-          environmentId: c.environmentId,
-          projectId: c.project.id,
-          modelSelection: selection,
-          title: "Forwarded by local child",
-          message: "Work",
-          clientRequestId: "1395-onward",
-        });
-        expect(onward.isError, json(onward.content)).not.toBe(true);
-        const forwarded = (yield* decodeLaunchReceipt(onward.structuredContent)).threadId;
-        expect((yield* c.threads.getThreadShell(forwarded))?.title).toBe(
-          "Forwarded by local child",
-        );
+        const { b, target, child, destinationDb, childStart } = yield* launchFromLocalChild;
         yield* b.threads.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make("1395-resume"),
