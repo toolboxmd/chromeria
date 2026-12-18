@@ -1,7 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import { Tool } from "effect/ai";
 
-import { PreviewToolkit } from "./tools.ts";
+import { PreviewToolkit, PreviewWatchToolkit } from "./tools.ts";
 
 const schemaHasMultipleAllOfDescriptions = (schema: unknown): boolean => {
   if (!schema || typeof schema !== "object") return false;
@@ -17,7 +17,7 @@ const schemaHasMultipleAllOfDescriptions = (schema: unknown): boolean => {
 };
 
 it("exports provider-compatible object schemas", () => {
-  for (const tool of Object.values(PreviewToolkit.tools)) {
+  for (const tool of Object.values({ ...PreviewToolkit.tools, ...PreviewWatchToolkit.tools })) {
     const schema = Tool.getJsonSchema(tool) as {
       readonly type?: unknown;
       readonly properties?: Readonly<Record<string, unknown>>;
@@ -30,9 +30,17 @@ it("exports provider-compatible object schemas", () => {
     if (tool.name === "preview_navigate") {
       expect(schemaHasMultipleAllOfDescriptions(schema)).toBe(false);
     }
-    expect(
-      schema.properties?.tabId,
-      `${tool.name} must allow an explicit collaborative browser tab target`,
-    ).toBeDefined();
+    if (tool.name in PreviewToolkit.tools) {
+      expect(
+        schema.properties?.tabId,
+        `${tool.name} must allow an explicit collaborative browser tab target`,
+      ).toBeDefined();
+    }
+  }
+});
+
+it("guides every preview tool to delegate driving to computer-use", () => {
+  for (const tool of Object.values(PreviewToolkit.tools)) {
+    expect(tool.description).toContain('prismRole: "computer-use"');
   }
 });
