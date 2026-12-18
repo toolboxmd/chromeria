@@ -16,7 +16,7 @@ import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as PublicHttp from "./PublicHttp.ts";
-import { writeFileDurably } from "./durableWrite.ts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { extract } from "./extract.ts";
 
 export const TREG_SECRET_NAME = "web-research-treg-token";
@@ -138,8 +138,13 @@ const make = Effect.gen(function* () {
   let quota: typeof Quota.Type | undefined;
   const storeQuota = Effect.fnUntraced(function* (value: typeof Quota.Type) {
     yield* fs.makeDirectory(directory, { recursive: true });
-    const encoded = new TextEncoder().encode(yield* encodeQuota(value));
-    yield* writeFileDurably(fs, quotaPath, encoded, 0o600);
+    yield* writeFileStringAtomically({
+      filePath: quotaPath,
+      contents: yield* encodeQuota(value),
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+    );
     quota = value;
   });
   const reserve = Effect.fn("TinyFish.reserve")(

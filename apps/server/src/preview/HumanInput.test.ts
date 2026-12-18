@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { keyDelays, pageClass, pointerPath, SiteActionGate, wheelSteps } from "./HumanInput.ts";
 
@@ -93,6 +93,18 @@ describe("SiteActionGate", () => {
       "a request that waited past its deadline never starts",
     ).rejects.toThrow("expired");
     expect(order).not.toContain("e:start");
+  });
+
+  it("retires completed site queues after the maximum gap", async () => {
+    vi.useFakeTimers();
+    try {
+      const gate = new SiteActionGate();
+      await gate.run("site", Infinity, async () => {});
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(gate["sites"].size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("frees the site when an action waits on another action there", async () => {

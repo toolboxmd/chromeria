@@ -185,14 +185,13 @@ const make = Effect.gen(function* () {
     const runForThreadSync = (threadId: ThreadId, effect: Effect.Effect<void>) =>
       threadLock.withLock(threadId, effect);
     const deviceStates = yield* devices.subscribe;
-    const scheduledHostRetries = new Set<DeviceHostId>();
     const hostRetryEpoch = new Map<DeviceHostId, number>();
 
     const scheduleHostRetry = Effect.fnUntraced(function* (hostId: DeviceHostId) {
       if (!(yield* devices.hasPendingAndroidMirrorCleanup(hostId))) return;
-      hostRetryEpoch.set(hostId, (hostRetryEpoch.get(hostId) ?? 0) + 1);
-      if (scheduledHostRetries.has(hostId)) return;
-      scheduledHostRetries.add(hostId);
+      const pending = hostRetryEpoch.get(hostId);
+      hostRetryEpoch.set(hostId, (pending ?? 0) + 1);
+      if (pending !== undefined) return;
       yield* forkParked(
         Effect.gen(function* () {
           let epoch = hostRetryEpoch.get(hostId) ?? 0;
@@ -230,7 +229,7 @@ const make = Effect.gen(function* () {
           ),
           Effect.ensuring(
             Effect.sync(() => {
-              scheduledHostRetries.delete(hostId);
+              hostRetryEpoch.delete(hostId);
             }),
           ),
         ),

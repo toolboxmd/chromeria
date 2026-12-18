@@ -3,6 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as RcRef from "effect/RcRef";
 import * as Schema from "effect/Schema";
 import type { BrowserContext, Page, Route } from "playwright-core";
 
@@ -33,6 +34,14 @@ export class PublicRenderError extends Schema.TaggedError<PublicRenderError>()(
   }
 }
 const isRenderError = Schema.is(PublicRenderError);
+
+const providerError = (cause: unknown) =>
+  new PublicRenderError({
+    status: "provider_error",
+    httpStatus: null,
+    retryAfterMs: null,
+    cause,
+  });
 
 interface DocumentResponse {
   readonly status: number;
@@ -312,15 +321,7 @@ const routeDocuments = (
         body: response.body,
       });
     } catch (cause) {
-      if (inMainFrame(request))
-        failure = isRenderError(cause)
-          ? cause
-          : new PublicRenderError({
-              status: "provider_error",
-              httpStatus: null,
-              retryAfterMs: null,
-              cause,
-            });
+      if (inMainFrame(request)) failure = isRenderError(cause) ? cause : providerError(cause);
       await route.abort("blockedbyclient").catch(() => {});
     }
   };
@@ -393,6 +394,20 @@ const renderBrowser = async (context: BrowserContext, input: RenderInput, signal
 const make = Effect.gen(function* () {
   const previewBrowser = yield* PreviewBrowser.PreviewBrowser;
   const env = yield* HostProcess.Environment;
+  const launch = Effect.gen(function* () {
+    const executable = yield* previewBrowser.installed;
+    if (Option.isNone(executable)) return yield* providerError(undefined);
+    const { port: proxyPort } = yield* publicProxy.pipe(Effect.mapError(providerError));
+    return yield* Effect.acquireRelease(
+      Effect.tryPromise({
+        try: () =>
+          ServerBrowserContexts.publicBrowser({ executable: executable.value, proxyPort, env }),
+        catch: providerError,
+      }),
+      (browser) => Effect.promise(() => browser.close().catch(() => {})),
+    );
+  });
+  const pool = yield* RcRef.make({ acquire: launch, idleTimeToLive: "30 seconds" });
   const render = Effect.fn("PublicRender.render")(function* (input: RenderInput) {
     // Playwright callbacks leave the current fiber. Keep the caller's clock and
     // service context when they enter the reader again through document I/O.
@@ -401,49 +416,17 @@ const make = Effect.gen(function* () {
       ...input,
       loadDocument: (url: URL) => input.loadDocument(url).pipe(Effect.provideContext(services)),
     };
-    const executable = yield* previewBrowser.installed;
-    if (Option.isNone(executable))
-      return yield* new PublicRenderError({
-        status: "provider_error",
-        httpStatus: null,
-        retryAfterMs: null,
-      });
-    const { port: proxyPort } = yield* publicProxy.pipe(
-      Effect.mapError(
-        (cause) =>
-          new PublicRenderError({
-            status: "provider_error",
-            httpStatus: null,
-            retryAfterMs: null,
-            cause,
-          }),
-      ),
-    );
-    const browser = yield* Effect.acquireRelease(
+    const browser = yield* input.challenge ? launch : RcRef.get(pool);
+    const context = yield* Effect.acquireRelease(
       Effect.tryPromise({
-        try: () =>
-          ServerBrowserContexts.publicContext({ executable: executable.value, proxyPort, env }),
-        catch: (cause) =>
-          new PublicRenderError({
-            status: "provider_error",
-            httpStatus: null,
-            retryAfterMs: null,
-            cause,
-          }),
-      }),
-      (browser) => Effect.promise(() => browser.close()).pipe(Effect.ignore),
+        try: () => ServerBrowserContexts.publicContext(browser),
+        catch: providerError,
+      }).pipe(Effect.tapError(() => (input.challenge ? Effect.void : RcRef.invalidate(pool)))),
+      (context) => Effect.promise(() => context.close().catch(() => {})),
     );
     return yield* Effect.tryPromise({
-      try: (signal) => renderBrowser(browser.context, documentInput, signal),
-      catch: (cause) =>
-        isRenderError(cause)
-          ? cause
-          : new PublicRenderError({
-              status: "provider_error",
-              httpStatus: null,
-              retryAfterMs: null,
-              cause,
-            }),
+      try: (signal) => renderBrowser(context, documentInput, signal),
+      catch: (cause) => (isRenderError(cause) ? cause : providerError(cause)),
     });
   }, Effect.scoped);
   return PublicRender.of({ render });

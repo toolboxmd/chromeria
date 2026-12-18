@@ -50,9 +50,15 @@ it.effect(
       const f = yield* setup;
       const hosted = page(1);
       const local = page(2, "http", "LOCAL-PERSISTENT-PAGE");
+      yield* f.fs.makeDirectory(f.directory, { recursive: true });
+      yield* f.fs.writeFile(f.directory + "/" + page(77, "http").cacheId + ".gz", new Uint8Array());
       yield* Effect.gen(function* () {
         const cache = yield* PageCache.PageCache;
+        const expiring = { ...page(3, "http"), expiresAt: 1 };
+        yield* cache.put(expiring);
+        yield* TestClock.adjust(1);
         yield* cache.put(local);
+        expect(yield* cache.get({ cacheId: expiring.cacheId })).toBeNull();
         yield* cache.put(hosted);
         expect(yield* cache.get({ cacheId: hosted.cacheId })).toEqual(hosted);
         expect(yield* cache.get({ url: hosted.url })).toBeNull();
@@ -174,6 +180,30 @@ it.effect("treats a missing, empty, truncated or undecodable body as a miss and 
         expect(yield* indexRows(f.directory)).toEqual([]);
       }).pipe(Effect.provide(Layer.fresh(f.layer)));
     }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("evicts the least recently read disk body even across restart", () =>
+  Effect.gen(function* () {
+    const f = yield* setup;
+    const first = page(1, "http");
+    const second = page(2, "http");
+    yield* PageCache.PageCache.use((cache) =>
+      Effect.all([cache.put(first), cache.put(second)]),
+    ).pipe(Effect.provide(f.layer));
+    yield* SqlClient.SqlClient.use(
+      (sql) => sql`WITH RECURSIVE n(i) AS (SELECT 3 UNION ALL SELECT i+1 FROM n WHERE i<512)
+      INSERT INTO pages(id,url,fetched_at,expires_at,last_used) SELECT printf('%064x',i),'https://example.com/',0,10000,1 FROM n`,
+    ).pipe(Effect.provide(NodeSqliteClient.layer({ filename: f.directory + "/index.sqlite" })));
+    yield* Effect.gen(function* () {
+      const cache = yield* PageCache.PageCache;
+      yield* TestClock.adjust(2);
+      expect(yield* cache.get({ cacheId: first.cacheId })).toEqual(first);
+      yield* cache.put(page(513, "http"));
+      expect(yield* f.fs.exists(f.directory + "/" + second.cacheId + ".gz")).toBe(false);
+      expect(yield* cache.get({ cacheId: first.cacheId })).toEqual(first);
+      expect(yield* indexRows(f.directory)).toHaveLength(512);
+    }).pipe(Effect.provide(Layer.fresh(f.layer)));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

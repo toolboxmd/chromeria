@@ -272,6 +272,7 @@ export function createCdpRelayConnection(
   };
 
   let runtimeReset: Promise<unknown> | undefined;
+  const contexts = new Map<number, unknown>();
 
   const pageCommand = (command: CdpCommand, received?: () => void): Promise<unknown> => {
     const child = sessions.get(command.sessionId!) === "page" ? undefined : command.sessionId;
@@ -301,6 +302,7 @@ export function createCdpRelayConnection(
       if (command.method === "Network.enable") extraNetworkEnabled.add(owner);
       else if (command.method === "Runtime.enable") extraRuntimeEnabled.add(owner);
     }
+    if (child === undefined && command.method === "Runtime.disable") contexts.clear();
     const binding = command.params?.["name"];
     if (child === undefined && typeof binding === "string") {
       const sessionId = command.sessionId!;
@@ -355,6 +357,11 @@ export function createCdpRelayConnection(
     // The shared debugger keeps Runtime enabled after an earlier connection, and a repeated
     // enable reports no existing contexts; Playwright waits for them, so reset once per connection.
     if (command.method === "Runtime.enable" && child === undefined) {
+      if (owner !== undefined && runtimeReset && contexts.size > 0) {
+        for (const params of contexts.values())
+          send({ method: "Runtime.executionContextCreated", params, sessionId: command.sessionId });
+        return Promise.resolve({});
+      }
       runtimeReset ??= target.send("Runtime.disable", {}, undefined, owner).catch(() => undefined);
       return runtimeReset.then(() =>
         target.send(command.method, command.params ?? {}, undefined, owner),
@@ -446,6 +453,15 @@ export function createCdpRelayConnection(
       if (sessionId) {
         send({ method, params, sessionId });
         return;
+      }
+      if (method === "Runtime.executionContextsCleared") contexts.clear();
+      if (method === "Runtime.executionContextDestroyed") {
+        const id = (params as { executionContextId?: number } | null)?.executionContextId;
+        if (typeof id === "number") contexts.delete(id);
+      }
+      if (method === "Runtime.executionContextCreated") {
+        const id = (params as { context?: { id?: number } } | null)?.context?.id;
+        if (typeof id === "number") contexts.set(id, params);
       }
       if (method === "Page.screencastFrame") {
         const frame = (params ?? {}) as Record<string, unknown>;

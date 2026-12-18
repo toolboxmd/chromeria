@@ -3027,6 +3027,14 @@ it.live("settlement closes only the thread's unwatched agent tabs and permits re
           input: { reuseExistingTab: false, show: false },
         });
       const second = yield* open();
+      desktopRendersNext = true;
+      const native = yield* manager.open({ threadId: testThread.threadId, runtime: "server" });
+      yield* broker.invoke({
+        scope,
+        tabId: PreviewTabId.make(native.tabId),
+        operation: "open",
+        input: { open: false },
+      });
       const watched = yield* open();
       yield* browser.attachViewer(viewerInput(watched.tabId!, false));
       const controlled = yield* open();
@@ -3047,6 +3055,7 @@ it.live("settlement closes only the thread's unwatched agent tabs and permits re
         if (event.type === "closed") closed.add(event.tabId);
       }
       expect(closed).toEqual(new Set([tabId, second.tabId]));
+      expect(desktopConnections[0]!.browser.close).not.toHaveBeenCalled();
       expect(contexts[0]!.page.close).toHaveBeenCalled();
       expect(contexts[1]!.page.close).toHaveBeenCalled();
       const status = yield* broker.invoke<PreviewAutomationStatus>({
@@ -3056,7 +3065,7 @@ it.live("settlement closes only the thread's unwatched agent tabs and permits re
         input: {},
       });
       expect(status.tabs?.map((tab) => tab.tabId).toSorted()).toEqual(
-        [watched.tabId, controlled.tabId, human.tabId].toSorted(),
+        [native.tabId, watched.tabId, controlled.tabId, human.tabId].toSorted(),
       );
       expect(
         (yield* manager.list({ threadId: otherScope.thread.threadId })).sessions.map(

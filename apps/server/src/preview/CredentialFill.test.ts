@@ -123,6 +123,23 @@ describe("matchingItemHost", () => {
 });
 
 describe("maskFilledValues", () => {
+  it("redacts page text when a value exceeds the pattern budget", () => {
+    const value = "x".repeat(8193);
+    expect(maskFilledValues({ title: "prefix" + value, tabId: "tab" }, [value])).toEqual({
+      title: "[filled credential]",
+      tabId: "tab",
+    });
+  });
+  it("refreshes the mask as a tab collects more values", () => {
+    const values = new Set(["first"]);
+    expect(maskFilledValues({ text: "first second" }, values).text).toBe(
+      "[filled credential] second",
+    );
+    values.add("second");
+    expect(maskFilledValues({ text: "first second" }, values).text).toBe(
+      "[filled credential] [filled credential]",
+    );
+  });
   const masked = "[filled credential]";
   it.each<[string, unknown, unknown]>([
     // The server's own fields keep the fixed values the tools' schemas require.

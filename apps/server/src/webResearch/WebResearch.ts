@@ -165,10 +165,14 @@ const make = Effect.gen(function* () {
   const renderer = yield* PublicRender.PublicRender;
   const tinyfish = yield* TinyFish.TinyFish;
   const renders = yield* Semaphore.make(2);
+  const defaultSpacing = 3000;
   const origins = new Map<
     string,
     {
       readonly lock: Semaphore.Semaphore;
+      pending: number;
+      touched: number;
+      retryAt: number;
       nextStart: number;
       lastStart: number;
       spacing: number;
@@ -176,19 +180,34 @@ const make = Effect.gen(function* () {
       challenges: number;
     }
   >();
-  const originFor = (origin: string) => {
+  const sweep = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    for (const [origin, state] of origins) {
+      if (
+        state.pending === 0 &&
+        now >= Math.max(state.touched + 60_000, state.nextStart, state.blockedUntil)
+      )
+        origins.delete(origin);
+    }
+  });
+  yield* Effect.sleep("1 minute").pipe(Effect.andThen(sweep), Effect.forever, Effect.forkScoped);
+  const originFor = (origin: string, now: number) => {
     let state = origins.get(origin);
     if (!state) {
       state = {
         lock: Semaphore.makeUnsafe(1),
         nextStart: 0,
         lastStart: -Infinity,
-        spacing: 3000,
+        spacing: defaultSpacing,
+        pending: 0,
+        touched: 0,
+        retryAt: 0,
         blockedUntil: 0,
         challenges: 0,
       };
       origins.set(origin, state);
     }
+    state.touched = now;
     return state;
   };
 
@@ -197,8 +216,8 @@ const make = Effect.gen(function* () {
     delay: Ref.Ref<number>,
     budget: Ref.Ref<number>,
   ) {
-    const state = originFor(url.origin);
     const queuedAt = yield* Clock.currentTimeMillis;
+    const state = originFor(url.origin, queuedAt);
     const refuse = Effect.fn("WebResearch.refuse")(function* (retryAfterMs: number | null) {
       const now = yield* Clock.currentTimeMillis;
       return yield* new OriginQueueWaitError({ retryAfterMs, delayMs: now - queuedAt });
@@ -230,10 +249,8 @@ const make = Effect.gen(function* () {
           ),
         );
       const after = yield* Clock.currentTimeMillis;
-      state.nextStart = Math.max(
-        state.nextStart,
-        after + retryDelay(response.headers["retry-after"], after),
-      );
+      state.retryAt = after + retryDelay(response.headers["retry-after"], after);
+      state.nextStart = Math.max(state.nextStart, state.retryAt);
       if (response.status === 429) state.blockedUntil = Math.max(after + 60_000, state.nextStart);
       return response;
     });
@@ -245,9 +262,22 @@ const make = Effect.gen(function* () {
       // Once acquired wins, the sleep is cancelled. Contention has no known retry duration.
       Effect.flatMap((expired) => (expired ? refuse(null) : Effect.never)),
     );
-    return yield* Effect.raceFirst(
-      state.lock.withPermits(1)(Deferred.succeed(acquired, undefined).pipe(Effect.andThen(run))),
-      deadline,
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => ++state.pending),
+      () =>
+        Effect.raceFirst(
+          state.lock.withPermits(1)(
+            Deferred.succeed(acquired, undefined).pipe(Effect.andThen(run)),
+          ),
+          deadline,
+        ),
+      () =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((now) => {
+            state.pending--;
+            state.touched = now;
+          }),
+        ),
     );
   });
 
@@ -315,12 +345,13 @@ const make = Effect.gen(function* () {
         httpStatus: null,
         retryAfterMs: null,
       });
-    const state = originFor(url.origin);
+    const state = originFor(url.origin, yield* Clock.currentTimeMillis);
     const crawlDelay = rules.rules.getCrawlDelay("ChromeriaResearch");
-    if (crawlDelay !== undefined && Number.isFinite(crawlDelay)) {
-      state.spacing = Math.max(3000, crawlDelay * 1000);
-      state.nextStart = Math.max(state.nextStart, state.lastStart + state.spacing);
-    }
+    state.spacing =
+      crawlDelay !== undefined && Number.isFinite(crawlDelay)
+        ? Math.max(defaultSpacing, crawlDelay * 1000)
+        : defaultSpacing;
+    state.nextStart = Math.max(state.retryAt, state.lastStart + state.spacing);
   });
 
   const fetchPage = Effect.fnUntraced(function* (
@@ -535,7 +566,7 @@ const make = Effect.gen(function* () {
           });
           status = classify(page, rendered.httpStatus);
         }
-        const finalState = originFor(new URL(finalUrl).origin);
+        const finalState = originFor(new URL(finalUrl).origin, yield* Clock.currentTimeMillis);
         if (status === "challenge") {
           finalState.challenges++;
           if (finalState.challenges >= 2 || httpStatus === 429)

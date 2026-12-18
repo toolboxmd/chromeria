@@ -201,6 +201,11 @@ describe("SiteHolds ordering", () => {
       "the thread's other tab dismissed it too",
     ).toBe(true);
     expect(holds.dismissed("profile:default", "thread-a", "shop.test", after.at)).toBe(false);
+    before.done();
+    expect(holds.dismissed("profile:default", "thread-a", "shop.test", before.at)).toBe(false);
+    expect(
+      holds.dismissed("isolated:thread-a:tab-b", "thread-a", "shop.test", isolatedBefore.at),
+    ).toBe(true);
     // Clearing the thread's incognito hold leaves a check its profile is still classifying.
     const incognito = hold("thread-a", "tab-b");
     holds.create("isolated:thread-a:tab-b", incognito);
