@@ -277,6 +277,13 @@ export const make = Effect.gen(function* () {
           );
           yield* fileSystem.chmod(tempPath, 0o600);
           yield* fileSystem.link(tempPath, secretPath);
+          // Windows does not support fsync on a directory handle.
+          if (process.platform !== "win32") {
+            yield* fileSystem.open(serverConfig.secretsDir, { flag: "r" }).pipe(
+              Effect.flatMap((directory) => directory.sync),
+              Effect.scoped,
+            );
+          }
         }).pipe(
           Effect.ensuring(fileSystem.remove(tempPath).pipe(Effect.ignore)),
           Effect.mapError(

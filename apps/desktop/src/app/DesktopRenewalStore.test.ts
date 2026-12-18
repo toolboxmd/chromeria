@@ -70,13 +70,18 @@ it.effect("serializes competing IPC writes across async encryption and exposes h
       );
       expect(results.filter(Boolean)).toHaveLength(1);
       const persisted = yield* store.read("rocky");
-      expect(persisted?.revision).toBe(results[0] ? 1 : 99);
+      const revision = results[0] ? 1 : 99;
+      expect(persisted?.revision).toBe(revision);
       const diagnostic = yield* fs.readFileString(
         env.path.join(env.stateDir, "renewal-commitments.json"),
       );
       expect(diagnostic).toContain(renewalCommitment(secret));
       expect(diagnostic).not.toContain(secret);
       expect(diagnostic).not.toContain("access-secret");
+      yield* fs.writeFileString(env.path.join(env.stateDir, "renewal-commitments.json"), "{");
+      const next = { ...value, revision: 100 };
+      expect(yield* store.compareAndSet({ key: "rocky", revision, value: next })).toBe(true);
+      expect(yield* store.read("rocky")).toEqual(next);
       expect(yield* store.compareAndSet({ key: "rocky", revision: null, value })).toBe(false);
     }).pipe(Effect.provide(Store.layer.pipe(Layer.provideMerge(dependencies))));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

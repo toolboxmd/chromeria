@@ -116,14 +116,16 @@ describe("silence detector", () => {
       thresholdSource: "default",
     });
   });
-  it("does not treat host suspension or a busy event loop as provider silence", () => {
+  it("counts slow ticks as silence but resets on sleep or clock rollback", () => {
     const detector = makeStaleTurnDetectorState();
     detector.tick(0, 0, [live]);
     detector.tick(300_000, 1_000, [live]);
     expect(detector.check(live, 300_000, [])).toBeNull();
-    detector.tick(600_000, 301_000, [live]);
-    expect(detector.check(live, 600_000, [])).toBeNull();
-    expect(detector.check(live, 750_001, [])).not.toBeNull();
+    detector.tick(448_000, 149_000, [live]);
+    detector.tick(451_000, 152_000, [live]);
+    expect(detector.check(live, 451_000, [])).toMatchObject({ silenceMs: 151_000 });
+    detector.tick(450_900, 152_100, [live]);
+    expect(detector.check(live, 450_900, [])).toBeNull();
   });
   it("suspends silence during open tools and requires a fresh window afterwards", () => {
     const detector = makeStaleTurnDetectorState();

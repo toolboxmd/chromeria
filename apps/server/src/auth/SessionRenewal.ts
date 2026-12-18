@@ -325,9 +325,12 @@ export const make = Effect.gen(function* () {
             yield* sql`INSERT INTO auth_session_renewal_history (hash, session_id, successor_hash)
           VALUES (${renewal.previousHash}, ${sessionId}, ${renewal.previousNextHash})`;
           }
-          yield* sql`UPDATE auth_session_renewal SET previous_hash = current_hash, previous_next_hash = ${input.next},
+          const rotated =
+            yield* sql`UPDATE auth_session_renewal SET previous_hash = current_hash, previous_next_hash = ${input.next},
         current_hash = ${input.next}, generation = generation + 1, renew_after = ${DateTime.formatIso(renewAfter)}
-        WHERE session_id = ${sessionId} AND current_hash = ${hash}`;
+        WHERE session_id = ${sessionId} AND current_hash = ${hash}
+        RETURNING session_id`;
+          if (rotated.length !== 1) return yield* new RenewalRejected({});
           const updated =
             yield* sql`UPDATE auth_sessions SET issued_at = ${DateTime.formatIso(now)}, expires_at = ${DateTime.formatIso(expiresAt)}
         WHERE session_id = ${sessionId} AND revoked_at IS NULL AND expires_at > ${DateTime.formatIso(now)}

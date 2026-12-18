@@ -129,6 +129,32 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("paired auth renewal
     }).pipe(Effect.provide(testLayer)),
   );
 
+  it.effect("rolls back renewal when the guarded rotation loses its update", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const renewal = yield* SessionRenewal.SessionRenewal;
+      const sql = yield* SqlClient.SqlClient;
+      const hash = SessionRenewal.commitment;
+      yield* sessions.issue({
+        method: "bearer-access-token",
+        ttl: Duration.minutes(10),
+        renewalCommitment: hash("first"),
+      });
+      yield* TestClock.adjust("6 minutes");
+      yield* renewal.renew({ secret: "first", next: hash("second") });
+      yield* TestClock.adjust("6 minutes");
+      const before = yield* sql`SELECT issued_at, expires_at FROM auth_sessions`;
+      // Force the zero-row result of a lost compare-and-set inside this transaction.
+      yield* sql`CREATE TEMP TRIGGER lost_rotation BEFORE UPDATE ON auth_session_renewal
+        BEGIN SELECT RAISE(IGNORE); END`;
+      expect(
+        yield* renewal.renew({ secret: "second", next: hash("third") }).pipe(Effect.result),
+      ).toEqual(Result.fail(new SessionRenewal.RenewalRejected({})));
+      expect(yield* sql`SELECT issued_at, expires_at FROM auth_sessions`).toEqual(before);
+      expect(yield* sql`SELECT * FROM auth_session_renewal_history`).toEqual([]);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
   it.effect("rejects renewal when expiry passes between validation and the guarded update", () =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;
