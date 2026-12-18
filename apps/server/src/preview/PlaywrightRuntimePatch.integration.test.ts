@@ -4,7 +4,7 @@ import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 
 import { testChromium, testChromiumVersion, testHost } from "./ChromeForTesting.testkit.ts";
 import { presentAsChrome, ServerBrowserContexts } from "./ServerBrowserContexts.ts";
@@ -190,6 +190,49 @@ const withPool = async (name: string, run: (pool: ServerBrowserContexts) => Prom
 };
 
 describe.skipIf(!testChromium)("Playwright Runtime.enable patch on Chrome for Testing", () => {
+  it("reacquires before waiting when a navigation invalidates a shared acquisition", async () => {
+    await withPool("navigation", async (pool) => {
+      const page = await (await pool.contextFor("default")).newPage();
+      const frame = (
+        page as unknown as {
+          _connection: {
+            toImpl(value: unknown): {
+              _chromeriaDropContexts(): void;
+              _chromeriaSession(): {
+                __chromeriaEmitExecutionContext(input: unknown): Promise<void>;
+              };
+              existingContext(world: string): unknown;
+              context(world: string, usePromise?: boolean, retried?: boolean): Promise<unknown>;
+            };
+          };
+        }
+      )._connection.toImpl(page.mainFrame());
+      frame._chromeriaDropContexts();
+      const stale = Promise.withResolvers<void>();
+      using emit = vi
+        .spyOn(frame._chromeriaSession(), "__chromeriaEmitExecutionContext")
+        .mockReturnValueOnce(stale.promise);
+      const acquire = frame.context.bind(frame);
+      using _calls = vi.spyOn(frame, "context").mockImplementation((world, usePromise, retried) => {
+        if (usePromise && !frame.existingContext(world))
+          throw new Error("Waited on an empty context after navigation");
+        return acquire(world, usePromise, retried);
+      });
+      const first = frame.context("main");
+      frame._chromeriaDropContexts();
+      const joined = frame.context("main");
+      stale.resolve();
+      const [a, b] = await Promise.all([first, joined]);
+      expect(a).toBe(b);
+      expect(emit).toHaveBeenCalledTimes(2);
+
+      frame._chromeriaDropContexts();
+      emit.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
+      await expect(frame.context("main")).rejects.toThrow("Execution context was destroyed");
+      expect(emit).toHaveBeenCalledTimes(4);
+    });
+  });
+
   it("reads the Error name getter once across main, OOPIF, and nested OOPIF frames without adding globals or retaining detached contexts", async () => {
     await withPool("probe", async (pool) => {
       const context = await pool.contextFor("default");

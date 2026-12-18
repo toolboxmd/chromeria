@@ -6,7 +6,7 @@ import type {
 } from "electron";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { installChromeIdentity } from "./ChromeIdentitySession.ts";
+import { installChromeIdentity, tunnelSession } from "./ChromeIdentitySession.ts";
 import { chromeIdentity, type ChromeIdentity } from "./ChromeUserAgent.ts";
 
 const native =
@@ -31,11 +31,8 @@ const harness = (
     getURL: () => ordinary,
   } as unknown as WebContents;
   const webRequest = { onBeforeRequest, onBeforeSendHeaders };
-  const restore = installChromeIdentity(
-    { getUserAgent: () => native, webRequest },
-    host,
-    configure,
-  );
+  const session = { getUserAgent: () => native, webRequest };
+  const restore = installChromeIdentity(session, host, configure);
   const beforeRequest = onBeforeRequest.mock.calls[0]?.[0];
   if (typeof beforeRequest !== "function") throw new Error("Missing request policy");
   const request = (
@@ -72,6 +69,7 @@ const harness = (
     for (let turn = 0; turn < 32; turn += 1) await Promise.resolve();
   };
   return {
+    session,
     configure,
     contents,
     request,
@@ -85,6 +83,34 @@ const harness = (
 };
 
 describe("preview main-frame identity lifecycle", () => {
+  it("preserves main-frame observation when the tunnel attaches and detaches", async () => {
+    const test = harness();
+    const session = test.session as unknown as Electron.Session;
+    const tunnel = tunnelSession(session);
+    expect(tunnelSession(session)).toBe(tunnel);
+    tunnel.webRequest.onBeforeRequest(
+      { urls: ["http://0.0.0.0/*", "wss://[::]/*"] },
+      (details, callback) =>
+        callback(
+          details.resourceType === "webSocket"
+            ? { cancel: true }
+            : { redirectURL: "http://localhost:3000/" },
+        ),
+    );
+    expect(await test.request("http://0.0.0.0:3000/").completed).toEqual({
+      redirectURL: "http://localhost:3000/",
+    });
+    expect(await test.request("wss://[::]/", "webSocket").completed).toEqual({ cancel: true });
+    expect(await test.request(listed).completed).toEqual({});
+    await test.commit(listed);
+    expect(test.configure).toHaveBeenCalledOnce();
+    tunnel.webRequest.onBeforeRequest(null);
+    expect(await test.request("http://0.0.0.0:3000/").completed).toEqual({});
+    await test.commit(ordinary);
+    expect(test.configure).toHaveBeenLastCalledWith(test.contents, null);
+    expect(session.webRequest.onBeforeRequest).toHaveBeenCalledOnce();
+  });
+
   it("resumes main-frame requests while Chromium queues the identity reply behind the navigation", async () => {
     // Chromium answers Emulation.setUserAgentOverride only after the navigation finishes.
     const finishNavigation: Array<() => void> = [];

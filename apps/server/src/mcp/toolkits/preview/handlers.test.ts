@@ -1,4 +1,7 @@
 import { McpSchema, McpServer } from "effect/ai";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
+import * as TestClock from "effect/testing/TestClock";
 import * as Deferred from "effect/Deferred";
 import * as Stream from "effect/Stream";
 import * as McpHttpServer from "../../McpHttpServer.ts";
@@ -451,6 +454,16 @@ it("remapCaptchaPlan follows a grid's refs onto a fresher tree, or refuses", () 
   expect(remapCaptchaPlan(plan.slice(0, 1), read, ambiguous)).toBeNull();
 });
 
+// Broker replies cross asynchronous boundaries. Advance only the settle delay as it
+// is scheduled, leaving request deadlines under the test clock.
+const settleClock = TestClock.testClockWith((clock) =>
+  Effect.succeed<Clock.Clock>({
+    ...clock,
+    sleep: (duration) =>
+      Duration.toMillis(duration) === 100 ? clock.adjust(duration) : clock.sleep(duration),
+  }),
+);
+
 const solveCaptchaSnapshot = (visibleText: string, tree?: string) => ({
   url: "https://shop.test/cart",
   title: "Cart",
@@ -651,6 +664,7 @@ it.effect.each([
         yield* Deferred.await(ready);
         const result = yield* solveCaptcha({ tabId }).pipe(
           Effect.provideService(Invocation.McpInvocationContext, recordingScope),
+          Effect.provideService(Clock.Clock, yield* settleClock),
         );
         // The solver reads the page tree, not pixels alone: refs must reach it.
         expect(lastSolverInput?.accessibilityTree ?? "").toContain("img");
@@ -855,6 +869,7 @@ it.effect.each([
       let landedClicks = 0;
       let swapped = false;
       let spinningReads = 0;
+      const reads: number[] = [];
       let statusCalls = 0;
       const clicks: Array<{ readonly locator?: string; readonly timeoutMs?: number }> = [];
       yield* Stream.runForEach(
@@ -875,7 +890,10 @@ it.effect.each([
               generation++;
               if ((request.input as { readonly pixelsRequired?: boolean }).pixelsRequired)
                 snapshots++;
-              else treeReads++;
+              else {
+                treeReads++;
+                reads.push(yield* Clock.currentTimeMillis);
+              }
             }
             if (request.operation === "click") {
               const clickInput = request.input as {
@@ -967,6 +985,7 @@ it.effect.each([
       yield* Deferred.await(ready);
       const result = yield* solveCaptcha({ tabId }).pipe(
         Effect.provideService(Invocation.McpInvocationContext, recordingScope),
+        Effect.provideService(Clock.Clock, yield* settleClock),
       );
       expect(statusCalls).toBe(0);
       if (scenario === "checkbox-direct") {
@@ -978,6 +997,7 @@ it.effect.each([
         expect(clicks).toEqual([{ locator: "aria-ref=t3-abc-1-f1e5", timeoutMs: 3_000 }]);
       } else if (scenario === "checkbox-then-grid") {
         expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
+        expect(reads[1]!).toBeGreaterThan(reads[0]!);
         // The model reads the open grid, never the spinning checkbox before it.
         expect(solverCalls).toBe(1);
         expect(solverInputs[0]?.accessibilityTree).toContain('button "Verify"');
