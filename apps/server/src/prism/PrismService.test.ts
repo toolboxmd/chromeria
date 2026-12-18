@@ -266,6 +266,64 @@ describe("PrismService", () => {
       });
     }),
   );
+  it.effect("routes Antigravity models using their own usage pool", () =>
+    Effect.gen(function* () {
+      const agyId = ProviderInstanceId.make("antigravity");
+      const snapshot = yield* buildUnavailableProviderSnapshot({
+        driverKind: "antigravity",
+        instanceId: agyId,
+        reason: "test",
+        checkedAt: "2026-10-08T00:00:00Z",
+      });
+      for (const [model, exhausted, allowed] of [
+        ["gemini-4-neon", "3p-5h", true],
+        ["claude-opus-5-5", "3p-5h", false],
+        ["claude-opus-5-5", "gemini-5h", true],
+      ] as const) {
+        const pick = { instanceId: agyId, model };
+        const result = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({ projectId, role: "reviewer" }).pipe(Effect.isSuccess);
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([
+                    {
+                      ...snapshot,
+                      enabled: true,
+                      availability: "available",
+                      models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+                      usageLimits: {
+                        checkedAt: "2026-10-08T00:00:00Z",
+                        windows: [
+                          {
+                            id: "3p-5h",
+                            kind: "session",
+                            label: "Claude and GPT",
+                            usedPercent: exhausted === "3p-5h" ? 100 : 0,
+                          },
+                          {
+                            id: "gemini-5h",
+                            kind: "session",
+                            label: "Gemini",
+                            usedPercent: exhausted === "gemini-5h" ? 100 : 0,
+                          },
+                        ],
+                      },
+                    },
+                  ]),
+                  Settings.layerTest({ prismRoles: { reviewer: { models: [pick] } } }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.strictEqual(result, allowed, `${model} with ${exhausted} exhausted`);
+      }
+    }),
+  );
   it.effect("skips exhausted capacity and honors project role overrides", () =>
     Effect.gen(function* () {
       const p = yield* provider;

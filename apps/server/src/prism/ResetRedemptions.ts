@@ -1,3 +1,4 @@
+import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import type {
   ProviderClearRedeemedResetResult,
   ProviderConsumeResetCreditOutcome,
@@ -31,20 +32,6 @@ export const initializeResetRedemptions = Effect.gen(function* () {
       WHERE status = 'completed' AND provider_instance_id IS NOT NULL AND json_valid(payload_json)`;
   }
 });
-
-/** A usage window Prism treats as closed: fully used, not yet reset, and limiting `model` if given. */
-export function exhaustedWindow(
-  provider: Pick<ServerProvider, "usageLimits">,
-  now: number,
-  model?: string,
-) {
-  return (provider.usageLimits?.windows ?? []).find(
-    (window) =>
-      window.usedPercent >= 100 &&
-      (window.resetsAt === undefined || Date.parse(window.resetsAt) > now) &&
-      (model === undefined || window.modelIds === undefined || window.modelIds.includes(model)),
-  );
-}
 
 export interface UsageLimitFailure {
   readonly turn_item_id: string;
@@ -305,7 +292,7 @@ const make = Effect.gen(function* () {
     const readFailed = !refreshed || snapshot.usageLimits?.unavailable?.reason === "probeFailed";
     return {
       voided: blocking.length,
-      usage: !exhaustedWindow(snapshot, DateTime.toEpochMillis(now))
+      usage: !exhaustedUsageWindow(snapshot, DateTime.toEpochMillis(now))
         ? "headroom"
         : readFailed
           ? "unread"
