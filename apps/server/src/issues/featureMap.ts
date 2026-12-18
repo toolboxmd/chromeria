@@ -260,12 +260,13 @@ const OPEN_ISSUES = `  repository(owner: $owner, name: $name) {
 
 /**
  * Up to `FEATURE_MAP_REFS_PER_READ` refs, each through `resource(url:)` (null for a private or
- * deleted item instead of failing the request), plus one page of the repository's open Issues.
+ * deleted item instead of failing the request), plus an optional page of open Issues.
  */
 export function featureMapFactsDocument(input: {
   readonly refs: ReadonlyArray<FeatureMapRef>;
   readonly repository: string;
-  readonly after: string | null;
+  /** Null starts the gap list. Undefined reads only the remaining refs. */
+  readonly after: string | null | undefined;
 }): GraphQlDocument {
   const { owner, name } = repositoryParts(input.repository);
   const shared = {
@@ -281,8 +282,12 @@ export function featureMapFactsDocument(input: {
       items: input.refs,
       variables: (ref) => ({ url: ["URI!", ref.url] }),
       field: ({ url }) => `resource(url: ${url}) {\n      ${REF_FIELDS}\n    }`,
-      shared,
-      within: (fields) => `${fields}\n${OPEN_ISSUES}`,
+      ...(input.after === undefined
+        ? {}
+        : {
+            shared,
+            within: (fields) => `${fields}\n${OPEN_ISSUES}`,
+          }),
     }) ?? {
       query: `query FeatureMapFacts($owner: String!, $name: String!, $after: String) {\n${OPEN_ISSUES}\n}`,
       variables: { owner, name, after: input.after },
@@ -368,13 +373,15 @@ const decodeAliases = Schema.decodeUnknownResult(
 );
 
 /** The open-Issue page and every alias (`ref<N>`, read by `featureMapFactsOf`) of one answer. */
-export const decodeFeatureMapFactsJson = (raw: string) =>
-  Result.flatMap(decodeFactsJson(raw), (typed) =>
-    Result.map(decodeAliases(raw), (aliases) => ({
-      openIssues: typed.data.repository?.issues ?? null,
-      aliases: aliases.data,
-    })),
-  );
+export const decodeFeatureMapFactsJson = (raw: string, readIssues: boolean) =>
+  !readIssues
+    ? Result.map(decodeAliases(raw), ({ data }) => ({ openIssues: null, aliases: data }))
+    : Result.flatMap(decodeFactsJson(raw), (typed) =>
+        Result.map(decodeAliases(raw), (aliases) => ({
+          openIssues: typed.data.repository?.issues ?? null,
+          aliases: aliases.data,
+        })),
+      );
 
 function checksOf(commits: typeof Checks.Type): FeatureMapChecks {
   switch (commits.nodes.at(-1)?.commit.statusCheckRollup?.state) {

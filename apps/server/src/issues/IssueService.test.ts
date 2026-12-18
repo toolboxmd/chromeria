@@ -524,6 +524,43 @@ describe("IssueService.readFeatureMap", () => {
     }),
   );
 
+  it.effect("keeps reading refs without repeating exhausted or capped open Issues", () =>
+    Effect.gen(function* () {
+      const refs = Array.from({ length: 501 }, (_, i) => `#${i + 1}`).join(" ");
+      const largeMap = map.replace("#7 PR #22", refs);
+      for (const capped of [false, true]) {
+        const pages = capped ? 5 : 1;
+        const requests = yield* Ref.make<ReadonlyArray<GitHubApi.GitHubGraphQlInput>>([]);
+        const issues = yield* serviceWith([contextmd], (input) => {
+          if (input.operation === "featureMapHead") return Effect.succeed(head);
+          if (input.operation === "featureMapFile") return Effect.succeed(blob(largeMap));
+          return Ref.updateAndGet(requests, (all) => [...all, input]).pipe(
+            Effect.map(({ length }) =>
+              JSON.stringify({
+                data: input.query.includes("issues(states: OPEN")
+                  ? issuesPage([length], capped ? `cursor-${length}` : null)
+                  : { ref0: { ...openIssue, url: input.variables?.ref0_url } },
+              }),
+            ),
+          );
+        });
+        const snapshot = yield* issues.readFeatureMap({ projectId: contextmd.id });
+        const sent = yield* Ref.get(requests);
+        expect(sent).toHaveLength(6);
+        for (const request of sent.slice(pages)) {
+          expect(request.query).not.toMatch(/issues\(states: OPEN|\$(owner|name|after)\b/u);
+          expect(
+            Object.keys(request.variables ?? {}).every((key) => /^ref\d+_url$/u.test(key)),
+          ).toBe(true);
+        }
+        if (snapshot._tag !== "Map") throw new Error("expected map");
+        expect(snapshot.openIssuesPartial).toBe(capped);
+        expect(snapshot.openIssues).toHaveLength(pages);
+        expect(snapshot.facts.at(-1)).toMatchObject({ number: 501, fact: { kind: "issue" } });
+      }
+    }),
+  );
+
   it.effect("stops reading open Issues at the cap and marks the gap partial", () =>
     Effect.gen(function* () {
       const facts = yield* Ref.make(0);

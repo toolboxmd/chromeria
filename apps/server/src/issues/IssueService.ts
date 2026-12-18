@@ -820,17 +820,22 @@ const make = Effect.gen(function* () {
           start += FEATURE_MAP_REFS_PER_READ
         ) {
           const chunk = refs.slice(start, start + FEATURE_MAP_REFS_PER_READ);
+          const readIssues = moreIssues && issuePages < FEATURE_MAP_OPEN_ISSUE_PAGES;
           const answer: {
             readonly openIssues: OpenIssuePage | null;
             readonly aliases: Readonly<Record<string, unknown>>;
           } = yield* graphqlRead({
             host,
             operation: "featureMapFacts",
-            document: featureMapFactsDocument({ refs: chunk, repository, after }),
-            decode: decodeFeatureMapFactsJson,
+            document: featureMapFactsDocument({
+              refs: chunk,
+              repository,
+              after: readIssues ? after : undefined,
+            }),
+            decode: (raw) => decodeFeatureMapFactsJson(raw, readIssues),
           });
           facts.push(...featureMapFactsOf(chunk, answer.aliases));
-          if (!moreIssues || issuePages >= FEATURE_MAP_OPEN_ISSUE_PAGES) continue;
+          if (!readIssues) continue;
           issuePages++;
           const page = answer.openIssues;
           for (const issue of page?.nodes ?? []) if (issue !== null) openIssues.push(issue);
