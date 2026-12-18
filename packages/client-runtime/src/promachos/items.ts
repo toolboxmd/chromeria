@@ -37,20 +37,26 @@ export interface PromachosNotice {
   readonly voiceCallReceipt?: VoiceCallReceipt | undefined;
 }
 
-/** The approved agent mark: a line robot head with a status badge at its lower right. */
+/** The approved 2C agent mark: soft visor-and-headphones robot head with a small status dot. */
 export const PROMACHOS_AGENT_ICON = {
-  size: 22,
-  viewBox: "0 0 26 26",
-  strokeWidth: 1.75,
-  head: { x: 3, y: 7, width: 18, height: 13, rx: 4 },
-  ears: "M11 7V3H8M3 12H1m20 0h2",
-  eyes: "M9 12v2m6-2v2",
-  badge: { cx: 20, cy: 19, r: 6.5 },
-  badgeMark: "#18181b",
-  running: { fill: "#2f3033", dot: "#f4f4f5", dotsX: [17, 20, 23], dotR: 1 },
-  completed: { fill: "#47dbab", path: "M17 19l2 2 4-4" },
-  failed: { fill: "#ff7169", path: "M20 15.5v4", dotY: 22.2 },
-  warning: { fill: "#f5b94a", path: "M17 19h6" },
+  size: 18,
+  viewBox: "0 0 24 24",
+  ears: [
+    { x: 1.5, y: 9.5, width: 2.2, height: 5, rx: 1.1 },
+    { x: 20.3, y: 9.5, width: 2.2, height: 5, rx: 1.1 },
+  ],
+  head: { x: 4, y: 5.5, width: 16, height: 13, rx: 5.2, fillOpacity: 0.14, strokeWidth: 1.5 },
+  visor: { x: 6.8, y: 9, width: 10.4, height: 6, rx: 3 },
+  eyes: [
+    { x: 9.1, y: 10.6, width: 1.8, height: 2.8, rx: 0.9 },
+    { x: 13.1, y: 10.6, width: 1.8, height: 2.8, rx: 0.9 },
+  ],
+  dot: { cx: 19.5, cy: 18, r: 3, strokeWidth: 2 },
+  tones: {
+    completed: "#22c55e",
+    warning: "#f59e0b",
+    failed: "#ef4444",
+  },
 } as const;
 
 /**

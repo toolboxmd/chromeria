@@ -1287,4 +1287,65 @@ describe("Promachos V2 timeline", () => {
       MessageId.make("tail-gap-marker"),
     ]);
   });
+
+  it("drops suppressed empty assistant rows on subagent-delegation turns while keeping non-empty and unsuppressed empty rows", () => {
+    const rows = promachosTimelineRows([
+      {
+        kind: "message",
+        id: "suppressed-empty",
+        createdAt: at(1),
+        message: {
+          id: MessageId.make("suppressed-empty"),
+          role: "assistant",
+          text: "  \n ",
+          createdAt: at(1),
+          updatedAt: at(1),
+          streaming: false,
+          runId: RunId.make("run-delegated"),
+        },
+        showAssistantMeta: true,
+        suppressEmptyResponse: true,
+        showAssistantCopyButton: true,
+        assistantCopyStreaming: false,
+      },
+      {
+        kind: "message",
+        id: "suppressed-with-text",
+        createdAt: at(2),
+        message: {
+          id: MessageId.make("suppressed-with-text"),
+          role: "assistant",
+          text: "Delegated the worker.",
+          createdAt: at(2),
+          updatedAt: at(2),
+          streaming: false,
+          runId: RunId.make("run-delegated"),
+        },
+        showAssistantMeta: true,
+        suppressEmptyResponse: true,
+        showAssistantCopyButton: true,
+        assistantCopyStreaming: false,
+      },
+      {
+        kind: "message",
+        id: "unsuppressed-empty",
+        createdAt: at(3),
+        message: {
+          id: MessageId.make("unsuppressed-empty"),
+          role: "assistant",
+          text: "",
+          createdAt: at(3),
+          updatedAt: at(3),
+          streaming: false,
+          runId: RunId.make("run-ordinary"),
+        },
+        showAssistantMeta: true,
+        suppressEmptyResponse: false,
+        showAssistantCopyButton: true,
+        assistantCopyStreaming: false,
+      },
+    ]).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
+
+    expect(rows.map((row) => row.id)).toEqual(["suppressed-with-text", "unsuppressed-empty"]);
+  });
 });

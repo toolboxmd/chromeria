@@ -2032,9 +2032,22 @@ function deriveConversationRows(
 ): MessagesTimelineRow[] {
   const timelineEntries = timelineRowEntries(input);
   const embeddedResultRunIds = new Set<RunId>();
-  for (const entry of timelineEntries) {
+  for (const entry of input.timelineEntries) {
     if ((entry.kind === "html-render" || entry.kind === "mcp-app") && entry.runId !== null) {
       embeddedResultRunIds.add(entry.runId);
+    } else if (
+      entry.kind === "event" &&
+      entry.projectedItem.item.type === "subagent" &&
+      entry.projectedItem.item.runId !== null
+    ) {
+      embeddedResultRunIds.add(entry.projectedItem.item.runId);
+    } else if (
+      entry.kind === "work" &&
+      (entry.entry.projectedItem?.item.type === "subagent" ||
+        entry.entry.itemType === "subagent") &&
+      entry.entry.runId != null
+    ) {
+      embeddedResultRunIds.add(entry.entry.runId);
     }
   }
   const isPendingApproval = (entry: WorkLogEntry) => {
