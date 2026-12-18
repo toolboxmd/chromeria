@@ -2367,6 +2367,7 @@ it.effect("a reopened parent follows its remote task again", () =>
 
       // The follower reads the parent's records right after its event sequence.
       const sawArchived = yield* Deferred.make<void>();
+      const reads: Array<ReadonlyArray<NodeId> | undefined> = [];
       let checking = false;
       const followerThreads = Layer.effect(
         ThreadManagement.ThreadManagementService,
@@ -2378,9 +2379,11 @@ it.effect("a reopened parent follows its remote task again", () =>
               Effect.sync(() => {
                 checking = true;
               }).pipe(Effect.andThen(threads.getThreadEventSequence(threadId))),
-            getThreadRecords: ((threadId, include) =>
-              threads.getThreadRecords(threadId, include).pipe(
+            getThreadRecords: ((threadId, include, filter) =>
+              threads.getThreadRecords(threadId, include, filter).pipe(
                 Effect.tap((records) => {
+                  if (threadId === parentThreadId && include.some((field) => field === "subagents"))
+                    reads.push(filter?.subagentIds);
                   const checked = checking;
                   checking = false;
                   return checked && records.thread.archivedAt !== null
@@ -2395,6 +2398,8 @@ it.effect("a reopened parent follows its remote task again", () =>
       yield* after.remote.start();
       // Archived, the follower stops observing the box.
       yield* Deferred.await(sawArchived);
+      // One recovery batch and one event-sequenced read. An attached child needs no launch replay.
+      expect(reads).toEqual([[delegated.taskId], [delegated.taskId]]);
       yield* after.orchestrator.dispatch({
         type: "thread.unarchive",
         commandId: CommandId.make("command:unarchive:laptop-parent"),

@@ -59,6 +59,7 @@ import {
   ScheduledTaskId,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2AppThread,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Result from "effect/Result";
@@ -635,7 +636,7 @@ const make = Effect.gen(function* () {
   )(function* (threadId) {
     const seen = new Set<ThreadId>();
     let current: ThreadId | null = threadId;
-    let legacyOrigin: OrchestrationV2ThreadShell | undefined;
+    let legacyOrigin: OrchestrationV2AppThread | undefined;
     while (current !== null && !seen.has(current)) {
       seen.add(current);
       const rows = yield* sql<{
@@ -644,11 +645,11 @@ const make = Effect.gen(function* () {
         Effect.mapError(unavailable),
       );
       if (rows[0]) return yield* read(rows[0].record_id);
-      const shell: OrchestrationV2ThreadShell | null = yield* threads
-        .getThreadShell(current)
+      const thread: OrchestrationV2AppThread | null = yield* threads
+        .findThread(current)
         .pipe(Effect.mapError(unavailable));
-      if (shell?.linkOrigin !== undefined && legacyOrigin === undefined) legacyOrigin = shell;
-      current = shell?.lineage.parentThreadId ?? null;
+      if (thread?.linkOrigin !== undefined && legacyOrigin === undefined) legacyOrigin = thread;
+      current = thread?.lineage.parentThreadId ?? null;
     }
     if (legacyOrigin?.linkOrigin !== undefined) {
       // Pre-protocol work has no verifiable remote action. Preserve its local
@@ -673,6 +674,14 @@ const make = Effect.gen(function* () {
     attributes: routineSpan,
   })(function* (threadId) {
     const created = yield* permanentForThread(threadId);
+    const candidates = yield* sql`
+      SELECT 1 FROM orchestration_v2_projection_runs run
+      JOIN peer_run_authority owner ON owner.run_id = run.run_id
+      WHERE run.thread_id = ${threadId} AND run.status IN ('preparing', 'starting', 'running')
+      LIMIT 1
+    `.pipe(Effect.mapError(unavailable));
+    if (candidates.length === 0) return created;
+    // The shell excludes silent compactions and keep-warm runs from the active run.
     const shell = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
     if (shell?.activeRunId == null) return created;
     const rows = yield* sql<{
@@ -1190,7 +1199,7 @@ const make = Effect.gen(function* () {
       return yield* denied("The stop obligation belongs to another generation.");
     yield* validateReturn(launch);
     const parent = yield* threads
-      .getThreadRecords(pair.parentThreadId, ["subagents"])
+      .getThreadRecords(pair.parentThreadId, ["subagents"], { subagentIds: [pair.taskId] })
       .pipe(Effect.mapError(unavailable));
     const task = parent.subagents.find((t) => t.id === pair.taskId);
     if (
@@ -2176,7 +2185,9 @@ const make = Effect.gen(function* () {
     let supersededLive = false;
     if (record.pair !== undefined) {
       const parent = yield* threads
-        .getThreadRecords(record.pair.parentThreadId, ["subagents"])
+        .getThreadRecords(record.pair.parentThreadId, ["subagents"], {
+          subagentIds: [record.pair.taskId],
+        })
         .pipe(Effect.mapError(unavailable));
       const task = parent.subagents.find((task) => task.id === record.pair?.taskId);
       if (task === undefined || (!stoppedOrigin && isDelegatedTaskStopped(task)))
@@ -2422,7 +2433,9 @@ const make = Effect.gen(function* () {
       return yield* denied("The originating thread is no longer available.");
     if (record.pair !== undefined) {
       const parent = yield* threads
-        .getThreadRecords(record.pair.parentThreadId, ["subagents"])
+        .getThreadRecords(record.pair.parentThreadId, ["subagents"], {
+          subagentIds: [record.pair.taskId],
+        })
         .pipe(Effect.mapError(unavailable));
       const task = parent.subagents.find((task) => task.id === record.pair?.taskId);
       if (task === undefined || isDelegatedTaskStopped(task))
@@ -4404,7 +4417,7 @@ const make = Effect.gen(function* () {
           return yield* denied("The request ancestry belongs to another generation.");
         yield* validateReturn(record);
         const parent = yield* threads
-          .getThreadRecords(pair.parentThreadId, ["subagents"])
+          .getThreadRecords(pair.parentThreadId, ["subagents"], { subagentIds: [pair.taskId] })
           .pipe(Effect.mapError(unavailable));
         const task = parent.subagents.find((task) => task.id === pair.taskId);
         if (
@@ -4594,7 +4607,9 @@ const make = Effect.gen(function* () {
         return yield* denied("Return notice belongs to another link generation.");
       yield* validateReturn(record);
       const parent = yield* threads
-        .getThreadRecords(input.pair.parentThreadId, ["subagents"])
+        .getThreadRecords(input.pair.parentThreadId, ["subagents"], {
+          subagentIds: [input.pair.taskId],
+        })
         .pipe(Effect.mapError(unavailable));
       const task = parent.subagents.find((task) => task.id === input.pair.taskId);
       if (
@@ -4783,7 +4798,9 @@ const make = Effect.gen(function* () {
         threadId,
         RuntimeRequestId.make(effect.request_id),
       );
-      const { nodes } = yield* threads.getThreadRecords(threadId, ["nodes"]);
+      const { nodes } = yield* threads.getThreadRecords(threadId, ["nodes"], {
+        nodeIds: request == null ? [] : [request.nodeId],
+      });
       runId = nodes.find((node) => node.id === request?.nodeId)?.runId ?? null;
     }
     let run =

@@ -35,7 +35,7 @@ import * as HandoffTestkit from "./handoff/ThreadHandoff.testkit.ts";
 import * as ThreadImportService from "../orchestration-v2/ThreadImportService.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
-import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 
 const a = descriptorOf("authority-a", "A", { peerAuthority: 1 });
@@ -56,13 +56,14 @@ const scope: McpInvocationScope = {
   capabilities: new Set(["orchestration"]),
 };
 const projections = Layer.mock(ProjectionStore.ProjectionStoreV2)({
+  findThread: () => Effect.succeed(idleThreadProjection(shell).thread),
   getThreadShell: () => Effect.succeed(shell),
 });
 const threadService = Layer.mock(Threads.ThreadManagementService)({
   getThreadShell: () => Effect.succeed(shell),
 });
 
-const makeSource = (environment = a) =>
+const makeSource = (environment = a, store = projections) =>
   Effect.gen(function* () {
     const services = yield* PeerForwarding.layer.pipe(
       Layer.provideMerge(PeerMcpClient.layer),
@@ -70,7 +71,7 @@ const makeSource = (environment = a) =>
       Layer.provideMerge(PeerLinks.layer),
       Layer.provide(Settings.layerTest()),
       Layer.provideMerge(Sqlite.layerMemory),
-      Layer.provide(projections),
+      Layer.provide(store),
       Layer.provide(threadService),
       Layer.provide(ServerSecretStore.layer),
       Layer.provide(FetchHttpClient.layer),
@@ -155,6 +156,31 @@ const makeDestination = (modern = true, environment = b, controlStreamUnavailabl
     ).pipe(Effect.provide(Layer.succeedContext(serverContext)));
     return { ...peer, called, captured, callingThread };
   });
+
+it.effect("walks local ancestry without loading sidebar shells", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const parent = ThreadId.make("parent");
+      const visited: Array<ThreadId> = [];
+      const source = yield* makeSource(
+        a,
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          findThread: (id) => {
+            visited.push(id);
+            const thread = idleThreadProjection(liveThreadShell(id)).thread;
+            return Effect.succeed({
+              ...thread,
+              lineage: { ...thread.lineage, parentThreadId: id === sourceThread ? parent : null },
+            });
+          },
+          getThreadShell: () => Effect.die("unexpected sidebar read"),
+        }),
+      );
+      expect(yield* source.authority.forThread(sourceThread)).toBeUndefined();
+      expect(visited).toEqual([sourceThread, parent]);
+    }),
+  ),
+);
 
 it.live(
   "validates a direct call over A's outbound channel without any delegation or B-to-A link",

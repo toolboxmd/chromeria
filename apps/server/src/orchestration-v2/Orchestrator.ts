@@ -13213,10 +13213,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? [event.payload]
             : [],
         )
-        .at(-1) ??
-      (yield* projectionStore.getThreadRecords(command.threadId, ["runs"])).runs.find(
-        (row) => row.id === message.runId,
-      );
+        .at(-1) ?? (yield* projectionStore.getRun(command.threadId, message.runId));
     if (run === undefined) return;
     const emitEvent = emit(events, command);
     yield* emitEvent({
@@ -13660,6 +13657,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   ) {
     const parentProjection = yield* projectionStore
       .getThreadRecords(command.parentThreadId, ["subagents", "turnItems", "nodes"], {
+        subagentIds: [command.taskId],
+        nodeIds: [command.taskId],
+        turnItemNodeIds: [command.taskId],
         turnItemTypes: ["subagent"],
       })
       .pipe(
@@ -14193,7 +14193,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
     const parent = yield* projectionStore
-      .getThreadRecords(command.parentThreadId, ["subagents", "turnItems", "nodes"])
+      .getThreadRecords(command.parentThreadId, ["subagents", "turnItems", "nodes"], {
+        subagentIds: [command.taskId],
+        nodeIds: [command.taskId],
+        turnItemNodeIds: [command.taskId],
+        turnItemTypes: ["subagent"],
+      })
       .pipe(
         Effect.mapError(
           (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
@@ -15121,7 +15126,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadRecords(
           command.threadId,
           ["runs", "nodes", "turnItems", "attempts", "providerTurns"],
-          { turnItemTypes: ["feedback_request"], messageRoles: [] },
+          {
+            runIds: [command.runId],
+            nodeIds: [command.nodeId],
+            turnItemTypes: ["feedback_request"],
+            messageRoles: [],
+          },
         )
         .pipe(
           Effect.mapError(
@@ -15210,7 +15220,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadRecords(
           command.threadId,
           ["runs", "nodes", "turnItems", "attempts", "providerTurns"],
-          { turnItemTypes: ["handoff_request"], messageRoles: [] },
+          {
+            runIds: [command.runId],
+            nodeIds: [command.nodeId],
+            turnItemTypes: ["handoff_request"],
+            messageRoles: [],
+          },
         )
         .pipe(
           Effect.mapError(
@@ -15696,7 +15711,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (providerSessionId !== null && (yield* DispatchModeLimit) !== undefined) {
         // The answer goes into the turn that asked, which keeps the modes it started with.
         const live = yield* projectionStore
-          .getThreadRecords(command.threadId, ["runs", "attempts"])
+          .getThreadRecords(command.threadId, ["runs", "attempts"], {
+            runIds: context.node?.runId == null ? [] : [context.node.runId],
+          })
           .pipe(
             Effect.mapError(
               (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
@@ -18322,12 +18339,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
-    const projection = yield* loadProjectionForCommand(command, [
-      "runs",
-      "subagents",
-      "providerThreads",
-      "providerTurns",
-    ]);
+    const projection = yield* loadProjectionForCommand(
+      command,
+      ["runs", "subagents", "providerThreads", "providerTurns"],
+      { runIds: [command.runId], subagentIds: [command.subagentId] },
+    );
     const run = projection.runs.find((candidate) => candidate.id === command.runId);
     const subagent = projection.subagents.find((candidate) => candidate.id === command.subagentId);
     // User Stop cancels app-owned tasks with no bound child run unless they are the child's
@@ -20947,7 +20963,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         request.responseCapability.type === "message",
     );
     if (pendingQuestions.length === 0) return;
-    const { nodes } = yield* projectionStore.getThreadRecords(childThreadId, ["nodes"]);
+    const { nodes } = yield* projectionStore.getThreadRecords(childThreadId, ["nodes"], {
+      nodeIds: pendingQuestions.map((request) => request.nodeId),
+    });
     const resultRunIds = new Set<RunId>();
     let run: OrchestrationV2Run | undefined = resultRun;
     while (run !== undefined && !resultRunIds.has(run.id)) {
@@ -23377,7 +23395,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     "Orchestrator.reconcileRemoteRequestsWithParentLockHeld",
   )(
     function* (parentThreadId: ThreadId, taskId: NodeId) {
-      const parent = yield* projectionStore.getThreadRecords(parentThreadId, ["subagents"]);
+      const parent = yield* projectionStore.getThreadRecords(parentThreadId, ["subagents"], {
+        subagentIds: [taskId],
+      });
       const task = parent.subagents.find(
         (task) => task.id === taskId && task.origin === "app_owned",
       );
@@ -23438,7 +23458,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .withLock(
         parentThreadId,
         Effect.gen(function* () {
-          const parent = yield* projectionStore.getThreadRecords(parentThreadId, ["subagents"]);
+          const parent = yield* projectionStore.getThreadRecords(parentThreadId, ["subagents"], {
+            subagentIds: [taskId],
+          });
           const task = parent.subagents.find(
             (task) => task.id === taskId && task.origin === "app_owned",
           );

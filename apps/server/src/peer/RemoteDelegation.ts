@@ -263,12 +263,15 @@ const make = Effect.gen(function* () {
   // Followers live as long as this service, so shutting down stops them.
   const followers = yield* Scope.Scope;
 
+  const readTaskRecords = (parentThreadId: ThreadId, taskId: NodeId) =>
+    threads.getThreadRecords(parentThreadId, ["subagents"], { subagentIds: [taskId] });
+
   /** A refusal for a pinned commit no remote there has, naming the remote this branch is on. */
   const withParentRemote = (parentThreadId: ThreadId, error: OrchestratorMcpFailure) =>
     !error.message.includes(DelegatedWorktreeBase.MISSING_BASE_REFUSAL)
       ? Effect.succeed(error)
       : Effect.gen(function* () {
-          const parent = yield* threads.getThreadRecords(parentThreadId, ["runs"]);
+          const parent = yield* threads.getThreadRecords(parentThreadId, []);
           const checkout =
             parent.thread.worktreePath ??
             Option.getOrUndefined(yield* projects.getById(parent.thread.projectId))?.workspaceRoot;
@@ -392,16 +395,20 @@ const make = Effect.gen(function* () {
     "RemoteDelegation.delegateGroup",
   )(function* (scope, input, group) {
     const threadId = scope.thread.threadId;
-    const parent = yield* threads.getThreadRecords(threadId, ["runs", "subagents"]).pipe(
-      Effect.mapError(
-        () =>
-          // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; any failed read is reported as thread not found
-          new OrchestratorMcpFailure({
-            code: "thread_not_found",
-            message: "The calling thread was not found.",
-          }),
-      ),
-    );
+    const parent = yield* threads
+      .getThreadRecords(threadId, ["runs", "subagents"], {
+        runStatuses: ThreadManagement.ACTIVE_RUN_STATUSES,
+      })
+      .pipe(
+        Effect.mapError(
+          () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; any failed read is reported as thread not found
+            new OrchestratorMcpFailure({
+              code: "thread_not_found",
+              message: "The calling thread was not found.",
+            }),
+        ),
+      );
     const parentRun = parent.runs
       .filter(ThreadManagement.isActiveRun)
       .toSorted((left, right) => right.ordinal - left.ordinal)[0];
@@ -582,16 +589,20 @@ const make = Effect.gen(function* () {
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
     function* (scope, input) {
-      const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
-        Effect.mapError(
-          () =>
-            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
-            new OrchestratorMcpFailure({
-              code: "thread_not_found",
-              message: "The calling thread was not found.",
-            }),
-        ),
-      );
+      const parent = yield* threads
+        .getThreadRecords(scope.thread.threadId, ["runs"], {
+          runStatuses: ThreadManagement.ACTIVE_RUN_STATUSES,
+        })
+        .pipe(
+          Effect.mapError(
+            () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
+              new OrchestratorMcpFailure({
+                code: "thread_not_found",
+                message: "The calling thread was not found.",
+              }),
+          ),
+        );
       const parentRun = parent.runs
         .filter(ThreadManagement.isActiveRun)
         .toSorted((left, right) => right.ordinal - left.ordinal)[0];
@@ -918,15 +929,13 @@ const make = Effect.gen(function* () {
       })
       .pipe(
         Effect.catch((error) =>
-          threads
-            .getThreadRecords(parentThreadId, ["subagents"])
-            .pipe(
-              Effect.flatMap(({ subagents }) =>
-                subagents.find((task) => task.id === taskId)?.result != null
-                  ? Effect.void
-                  : Effect.fail(error),
-              ),
+          readTaskRecords(parentThreadId, taskId).pipe(
+            Effect.flatMap(({ subagents }) =>
+              subagents.find((task) => task.id === taskId)?.result != null
+                ? Effect.void
+                : Effect.fail(error),
             ),
+          ),
         ),
       );
   });
@@ -938,7 +947,7 @@ const make = Effect.gen(function* () {
   /** Replays the stored launch identity; a different follower namespace would launch another child. */
   const launchPending = Effect.fn("RemoteDelegation.launchPending")(
     function* (parentThreadId: ThreadId, taskId: NodeId) {
-      let records = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
+      let records = yield* readTaskRecords(parentThreadId, taskId);
       let task = records.subagents.find((candidate) => candidate.id === taskId);
       // A cancel admitted before the launch was sent settles it as never started; nothing is sent.
       if (
@@ -993,20 +1002,18 @@ const make = Effect.gen(function* () {
           })
           .pipe(
             Effect.catch((error) =>
-              threads
-                .getThreadRecords(parentThreadId, ["subagents"])
-                .pipe(
-                  Effect.flatMap(({ subagents }) =>
-                    subagents.find((candidate) => candidate.id === taskId)?.result != null
-                      ? Effect.void
-                      : Effect.fail(error),
-                  ),
+              readTaskRecords(parentThreadId, taskId).pipe(
+                Effect.flatMap(({ subagents }) =>
+                  subagents.find((candidate) => candidate.id === taskId)?.result != null
+                    ? Effect.void
+                    : Effect.fail(error),
                 ),
+              ),
             ),
           );
         firstAttempt =
           marked !== undefined && marked.replayed !== true && !sentLaunches.has(taskId);
-        records = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
+        records = yield* readTaskRecords(parentThreadId, taskId);
         task = records.subagents.find((candidate) => candidate.id === taskId);
         if (task?.remoteChild?.launchStarted !== true) {
           if (task?.result != null) {
@@ -1124,13 +1131,15 @@ const make = Effect.gen(function* () {
           OrchestratorMcpFailure: (error) => {
             if ((firstAttempt && dispatch.stage !== "sent") || error.launchReceipt === "absent") {
               // The destination never received it: an outstanding cancel settles as never started.
-              const notStarted = threads.getThreadRecords(parentThreadId, ["subagents"]).pipe(
+              const notStarted = readTaskRecords(parentThreadId, taskId).pipe(
                 Effect.flatMap(({ subagents }) => {
                   const current = subagents.find((candidate) => candidate.id === taskId);
                   const stop = current?.remoteChild?.stop;
                   return current?.remoteChild?.cancelIntent === undefined || stop === undefined
                     ? Effect.void
-                    : observe(parentThreadId, taskId, { stop: { ...stop, state: "not_started" } });
+                    : observe(parentThreadId, taskId, {
+                        stop: { ...stop, state: "not_started" },
+                      });
                 }),
               );
               return notStarted.pipe(
@@ -1303,7 +1312,7 @@ const make = Effect.gen(function* () {
     function* (parentThreadId: ThreadId, taskId: NodeId, error: OrchestratorMcpFailure) {
       if (isFinal(error)) return error.message;
       if (error.code !== "invalid_request") return undefined;
-      const { subagents } = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
+      const { subagents } = yield* readTaskRecords(parentThreadId, taskId);
       const environmentId = subagents.find((task) => task.id === taskId)?.remoteChild
         ?.environmentId;
       if (environmentId === undefined) return error.message;
@@ -1374,9 +1383,9 @@ const make = Effect.gen(function* () {
         Effect.repeat({ while: (done) => done === false }),
         Effect.catchTags({
           OrchestratorMcpFailure: Effect.fn("OrchestratorMcpFailure")(function* (error) {
-            const current = (yield* threads.getThreadRecords(parentThreadId, [
-              "subagents",
-            ])).subagents.find((task) => task.id === taskId);
+            const current = (yield* readTaskRecords(parentThreadId, taskId)).subagents.find(
+              (task) => task.id === taskId,
+            );
             if (current?.remoteChild?.launch !== undefined) {
               const lost = yield* lostThere(current.remoteChild, error);
               if (lost === undefined) {
@@ -1412,9 +1421,9 @@ const make = Effect.gen(function* () {
         Effect.catch(
           Effect.fn("RemoteDelegation.followGaveUp")(
             function* () {
-              const task = (yield* threads.getThreadRecords(parentThreadId, [
-                "subagents",
-              ])).subagents.find((candidate) => candidate.id === taskId);
+              const task = (yield* readTaskRecords(parentThreadId, taskId)).subagents.find(
+                (candidate) => candidate.id === taskId,
+              );
               const remote = task?.remoteChild;
               // A task with its result keeps it; completing it again would owe another stop there.
               if (remote === undefined || task?.result !== null) return;
@@ -1430,6 +1439,7 @@ const make = Effect.gen(function* () {
           Effect.suspend(() => {
             activeFollowers.delete(taskId);
             acknowledgedCursors.delete(taskId);
+            if (retired === undefined) touchedAt.delete(taskId);
             return retired === undefined ? Effect.void : retire(retired);
           }),
         ),
@@ -1461,6 +1471,7 @@ const make = Effect.gen(function* () {
   const parkCold = (job: Quiet) => {
     const taskId = job.pair.taskId;
     quiet.delete(taskId);
+    touchedAt.delete(taskId);
     const key = childKey(job.environmentId, job.pair.childThreadId);
     coldByTaskId.set(taskId, {
       parentThreadId: job.parentThreadId,
@@ -1528,6 +1539,26 @@ const make = Effect.gen(function* () {
     };
     return unwatched.has(watchKey(job)) ? undefined : job;
   };
+  const readQuietJobs = Effect.fnUntraced(function* (
+    parentThreadId: ThreadId,
+    subagentIds: ReadonlyArray<NodeId>,
+  ) {
+    const jobs = new Map<NodeId, Quiet>();
+    const records = yield* threads
+      .getThreadRecords(parentThreadId, ["subagents"], { subagentIds })
+      .pipe(Effect.option);
+    if (
+      Option.isSome(records) &&
+      records.value.thread.deletedAt === null &&
+      records.value.thread.archivedAt === null
+    ) {
+      for (const task of records.value.subagents) {
+        const job = quietEntry(parentThreadId, task);
+        if (job !== undefined) jobs.set(task.id, job);
+      }
+    }
+    return jobs;
+  });
   /** Joins `job` to its link's shared watch at once, starting the watch if none runs. */
   const retire = Effect.fnUntraced(function* (job: Quiet) {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
@@ -1571,20 +1602,12 @@ const make = Effect.gen(function* () {
     const round = Effect.gen(function* () {
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
       for (const jobs of Object.values(Arr.groupBy(members(), (job) => job.parentThreadId))) {
-        const records = yield* threads
-          .getThreadRecords(jobs[0].parentThreadId, ["subagents"])
-          .pipe(Effect.option);
+        const byId = yield* readQuietJobs(
+          jobs[0].parentThreadId,
+          jobs.map((job) => job.pair.taskId),
+        );
         for (const job of jobs) {
-          const task = Option.getOrUndefined(records)?.subagents.find(
-            (candidate) => candidate.id === job.pair.taskId,
-          );
-          const current =
-            task === undefined ||
-            Option.isNone(records) ||
-            records.value.thread.deletedAt !== null ||
-            records.value.thread.archivedAt !== null
-              ? undefined
-              : quietEntry(job.parentThreadId, task);
+          const current = byId.get(job.pair.taskId);
           if (current === undefined) yield* handBack([job.pair.taskId], false);
           else if (isColdQuiet(current.lastActiveAtMs, nowMs)) parkCold(current);
           else quiet.set(job.pair.taskId, current);
@@ -1726,16 +1749,14 @@ const make = Effect.gen(function* () {
       );
   });
   const reread = (parentThreadId: ThreadId, task: OrchestrationV2Subagent) =>
-    threads
-      .getThreadRecords(parentThreadId, ["subagents"])
-      .pipe(
-        Effect.map(
-          ({ subagents }) =>
-            subagents.find(
-              (candidate) => candidate.id === task.id && candidate.remoteChild !== undefined,
-            ) ?? task,
-        ),
-      );
+    readTaskRecords(parentThreadId, task.id).pipe(
+      Effect.map(
+        ({ subagents }) =>
+          subagents.find(
+            (candidate) => candidate.id === task.id && candidate.remoteChild !== undefined,
+          ) ?? task,
+      ),
+    );
   // One Stop attempt per task at a time, whether a cancel waits on it or its follower sends it.
   const stopLocks = yield* KeyedLock.make<NodeId>();
   // Tasks whose follower has an attempt running, so its later looks do not queue more.
@@ -1746,7 +1767,7 @@ const make = Effect.gen(function* () {
    */
   const stopAttempt = Effect.fn("RemoteDelegation.stopAttempt")(
     function* (parentThreadId: ThreadId, taskId: NodeId) {
-      const records = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
+      const records = yield* readTaskRecords(parentThreadId, taskId);
       const task = records.subagents.find((candidate) => candidate.id === taskId);
       const remote = task?.remoteChild;
       const stop = remote?.stop;
@@ -2003,9 +2024,9 @@ const make = Effect.gen(function* () {
       ) {
         yield* observe(parentThreadId, task.id, { observation, availability: "current" });
       }
-      const accepted = (yield* threads.getThreadRecords(parentThreadId, [
-        "subagents",
-      ])).subagents.find((candidate) => candidate.id === task.id);
+      const accepted = (yield* readTaskRecords(parentThreadId, task.id)).subagents.find(
+        (candidate) => candidate.id === task.id,
+      );
       const stop = accepted?.remoteChild?.stop;
       if (
         stop?.state === "acknowledged" &&
@@ -2054,7 +2075,7 @@ const make = Effect.gen(function* () {
     "RemoteDelegation.requestStop",
   )(
     function* (parentThreadId, taskId, requestId, reason) {
-      const parent = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
+      const parent = yield* readTaskRecords(parentThreadId, taskId);
       if (parent.thread.deletedAt !== null || parent.thread.archivedAt !== null)
         return yield* new OrchestratorMcpFailure({
           code: "task_not_found",
@@ -2083,9 +2104,9 @@ const make = Effect.gen(function* () {
         Effect.forkIn(followers),
       );
       yield* Fiber.await(attempt).pipe(Effect.timeoutOption(INLINE_STOP_WAIT));
-      const current = (yield* threads.getThreadRecords(parentThreadId, [
-        "subagents",
-      ])).subagents.find((candidate) => candidate.id === taskId)?.remoteChild?.stop;
+      const current = (yield* readTaskRecords(parentThreadId, taskId)).subagents.find(
+        (candidate) => candidate.id === taskId,
+      )?.remoteChild?.stop;
       if (current?.requestId === requestId) {
         if (current.state === "refused")
           return yield* stopRefused(current.refusal, task.remoteChild.label);
@@ -2119,7 +2140,7 @@ const make = Effect.gen(function* () {
   );
   const view: RemoteDelegation["Service"]["view"] = Effect.fn("RemoteDelegation.view")(
     function* (parentThreadId, taskId, after, textOffset, resource) {
-      const parent = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
+      const parent = yield* readTaskRecords(parentThreadId, taskId);
       if (parent.thread.deletedAt !== null || parent.thread.archivedAt !== null)
         return yield* new OrchestratorMcpFailure({
           code: "task_not_found",
@@ -2175,9 +2196,9 @@ const make = Effect.gen(function* () {
     mayRetire: boolean,
   ) {
     // A loss is final once recorded, even if a restart cut it off before the task's end.
-    const known = (yield* threads.getThreadRecords(parentThreadId, ["subagents"])).subagents.find(
-      (candidate) => candidate.id === taskId,
-    );
+    let sequence = yield* threads.getThreadEventSequence(parentThreadId);
+    let records = yield* readTaskRecords(parentThreadId, taskId);
+    const known = records.subagents.find((candidate) => candidate.id === taskId);
     if (known?.remoteChild?.availability === "lost") {
       if (known.result === null)
         yield* complete(
@@ -2189,9 +2210,11 @@ const make = Effect.gen(function* () {
         );
       return true;
     }
-    yield* launchPending(parentThreadId, taskId);
-    const sequence = yield* threads.getThreadEventSequence(parentThreadId);
-    const records = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
+    if (known?.remoteChild !== undefined && known.remoteChild.threadId === undefined) {
+      yield* launchPending(parentThreadId, taskId);
+      sequence = yield* threads.getThreadEventSequence(parentThreadId);
+      records = yield* readTaskRecords(parentThreadId, taskId);
+    }
     const task = records.subagents.find((candidate) => candidate.id === taskId);
     if (task?.remoteChild === undefined || records.thread.deletedAt != null) return true;
     if (records.thread.archivedAt != null) {
@@ -2289,15 +2312,13 @@ const make = Effect.gen(function* () {
           .pipe(
             // A result or a cancel recorded meanwhile ended it here first.
             Effect.catch((error) =>
-              threads
-                .getThreadRecords(parentThreadId, ["subagents"])
-                .pipe(
-                  Effect.flatMap(({ subagents }) =>
-                    subagents.find((candidate) => candidate.id === taskId)?.status !== "pending"
-                      ? Effect.void
-                      : Effect.fail(error),
-                  ),
+              readTaskRecords(parentThreadId, taskId).pipe(
+                Effect.flatMap(({ subagents }) =>
+                  subagents.find((candidate) => candidate.id === taskId)?.status !== "pending"
+                    ? Effect.void
+                    : Effect.fail(error),
                 ),
+              ),
             ),
           );
       }
@@ -2372,14 +2393,12 @@ const make = Effect.gen(function* () {
    * the next look sends it.
    */
   const settled = (parentThreadId: ThreadId, taskId: NodeId) =>
-    threads
-      .getThreadRecords(parentThreadId, ["subagents"])
-      .pipe(
-        Effect.map(
-          ({ subagents }) =>
-            subagents.find((task) => task.id === taskId)?.remoteChild?.stoppedThere === true,
-        ),
-      );
+    readTaskRecords(parentThreadId, taskId).pipe(
+      Effect.map(
+        ({ subagents }) =>
+          subagents.find((task) => task.id === taskId)?.remoteChild?.stoppedThere === true,
+      ),
+    );
 
   const cancel: RemoteDelegation["Service"]["cancel"] = Effect.fn("RemoteDelegation.cancel")(
     function* (scope, task, input) {
@@ -2444,33 +2463,19 @@ const make = Effect.gen(function* () {
     forkParked(
       Effect.gen(function* () {
         const open = yield* projections.getOpenRemoteDelegatedTasks;
-        yield* Effect.forEach(
-          open,
-          ({ parentThreadId, taskId }) =>
-            Effect.gen(function* () {
-              // Jobs quiet there before the restart rejoin the shared watch without a request each.
-              const records = yield* threads
-                .getThreadRecords(parentThreadId, ["subagents"])
-                .pipe(Effect.option);
-              const task = Option.getOrUndefined(records)?.subagents.find(
-                (candidate) => candidate.id === taskId,
-              );
-              const job =
-                task === undefined ||
-                Option.isNone(records) ||
-                records.value.thread.deletedAt !== null ||
-                records.value.thread.archivedAt !== null
-                  ? undefined
-                  : quietEntry(parentThreadId, task);
-              yield* job === undefined
-                ? follow(parentThreadId, taskId).pipe(Effect.forkIn(followers), Effect.asVoid)
-                : retire(job);
-            }),
-          {
-            concurrency: "unbounded",
-            discard: true,
-          },
-        );
+        for (const siblings of Object.values(Arr.groupBy(open, (task) => task.parentThreadId))) {
+          const { parentThreadId } = siblings[0];
+          const jobs = yield* readQuietJobs(
+            parentThreadId,
+            siblings.map((task) => task.taskId),
+          );
+          for (const { taskId } of siblings) {
+            const job = jobs.get(taskId);
+            if (job === undefined)
+              yield* follow(parentThreadId, taskId).pipe(Effect.forkIn(followers));
+            else yield* retire(job);
+          }
+        }
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 

@@ -335,8 +335,12 @@ const make = Effect.gen(function* () {
           Effect.provideService(SqlClient.SqlClient, sql),
         );
         if (end.kind === "waiting") continue;
-        const records = yield* projections.getThreadRecords(slot.threadId, ["runs", "messages"]);
-        const run = records.runs.find((candidate) => candidate.id === end.runId);
+        const runId = RunId.make(end.runId);
+        const records = yield* projections.getThreadRecords(slot.threadId, ["runs", "messages"], {
+          runIds: [runId],
+          messageRunIds: [runId],
+        });
+        const run = records.runs.find((candidate) => candidate.id === runId);
         if (run === undefined) continue;
         const completion = runEndUnchanged(id, slot.runId, end);
         // followRun validates every immutable restart/Prism source link before selecting this exact run.
