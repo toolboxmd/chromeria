@@ -344,6 +344,79 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       }),
   );
 
+  // providerSessionIdFor reads this flag before the adapter module loads.
+  it.effect(
+    "gives a cold local OpenCode 2 thread its own session and keeps that after the adapter loads",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "opencode-cold-session-" });
+        const binaryPath = NodePath.join(root, "opencode");
+        yield* fs.writeFileString(binaryPath, "");
+        const instance = yield* create({ binaryPath }, noHttp).pipe(
+          Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
+            ...openCode2Runtime,
+            runOpenCodeCommand: () =>
+              Effect.succeed({ stdout: "opencode v2.0.18\n", stderr: "", code: 0 }),
+          }),
+        );
+        yield* instance.snapshot.resolveMaintenance({ fresh: true });
+        const shares = instance.orchestrationAdapter
+          .getCapabilities()
+          .pipe(
+            Effect.map(
+              (capabilities) => capabilities.sessions.supportsMultipleProviderThreadsPerSession,
+            ),
+          );
+        assert.isFalse(yield* shares);
+        // A per-thread id passes the legacy guard; the stub then refuses to start a process.
+        const opened = yield* instance.orchestrationAdapter
+          .openSession({
+            threadId: ThreadId.make("thread-cold"),
+            providerSessionId: ProviderSessionId.make("provider-session:thread-cold"),
+            modelSelection: { instanceId: instance.instanceId, model: "opencode/big-pickle" },
+            runtimePolicy: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: null,
+            },
+          })
+          .pipe(Effect.scoped, Effect.flip);
+        assert.strictEqual(opened._tag, "ProviderAdapterOpenSessionError");
+        assert.isFalse(yield* shares);
+      }),
+  );
+
+  it.effect("keeps a shared session for a cold external OpenCode 2 server and for OpenCode 1", () =>
+    Effect.gen(function* () {
+      const external = yield* create(
+        { serverUrl: "http://127.0.0.1:4096", serverPassword: "secret" },
+        replayOpenCodeServer(OPENCODE_2_RESPONSES, "secret"),
+      );
+      yield* external.snapshot.resolveMaintenance({ fresh: true });
+      assert.isTrue(
+        (yield* external.orchestrationAdapter.getCapabilities()).sessions
+          .supportsMultipleProviderThreadsPerSession,
+      );
+
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "opencode-v1-session-" });
+      const binaryPath = NodePath.join(root, "opencode");
+      yield* fs.writeFileString(binaryPath, "");
+      const v1 = yield* create({ binaryPath }, noHttp).pipe(
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
+          ...openCode2Runtime,
+          runOpenCodeCommand: () => Effect.succeed({ stdout: "1.18.32\n", stderr: "", code: 0 }),
+        }),
+      );
+      yield* v1.snapshot.resolveMaintenance({ fresh: true });
+      assert.isFalse(
+        (yield* v1.orchestrationAdapter.getCapabilities()).sessions
+          .supportsMultipleProviderThreadsPerSession,
+      );
+    }),
+  );
+
   it.effect("caches a cold OpenCode 2 directory's skills only after its scan ends", () =>
     Effect.gen(function* () {
       // OpenCode 2.2.7: touching a location lists it as loaded with built-in commands and skills

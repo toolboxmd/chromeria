@@ -104,7 +104,7 @@ export const OpenCodeProviderCapabilities = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
-export const OpenCode2ProviderCapabilities = {
+const OpenCode2ProviderCapabilities = {
   purposeEvidence: {
     version: 1,
     nativeInputs: "unsupported",
@@ -204,3 +204,16 @@ export const OpenCode2ProviderCapabilities = {
   },
   runtimePolicy: { enforcement: "native" },
 } satisfies OrchestrationV2ProviderCapabilities;
+
+export const openCode2CapabilitiesFor = (server: {
+  readonly forSession?: unknown;
+}): OrchestrationV2ProviderCapabilities =>
+  server.forSession === undefined
+    ? OpenCode2ProviderCapabilities
+    : {
+        ...OpenCode2ProviderCapabilities,
+        sessions: {
+          ...OpenCode2ProviderCapabilities.sessions,
+          supportsMultipleProviderThreadsPerSession: false,
+        },
+      };
