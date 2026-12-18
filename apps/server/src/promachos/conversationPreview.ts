@@ -28,6 +28,7 @@ import { nonPlaceholderMessageCondition } from "../orchestration-v2/messageSearc
 export const CONVERSATION_PREVIEW_MAX_CHARS = 64;
 // Markdown is stripped from at most this much of the stored text.
 const PREVIEW_SOURCE_CHARS = 1_000;
+const encodeThreadIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 // Recent candidate messages fetched per thread before scanning older history for hidden wakes.
 const PREVIEW_CANDIDATE_BATCH_SIZE = 8;
 // Upper bound on candidate pages per thread so long silent-wake histories stay bounded.
@@ -273,6 +274,7 @@ export function conversationPreviewFromProjection(
 }
 
 type SqlPreviewCandidateRow = {
+  readonly thread_id: ThreadId;
   readonly message_id: string;
   readonly run_id: string | null;
   readonly role: OrchestrationV2ConversationMessage["role"];
@@ -296,6 +298,7 @@ export function buildPreviewCandidatePageSql(
 ) {
   return sql<SqlPreviewCandidateRow>`
     SELECT
+      message.thread_id,
       message.message_id,
       message.run_id,
       message.role,
@@ -316,12 +319,6 @@ export function buildPreviewCandidatePageSql(
           message.role = 'user'
           AND COALESCE(json_extract(message.payload_json, '$.createdBy'), 'user') = 'user'
         )
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_threads AS subagent_threads
-        WHERE subagent_threads.thread_id = message.thread_id
-          AND json_valid(subagent_threads.payload_json)
-          AND json_extract(subagent_threads.payload_json, '$.lineage.relationshipToParent') = 'subagent'
       )
       AND ${nonPlaceholderMessageCondition(sql, "message")}
       AND NOT EXISTS (
@@ -359,18 +356,39 @@ export const loadLatestConversationPreviewsFromSql = Effect.fn(
     readonly beforeMessageId: string | null;
   };
 
-  let pending: Array<PendingCursor> = [...new Set(threadIds)].map((threadId) => ({
-    threadId,
-    beforeCreatedAt: null,
-    beforeMessageId: null,
-  }));
+  const subagents = yield* sql<{ thread_id: ThreadId }>`
+    SELECT thread_id FROM orchestration_v2_projection_threads
+    WHERE thread_id IN (SELECT value FROM json_each(${encodeThreadIds(threadIds)}))
+      AND json_valid(payload_json)
+      AND json_extract(payload_json, '$.lineage.relationshipToParent') = 'subagent'
+  `;
+  for (const row of subagents) resolved.set(row.thread_id, null);
+  let pending: Array<PendingCursor> = [...new Set(threadIds)]
+    .filter((id) => !resolved.has(id))
+    .map((threadId) => ({
+      threadId,
+      beforeCreatedAt: null,
+      beforeMessageId: null,
+    }));
 
   for (let page = 0; page < MAX_PREVIEW_CANDIDATE_PAGES && pending.length > 0; page += 1) {
-    const batches = yield* Effect.forEach(pending, (entry) =>
-      buildPreviewCandidatePageSql(sql, entry).pipe(
-        Effect.map((rows) => ({ threadId: entry.threadId, rows })),
-      ),
-    );
+    const byThread = new Map<ThreadId, SqlPreviewCandidateRow[]>();
+    // Each arm has its own indexed LIMIT. Stay below SQLite's compound SELECT limit.
+    for (let start = 0; start < pending.length; start += 64) {
+      const queries = pending
+        .slice(start, start + 64)
+        .map((entry) => sql`SELECT * FROM (${buildPreviewCandidatePageSql(sql, entry)})`);
+      const rows = yield* sql<SqlPreviewCandidateRow>`${sql.join(" UNION ALL ", false)(queries)}`;
+      for (const row of rows) {
+        const batch = byThread.get(row.thread_id);
+        if (batch) batch.push(row);
+        else byThread.set(row.thread_id, [row]);
+      }
+    }
+    const batches = pending.map(({ threadId }) => ({
+      threadId,
+      rows: byThread.get(threadId) ?? [],
+    }));
 
     const markerRunIds: string[] = [];
     const markerAssistantMessageIds: string[] = [];

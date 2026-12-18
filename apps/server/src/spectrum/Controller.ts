@@ -350,7 +350,6 @@ const make = Effect.gen(function* () {
           generation: state.generation,
           run,
           messages: records.messages,
-          recoveryPending: false,
         });
         if (reply.type === "failed") {
           const white = state.mode === "free" && isWhiteCall(state.round);

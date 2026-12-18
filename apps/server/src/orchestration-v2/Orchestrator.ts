@@ -23481,7 +23481,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const requestWake = (threadId?: ThreadId) =>
     runWake(
       threadId === undefined
-        ? reconcilePendingChildRequests(dispatchWithReceiptEffect, reconcileQuestion)
+        ? reconcilePendingChildRequests(dispatchWithReceiptEffect, reconcileQuestion).pipe(
+            Effect.provideService(SqlClient.SqlClient, forkSql),
+          )
         : reconcileChildRequests(threadId, dispatchWithReceiptEffect, reconcileQuestion),
     );
   // Stop and resume change retirement for one thread and its descendants only.

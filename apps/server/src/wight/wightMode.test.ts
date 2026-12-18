@@ -115,6 +115,8 @@ describe("Wight mode", () => {
   it.effect("enables idle, waits for active, turns off, and includes current time", () =>
     Effect.gen(function* () {
       const h = yield* harness(activate([ID]));
+      yield* h.reconcile(ThreadId.make("unrelated"));
+      expect(h.sends).toHaveLength(0);
       yield* h.reconcile();
       yield* Effect.all([h.reconcile(), h.reconcile()], { concurrency: "unbounded" });
       expect(h.sends).toHaveLength(1);

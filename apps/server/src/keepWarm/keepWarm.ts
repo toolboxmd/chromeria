@@ -187,8 +187,12 @@ export type ScheduledWarmThread = { readonly id: ThreadId; readonly nextRunAt: s
 export const makeKeepWarm = Effect.fnUntraced(function* <E, R>(deps: {
   readonly settings: Effect.Effect<ServerSettings, E, R>;
   readonly providers: Effect.Effect<ReadonlyArray<ServerProvider>, E, R>;
-  readonly delegating: Effect.Effect<ReadonlyArray<DelegatingThread>, E, R>;
-  readonly scheduled: Effect.Effect<ReadonlyArray<ScheduledWarmThread>, E, R>;
+  readonly delegating: (
+    threadId?: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<DelegatingThread>, E, R>;
+  readonly scheduled: (
+    threadId?: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<ScheduledWarmThread>, E, R>;
   readonly retired: (id: ThreadId) => Effect.Effect<boolean, E, R>;
   readonly thread: (id: ThreadId) => Effect.Effect<KeepWarmThread | undefined, E, R>;
   /** Writes `stopped`, or removes the entry when `reason` is null, if `mode` is still current. */
@@ -214,18 +218,21 @@ export const makeKeepWarm = Effect.fnUntraced(function* <E, R>(deps: {
   const lock = yield* Semaphore.make(1);
   let deadline: number | null = null;
   let timer: Fiber.Fiber<void, never> | undefined;
-  const reconcile = Effect.fn("KeepWarm.reconcile")(function* (): Effect.fn.Return<void, E, R> {
+  const reconcileUnlocked = Effect.fn("KeepWarm.reconcile")(function* (
+    threadId?: ThreadId,
+  ): Effect.fn.Return<void, E, R> {
     const startNow = yield* Clock.currentTimeMillis;
     const { activations, nextWindowAt } = keepWarmActivations(
       yield* deps.settings,
-      yield* deps.delegating,
-      yield* deps.scheduled,
+      yield* deps.delegating(threadId),
+      yield* deps.scheduled(threadId),
       startNow,
     );
     const providers = activations.length === 0 ? [] : yield* deps.providers;
     let nextDeadline: number | null = nextWindowAt;
     const handled = new Set<ThreadId>();
     for (const { id, mode: activation, trigger } of activations) {
+      if (threadId !== undefined && id !== threadId) continue;
       if (handled.has(id)) continue;
       const thread = yield* deps.thread(id);
       const fromSwitch = trigger === "switch";
@@ -272,6 +279,13 @@ export const makeKeepWarm = Effect.fnUntraced(function* <E, R>(deps: {
       }
       if (wake !== null) nextDeadline = nextDeadline === null ? wake : Math.min(nextDeadline, wake);
     }
+    // A scoped event can bring the shared wake forward, but cannot postpone another thread.
+    if (
+      threadId !== undefined &&
+      deadline !== null &&
+      (nextDeadline === null || deadline <= nextDeadline)
+    )
+      return;
     if (deadline === nextDeadline) return;
     deadline = nextDeadline;
     if (timer) yield* Fiber.interrupt(timer);
@@ -289,6 +303,8 @@ export const makeKeepWarm = Effect.fnUntraced(function* <E, R>(deps: {
       Effect.catchCause((cause) => Effect.logWarning("Keep-warm timer failed", { cause })),
       Effect.forkIn(scope),
     );
-  }, lock.withPermits(1));
+  });
+  const reconcile = (id?: ThreadId): Effect.Effect<void, E, R> =>
+    lock.withPermits(1)(reconcileUnlocked(id));
   return { reconcile };
 });

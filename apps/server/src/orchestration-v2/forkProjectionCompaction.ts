@@ -10,6 +10,11 @@ const PREVIEW_HEAD_BYTES = 3072;
 const PREVIEW_TAIL_BYTES = 3072;
 const COMPACT_BATCH_SIZE = 50;
 const COMPACT_MAX_ITEMS_PER_PASS = 500;
+const COMPACT_MAX_THREADS_PER_PASS = 50;
+export type CompactionCursor = {
+  threadId?: string;
+  item?: { ordinal: number; turn_item_id: string };
+};
 const INCREMENTAL_VACUUM_MAX_PAGES = 2000;
 
 const utf8CodePointBytes = (cp: number): number =>
@@ -102,6 +107,7 @@ export const compactSettledToolOutputs = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   now: DateTime.Utc,
   betweenPages: Effect.Effect<void> = Effect.void,
+  cursor: CompactionCursor = {},
 ): Effect.fn.Return<number, SqlError.SqlError> {
   const cutoffIso = DateTime.formatIso(
     DateTime.makeUnsafe(
@@ -110,78 +116,67 @@ export const compactSettledToolOutputs = Effect.fnUntraced(function* (
   );
   let compacted = 0;
   let scanned = 0;
-  let cursorRowId = 0;
+  const threads = yield* sql<{ thread_id: string }>`
+    SELECT thread_id FROM orchestration_v2_projection_threads
+    WHERE thread_id >= ${cursor.threadId ?? ""}
+      AND deleted_at IS NULL AND updated_at < ${cutoffIso}
+      AND json_valid(payload_json) AND json_type(payload_json, '$.settledAt') = 'text'
+      AND json_extract(payload_json, '$.settledAt') < ${cutoffIso}
+    ORDER BY thread_id LIMIT ${COMPACT_MAX_THREADS_PER_PASS + 1}
+  `.pipe(NodeSqliteClient.readOnly);
 
-  while (scanned < COMPACT_MAX_ITEMS_PER_PASS) {
-    const batchLimit = Math.min(COMPACT_BATCH_SIZE, COMPACT_MAX_ITEMS_PER_PASS - scanned);
-    const rows = yield* sql<{
-      readonly row_id: number;
-      readonly thread_id: string;
-      readonly turn_item_id: string;
-      readonly payload_json: string;
-    }>`
-      SELECT item.rowid AS row_id, item.thread_id, item.turn_item_id, item.payload_json
-      FROM orchestration_v2_projection_turn_items AS item
-      JOIN orchestration_v2_projection_threads AS t ON t.thread_id = item.thread_id
-      WHERE item.rowid > ${cursorRowId}
-        AND item.type IN ('command_execution', 'dynamic_tool')
-        AND item.inline_work_output = 0
-        AND LENGTH(CAST(item.payload_json AS BLOB)) > ${SETTLED_TOOL_OUTPUT_MAX_BYTES}
-        AND json_valid(item.payload_json)
-        AND json_extract(item.payload_json, '$.output') IS NOT NULL
-        AND LENGTH(CAST(json_extract(item.payload_json, '$.output') AS BLOB)) > ${SETTLED_TOOL_OUTPUT_MAX_BYTES}
-        AND t.deleted_at IS NULL
-        AND t.updated_at < ${cutoffIso}
-        AND json_valid(t.payload_json)
-        AND json_type(t.payload_json, '$.settledAt') = 'text'
-        AND json_extract(t.payload_json, '$.settledAt') < ${cutoffIso}
-      ORDER BY item.rowid ASC
-      LIMIT ${batchLimit}
-    `.pipe(NodeSqliteClient.readOnly);
-    if (rows.length === 0) break;
-
-    cursorRowId = rows.at(-1)!.row_id;
-    scanned += rows.length;
-
-    const updates: Array<{
-      readonly threadId: string;
-      readonly turnItemId: string;
-      readonly payloadJson: string;
-    }> = [];
-    for (const row of rows) {
-      const nextJson = compactTurnItemPayloadJson(row.payload_json);
-      if (nextJson !== null) {
-        updates.push({
-          threadId: row.thread_id,
-          turnItemId: row.turn_item_id,
-          payloadJson: nextJson,
-        });
+  for (const { thread_id: id } of threads.slice(0, COMPACT_MAX_THREADS_PER_PASS)) {
+    if (cursor.threadId !== id) delete cursor.item;
+    cursor.threadId = id;
+    while (scanned < COMPACT_MAX_ITEMS_PER_PASS) {
+      const limit = Math.min(COMPACT_BATCH_SIZE, COMPACT_MAX_ITEMS_PER_PASS - scanned);
+      const rows = yield* sql<{
+        ordinal: number;
+        turn_item_id: string;
+        payload_json: string | null;
+      }>`
+        SELECT ordinal, turn_item_id,
+          CASE WHEN type IN ('command_execution','dynamic_tool') AND inline_work_output = 0
+            AND length(CAST(payload_json AS BLOB)) > ${SETTLED_TOOL_OUTPUT_MAX_BYTES}
+            THEN payload_json END AS payload_json
+        FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ${id}
+          ${cursor.item ? sql`AND (ordinal, turn_item_id) > (${cursor.item.ordinal}, ${cursor.item.turn_item_id})` : sql``}
+        ORDER BY ordinal, turn_item_id LIMIT ${limit}
+      `.pipe(NodeSqliteClient.readOnly);
+      if (rows.length === 0) break;
+      scanned += rows.length;
+      const updates = rows.flatMap((row) => {
+        if (row.payload_json === null) return [];
+        const next = compactTurnItemPayloadJson(row.payload_json);
+        return next === null
+          ? []
+          : [
+              sql`
+          UPDATE orchestration_v2_projection_turn_items
+          SET payload_json = ${next}
+          WHERE thread_id = ${id} AND turn_item_id = ${row.turn_item_id}
+            AND inline_work_output = 0 AND payload_json = ${row.payload_json}
+          RETURNING turn_item_id
+        `,
+            ];
+      });
+      if (updates.length > 0) {
+        yield* Effect.yieldNow;
+        const changed = yield* sql.withTransaction(Effect.all(updates));
+        compacted += changed.flat().length;
       }
+      const last = rows.at(-1)!;
+      cursor.item = { ordinal: last.ordinal, turn_item_id: last.turn_item_id };
+      if (scanned === COMPACT_MAX_ITEMS_PER_PASS) return compacted;
+      if (rows.length < limit) break;
+      yield* betweenPages;
     }
-
-    yield* Effect.yieldNow;
-    if (updates.length > 0) {
-      yield* sql.withTransaction(
-        Effect.forEach(
-          updates,
-          (update) =>
-            sql`
-              UPDATE orchestration_v2_projection_turn_items
-              SET payload_json = ${update.payloadJson}
-              WHERE thread_id = ${update.threadId}
-                AND turn_item_id = ${update.turnItemId}
-                AND inline_work_output = 0
-            `,
-          { discard: true },
-        ),
-      );
-      compacted += updates.length;
-    }
-
-    if (rows.length < batchLimit) break;
-    yield* betweenPages;
   }
-
+  delete cursor.item;
+  const more = threads[COMPACT_MAX_THREADS_PER_PASS];
+  if (more) cursor.threadId = more.thread_id;
+  else delete cursor.threadId;
   return compacted;
 });
 

@@ -1,3 +1,6 @@
+import { childRequestHistory } from "../childThreads/requestWake.ts";
+import { readStopDescendantIds } from "../childThreads/stopDescendants.ts";
+import { ownedThreads, ownedRunsDrainedPlan } from "../spectrum/cancellationPlan.ts";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
@@ -528,6 +531,15 @@ it.effect("recovers terminal subagent results until their cross-thread transfer 
       new Set(yield* projections.getUnreadableThreadIds()),
       new Set([parent, completed]),
     );
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runtime_requests
+        (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
+      VALUES ('resolved', ${children[1]!}, 'n', 'user_input', 'resolved', '', '{}'),
+             ('duplicate', ${children[1]!}, 'n', 'user_input', 'resolved', '', '{}'),
+             ('non-child', ${parent}, 'n', 'user_input', 'pending', '', '{}'),
+             ('deleted', ${children[2]!}, 'n', 'user_input', 'pending', '', '{}')
+    `;
+    assert.deepEqual(yield* childRequestHistory(), [{ thread_id: children[1]! }]);
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -1376,4 +1388,48 @@ it.effect("startup ends the provider turn of a native child root it cancels", ()
       "a root startup recovery cancelled left its provider turn running",
     );
   }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
+it.effect("seeks descendant edges through deleted parents and guards a live grandchild", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const root = yield* createThread("root");
+    const parent = yield* createThread("deleted-parent", {
+      lineage: { parentThreadId: root, relationshipToParent: "subagent", rootThreadId: root },
+      deletedAt: yield* DateTime.now,
+    });
+    const child = yield* createThread("grandchild", {
+      lineage: { parentThreadId: parent, relationshipToParent: "subagent", rootThreadId: root },
+    });
+    yield* createRun(child, "running");
+    const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+    const observe: Statement.Transformer = (statement) => {
+      statements.push(statement.compile());
+      return Effect.succeed(statement);
+    };
+    const trace = Effect.provideService(Statement.CurrentTransformer, observe);
+    assert.deepEqual(yield* readStopDescendantIds(root).pipe(trace), [child]);
+    const owned = yield* ownedThreads(root).pipe(trace);
+    assert.deepEqual(new Set(owned), new Set([parent, child]));
+    const rejected = yield* ownedRunsDrainedPlan(root, owned).guards[0]!.pipe(trace, Effect.flip);
+    assert.equal(rejected.kind, "state_conflict");
+    yield* sql`SELECT DISTINCT run_id, thread_id FROM orchestration_v2_projection_run_attempts
+      WHERE json_valid(payload_json) AND status = 'running' AND json_extract(payload_json, '$.nativeThreadId') = 'session'`.pipe(
+      trace,
+    );
+    assert.equal(statements.length, 4);
+    for (const [query, params] of statements) {
+      const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
+      const details = plan.map((row) => row.detail).join("\n");
+      assert.match(
+        details,
+        query.includes("RECURSIVE")
+          ? /SEARCH .*threads_parent_idx/
+          : query.includes("nativeThreadId")
+            ? /SEARCH .*attempts_native_idx/
+            : /SEARCH .*runs.*thread_id=/,
+        details,
+      );
+    }
+  }).pipe(Effect.provide(layerTest)),
 );

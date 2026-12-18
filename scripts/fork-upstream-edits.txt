@@ -521,6 +521,8 @@ packages/shared/src/orchestrationV2PendingBackgroundWork.test.ts
 packages/shared/src/orchestrationV2PendingBackgroundWork.ts
 
 apps/server/src/orchestration-v2/ProjectionMaintenance.ts
+apps/server/src/orchestration-v2/ProjectionRecovery.test.ts
+apps/server/src/persistence/Migrations.ts
 packages/source-control-github/package.json
 apps/server/src/sourceControl/builtInDrivers.ts
 apps/web/src/components/chat/RightPanelSurfaceContent.tsx

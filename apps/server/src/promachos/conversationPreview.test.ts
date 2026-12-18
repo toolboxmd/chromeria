@@ -12,6 +12,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import { describe, expect, it } from "vite-plus/test";
 
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
@@ -518,6 +519,33 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
     () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
+        const child = ThreadId.make("hidden-child");
+        const other = ThreadId.make("other");
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+          VALUES (${child}, 'p','child','codex','full-access','default','','','{"lineage":{"relationshipToParent":"subagent"}}')`;
+        for (const id of [child, other, threadId]) {
+          yield* sql`INSERT INTO orchestration_v2_projection_messages
+            (message_id,thread_id,role,streaming,created_at,updated_at,payload_json)
+            VALUES (${id},${id},'assistant',0,'2026-12-10T10:00:00.000Z','2026-12-10T10:00:00.000Z','{"text":"reply"}')`;
+        }
+        const queries: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+        const observe: Statement.Transformer = (statement) => {
+          const compiled = statement.compile();
+          if (compiled[0].includes("FROM orchestration_v2_projection_messages"))
+            queries.push(compiled);
+          return Effect.succeed(statement);
+        };
+        const previews = yield* loadLatestConversationPreviewsFromSql(sql, [
+          child,
+          other,
+          threadId,
+        ]).pipe(Effect.provideService(Statement.CurrentTransformer, observe));
+        assert.equal(previews.get(child), null);
+        assert.equal(previews.get(other)?.id, MessageId.make(other));
+        assert.equal(previews.get(threadId)?.id, MessageId.make(threadId));
+        assert.lengthOf(queries, 1);
+        assert.notInclude(queries[0]![1], child);
         for (const cursor of [
           {
             beforeCreatedAt: null,

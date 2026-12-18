@@ -37,24 +37,27 @@ export const readStopDescendants = Effect.fn("childThreads.readStopDescendants")
   return subagentDescendants(threadId, [...graph.values()]).filter((id) => visible.has(id));
 });
 
-/** Living subagent descendants, walked through deleted parents, without reading every thread shell. */
+export const descendantQuery = (sql: SqlClient.SqlClient, threadId: ThreadId) => sql`
+  WITH RECURSIVE descendant(thread_id, deleted) AS (
+    SELECT ${threadId}, 0
+    UNION
+    SELECT child.thread_id, child.deleted_at IS NOT NULL
+    FROM descendant
+    JOIN orchestration_v2_projection_threads child
+      ON json_valid(child.payload_json)
+      AND json_extract(child.payload_json, '$.lineage.parentThreadId') = descendant.thread_id
+      AND json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+  )
+  SELECT thread_id, deleted FROM descendant WHERE thread_id <> ${threadId}
+`;
+
+/** Deleted ancestors connect live descendants but do not receive Stop themselves. */
 export const readStopDescendantIds = Effect.fn("childThreads.readStopDescendantIds")(function* (
   threadId: ThreadId,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ readonly thread_id: string }>`
-    WITH RECURSIVE descendant(thread_id, deleted) AS (
-      SELECT ${threadId}, 0
-      UNION
-      SELECT child.thread_id, child.deleted_at IS NOT NULL
-      FROM descendant
-      JOIN orchestration_v2_projection_threads child
-        ON CASE WHEN json_valid(child.payload_json)
-          THEN json_extract(child.payload_json, '$.lineage.parentThreadId') = descendant.thread_id
-            AND json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-          ELSE 0 END
-    )
-    SELECT DISTINCT thread_id FROM descendant WHERE deleted = 0 AND thread_id <> ${threadId}
+    SELECT thread_id FROM (${descendantQuery(sql, threadId)}) WHERE deleted = 0
   `;
   return rows.map((row) => ThreadId.make(row.thread_id));
 });
