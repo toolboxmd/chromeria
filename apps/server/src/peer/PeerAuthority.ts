@@ -138,6 +138,7 @@ const Validation = Schema.Struct({
   stop: Schema.optional(StopControl),
   retainedSchedule: Schema.optional(RetainedSchedule),
   supersededBy: Schema.optional(PeerAuthorityEnvelope),
+  activeLaunchThreadId: Schema.optional(ThreadId),
   ownerLocal: Schema.optional(Schema.Literal(true)),
 });
 const ReturnNotice = Schema.Struct({
@@ -509,6 +510,7 @@ const make = Effect.gen(function* () {
   yield* sql`CREATE TABLE IF NOT EXISTS peer_legacy_authority (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, ceiling_json TEXT NOT NULL)`;
   yield* sql`CREATE TABLE IF NOT EXISTS peer_thread_authority (thread_id TEXT PRIMARY KEY, record_id TEXT NOT NULL)`;
   yield* sql`CREATE TABLE IF NOT EXISTS peer_return_pairs (task_id TEXT PRIMARY KEY, record_id TEXT NOT NULL, pair_json TEXT NOT NULL)`;
+  yield* sql`CREATE INDEX IF NOT EXISTS peer_thread_authority_by_record ON peer_thread_authority(record_id)`;
   yield* sql`CREATE TABLE IF NOT EXISTS peer_record_targets (record_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL)`;
   const controlSchema = `CREATE TABLE IF NOT EXISTS peer_control_frames (cursor INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, frame_json TEXT NOT NULL, answer_json TEXT)`;
   yield* sql.unsafe(controlSchema);
@@ -1226,6 +1228,33 @@ const make = Effect.gen(function* () {
     );
     return rows[0]?.thread_id;
   });
+  // The origin verifies the exact launch target. An incoming send has its own
+  // run authority and cannot borrow the destination's independent lifetime.
+  const activeLaunch = Effect.fn("PeerAuthority.activeLaunch")(function* (recordId: string) {
+    // The creation binding predates any descendants that inherit the same record.
+    const [birth] = yield* sql<{
+      thread_id: ThreadId;
+    }>`SELECT thread_id FROM peer_thread_authority WHERE record_id=${recordId} ORDER BY rowid LIMIT 1`.pipe(
+      Effect.mapError(unavailable),
+    );
+    if (birth === undefined) return undefined;
+    const threadId = birth.thread_id;
+    const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+    if (target?.activeRunId == null || target.deletedAt !== null || target.archivedAt !== null)
+      return undefined;
+    const runId = target.activeRunId;
+    const run = yield* threads.getRun(threadId, runId).pipe(Effect.mapError(unavailable));
+    if (!run || (run.status !== "running" && run.status !== "starting")) return undefined;
+    const [owner] = yield* sql<{
+      record_id: string;
+    }>`SELECT record_id FROM peer_run_authority WHERE run_id = ${runId}`.pipe(
+      Effect.mapError(unavailable),
+    );
+    if (owner !== undefined) {
+      if (owner.record_id !== recordId || run.ordinal !== 1) return undefined;
+    } else if (!(yield* isOwnerRun(threadId, runId, true))) return undefined;
+    return { threadId, runId };
+  });
   const assertPinnedOwnerRun = Effect.fn("PeerAuthority.assertPinnedOwnerRun")(function* (
     threadId: ThreadId,
     ownerRunId: RunId,
@@ -1248,17 +1277,22 @@ const make = Effect.gen(function* () {
   const isOwnerMessage = Effect.fn("PeerAuthority.isOwnerMessage")(function* (
     threadId: ThreadId,
     messageId: MessageId,
+    includeLifecycle = false,
   ) {
     const message = (yield* threads.getMessagesById(threadId, [messageId])).get(messageId);
     return (
       message?.role === "user" &&
-      message.createdBy === "user" &&
-      (message.creationSource === "web" || message.creationSource === "mobile")
+      ((message.createdBy === "user" &&
+        (message.creationSource === "web" || message.creationSource === "mobile")) ||
+        (includeLifecycle &&
+          message.createdBy === "agent" &&
+          (message.creationSource === "server" || message.creationSource === "provider")))
     );
   });
   const isOwnerRun = Effect.fn("PeerAuthority.isOwnerRun")(function* (
     threadId: ThreadId,
     runId: RunId,
+    includeLifecycle = false,
   ) {
     const initial = yield* sql<{
       record_id: string;
@@ -1279,7 +1313,7 @@ const make = Effect.gen(function* () {
       run = yield* threads.getRun(threadId, source);
     }
     const messageId = run?.userMessageId;
-    return messageId == null ? false : yield* isOwnerMessage(threadId, messageId);
+    return messageId == null ? false : yield* isOwnerMessage(threadId, messageId, includeLifecycle);
   }, Effect.mapError(unavailable));
   const validate: (
     record: ExecutionRecord,
@@ -1288,6 +1322,7 @@ const make = Effect.gen(function* () {
     purpose?: "local" | "interactive",
     replacements?: ReadonlyMap<string, Automation.AutomationCertificate>,
     capabilityView?: "operation" | "contributor",
+    activeLaunchThreadId?: ThreadId,
   ) => Effect.Effect<PeerCeiling, OrchestratorMcpFailure> = Effect.fn("PeerAuthority.validate")(
     function* (
       record: ExecutionRecord,
@@ -1296,6 +1331,7 @@ const make = Effect.gen(function* () {
       purpose: "local" | "interactive" = "local",
       replacements: ReadonlyMap<string, Automation.AutomationCertificate> = new Map(),
       capabilityView: "operation" | "contributor" = "operation",
+      activeLaunchThreadId?: ThreadId,
     ) {
       if (
         "envelope" in record &&
@@ -1559,6 +1595,13 @@ const make = Effect.gen(function* () {
         const current = yield* grant(record.sessionId);
         const retainedSchedule = yield* RetainedScheduleContext;
         const supersededBy = yield* SupersedingRunContext;
+        const launch =
+          stop === undefined &&
+          retainedSchedule === undefined &&
+          supersededBy === undefined &&
+          record.envelope.pair === undefined
+            ? yield* activeLaunch(record.id)
+            : undefined;
         const upstream = yield* ask(record.sessionId, {
           id: `validate:${record.id}:${yield* crypto.uuidV4().pipe(Effect.orDie)}`,
           body: {
@@ -1575,10 +1618,13 @@ const make = Effect.gen(function* () {
                     ...(stop.reason === undefined ? {} : { reason: stop.reason }),
                   },
                 }),
+            ...(launch === undefined ? {} : { activeLaunchThreadId: launch.threadId }),
             ...(retainedSchedule === undefined ? {} : { retainedSchedule }),
             ...(supersededBy === undefined ? {} : { supersededBy }),
           },
         });
+        if (launch !== undefined && (yield* activeLaunch(record.id))?.runId !== launch.runId)
+          return yield* denied("The launched run is no longer active.");
         return intersect(
           record.ceiling,
           intersect(yield* decodeCeiling(upstream).pipe(Effect.mapError(unavailable)), {
@@ -1657,7 +1703,13 @@ const make = Effect.gen(function* () {
           (yield* SupersedingRunContext) !== undefined &&
           thread.archivedAt === null &&
           thread.activeRunId !== null;
-        if (!retainedLive && !supersededLive)
+        const launched =
+          activeLaunchThreadId !== undefined &&
+          record.tool === "t3_thread_launch" &&
+          record.originRunId !== null &&
+          thread.archivedAt === null &&
+          (yield* targetThreadFor(record.id)) === activeLaunchThreadId;
+        if (!retainedLive && !supersededLive && !launched)
           return yield* denied("The originating run is no longer active.");
       }
       const current = {
@@ -1698,8 +1750,7 @@ const make = Effect.gen(function* () {
     },
   );
   /**
-   * Revalidate current destination link grants and ceilings for a local owner-started
-   * device invocation without requiring the remote launcher's originating run to stay active.
+   * Local work keeps its creation ceiling and current grants after the launcher exits.
    */
   const validateOwnerLocal: (
     record: ExecutionRecord,
@@ -2154,7 +2205,15 @@ const make = Effect.gen(function* () {
         undefined,
         coverage,
       );
-      return { ...record, ceiling };
+      return {
+        ...record,
+        ceiling,
+        ...("envelope" in record &&
+        record.envelope.pair === undefined &&
+        record.context === undefined
+          ? { callerRunId: target.activeRunId }
+          : {}),
+      };
     }
     const migrated = yield* legacy(threadId);
     if (migrated !== undefined) yield* activeSession(migrated.sessionId);
@@ -3975,7 +4034,15 @@ const make = Effect.gen(function* () {
             }
           }
         }
-        return yield* validate(record, undefined, undefined, "interactive").pipe(
+        return yield* validate(
+          record,
+          undefined,
+          undefined,
+          "interactive",
+          undefined,
+          "operation",
+          frame.body.activeLaunchThreadId,
+        ).pipe(
           Effect.provideService(RetainedScheduleContext, verifiedRetained),
           Effect.provideService(SupersedingRunContext, verifiedSuperseding),
         );
@@ -4418,6 +4485,12 @@ const make = Effect.gen(function* () {
           !Invocation.isLiveCallerShell(caller, scope.thread.providerInstanceId))
       )
         return yield* denied("The original caller no longer owns a live run.");
+      if (
+        lifetime.type === "run" &&
+        scope.authority?.callerRunId != null &&
+        scope.authority.callerRunId !== caller.activeRunId
+      )
+        return yield* denied("The original caller run is no longer active.");
       modes = Invocation.intersectModes(caller, modes);
     } else modes = Invocation.intersectModes(Invocation.clientModeCeiling(scope.client), modes);
     if (ownerLocal) {
@@ -4450,7 +4523,15 @@ const make = Effect.gen(function* () {
       capabilities,
       ...(record === undefined || ceiling === undefined
         ? {}
-        : { authority: { ...record, ceiling } }),
+        : {
+            authority: {
+              ...record,
+              ceiling,
+              ...(scope.authority?.callerRunId == null
+                ? {}
+                : { callerRunId: scope.authority.callerRunId }),
+            },
+          }),
     };
   });
   const recheckInvocation: PeerAuthority["Service"]["recheckInvocation"] = (

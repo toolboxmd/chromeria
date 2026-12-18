@@ -8,6 +8,7 @@ import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as Ref from "effect/Ref";
+import { purposeFromCauses } from "../orchestration-v2/ExecutionPurpose.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -3768,7 +3769,7 @@ it.live(
 );
 
 it.live(
-  "#1217: launched thread keeps device tools on live ancestor follow-up or user run after launcher ends",
+  "#1217 #1395: launched thread keeps tools on its first run, automated wakes and owner runs after launcher ends",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -3847,10 +3848,59 @@ it.live(
           });
 
         yield* activate(b, target);
-        yield* completeActive(b, target, "dev-1217-target-r1-end");
         yield* activate(b, narrowTarget);
-        yield* completeActive(b, narrowTarget, "dev-1217-narrow-r1-end");
         yield* completeActive(a, parent, "dev-1217-launch-parent-r1-end");
+
+        const rename = (title: string) =>
+          Effect.gen(function* () {
+            const result = yield* nativeCall(b, target, "t3_thread_update", {
+              threadId: target,
+              action: "rename",
+              title,
+            });
+            expect(result.isError, json(result.content)).not.toBe(true);
+            expect((yield* b.threads.getThreadShell(target))?.title).toBe(title);
+          });
+        yield* rename("Launch run");
+        const launchScope = {
+          ...caller(b, target),
+          capabilities: new Set(["orchestration", "device"] as const),
+          authority: (yield* b.authority.checkThread(target))!,
+        };
+        yield* b.authority.recheckInvocation(launchScope, "device", target);
+        expect((yield* nativeCall(b, target, "device_list", {})).isError).not.toBe(true);
+        expect((yield* nativeCall(b, narrowTarget, "device_list", {})).isError).toBe(true);
+        yield* completeActive(b, target, "dev-1217-target-r1-end");
+        yield* completeActive(b, narrowTarget, "dev-1217-narrow-r1-end");
+
+        for (const wake of [
+          "delegated_completion",
+          "native_operation",
+          "storage-cleanup",
+        ] as const) {
+          const id = `wake-1395-${wake}`;
+          yield* b.threads.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId: target,
+            messageId: MessageId.make(id),
+            text: wake,
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: wake === "native_operation" ? "provider" : "server",
+            ...(wake === "storage-cleanup"
+              ? {}
+              : { purposeSource: purposeFromCauses([], [id], wake) }),
+          });
+          const [start] = yield* destinationDb<{
+            effect_id: string;
+          }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='provider-turn.start' ORDER BY rowid DESC LIMIT 1`;
+          yield* b.authority.checkEffect(start!.effect_id, target);
+          yield* activate(b, target);
+          yield* rename(wake);
+          yield* completeActive(b, target, `${id}-end`);
+        }
 
         // No live authority at all: unattributed agent run is refused.
         yield* b.threads.dispatch({
@@ -3945,6 +3995,10 @@ it.live(
           creationSource: "web",
         });
         yield* activate(b, target);
+        yield* rename("Web follow-up");
+        expect(
+          (yield* Effect.result(b.authority.recheckInvocation(launchScope, "device", target)))._tag,
+        ).toBe("Failure");
         const userList = yield* nativeCall(b, target, "device_list", {});
         expect(userList.isError, json(userList.content)).not.toBe(true);
         const userOpen = yield* nativeCall(b, target, "device_open", {
@@ -3976,6 +4030,9 @@ it.live(
         yield* activate(b, narrowTarget);
         const narrowUserList = yield* nativeCall(b, narrowTarget, "device_list", {});
         expect(narrowUserList.isError, json(narrowUserList.content)).toBe(true);
+        yield* b.authority.checkThread(narrowTarget);
+        yield* b.auth.revokeSession((yield* b.authority.grants)[0]!.sessionId);
+        expect((yield* Effect.result(b.authority.checkThread(narrowTarget)))._tag).toBe("Failure");
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
@@ -4278,16 +4335,14 @@ it.live(
         );
         expect(unrelatedInvocation._tag).toBe("Failure");
 
-        // Non-device tools on target itself keep existing checkThread gate.
+        // The owner can still edit the launched thread within created-work.
         const selfRename = yield* nativeCall(b, target, "t3_thread_update", {
           threadId: target,
           action: "rename",
-          title: "Forbidden owner self rename",
+          title: "Owner self rename",
         });
-        expect(selfRename.isError, json(selfRename.content)).toBe(true);
-        expect((yield* b.threads.getThreadShell(target))?.title).not.toBe(
-          "Forbidden owner self rename",
-        );
+        expect(selfRename.isError, json(selfRename.content)).not.toBe(true);
+        expect((yield* b.threads.getThreadShell(target))?.title).toBe("Owner self rename");
 
         // onward: false and remote forwarding stay refused during owner runs.
         const beforeC = yield* c.threads.listProjectThreads({

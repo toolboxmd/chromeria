@@ -110,7 +110,7 @@ flowchart TD
     XM["Cross-machine control"]
     %% XM: #164 #302
     PGR["Remote return and onward delegation"]
-    %% PGR: #380
+    %% PGR: #380 #1395
     XM --> PGR
     RTL["Remote delegated task lifecycle"]
     %% RTL: #381 #1068 PR #392 PR #582 PR #641 PR #703
