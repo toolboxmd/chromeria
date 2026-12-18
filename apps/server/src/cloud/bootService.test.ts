@@ -334,7 +334,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       yield* service.install();
       const state = yield* fs.readFileString(statePath);
       const path = yield* Path.Path;
-      const db = new NodeSqlite.DatabaseSync(path.join(baseDir, "userdata", "statev2.sqlite"));
+      const db = new NodeSqlite.DatabaseSync(path.join(baseDir, "userdata", "chromeria-v2.sqlite"));
       db.exec(
         "CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT); INSERT INTO effect_sql_migrations VALUES (9999, 'FutureLayout')",
       );
