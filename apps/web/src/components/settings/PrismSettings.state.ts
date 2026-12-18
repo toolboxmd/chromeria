@@ -9,15 +9,15 @@ import {
 type Plan = ReturnType<typeof planPrismRolePatch>;
 type Environments = Parameters<typeof prismWriteObserved>[1];
 interface PrismSaveState {
-  pendingWrite: {
-    plan: Plan;
-    expectation: PrismWriteExpectation;
-    baseline: Environments;
-    acknowledged: boolean;
-  } | null;
+  pendingWrite:
+    | ({
+        plan: Plan;
+        expectation: PrismWriteExpectation;
+      } & ({ acknowledged: false } | { acknowledged: true; atReceipt: Environments }))
+    | null;
   saveError: string | null;
-  begin: (plan: Plan, expectation: PrismWriteExpectation, baseline: Environments) => boolean;
-  acknowledge: (failed: ReadonlySet<EnvironmentId>) => void;
+  begin: (plan: Plan, expectation: PrismWriteExpectation) => boolean;
+  acknowledge: (failed: ReadonlySet<EnvironmentId>, atReceipt: Environments) => void;
   observe: (environments: Environments) => void;
   fail: (message: string) => void;
   setSaveError: (message: string | null) => void;
@@ -27,32 +27,29 @@ export function createPrismSaveStore() {
   return createStore<PrismSaveState>((set, get) => ({
     pendingWrite: null,
     saveError: null,
-    begin: (plan, expectation, baseline) => {
+    begin: (plan, expectation) => {
       if (get().pendingWrite) return false;
-      set({ pendingWrite: { plan, expectation, baseline, acknowledged: false }, saveError: null });
+      set({ pendingWrite: { plan, expectation, acknowledged: false }, saveError: null });
       return true;
     },
-    acknowledge: (failed) => {
+    acknowledge: (failed, atReceipt) => {
       const pending = get().pendingWrite;
       if (!pending) return;
+      const plan = {
+        ...pending.plan,
+        serverWrites: pending.plan.serverWrites.filter((write) => !failed.has(write.environmentId)),
+      };
       set({
-        pendingWrite: {
-          ...pending,
-          acknowledged: true,
-          plan: {
-            ...pending.plan,
-            serverWrites: pending.plan.serverWrites.filter(
-              (write) => !failed.has(write.environmentId),
-            ),
-          },
-        },
+        pendingWrite: prismWriteObserved(plan, atReceipt, pending.expectation)
+          ? null
+          : { ...pending, plan, acknowledged: true, atReceipt },
       });
     },
     observe: (environments) => {
       const pending = get().pendingWrite;
       if (
         pending?.acknowledged &&
-        prismWriteObserved(pending.plan, environments, pending.expectation, pending.baseline)
+        prismWriteObserved(pending.plan, environments, pending.expectation, pending.atReceipt)
       ) {
         set({ pendingWrite: null });
       }

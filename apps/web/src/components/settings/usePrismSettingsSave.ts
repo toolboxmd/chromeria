@@ -2,7 +2,7 @@ import type { ProviderInstanceId } from "@t3tools/contracts";
 import { msg, useMessages } from "gt-react";
 import { useEffect } from "react";
 import { useStore } from "zustand";
-import { useEnvironments } from "../../state/environments";
+import { readEnvironment, useEnvironments } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { prismSaveStore } from "./PrismSettings.state";
@@ -44,12 +44,23 @@ export function usePrismSettingsSave(): {
     expectation: PrismWriteExpectation,
   ) {
     if (plan.unavailableReason) throw new Error(plan.unavailableReason);
-    if (!prismSaveStore.getState().begin(plan, expectation, allEnvironments)) {
+    if (!prismSaveStore.getState().begin(plan, expectation)) {
       throw new Error(m(msg("Wait for the current settings update to finish.")));
     }
+    // Read each target at its own RPC receipt, even if navigation unmounted this hook.
+    const atReceipt: NonNullable<ReturnType<typeof readEnvironment>>[] = [];
     let result;
     try {
-      result = await persistScopedSettingsPatch(plan, persist, () => {});
+      result = await persistScopedSettingsPatch(
+        plan,
+        async (request) => {
+          const response = await persist(request);
+          const environment = readEnvironment(request.environmentId);
+          if (environment) atReceipt.push(environment);
+          return response;
+        },
+        () => {},
+      );
     } catch (cause) {
       prismSaveStore
         .getState()
@@ -57,7 +68,7 @@ export function usePrismSettingsSave(): {
       throw cause;
     }
     const failed = new Set(result.failedEnvironments.map((env) => env.environmentId));
-    prismSaveStore.getState().acknowledge(failed);
+    prismSaveStore.getState().acknowledge(failed, atReceipt);
     if (failed.size) {
       const labels = result.failedEnvironments.map((env) => env.label).join(", ");
       const message = result.savedEnvironmentCount

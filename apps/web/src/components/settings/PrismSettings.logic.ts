@@ -356,14 +356,14 @@ export function prismWriteObserved(
   plan: ReturnType<typeof planScopedSettingsPatch>,
   environments: Parameters<typeof planScopedSettingsPatch>[1],
   expectation: PrismWriteExpectation,
-  baseline?: Parameters<typeof planScopedSettingsPatch>[1],
+  atReceipt?: Parameters<typeof planScopedSettingsPatch>[1],
 ) {
   return plan.serverWrites.every((write) => {
     const settings = environments.find((env) => env.environmentId === write.environmentId)
       ?.serverConfig?.settings;
     if (!settings) return false;
-    // The editor can miss its own snapshot while unmounted, including a later revert.
-    const before = baseline?.find((env) => env.environmentId === write.environmentId)?.serverConfig
+    // Only a broadcast after the receipt can supersede an update missed while unmounted.
+    const before = atReceipt?.find((env) => env.environmentId === write.environmentId)?.serverConfig
       ?.settings;
     if (before && settings !== before) return true;
     if (expectation.kind === "instanceFallbacks") {

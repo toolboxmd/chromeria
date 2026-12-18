@@ -39,14 +39,12 @@ describe("Prism save lifecycle", () => {
   it("retains the guard without page subscribers until acknowledgement and fresh settings arrive", () => {
     const store = createPrismSaveStore();
     const unsubscribe = store.subscribe(() => {});
-    expect(store.getState().begin(plan, expectation, [environment])).toBe(true);
+    expect(store.getState().begin(plan, expectation)).toBe(true);
     unsubscribe(); // Scope navigation unmounts the editor while its RPC is outstanding.
-    expect(store.getState().begin(plan, expectation, [environment])).toBe(false);
-    store.getState().observe([updatedEnvironment]);
-    expect(store.getState().pendingWrite).not.toBeNull(); // Stream may arrive before the receipt.
-    store.getState().acknowledge(new Set());
+    expect(store.getState().begin(plan, expectation)).toBe(false);
+    store.getState().acknowledge(new Set(), [environment]);
     store.getState().observe([environment]);
-    expect(store.getState().begin(plan, expectation, [environment])).toBe(false); // Receipt alone cannot release stale data.
+    expect(store.getState().begin(plan, expectation)).toBe(false); // Receipt alone cannot release stale data.
     store.getState().observe([updatedEnvironment]);
     expect(store.getState().pendingWrite).toBeNull();
     const next = planPrismRolePatch(scope, [updatedEnvironment], {
@@ -55,9 +53,7 @@ describe("Prism save lifecycle", () => {
       lane: "hard",
       models: models,
     });
-    expect(
-      store.getState().begin(next, { ...expectation, lane: "hard" }, [updatedEnvironment]),
-    ).toBe(true);
+    expect(store.getState().begin(next, { ...expectation, lane: "hard" })).toBe(true);
     const settings = applyServerSettingsPatch(
       updatedEnvironment.serverConfig.settings,
       next.serverWrites[0]!.patch,
@@ -66,10 +62,38 @@ describe("Prism save lifecycle", () => {
     expect(settings.prismRoles.worker.lanes.hard).toEqual(models);
   });
 
+  it("keeps the guard when an unrelated broadcast precedes acknowledgement", () => {
+    const store = createPrismSaveStore();
+    store.getState().begin(plan, expectation);
+    const unrelated = {
+      ...environment,
+      serverConfig: {
+        settings: applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+          autoResumeLimitedThreads: !DEFAULT_SERVER_SETTINGS.autoResumeLimitedThreads,
+        }),
+      },
+    };
+    store.getState().observe([unrelated]);
+    store.getState().acknowledge(new Set(), [unrelated]);
+    store.getState().observe([unrelated]);
+    expect(store.getState().begin(plan, expectation)).toBe(false);
+    store.getState().observe([updatedEnvironment]);
+    expect(store.getState().pendingWrite).toBeNull();
+  });
+
+  it("releases a matching broadcast as soon as the RPC acknowledges", () => {
+    const store = createPrismSaveStore();
+    store.getState().begin(plan, expectation);
+    store.getState().observe([updatedEnvironment]);
+    expect(store.getState().pendingWrite).not.toBeNull();
+    store.getState().acknowledge(new Set(), [updatedEnvironment]);
+    expect(store.getState().pendingWrite).toBeNull();
+  });
+
   it("accepts a superseding snapshot when the editor missed its own update", () => {
     const store = createPrismSaveStore();
-    store.getState().begin(plan, expectation, [environment]);
-    store.getState().acknowledge(new Set());
+    store.getState().begin(plan, expectation);
+    store.getState().acknowledge(new Set(), [environment]);
     store.getState().observe([environment]);
     expect(store.getState().pendingWrite).not.toBeNull();
     const settings = applyServerSettingsPatch(updatedEnvironment.serverConfig.settings, {
@@ -81,13 +105,13 @@ describe("Prism save lifecycle", () => {
 
   it("releases failed writes without expecting nonexistent snapshots and retains their error", () => {
     const store = createPrismSaveStore();
-    store.getState().begin(plan, expectation, [environment]);
-    store.getState().acknowledge(new Set([environment.environmentId]));
+    store.getState().begin(plan, expectation);
+    store.getState().acknowledge(new Set([environment.environmentId]), [environment]);
     store.getState().setSaveError("one failed");
     store.getState().observe([environment]);
     expect(store.getState().pendingWrite).toBeNull();
     expect(store.getState().saveError).toBe("one failed");
-    expect(store.getState().begin(plan, expectation, [environment])).toBe(true);
+    expect(store.getState().begin(plan, expectation)).toBe(true);
     expect(store.getState().saveError).toBeNull();
     store.getState().fail("Connection lost");
     expect(store.getState().pendingWrite).toBeNull();
