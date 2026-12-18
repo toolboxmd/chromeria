@@ -1059,13 +1059,17 @@ const make = Effect.gen(function* () {
   });
   type Coverage = ReadonlyMap<string, Automation.AcceptedGraph["records"][number]> & {
     readonly executions: ReadonlySet<string>;
+    readonly callerThreadId?: ThreadId | undefined;
   };
   const emptyCoverage = (): Coverage =>
     Object.assign(new Map<string, Automation.AcceptedGraph["records"][number]>(), {
       executions: new Set<string>(),
     });
-  const coverageFor: (record: ExecutionRecord) => Effect.Effect<Coverage, OrchestratorMcpFailure> =
-    Effect.fn("PeerAuthority.coverageFor")(function* (record: ExecutionRecord) {
+  const coverageFor: (
+    record: ExecutionRecord,
+    callerThreadId?: ThreadId,
+  ) => Effect.Effect<Coverage, OrchestratorMcpFailure> = Effect.fn("PeerAuthority.coverageFor")(
+    function* (record: ExecutionRecord, callerThreadId?: ThreadId) {
       const covered = new Map<string, Automation.AcceptedGraph["records"][number]>();
       const pending = [record];
       const seen = new Set<string>();
@@ -1135,8 +1139,9 @@ const make = Effect.gen(function* () {
         if (frozen === undefined || json(frozen.record) !== json(failure.record))
           return yield* failure.error;
       }
-      return Object.assign(covered, { executions });
-    });
+      return Object.assign(covered, { executions, callerThreadId });
+    },
+  );
   const hasLiveRetainedScheduleObligation = Effect.fn(
     "PeerAuthority.hasLiveRetainedScheduleObligation",
   )(function* (record: InteractiveAuthority, retained: RetainedSchedule) {
@@ -1230,7 +1235,10 @@ const make = Effect.gen(function* () {
   });
   // The origin verifies the exact launch target. An incoming send has its own
   // run authority and cannot borrow the destination's independent lifetime.
-  const activeLaunch = Effect.fn("PeerAuthority.activeLaunch")(function* (recordId: string) {
+  const activeLaunch = Effect.fn("PeerAuthority.activeLaunch")(function* (
+    recordId: string,
+    callerThreadId?: ThreadId,
+  ) {
     // The creation binding predates any descendants that inherit the same record.
     const [birth] = yield* sql<{
       thread_id: ThreadId;
@@ -1238,22 +1246,31 @@ const make = Effect.gen(function* () {
       Effect.mapError(unavailable),
     );
     if (birth === undefined) return undefined;
-    const threadId = birth.thread_id;
+    // A local child can keep working while its launcher is idle. Never borrow
+    // the activity of a parent or sibling for a known caller.
+    const threadId = callerThreadId ?? birth.thread_id;
     const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
     if (target?.activeRunId == null || target.deletedAt !== null || target.archivedAt !== null)
       return undefined;
+    const visited = new Set<ThreadId>();
+    let current = target;
+    while (current.id !== birth.thread_id) {
+      if (visited.has(current.id) || current.lineage.parentThreadId === null) return undefined;
+      visited.add(current.id);
+      const binding =
+        yield* sql`SELECT 1 FROM peer_thread_authority WHERE thread_id=${current.id} AND record_id=${recordId}`.pipe(
+          Effect.mapError(unavailable),
+        );
+      if (binding.length === 0) return undefined;
+      const parent = yield* threads
+        .getThreadShell(current.lineage.parentThreadId)
+        .pipe(Effect.mapError(unavailable));
+      if (!parent || parent.deletedAt !== null || parent.archivedAt !== null) return undefined;
+      current = parent;
+    }
     const runId = target.activeRunId;
-    const run = yield* threads.getRun(threadId, runId).pipe(Effect.mapError(unavailable));
-    if (!run || (run.status !== "running" && run.status !== "starting")) return undefined;
-    const [owner] = yield* sql<{
-      record_id: string;
-    }>`SELECT record_id FROM peer_run_authority WHERE run_id = ${runId}`.pipe(
-      Effect.mapError(unavailable),
-    );
-    if (owner !== undefined) {
-      if (owner.record_id !== recordId || run.ordinal !== 1) return undefined;
-    } else if (!(yield* isOwnerRun(threadId, runId, true))) return undefined;
-    return { threadId, runId };
+    if (!(yield* isOwnerRun(threadId, runId, recordId))) return undefined;
+    return { threadId: birth.thread_id, runId };
   });
   const assertPinnedOwnerRun = Effect.fn("PeerAuthority.assertPinnedOwnerRun")(function* (
     threadId: ThreadId,
@@ -1292,28 +1309,33 @@ const make = Effect.gen(function* () {
   const isOwnerRun = Effect.fn("PeerAuthority.isOwnerRun")(function* (
     threadId: ThreadId,
     runId: RunId,
-    includeLifecycle = false,
+    launchRecordId?: string,
   ) {
-    const initial = yield* sql<{
-      record_id: string;
-    }>`SELECT record_id FROM peer_run_authority WHERE run_id = ${runId}`;
-    if (initial[0] !== undefined) return false;
     let run = yield* threads.getRun(threadId, runId);
+    if (launchRecordId !== undefined && run?.status !== "running" && run?.status !== "starting")
+      return false;
     const visited = new Set<RunId>();
+    // Recovery inherits the root input. Every hop must retain the same owner.
+    let owner: string | undefined;
     while (run !== undefined && !visited.has(run.id)) {
       visited.add(run.id);
-      if (run.id !== runId) {
-        const mapped = yield* sql<{
-          record_id: string;
-        }>`SELECT record_id FROM peer_run_authority WHERE run_id = ${run.id}`;
-        if (mapped[0] !== undefined) return false;
-      }
+      const [mapped] = yield* sql<{
+        record_id: string;
+      }>`SELECT record_id FROM peer_run_authority WHERE run_id = ${run.id}`;
+      if (run.id === runId) owner = mapped?.record_id;
+      if (mapped?.record_id !== owner || (owner !== undefined && owner !== launchRecordId))
+        return false;
       const source = run.restartContinuationOfRunId ?? run.forkPrismContinuationSourceRunId;
-      if (source === undefined) break;
+      if (source === undefined) {
+        if (owner !== undefined) return run.ordinal === 1;
+        return (
+          run.userMessageId != null &&
+          (yield* isOwnerMessage(threadId, run.userMessageId, launchRecordId !== undefined))
+        );
+      }
       run = yield* threads.getRun(threadId, source);
     }
-    const messageId = run?.userMessageId;
-    return messageId == null ? false : yield* isOwnerMessage(threadId, messageId, includeLifecycle);
+    return false;
   }, Effect.mapError(unavailable));
   const validate: (
     record: ExecutionRecord,
@@ -1600,7 +1622,7 @@ const make = Effect.gen(function* () {
           retainedSchedule === undefined &&
           supersededBy === undefined &&
           record.envelope.pair === undefined
-            ? yield* activeLaunch(record.id)
+            ? yield* activeLaunch(record.id, coverage?.callerThreadId)
             : undefined;
         const upstream = yield* ask(record.sessionId, {
           id: `validate:${record.id}:${yield* crypto.uuidV4().pipe(Effect.orDie)}`,
@@ -1623,7 +1645,10 @@ const make = Effect.gen(function* () {
             ...(supersededBy === undefined ? {} : { supersededBy }),
           },
         });
-        if (launch !== undefined && (yield* activeLaunch(record.id))?.runId !== launch.runId)
+        if (
+          launch !== undefined &&
+          (yield* activeLaunch(record.id, coverage?.callerThreadId))?.runId !== launch.runId
+        )
           return yield* denied("The launched run is no longer active.");
         return intersect(
           record.ceiling,
@@ -2193,7 +2218,7 @@ const make = Effect.gen(function* () {
   )(function* (threadId) {
     const record = yield* forThread(threadId);
     if (record !== undefined) {
-      const coverage = yield* coverageFor(record);
+      const coverage = yield* coverageFor(record, threadId);
       const ceiling = yield* validate(record, undefined, coverage);
       const target = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
       if (target === null || target.deletedAt !== null)
@@ -4302,7 +4327,7 @@ const make = Effect.gen(function* () {
       rows[0] === undefined
         ? created
         : yield* stopRecordFor(yield* read(rows[0].record_id), threadId);
-    const coverage = record === undefined ? undefined : yield* coverageFor(record);
+    const coverage = record === undefined ? undefined : yield* coverageFor(record, threadId);
     if (record?.context?.type === "task-stop") {
       const effects = yield* sql<{
         effect_type: string;
@@ -4404,7 +4429,14 @@ const make = Effect.gen(function* () {
         ? scope.legacyPeerCeiling
         : Invocation.clientModeCeiling(scope.client);
     const binding = yield* bindingEffect;
-    const ceiling = record === undefined ? undefined : yield* validate(record);
+    const coverage =
+      record === undefined
+        ? undefined
+        : yield* coverageFor(
+            record,
+            scope.client === undefined ? scope.thread?.threadId : undefined,
+          );
+    const ceiling = record === undefined ? undefined : yield* validate(record, undefined, coverage);
     if (record === undefined) {
       if (sessionId === undefined) return yield* unavailable();
       yield* activeSession(sessionId);
@@ -4428,7 +4460,7 @@ const make = Effect.gen(function* () {
     )
       return modes;
     if (record !== undefined && ceiling !== undefined)
-      yield* checkResource(record, ceiling, binding);
+      yield* checkResource(record, ceiling, binding, undefined, coverage);
     else if (sessionId !== undefined) yield* checkCreated(sessionId, binding);
     return modes;
   });
@@ -4461,7 +4493,13 @@ const make = Effect.gen(function* () {
     let target = yield* loadResource({ type: "thread", threadId });
     if (target.type !== "thread" || target.thread.archivedAt !== null)
       return yield* denied("The destination context is no longer available.");
-    const coverage = record === undefined ? undefined : yield* coverageFor(record);
+    const coverage =
+      record === undefined
+        ? undefined
+        : yield* coverageFor(
+            record,
+            scope.client === undefined ? scope.thread.threadId : undefined,
+          );
     let ceiling =
       record === undefined
         ? undefined

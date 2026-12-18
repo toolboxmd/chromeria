@@ -3870,8 +3870,94 @@ it.live(
         yield* b.authority.recheckInvocation(launchScope, "device", target);
         expect((yield* nativeCall(b, target, "device_list", {})).isError).not.toBe(true);
         expect((yield* nativeCall(b, narrowTarget, "device_list", {})).isError).toBe(true);
+        const first = (yield* b.threads.getThreadRecords(target, ["runs"])).runs[0]!;
+        const delegated = yield* nativeCall(b, target, "delegate_task", {
+          task: "Keep working while the parent is idle",
+          mode: "async",
+          clientRequestId: "1395-local-child",
+          purposeIntent: {
+            version: 1,
+            intent: {
+              type: "reference",
+              reference: {
+                host: "github.com",
+                repository: "example/repo",
+                kind: "issue",
+                number: 1395,
+              },
+            },
+          },
+          target: { providerInstanceId: instanceId, model: "gpt-5.4" },
+        });
+        expect(delegated.isError, json(delegated.content)).not.toBe(true);
+        const taskId = (yield* decodeTaskReceipt(delegated.structuredContent)).taskId;
+        const child = (yield* b.threads.getThreadRecords(target, ["subagents"])).subagents.find(
+          (task) => task.id === taskId,
+        )?.childThreadId;
+        if (!child) return yield* Effect.die("Missing local child");
         yield* completeActive(b, target, "dev-1217-target-r1-end");
         yield* completeActive(b, narrowTarget, "dev-1217-narrow-r1-end");
+        expect((yield* b.threads.getThreadShell(target))?.activeRunId).toBeNull();
+        const [childStart] = yield* destinationDb<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${child} AND effect_type='provider-turn.start'`;
+        yield* b.authority.checkEffect(childStart!.effect_id, child);
+        yield* activate(b, child);
+        const edit = yield* nativeCall(b, child, "t3_thread_update", {
+          threadId: child,
+          action: "rename",
+          title: "Working independently",
+        });
+        expect(edit.isError, json(edit.content)).not.toBe(true);
+        yield* completeActive(b, child, "1395-child-end");
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("1395-child-unattributed"),
+          threadId: child,
+          messageId: MessageId.make("1395-child-unattributed"),
+          text: "Unattributed agent",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* activate(b, child);
+        expect((yield* Effect.result(b.authority.checkThread(child)))._tag).toBe("Failure");
+
+        const recovered = RunId.make("1395-restart");
+        yield* b.sink.writeWithEffects({
+          events: [
+            {
+              id: EventId.make("1395-restart"),
+              type: "run.created",
+              threadId: target,
+              runId: recovered,
+              providerInstanceId: instanceId,
+              occurredAt: yield* DateTime.now,
+              payload: {
+                ...first,
+                id: recovered,
+                ordinal: first.ordinal + 1,
+                restartContinuationOfRunId: first.id,
+                status: "starting",
+                rootNodeId: null,
+              },
+            },
+          ],
+          effects: [
+            {
+              id: "effect:1395-restart",
+              commandId: CommandId.make("1395-restart"),
+              threadId: target,
+              request: { type: "provider-turn.start", runId: recovered },
+            },
+          ],
+        });
+        yield* b.authority.checkEffect("effect:1395-restart", target);
+        yield* activate(b, target);
+        yield* rename("Recovered launch");
+        expect((yield* Effect.result(b.authority.checkThread(child)))._tag).toBe("Failure");
+        yield* completeActive(b, target, "1395-restart-end");
 
         for (const wake of [
           "delegated_completion",
