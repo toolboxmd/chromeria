@@ -9,24 +9,25 @@ import {
   type DraftId,
 } from "../../composerDraftStore";
 import { discardComposerDraft } from "../../lib/discardComposerDraft";
+import { usePendingKeyOwners } from "../chat/pendingKeys";
 import { buildDraftThreadRouteParams } from "../../threadRoutes";
 import { draftTerminalLabel, useDraftRowPreview } from "../sidebar/SidebarDraftBlock";
 
 function PromachosDraftRow({
   draftId,
   composer,
-  terminalLabel,
+  fallbackLabel,
   isActive,
   onOpen,
 }: {
   draftId: DraftId;
   composer: ComposerThreadDraftState | null;
-  terminalLabel: string | null;
+  fallbackLabel: string | null;
   isActive: boolean;
   onOpen: () => void;
 }) {
   const gt = useGT();
-  const preview = useDraftRowPreview(composer, terminalLabel);
+  const preview = useDraftRowPreview(composer, fallbackLabel);
   return (
     <li className="group/draft relative">
       <Link
@@ -72,6 +73,8 @@ export function PromachosDraftRows({
   terminalLabels: ReadonlyMap<string, string>;
   onOpen: () => void;
 }) {
+  const gt = useGT();
+  const pendingOwners = usePendingKeyOwners();
   const sessions = useComposerDraftStore((store) => store.draftThreadsByThreadKey);
   const composers = useComposerDraftStore(
     useShallow((store) =>
@@ -88,7 +91,10 @@ export function PromachosDraftRows({
         composer={
           (draftId === routeDraftId ? routeDraftComposer : null) ?? composers[draftId] ?? null
         }
-        terminalLabel={draftTerminalLabel(session, terminalLabels)}
+        fallbackLabel={
+          draftTerminalLabel(session, terminalLabels) ??
+          (pendingOwners.has(draftId) ? gt`API key` : null)
+        }
         isActive={draftId === routeDraftId}
         onOpen={onOpen}
       />
