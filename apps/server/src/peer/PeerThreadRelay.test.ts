@@ -18,7 +18,6 @@ import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -27,11 +26,11 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
+import * as SqlClient from "effect/sql/SqlClient";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import { TestClock } from "effect/testing";
 
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ServerHttp from "../http.ts";
@@ -173,6 +172,8 @@ const makeLaptop = Effect.gen(function* () {
   );
   return {
     links: Context.get(linking, PeerLinks.PeerLinks),
+    // Fork: links expire only when stamped, so the expiry case stamps one.
+    sql: Context.get(linking, SqlClient.SqlClient),
     relay: Context.get(relay, PeerThreadRelay.PeerThreadRelay),
   };
 });
@@ -310,8 +311,13 @@ it.effect("tells a client why a linked environment's thread cannot be read", () 
       yield* b.auth.revokeSession(session);
       expect(yield* reasonOf()).toEqual({ reason: "rejected", label: "Box" });
 
+      // Fork: pairing-code links never expire; session-approved or upstream-issued ones last 30 days.
+      // An already-past expiry stands in for 31 days passing, which keeps the live server's timers idle.
+      yield* a.sql`UPDATE peer_environment_links SET expires_at = ${(yield* DateTime.now).pipe(
+        DateTime.subtract({ days: 1 }),
+        DateTime.formatIso,
+      )}`;
       yield* Ref.set(b.bearers, []);
-      yield* TestClock.adjust(Duration.days(31));
       expect(yield* reasonOf()).toEqual({ reason: "expired", label: "Box" });
       expect(yield* Ref.get(b.bearers)).toEqual([]);
     }),

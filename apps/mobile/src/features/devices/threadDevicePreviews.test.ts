@@ -1,0 +1,84 @@
+import { ThreadId, type DeviceServiceState } from "@t3tools/contracts";
+import { expect, it } from "vite-plus/test";
+
+import { selectedThreadDevicePreview, threadDevicePreviews } from "./threadDevicePreviews";
+
+const threadId = ThreadId.make("thread");
+const state: DeviceServiceState = {
+  hosts: [
+    {
+      id: "local",
+      kind: "local",
+      label: "Local",
+      platforms: [],
+      hubInstalled: true,
+      agentDeviceInstalled: true,
+    },
+    {
+      id: "remote",
+      kind: "ssh",
+      label: "Mac mini",
+      platforms: [],
+      hubInstalled: true,
+      agentDeviceInstalled: true,
+    },
+  ],
+  hostStatus: "ready",
+  hostStatuses: {},
+  devices: [
+    {
+      hostId: "local",
+      id: "emulator-5554",
+      platform: "android",
+      name: "Pixel 9",
+      version: "Android 16",
+      booted: true,
+      physical: false,
+    },
+    {
+      hostId: "remote",
+      id: "emulator-5554",
+      platform: "android",
+      name: "Pixel 8",
+      version: "Android 15",
+      booted: true,
+      physical: false,
+    },
+  ],
+  sessions: [
+    {
+      threadId,
+      hostId: "local",
+      deviceId: "emulator-5554",
+      platform: "android",
+      openedAt: "2026-09-18T00:00:00Z",
+    },
+    {
+      threadId,
+      hostId: "remote",
+      deviceId: "emulator-5554",
+      platform: "android",
+      openedAt: "2026-09-18T00:01:00Z",
+    },
+    {
+      threadId: ThreadId.make("another-thread"),
+      hostId: "local",
+      deviceId: "iphone",
+      platform: "ios",
+      openedAt: "2026-09-18T00:02:00Z",
+    },
+  ],
+  onboardingCompleted: true,
+  agentAccessEnabled: true,
+  hubBasePath: "/api/device-hub",
+  revision: 1,
+};
+
+it("separates a reopened tool session from the previous local selection", () => {
+  const first = { ...state.sessions[0]!, toolSessionId: "11111111-1111-4111-8111-111111111111" };
+  const reopened = { ...first, toolSessionId: "22222222-2222-4222-8222-222222222222" };
+  const before = threadDevicePreviews({ ...state, sessions: [first] }, threadId)[0]!;
+  const after = threadDevicePreviews({ ...state, sessions: [reopened] }, threadId)[0]!;
+  expect(before.key).not.toBe(after.key);
+  expect(selectedThreadDevicePreview([after], before.key)?.session).toEqual(reopened);
+});

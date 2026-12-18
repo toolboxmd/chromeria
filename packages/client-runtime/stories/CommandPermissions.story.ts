@@ -61,6 +61,8 @@ describe("Spec: Command Permissions and Scope Enforcement", () => {
         { method: WS_METHODS.providerMcpSignInStart, scope: AuthProvidersManageScope },
         { method: WS_METHODS.workflowsSaveDefinition, scope: AuthTerminalOperateScope },
         { method: WS_METHODS.peerLinksAnswerRequest, scope: AuthAccessWriteScope },
+        // Fork: changing peer consent needs human access administration on the destination.
+        { method: WS_METHODS.peerGrantsUpdate, scope: AuthAccessWriteScope },
       ] as const;
       const secretScopes = [AuthSettingsWriteScope, AuthProvidersManageScope] as const;
 
