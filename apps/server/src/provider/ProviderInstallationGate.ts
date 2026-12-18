@@ -7,7 +7,6 @@ import * as Scope from "effect/Scope";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -189,28 +188,31 @@ export const make = (marker: InstallingMarker) => {
       Effect.gen(function* () {
         // Waited for before taking a permit, so this server's own update can still drain its work.
         const installation = yield* resolveInstallation(instanceId);
-        if (installation !== null) {
-          yield* marker.isInstalling(installation).pipe(
-            Effect.repeat({
-              while: (installing) => installing,
-              schedule: Schedule.spaced("1 second"),
-            }),
-          );
-        }
+        const markerHeld =
+          installation === null ? Effect.succeed(false) : marker.isInstalling(installation);
+        const installing = yield* markerHeld;
         const room = Scope.provide(scope)(gate.room.takeScoped(1));
+        const acquire = gate.turnstile.withPermit(room);
+        const permitAfterUpdate = installing
+          ? markerHeld.pipe(
+              Effect.delay("1 second"),
+              Effect.repeat({ while: (held) => held }),
+              Effect.andThen(acquire),
+            )
+          : acquire;
         if (!wait) {
-          yield* gate.turnstile.withPermit(room);
+          yield* permitAfterUpdate;
           return yield* tracked;
         }
-        const started = clock.monotonicTimeNanosUnsafe();
         let retryDeadline: bigint | undefined;
-        if (Option.isNone(yield* gate.turnstile.withPermitsIfAvailable(1)(room))) {
+        if (installing || Option.isNone(yield* gate.turnstile.withPermitsIfAvailable(1)(room))) {
           const budget = Math.min(
             MAX_START_WAIT_MS,
             Math.max(FALLBACK_START_MS, ...gate.healthyStartMs.map((ms) => ms * 2)),
           );
-          retryDeadline = started + BigInt(Math.ceil(budget * 1e6));
-          const permit = gate.turnstile.withPermit(room).pipe(
+          retryDeadline = clock.monotonicTimeNanosUnsafe() + BigInt(Math.ceil(budget * 1e6));
+          const permit = permitAfterUpdate.pipe(
+            Effect.interruptible,
             Effect.timeoutOrElse({
               duration: budget,
               orElse: () => Effect.fail(new ProviderUpdateWaitEnded({ reason: "expired" })),
@@ -219,6 +221,7 @@ export const make = (marker: InstallingMarker) => {
           );
           yield* wait(permit);
         }
+        const started = clock.monotonicTimeNanosUnsafe();
         const deadline = retryDeadline;
         const opened = yield* deadline === undefined || retryOpen === undefined
           ? tracked

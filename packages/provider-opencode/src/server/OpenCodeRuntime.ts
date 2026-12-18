@@ -730,11 +730,29 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         ),
       );
 
-    // Signals the server's own group and force-kills only what outlives the grace,
-    // so a group that exits promptly does not hold up the scope that closes it.
-    const terminateChild = child
-      .kill({ killSignal: "SIGTERM", forceKillAfter: OPENCODE_SERVER_TERMINATE_GRACE })
-      .pipe(Effect.ignore);
+    const terminateChild =
+      hostPlatform === "win32"
+        ? child
+            .kill({ killSignal: "SIGTERM", forceKillAfter: OPENCODE_SERVER_TERMINATE_GRACE })
+            .pipe(Effect.ignore)
+        : Effect.gen(function* () {
+            const signal = (value: NodeJS.Signals) => {
+              try {
+                signalProcessGroup(Number(child.pid), value);
+                return true;
+              } catch {
+                return false;
+              }
+            };
+            if (!signal("SIGTERM")) return;
+            yield* child.exitCode.pipe(
+              Effect.interruptible,
+              Effect.timeoutOption(OPENCODE_SERVER_TERMINATE_GRACE),
+              Effect.ignore,
+            );
+            // A worker can outlive the group leader and keep its pipes open.
+            signal("SIGKILL");
+          });
     // Registered before recording, so an interrupt while the ledger writes
     // still stops the group.
     yield* Scope.addFinalizer(runtimeScope, terminateChild);

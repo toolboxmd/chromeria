@@ -3,6 +3,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as PlatformError from "effect/PlatformError";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -651,7 +652,12 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         const pluginData = path.join(instanceAcp, "plugin_data", "fixture", "keep.txt");
         yield* fs.makeDirectory(path.dirname(pluginData), { recursive: true });
         yield* fs.writeFileString(pluginData, "keep");
-        const authFiles = ["antigravity-oauth-token", "acp_token.json", "installation_id"];
+        const authFiles = [
+          "antigravity-oauth-token",
+          "antigravity-oauth-token-unified",
+          "acp_token.json",
+          "installation_id",
+        ];
         for (const name of authFiles) {
           yield* fs.writeFileString(path.join(instanceAcp, name), "fixture");
         }
@@ -697,7 +703,24 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       expect((yield* fs.lstat(copied)).type).toBe("File");
       expect(yield* fs.readFileString(copied)).toBe("original fixture");
       yield* fs.writeFileString(source, "new fixture");
-      yield* prepare;
+      yield* prepare.pipe(
+        Effect.provideService(
+          FileSystem.FileSystem,
+          FileSystem.FileSystem.of({
+            ...fs,
+            rename: (from, to) =>
+              Effect.gen(function* () {
+                if (to === copied && (yield* fs.exists(to)))
+                  return yield* PlatformError.systemError({
+                    _tag: "AlreadyExists",
+                    module: "FileSystem",
+                    method: "rename",
+                  });
+                yield* fs.rename(from, to);
+              }),
+          }),
+        ),
+      );
       expect(yield* fs.readFileString(copied)).toBe("new fixture");
       yield* fs.remove(source);
       yield* prepare;

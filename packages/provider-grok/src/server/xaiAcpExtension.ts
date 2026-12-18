@@ -347,7 +347,7 @@ export function extractXAiBackgroundTaskCompletion(toolCall: AcpToolCallState): 
   const requestIds: string[] = [];
   const push = (value: unknown) => {
     const id = nonEmptyString(value);
-    if (id !== undefined && new RegExp(`^${XAI_UUID_RE}$`, "i").test(id)) {
+    if (id !== undefined && new RegExp(`^${XAI_TASK_ID_RE}$`, "i").test(id)) {
       requestIds.push(id);
     }
   };

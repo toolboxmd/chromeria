@@ -148,7 +148,7 @@ const desktopBrowserRules = [
   ...hiddenNativeActions.map((action) => rule(action, "*", "deny")),
   rule("skill", "browser", "deny"),
 ];
-const t3Rules = [rule("*", "*", "allow"), ...mcpRules, ...desktopBrowserRules];
+const t3Rules = [rule("*", "*", "allow"), ...mcpRules];
 const buildPaths = [
   rule("external_directory", "/home/.local/share/opencode/tool-output/*", "allow"),
 ];
@@ -158,7 +158,6 @@ const supervisedRules = [
   rule("external_directory", "*", "ask"),
   ...buildPaths,
   ...mcpRules,
-  ...desktopBrowserRules,
 ];
 const sessionInfo = (ov: Record<string, unknown> = {}) => ({
   id: SESSION,
@@ -386,26 +385,16 @@ const withInstructions = (
         "rpc.call",
       ].includes(String(e.frame.type)),
   );
-  const after = entries.findIndex(
-    (e, i) =>
-      i < first &&
-      e.type === "emit_inbound" &&
-      typeof e.frame === "object" &&
-      e.frame !== null &&
-      "operation" in e.frame &&
-      e.frame.operation === "mcp.add",
-  );
-  const at = after < 0 ? first : after + 1;
   return first < 0
     ? entries
     : [
-        ...entries.slice(0, at),
+        ...entries.slice(0, first),
         ...req("session.instructions.entry.put", {
           sessionID: SESSION,
           key: "t3-code",
           value: "<any>",
         }),
-        ...entries.slice(at),
+        ...entries.slice(first),
       ];
 };
 
@@ -803,7 +792,6 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         rule("edit", "*", "deny"),
         ...planPaths,
         ...mcpRules,
-        ...desktopBrowserRules,
       ];
       const planAgents = {
         ...agentList,
@@ -1513,7 +1501,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         ...req("session.update", { sessionID: SESSION, permissions: supervisedRules }),
         ...req("session.update", {
           sessionID: CHILD,
-          permissions: [...supervisedRules.slice(0, 3), ...mcpRules, ...desktopBrowserRules],
+          permissions: [...supervisedRules.slice(0, 3), ...mcpRules],
         }),
         ...promptSeq(),
         execOk(),
@@ -1895,7 +1883,8 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         };
         for (const rules of [t3Rules, supervisedRules]) {
           assert.equal(visible(rules, "opencode_docs_search"), true);
-          assert.equal(visible(rules, "opencode_session_move"), false);
+          assert.equal(visible(rules, "opencode_session_move"), true);
+          assert.equal(visible(rules, "websearch"), true);
           assert.equal(visible(rules, "opencode_list_mcp_resources"), true);
           assert.equal(visible(rules, "opencode_read_mcp_resource"), true);
           assert.equal(visible(rules, "opencode_watch_mcp_event"), true);
@@ -2983,10 +2972,15 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
           [
             addT3,
             reply("mcp.add", null),
+            ...req("session.update", {
+              sessionID: SESSION,
+              permissions: [...t3Rules, ...desktopBrowserRules],
+            }),
             ...promptSeq(),
             execOk(),
             addT3,
             reply("mcp.add", { status: 500, body: { message: "MCP unavailable" } }),
+            ...req("session.update", { sessionID: SESSION, permissions: t3Rules }),
             ...req("session.instructions.entry.put", {
               sessionID: SESSION,
               key: "t3-code",
@@ -3023,7 +3017,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       }),
   );
 
-  it.effect("keeps a thread's own MCP servers and skill switches in step with settings", () =>
+  it.effect("keeps native tools and applies user MCP settings on an external server", () =>
     Effect.gen(function* () {
       const mcp = yield* McpProviderSessions.McpProviderSessions;
       yield* Effect.addFinalizer(() => mcp.clear(threadId));
@@ -3878,7 +3872,6 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
               rule("t3-code-*", "*", "deny"),
               rule("t3-code-7c81f4ba96860743_*", "*", "allow"),
               rule("t3u-*", "*", "deny"),
-              ...desktopBrowserRules,
             ],
           }),
           ...req("session.move", { sessionID: FORK, directory: target }),

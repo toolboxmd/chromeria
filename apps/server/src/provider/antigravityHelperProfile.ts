@@ -6,7 +6,12 @@ import { AcpTransportError } from "effect-acp/errors";
 import { isAntigravityTextGenerationAvailable } from "./acp/AntigravityConfig.ts";
 import { prepareAntigravityRuntimeProfile } from "./antigravityAuthSupport.ts";
 
-const authFiles = ["antigravity-oauth-token", "acp_token.json", "installation_id"] as const;
+const authFiles = [
+  "antigravity-oauth-token",
+  "antigravity-oauth-token-unified",
+  "acp_token.json",
+  "installation_id",
+] as const;
 const authCopyDirectoryPrefix = "t3-auth-";
 const readEntry = (fs: FileSystem.FileSystem, file: string) =>
   fs.lstat(file).pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
@@ -128,7 +133,20 @@ export const prepareAntigravityHelperProfile = Effect.fn("prepareAntigravityHelp
               });
               const copy = path.join(temporaryDirectory, name);
               yield* fs.copyFile(source, copy);
-              yield* fs.rename(copy, destination);
+              yield* fs.rename(copy, destination).pipe(
+                Effect.catchReason("PlatformError", "AlreadyExists", (reason) =>
+                  Effect.gen(function* () {
+                    if ((yield* readEntry(fs, destination))?.type !== "File") {
+                      return yield* new AcpTransportError({
+                        detail: "Antigravity helper authentication must replace a regular file.",
+                        cause: reason,
+                      });
+                    }
+                    yield* fs.remove(destination);
+                    yield* fs.rename(copy, destination);
+                  }),
+                ),
+              );
             }),
           );
           continue;

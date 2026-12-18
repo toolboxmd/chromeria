@@ -393,6 +393,22 @@ describe("providerMaintenanceRunner", () => {
         VALUES ('run-1', 'thread-1', 1, 'codex', 'running', '2026-12-01', '{}'),
                ('run-2', 'thread-2', 1, 'codex', 'queued', '2026-12-01', '{}')`;
       yield* settings.updateSettings({ enableProviderUpdateChecks: true });
+      const dropped: ProviderAutoUpdate.SeenReleases = new Map();
+      let calls = 0;
+      const drop = ProviderAutoUpdate.sweep(dropped).pipe(
+        Effect.provideService(ProviderRegistry.ProviderRegistry, registry),
+        Effect.provideService(ProviderMaintenanceRunner.ProviderMaintenanceRunner, {
+          ...runner,
+          updateProvider: () =>
+            Effect.sync(() => {
+              calls++;
+              return { providers: [] };
+            }),
+        }),
+      );
+      yield* drop;
+      yield* drop;
+      assert.equal(calls, 1);
       yield* sweep;
       assert.deepStrictEqual(installed, ["native-agent"]);
       assert.strictEqual((yield* registry.getProviders)[1]?.updateState?.status, "failed");

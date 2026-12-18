@@ -231,6 +231,18 @@ describe("Grok reasoning effort", () => {
     }),
   );
 
+  it.live("protocol 1 switches back to the initial model without an explicit effort", () =>
+    Effect.gen(function* () {
+      const initial = select("grok-4.6");
+      assert.deepEqual(
+        yield* writesPerSelection([initial, select("grok-4.6-fast"), initial], {
+          T3_GROK_MOCK_PROTOCOL: "1",
+        }),
+        [[], ["set_model grok-4.6-fast"], ["set_model grok-4.6"]],
+      );
+    }),
+  );
+
   it.live("newer protocols write the session's own reasoning_effort option", () =>
     Effect.gen(function* () {
       assert.deepEqual(yield* writesPerSelection(selections, { T3_GROK_MOCK_PROTOCOL: "2" }), [

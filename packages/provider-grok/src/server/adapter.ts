@@ -639,11 +639,15 @@ export const makeGrokAdapterV2 = Effect.fn("makeGrokAdapterV2")(function* (
                 ];
                 if (options.makeRuntime !== undefined)
                   return yield* options.makeRuntime(runtimeInput);
-                const { runtimePolicy, ...nativeInput } = runtimeInput;
+                const { runtimePolicy, processEnvironment, ...nativeInput } = runtimeInput;
                 return yield* makeGrokAcpRuntime({
                   ...nativeInput,
                   grokSettings: options.settings,
-                  environment: prepared.environment,
+                  environment: {
+                    ...prepared.environment,
+                    ...processEnvironment,
+                    T3CODE_THREAD_ID: input.threadId,
+                  },
                   runtimeMode: grokLaunchRuntimeMode(runtimePolicy),
                   bare: true,
                   sessionMeta: grokBareSessionMeta(
