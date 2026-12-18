@@ -31,7 +31,7 @@ const MONTHS: Record<string, number> = {
 const ISO_RECEIVED_AT =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2}|[+-]\d{4})$/;
 const RFC_RECEIVED_AT =
-  /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+)?(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{4})\s+(\d{2}):(\d{2})(?::(\d{2}))?\s+(?:GMT|UT|UTC|Z|[+-]\d{4})(?:\s+\([A-Za-z]{1,5}\))?$/;
+  /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+)?(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{4})\s+(\d{2}):(\d{2})(?::(\d{2}))?\s+(GMT|UT|UTC|Z|[+-]\d{4})(?:\s+\([A-Za-z]{1,5}\))?$/;
 
 const invalidReceivedAt = () =>
   Effect.fail(
@@ -56,6 +56,12 @@ function calendarValid(
   return day <= days[month - 1]!;
 }
 
+function timezoneOffsetValid(tz: string): boolean {
+  if (["Z", "GMT", "UT", "UTC"].includes(tz)) return true;
+  const offset = /^[+-](\d{2}):?(\d{2})$/.exec(tz);
+  return offset !== null && Number(offset[1]) <= 23 && Number(offset[2]) <= 59;
+}
+
 /** Blank input is absent. Any other value must be a real zoned timestamp, normalized to UTC. */
 export const parseInboundReceivedAt = Effect.fn("parseInboundReceivedAt")(function* (
   raw: string | undefined,
@@ -65,6 +71,7 @@ export const parseInboundReceivedAt = Effect.fn("parseInboundReceivedAt")(functi
   const iso = ISO_RECEIVED_AT.exec(value);
   if (iso) {
     if (
+      !timezoneOffsetValid(iso[8]!) ||
       !calendarValid(
         Number(iso[1]),
         Number(iso[2]),
@@ -81,6 +88,7 @@ export const parseInboundReceivedAt = Effect.fn("parseInboundReceivedAt")(functi
     if (
       rfc === null ||
       month === undefined ||
+      !timezoneOffsetValid(rfc[7]!) ||
       !calendarValid(
         Number(rfc[3]),
         month,

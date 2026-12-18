@@ -56,9 +56,12 @@ export function HeaderRow(props: {
   readonly label: string;
   readonly value: string;
   readonly input?: ((value: string) => void) | undefined;
+  readonly wrap?: boolean | undefined;
 }) {
   return (
-    <View className="min-h-10 flex-row items-center gap-3 border-t border-border py-2">
+    <View
+      className={`min-h-10 flex-row ${props.wrap ? "items-start" : "items-center"} gap-3 border-t border-border py-2`}
+    >
       <Text className="w-12 font-sans text-sm text-foreground-muted">{props.label}</Text>
       {props.input ? (
         <TextInput
@@ -71,7 +74,11 @@ export function HeaderRow(props: {
           onChangeText={props.input}
         />
       ) : (
-        <Text selectable className="flex-1 font-sans text-sm text-foreground" numberOfLines={2}>
+        <Text
+          selectable
+          className="flex-1 font-sans text-sm text-foreground"
+          numberOfLines={props.wrap ? undefined : 2}
+        >
           {props.value}
         </Text>
       )}

@@ -97,15 +97,20 @@ export function InboundMailCard(props: {
             </Text>
           )}
           <View>
-            <HeaderRow label={gt({ context: "mail sender" })`From`} value={envelope.from} />
+            <HeaderRow wrap label={gt({ context: "mail sender" })`From`} value={envelope.from} />
             {envelope.to.trim() !== "" ? (
-              <HeaderRow label={gt({ context: "mail recipient" })`To`} value={envelope.to} />
+              <HeaderRow wrap label={gt({ context: "mail recipient" })`To`} value={envelope.to} />
             ) : null}
             {envelope.cc.trim() !== "" ? (
-              <HeaderRow label={gt({ context: "mail copy recipients" })`Cc`} value={envelope.cc} />
+              <HeaderRow
+                wrap
+                label={gt({ context: "mail copy recipients" })`Cc`}
+                value={envelope.cc}
+              />
             ) : null}
             {formattedDate !== null ? (
               <HeaderRow
+                wrap
                 label={gt({ context: "mail received timestamp" })`Date`}
                 value={formattedDate}
               />
