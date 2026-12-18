@@ -188,12 +188,12 @@ if (process.argv[1] && import.meta.url === NodeURL.pathToFileURL(process.argv[1]
         const missing = [];
         for (let i = 0; i < changes.length - 1; i += 2) {
           const path = changes[i + 1];
-          if (changes[i] !== "A" && !allowed.has(path)) missing.push(path);
+          if (changes[i] === "A") continue;
+          if (allowed.has(path)) console.log(`fork-check: modified (allowlisted): ${path}`);
+          else missing.push(path);
         }
         if (missing.length) {
-          throw new Error(
-            `upstream edits missing from scripts/fork-upstream-edits.txt and docs/fork-features.md: ${missing.join(", ")}`,
-          );
+          throw new Error(`upstream file modified but not allowlisted: ${missing.join(", ")}`);
         }
       }
       console.log(`fork-features: OK (${features.length} features).`);

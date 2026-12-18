@@ -106,10 +106,6 @@ function git(args, options = {}) {
   });
 }
 
-function matches(path, pattern) {
-  return pattern.endsWith("/*") ? path.startsWith(pattern.slice(0, -1)) : path === pattern;
-}
-
 function inventory(baseRef, sourceRef, registryRef = sourceRef) {
   const base = git(["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`]).trim();
   const source = git(["rev-parse", "--verify", "--end-of-options", `${sourceRef}^{commit}`]).trim();
@@ -131,16 +127,30 @@ function inventory(baseRef, sourceRef, registryRef = sourceRef) {
   const failures = features
     .filter((feature) => !order.includes(feature.id))
     .map((feature) => `${feature.id}: missing dependency order`);
+  const exact = new Map();
+  const prefixes = [];
+  for (const feature of features) {
+    for (const pattern of [...feature.newFiles, ...feature.upstreamFiles]) {
+      if (pattern.endsWith("/*")) {
+        prefixes.push([pattern.slice(0, -1), feature.id]);
+      } else {
+        const ids = exact.get(pattern) ?? new Set();
+        ids.add(feature.id);
+        exact.set(pattern, ids);
+      }
+    }
+  }
   for (const path of paths) {
-    const owners = features.filter((feature) =>
-      [...feature.newFiles, ...feature.upstreamFiles].some((pattern) => matches(path, pattern)),
-    );
-    if (owners.length !== 1) {
+    const owners = new Set(exact.get(path));
+    for (const [prefix, id] of prefixes) {
+      if (path.startsWith(prefix)) owners.add(id);
+    }
+    if (owners.size !== 1) {
       failures.push(
-        `${path}: expected exactly one feature owner, found ${owners.length} (${owners.map((f) => f.id).join(", ")})`,
+        `${path}: expected exactly one feature owner, found ${owners.size} (${[...owners].join(", ")})`,
       );
     } else {
-      groups.get(owners[0].id).push(path);
+      groups.get(owners.values().next().value).push(path);
     }
   }
   if (failures.length) throw new Error(failures.join("\n"));
