@@ -12,6 +12,7 @@ import {
   type AuthMcpClientAccess,
   type AuthPairingLink,
   type ServerAuthBootstrapMethod,
+  AuthCookieMirrorWriteScope,
 } from "@t3tools/contracts/auth";
 import {
   DESKTOP_BOOTSTRAP_TOKEN_WINDOW_MS,
@@ -29,7 +30,6 @@ import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-
 import * as ServerConfig from "../config.ts";
 import * as AuthConnectDevices from "../persistence/AuthConnectDevices.ts";
 import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
@@ -533,6 +533,22 @@ const make = Effect.gen(function* () {
   const consume: PairingGrantStore["Service"]["consume"] = Effect.fn("PairingGrantStore.consume")(
     function* (credential, input) {
       const now = yield* DateTime.now;
+      if (
+        desktopBootstrapSecret !== undefined &&
+        (yield* isValidDesktopBootstrapToken(
+          desktopBootstrapSecret,
+          credential,
+          now.epochMilliseconds,
+          "cookie-mirror",
+        ).pipe(Effect.provideService(Mac.Mac, mac)))
+      ) {
+        return {
+          method: "desktop-bootstrap",
+          scopes: [AuthCookieMirrorWriteScope],
+          subject: "desktop-cookie-mirror",
+          expiresAt: DateTime.add(now, { milliseconds: DESKTOP_BOOTSTRAP_TOKEN_WINDOW_MS }),
+        } satisfies BootstrapGrant;
+      }
       if (yield* consumeRotatingDesktopToken(credential, now.epochMilliseconds)) {
         return {
           method: "desktop-bootstrap",

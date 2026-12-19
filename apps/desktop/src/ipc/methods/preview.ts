@@ -4,10 +4,6 @@ import {
   DesktopPreviewImportCookiesInputSchema,
 } from "@t3tools/contracts/browserImport";
 import {
-  DEFAULT_BROWSER_PROFILE_ID,
-  INCOGNITO_BROWSER_PROFILE_ID,
-} from "@t3tools/contracts/browserProfile";
-import {
   DesktopPreviewAnnotationSendEnabledInputSchema,
   DesktopPreviewAnnotationThemeInputSchema,
   DesktopPreviewAnnotationVoiceStateSchema,
@@ -44,8 +40,10 @@ import * as Option from "effect/Option";
 import * as NodeURL from "node:url";
 
 import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
+import { resolvePartitionScope } from "../../preview/PartitionScope.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as BrowserImport from "../../preview/BrowserImport/BrowserImport.ts";
+import { tunnelSession } from "../../preview/ChromeIdentitySession.ts";
 import * as LoopbackTunnel from "../../preview/LoopbackTunnel.ts";
 import * as PreviewManager from "../../preview/Manager.ts";
 import { normalizeCaptureFailure } from "../../preview/captureErrors.ts";
@@ -329,27 +327,11 @@ const clearCache = DesktopIpc.makeIpcMethod({
   }),
 });
 
-/** Keep the default profile's bare environment id so existing logins retain their partition. */
-export function resolvePartitionScope(
-  environmentId: string,
-  profileId: string | undefined,
-): {
-  readonly scope: string;
-  readonly persistent: boolean;
-  readonly namespace?: "profile";
-} {
-  if (profileId === undefined || profileId === DEFAULT_BROWSER_PROFILE_ID) {
-    return { scope: environmentId, persistent: true };
-  }
-  // JSON framing preserves lone UTF-16 surrogates; URI encoding throws and replacement would collide.
-  return {
-    scope: JSON.stringify([environmentId, profileId]),
-    persistent: profileId !== INCOGNITO_BROWSER_PROFILE_ID,
-    namespace: "profile" as const,
-  };
-}
-
-/** Omitting a profile clears every partition; a named profile clears only its own partition. */
+/**
+ * Clearing without a profile keeps the historical "everything" behaviour for
+ * an explicit all-profiles action; naming a profile confines it to that
+ * profile's partition so one profile's sign-out cannot reach the others.
+ */
 const resolveClearPartitions = Effect.fn("desktop.ipc.preview.resolveClearPartitions")(function* (
   manager: PreviewManager.PreviewManager["Service"],
   environmentId: string,
@@ -378,7 +360,11 @@ const getPreviewConfig = DesktopIpc.makeIpcMethod({
     // Session creation installs UA and permission handlers before a guest can attach.
     const session = yield* manager.getBrowserSession(scope, persistent, namespace);
     // Routed before the renderer learns the partition, so no guest loads loopback directly.
-    yield* tunnel.route({ environmentId, session, tunnelled: tunnelLoopback === true });
+    yield* tunnel.route({
+      environmentId,
+      session: tunnelSession(session),
+      tunnelled: tunnelLoopback === true,
+    });
     return {
       partition: yield* manager.getBrowserPartition(scope, persistent, namespace),
       webPreferences: PREVIEW_WEBVIEW_PREFERENCES,
