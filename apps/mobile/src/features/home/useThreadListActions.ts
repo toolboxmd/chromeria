@@ -1,9 +1,11 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { promachosHomeRefsAtom } from "../../state/promachos-home";
 import type { ThreadMoveDestination } from "../threads/threadOrder";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import { showThreadUndoNotice } from "./thread-undo-notice";
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
+import { mobileThreadSortOrderAtom } from "../../state/preferences";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Haptics from "expo-haptics";
@@ -883,13 +885,19 @@ export function useThreadListActions(): {
       );
       return false;
     }
+    const promachosHomeRefs = appAtomRegistry.get(promachosHomeRefsAtom);
+    const threadSortOrder = appAtomRegistry.get(mobileThreadSortOrderAtom);
     const ordered = getThreadListOrderedSection({
+      threadSortOrder,
+      promachosHomeRefs,
       threads: shells,
       section,
       now: new Date().toISOString(),
       queuedThreadKeys: appAtomRegistry.get(queuedThreadKeysAtom),
     });
     const assignments = createThreadMovePlanner({
+      threadSortOrder,
+      promachosHomeRefs,
       allThreads: shells,
       ordered,
       section,
@@ -916,6 +924,7 @@ export function useThreadListActions(): {
       ? null
       : beginPendingThreadOrder(
           createPendingThreadOrder({
+            threadSortOrder,
             section,
             ordered,
             movedId: scopedThreadKey(thread.environmentId, thread.id),
