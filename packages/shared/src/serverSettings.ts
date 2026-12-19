@@ -19,11 +19,13 @@ import {
   type ProjectId,
   type ProjectScopedServerSettingKey,
   ProjectSettingsOverrides,
+  withoutUnsetPrismRoles,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
   ServerSettings,
   type ServerSettingsPatch,
+  ThreadId,
   withIdleCompaction,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -58,6 +60,7 @@ const TEXT_GENERATION_FALLBACK_DRIVERS = [
   "codex",
   "claudeAgent",
   "cursor",
+  "grok",
   "muse",
   "pi",
   "opencode",
@@ -241,6 +244,25 @@ function mergeModelSelectionOptionsById(input: {
   return [...merged.entries()].map(([id, value]) => ({ id, value }));
 }
 
+/** Conditional idle-mode writes compare against the modes after this patch's other writes. */
+function mergeIdleModesIfCurrent(
+  modes: ServerSettings["threadIdleModes"],
+  changes: NonNullable<ServerSettingsPatch["threadIdleModesIfCurrent"]>,
+): ServerSettings["threadIdleModes"] {
+  return mergeSettingsEntries(
+    modes,
+    Object.fromEntries(
+      Object.entries(changes).flatMap(([id, change]) => {
+        const current = modes[ThreadId.make(id)];
+        return current?.type === change.expected.type &&
+          current.enabledAt === change.expected.enabledAt
+          ? [[id, change.next]]
+          : [];
+      }),
+    ),
+  );
+}
+
 function mergeSettingsEntries<Value>(
   current: Readonly<Record<string, Value>>,
   patch: Readonly<Record<string, Value | null>>,
@@ -251,6 +273,26 @@ function mergeSettingsEntries<Value>(
       next.delete(id);
     } else {
       next.set(id, config);
+    }
+  }
+  return Object.fromEntries(next);
+}
+
+function mergePrismInstanceFallbacks(
+  current: ServerSettings["prismInstanceFallbacks"],
+  patch: NonNullable<ServerSettingsPatch["prismInstanceFallbacks"]>,
+): ServerSettings["prismInstanceFallbacks"] {
+  const next = new Map<ProviderInstanceId, ReadonlyArray<ProviderInstanceId>>(
+    Object.entries(current) as Array<[ProviderInstanceId, ReadonlyArray<ProviderInstanceId>]>,
+  );
+  for (const [instanceId, targets] of Object.entries(patch) as Array<
+    [ProviderInstanceId, ReadonlyArray<ProviderInstanceId>]
+  >) {
+    const cleaned = [...new Set(targets.filter((target) => target !== instanceId))];
+    if (cleaned.length === 0) {
+      next.delete(instanceId);
+    } else {
+      next.set(instanceId, cleaned);
     }
   }
   return Object.fromEntries(next);
@@ -279,13 +321,15 @@ function pickOverrideKeys(entry: ProjectSettingsOverrides | undefined, known: bo
 function mergeProjectSettingsOverridesPatch(
   current: Readonly<Record<string, ProjectSettingsOverrides>>,
   patch: Readonly<Record<string, ProjectSettingsOverrides | null>>,
+  partialPrismRoles: boolean,
 ): Record<string, ProjectSettingsOverrides> {
   const next = new Map(Object.entries(current));
-  for (const [projectId, entry] of Object.entries(patch)) {
-    if (entry === null) {
+  for (const [projectId, written] of Object.entries(patch)) {
+    if (written === null) {
       next.delete(projectId);
       continue;
     }
+    const entry = partialPrismRoles ? written : withoutUnsetPrismRoles(written);
     const storedProviderInstances = current[projectId]?.providerInstances;
     next.set(projectId, {
       // Preserve downgraded storage, but reject new unknown writes so clients can detect unsupported settings.
@@ -434,6 +478,8 @@ export function applyServerSettingsPatch(
     backgroundActivity,
     worktreeCleanup: worktreeCleanupPatch,
     // Merged per entry below; its `null` removals must not reach deepMerge.
+    threadIdleModes: threadIdleModesPatch,
+    threadIdleModesIfCurrent: threadIdleModesIfCurrentPatch,
     usageLimitSources: usageLimitSourcesPatch,
     textGenerators: textGeneratorsPatch,
     secretProviders: secretProvidersPatch,
@@ -451,6 +497,13 @@ export function applyServerSettingsPatch(
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
     projectAutoPullOverrides: _legacyAutoPull,
     projectScriptOverrides: _legacyScripts,
+    // A write declaration, not a value: only a declared write sets the marker.
+    prismRoleOverridesPartial: partialPrismRoles,
+    // Merged per instance below; an empty list clears the key instead of accumulating stale entries.
+    prismInstanceFallbacks: prismInstanceFallbacksPatch,
+    // Fork: replaced whole; a migration fills it only while unset.
+    autoBalance: autoBalancePatch,
+    migrateAutoBalance,
     ...patchForMerge
   } = patch;
   let codexMcpToolApprovals = current.codexMcpToolApprovals;
@@ -568,6 +621,10 @@ export function applyServerSettingsPatch(
       : next.eagerMcpServers,
     favorites,
     providerModelPreferences: nextModelPreferences,
+    autoBalance:
+      autoBalancePatch !== undefined
+        ? autoBalancePatch
+        : (current.autoBalance ?? migrateAutoBalance ?? null),
     ...(worktreeCleanupPatch === undefined
       ? {}
       : {
@@ -577,6 +634,7 @@ export function applyServerSettingsPatch(
                   mode: "custom" as const,
                   rules: {
                     worktreeKeepWhen: next.storageCleanup.worktreeKeepWhen,
+                    regenerableIgnoredPaths: [],
                     worktreeAfterDays: next.storageCleanup.worktreeAfterDays,
                     worktreeSettledAfterDays: next.storageCleanup.worktreeSettledAfterDays,
                     worktreeOnMerge: next.storageCleanup.worktreeOnMerge,
@@ -661,9 +719,11 @@ export function applyServerSettingsPatch(
               mergeProjectSettingsOverridesPatch(
                 current.projectSettingsOverrides,
                 projectSettingsOverridesPatch,
+                partialPrismRoles === true,
               ),
             ).filter(([, entry]) => Object.keys(entry).length > 0),
           ),
+          ...(partialPrismRoles === true ? { prismRoleOverridesPartial: true } : {}),
         }
       : {}),
     ...(patch.defaultModelSelection !== undefined
@@ -677,6 +737,14 @@ export function applyServerSettingsPatch(
       : {}),
     ...(patch.defaultProjectScripts !== undefined
       ? { defaultProjectScripts: patch.defaultProjectScripts }
+      : {}),
+    ...(threadIdleModesPatch !== undefined || threadIdleModesIfCurrentPatch !== undefined
+      ? {
+          threadIdleModes: mergeIdleModesIfCurrent(
+            mergeSettingsEntries(current.threadIdleModes, threadIdleModesPatch ?? {}),
+            threadIdleModesIfCurrentPatch ?? {},
+          ),
+        }
       : {}),
     ...(usageLimitSourcesPatch !== undefined
       ? {
@@ -725,6 +793,14 @@ export function applyServerSettingsPatch(
     // transport, or keep a variable the client removed.
     ...(mcpServersPatch !== undefined
       ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
+      : {}),
+    ...(prismInstanceFallbacksPatch !== undefined
+      ? {
+          prismInstanceFallbacks: mergePrismInstanceFallbacks(
+            current.prismInstanceFallbacks,
+            prismInstanceFallbacksPatch,
+          ),
+        }
       : {}),
     ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined

@@ -14139,6 +14139,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           ),
           1,
           `Expected one watch candidate scan in awareness catch-up, got: ${plan.join(" | ")}`,
+        );
         const [remoteCandidateQuery, remoteCandidateParams] = awarenessStatements.find(
           ([statement]) =>
             /SELECT\s+t\.thread_id\s+FROM orchestration_v2_projection_threads t\b/.test(
