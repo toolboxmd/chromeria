@@ -19,6 +19,8 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
     readonly providerMessage: OrchestrationV2ConversationMessage;
     readonly manualResume: boolean;
     readonly session: ProviderAdapterSessionRuntime;
+    /** Fork: the caller's provider text for the message itself (bare threads, app notices). */
+    readonly providerMessageText?: string;
   }) {
     const { attempt, providerMessage } = input;
     const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -56,13 +58,16 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
     const promptMessages = [...carriedSteers, providerMessage];
     const promptText = promptMessages
       .map((part, index) => {
-        const text = withMessageSenderNote(
-          part,
-          projectComposerContextForProvider({
-            text: part.text,
-            records: part.context?.records ?? [],
-          }),
-        );
+        const text =
+          part === providerMessage && input.providerMessageText !== undefined
+            ? input.providerMessageText
+            : withMessageSenderNote(
+                part,
+                projectComposerContextForProvider({
+                  text: part.text,
+                  records: part.context?.records ?? [],
+                }),
+              );
         return part.createdBy === "user" && promptMessages[index - 1]?.createdBy === "agent"
           ? `User message:\n${text}`
           : text;
