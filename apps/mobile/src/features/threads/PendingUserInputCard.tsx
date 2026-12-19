@@ -9,7 +9,7 @@ import {
 } from "@t3tools/shared/textDirection";
 import { useNavigation } from "@react-navigation/native";
 import { T, useGT, plural, part } from "gt-react-native";
-import { useRef } from "react";
+import { use, useRef } from "react";
 import { Platform, Pressable, ScrollView, View, type LayoutChangeEvent } from "react-native";
 import Animated, {
   useAnimatedStyle,
@@ -25,6 +25,7 @@ import { useControlTheme } from "../../components/ui/useControlTheme";
 import { ControlPill } from "../../components/ui/ControlPill";
 import { ListSection } from "../../components/ui/ListSection";
 import { cn } from "../../lib/cn";
+import { PromachosChatContext } from "../promachos/PromachosChatContext";
 import { resolveMarkdownLinkPresentation } from "../../lib/markdownLinks";
 import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
@@ -132,6 +133,8 @@ function QuestionText(props: {
 
 export function PendingUserInputCard(props: PendingUserInputCardProps) {
   const gt = useGT();
+  // Fork: a Promachos chat keeps the accent for links only.
+  const promachos = use(PromachosChatContext);
   const { colorScheme } = useControlTheme();
   const count = props.pendingUserInput.questions.length;
   const canRespond = props.pendingUserInput.responseCapability !== "not_resumable";
@@ -334,7 +337,9 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
                             <SymbolView
                               name="checkmark"
                               size={18}
-                              tintColorClassName="accent-primary-text"
+                              tintColorClassName={
+                                promachos ? "accent-foreground" : "accent-primary-text"
+                              }
                               type="monochrome"
                               weight="semibold"
                             />
@@ -385,7 +390,7 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
           <Button
             label={gt`Submit answers`}
             fullWidth
-            tone={props.answers ? "primary" : "secondary"}
+            tone={props.answers ? (promachos ? "contrast" : "primary") : "secondary"}
             disabled={!props.canOperateThread || responseDisabled || props.answers === null}
             onPress={() => void props.onSubmit()}
           />

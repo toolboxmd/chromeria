@@ -1,4 +1,5 @@
 import {
+  Fragment,
   memo,
   useEffect,
   useImperativeHandle,
@@ -73,6 +74,10 @@ interface ComposerPrimaryActionsProps {
   stopRef?: Ref<ComposerStopHandle | null>;
   compactBeforeSendTokens?: number | null;
   hideCompactToggle?: boolean;
+  /** Fork: a Promachos chat's send button takes the theme's ink, without the stage art. */
+  plainSend?: boolean;
+  /** Fork: shown in place of the disabled Send button when the composer is empty (Promachos voice call). */
+  emptyPrimaryAction?: ReactNode;
   keepFullHistory?: boolean;
   onToggleKeepFullHistory?: () => void;
 }
@@ -290,6 +295,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   canResume = false,
   preserveComposerFocusOnPointerDown = false,
   isEditingQueuedMessage = false,
+  plainSend = false,
+  emptyPrimaryAction,
   onSubmitMessage,
   onResume,
   onPreviousPendingQuestion,
@@ -327,7 +334,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     }) === "queue";
   const alternateAction = alternateComposerDispatchAction(followUpBehavior);
   const isSendDisabled = !canOperateThread || sendDisabledReason !== null;
-  const stageBackdropVariant = useSidebarStageBackdropVariant(environmentIdentificationMode);
+  const stageArt = useSidebarStageBackdropVariant(environmentIdentificationMode);
+  const stageBackdropVariant = plainSend ? null : stageArt;
 
   const renderStopGenerationButton = (insidePendingAction: boolean) => (
     <StopGenerationButton
@@ -533,12 +541,16 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     </button>
   );
 
-  const submit = (
-    <Tooltip key="submit">
-      <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
-      <TooltipPopup>{submitTooltip}</TooltipPopup>
-    </Tooltip>
-  );
+  const submit =
+    !hasSendableContent && !showResume && !isBusyOrHeld && emptyPrimaryAction !== undefined ? (
+      // Fork: an empty Promachos composer offers his call button in Send's place.
+      <Fragment key="submit">{emptyPrimaryAction}</Fragment>
+    ) : (
+      <Tooltip key="submit">
+        <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
+        <TooltipPopup>{submitTooltip}</TooltipPopup>
+      </Tooltip>
+    );
   if (compactTokens === null || hideCompactToggle) {
     return withStopButton(
       <>
