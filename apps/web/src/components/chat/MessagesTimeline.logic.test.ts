@@ -41,6 +41,48 @@ import {
 } from "./MessagesTimeline.logic";
 
 describe("deriveMessagesTimelineRows", () => {
+  it("folds consecutive keep-warm pings and their replies into one growing line", () => {
+    const message = (id: string, role: "user" | "assistant", runId: string, at: string) =>
+      ({
+        kind: "message",
+        id,
+        createdAt: at,
+        message: {
+          id: MessageId.make(id),
+          role,
+          runId: RunId.make(runId),
+          text: role === "user" ? "Prompt" : "Ok",
+          streaming: false,
+          createdAt: at,
+          updatedAt: at,
+        },
+      }) satisfies TimelineEntry;
+    const ping = (n: number, at: string) => [
+      message(`keep-warm:thread:0:${n}`, "user", `ping-${n}`, at),
+      message(`ping-reply-${n}`, "assistant", `ping-${n}`, at),
+    ];
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        message("ask", "user", "real", "2026-11-23T10:00:00Z"),
+        message("answer", "assistant", "real", "2026-11-23T10:00:01Z"),
+        ...ping(1, "2026-11-23T10:56:00Z"),
+        ...ping(2, "2026-11-23T11:51:00Z"),
+        message("back", "user", "return", "2026-11-23T12:30:00Z"),
+        ...ping(3, "2026-11-23T13:30:00Z"),
+      ],
+      latestRun: null,
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(
+      rows.flatMap((row) =>
+        row.kind === "keep-warm" ? [row.label] : row.kind === "message" ? [row.id] : [],
+      ),
+    ).toEqual(["ask", "answer", "Kept warm, 2 pings", "back", "Kept warm, 1 ping"]);
+  });
+
   it.each(["waiting"] as const)(
     "groups approval and user-input requests with commands without expanding them when %s",
     (status) => {
@@ -1672,6 +1714,13 @@ describe("v2 run and attempt history", () => {
       "live-activity-row",
     ]);
     expect(liveAnswerPreview([user, step, passed])).toBe("step");
+    expect(liveAnswerPreview([user, message("[[no-reply]]", "assistant", 15)])).toBeNull();
+    expect(
+      liveAnswerPreview([
+        user,
+        message("[[no-reply]]\nDeploy green\n[[no-reply]]", "assistant", 16),
+      ]),
+    ).toBe("Deploy green");
     expect(rows(turn, "zen", ended)).toEqual(["user", "final"]);
     const followUp = message("follow-up", "user", 30);
     expect(rows([...turn, followUp], "zen", ended)).toEqual([
@@ -4121,6 +4170,62 @@ describe("live subagents after their parent turn settles", () => {
     expect(rows.map((row) => row.id)).toEqual(["user", `turn-fold:${runId}`, "done", "assistant"]);
     expect(rows.find((row) => row.id === "done")).toMatchObject({
       subagents: [{ item: { id: "done" } }, { item: { id: "live" } }],
+    });
+  });
+
+  it("suppresses empty-response placeholders on turns that delegated subagents, but not ordinary empty turns", () => {
+    const build = (
+      children: ReadonlyArray<OrchestrationV2TurnItem>,
+      toolCallVisibility?: "showAll" | "zen",
+    ) =>
+      deriveMessagesTimelineRows({
+        timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
+          visibleTurnItems: (
+            [
+              {
+                ...base("user", 0),
+                status: "completed",
+                type: "user_message",
+                messageId: MessageId.make("user"),
+                createdBy: "user",
+                creationSource: "web",
+                inputIntent: "turn_start",
+                text: "Delegate the task",
+                attachments: [],
+              },
+              ...children,
+              {
+                ...base("assistant", 5),
+                status: "completed",
+                type: "assistant_message",
+                messageId: MessageId.make("assistant"),
+                text: "   ",
+                streaming: false,
+              },
+            ] satisfies OrchestrationV2TurnItem[]
+          ).map(projected),
+          optimisticMessages: [],
+        }),
+        latestRun: {
+          runId,
+          status: "completed",
+          startedAt: DateTime.formatIso(at(0)),
+          completedAt: DateTime.formatIso(at(5)),
+        },
+        isWorking: false,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+        ...(toolCallVisibility === undefined ? {} : { toolCallVisibility }),
+      }).find((row) => row.kind === "message" && row.id === "assistant");
+
+    expect(build([child("delegated", 3, "running")])).toMatchObject({
+      suppressEmptyResponse: true,
+    });
+    expect(build([child("delegated", 3, "completed")], "zen")).toMatchObject({
+      suppressEmptyResponse: true,
+    });
+    expect(build([])).toMatchObject({
+      suppressEmptyResponse: false,
     });
   });
 });
