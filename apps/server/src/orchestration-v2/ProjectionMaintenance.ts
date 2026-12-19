@@ -13,6 +13,11 @@ import {
   EVENT_LOG_PRUNE_MARK,
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
+import {
+  compactSettledToolOutputs,
+  type CompactionCursor,
+  runBoundedIncrementalVacuum,
+} from "./forkProjectionCompaction.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 export class ProjectionMaintenanceError extends Schema.TaggedError<ProjectionMaintenanceError>()(
@@ -98,6 +103,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
   ProjectionMaintenanceV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const compactionCursor: CompactionCursor = {};
 
     const writeMetadata = (name: string, sequence: number, at: DateTime.Utc) => sql`
       INSERT INTO orchestration_v2_projection_metadata (
@@ -878,6 +884,21 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         deletedEventCount += legacy.deletedEventCount;
         if (legacy.legacyReceiptsThrough !== legacyReceiptsThrough) {
           yield* writeMetadata(LEGACY_RECEIPTS_THROUGH, legacy.legacyReceiptsThrough, now);
+        }
+
+        const compactedItemCount = yield* compactSettledToolOutputs(
+          sql,
+          now,
+          betweenPages,
+          compactionCursor,
+        );
+        if (
+          deletedEventCount > 0 ||
+          legacy.deletedReceiptCount > 0 ||
+          purgedRowCount > 0 ||
+          compactedItemCount > 0
+        ) {
+          yield* runBoundedIncrementalVacuum(sql);
         }
 
         const freelistRows = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
