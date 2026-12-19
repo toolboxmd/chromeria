@@ -132,6 +132,10 @@ const SETTINGS_SEARCH_TERMS = {
     msg({ context: "settings search keyword" })`gateway`,
     msg({ context: "settings search keyword" })`connector`,
   ],
+  SettingsPromachos: [
+    msg({ context: "settings search keyword" })`home`,
+    msg({ context: "settings search keyword" })`persona`,
+  ],
   SettingsScheduledTasks: [
     msg({ context: "settings search keyword" })`automations`,
     msg({ context: "settings search keyword" })`schedule`,

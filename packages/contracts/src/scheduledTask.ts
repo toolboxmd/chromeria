@@ -318,13 +318,9 @@ export const ScheduledTask = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   createdBy: OrchestrationV2Actor,
   creationSource: OrchestrationV2CreationSource,
-<<<<<<< HEAD
   /** The thread whose agent scheduled it, when a person did not. */
   createdFrom: Schema.optional(OrchestrationV2ThreadReference),
-||||||| parent of 9edb8a39d99 (chore(fork): consolidate scheduled-tasks)
-=======
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
->>>>>>> 9edb8a39d99 (chore(fork): consolidate scheduled-tasks)
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   nextRunAt: Schema.NullOr(IsoDateTime),
@@ -396,14 +392,10 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   gateScript: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   createdBy: Schema.optional(OrchestrationV2Actor),
   creationSource: Schema.optional(OrchestrationV2CreationSource),
-<<<<<<< HEAD
   /** Kept from the save that creates the task; later saves do not change it. */
   createdFrom: Schema.optional(OrchestrationV2ThreadReference),
-||||||| parent of 9edb8a39d99 (chore(fork): consolidate scheduled-tasks)
-=======
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   ...Fork.ScheduledTaskUpsertForkFields,
->>>>>>> 9edb8a39d99 (chore(fork): consolidate scheduled-tasks)
 });
 export type ScheduledTaskUpsertInput = typeof ScheduledTaskUpsertInput.Type;
 

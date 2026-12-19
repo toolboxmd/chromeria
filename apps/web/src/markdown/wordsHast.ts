@@ -32,6 +32,7 @@ import { rehypeChipPunctuation } from "../components/chat/markdownChipPunctuatio
 import { rehypeHeadingIds } from "../components/chat/markdownFragments";
 import { rehypeTextDirection } from "../components/chat/markdownTextDirection";
 import { setBareLinkMeasure } from "@t3tools/shared/markdownClipboard";
+import { groupPromachosBubbles } from "../components/promachos/promachosBubbles";
 
 /** What a kind of message adds to chat Markdown. Pass a stable object: renderers cache by it. */
 export interface MarkdownExtensions {
@@ -70,6 +71,8 @@ export interface MarkdownExtensions {
    * - `"only"` keeps only the `<section data-footnotes>` element.
    */
   readonly footnotes?: "omit" | "omit-seeded" | "only";
+  /** Fork: Promachos replies group their top-level blocks into chat bubbles. */
+  readonly promachosBubbles?: boolean;
 }
 
 export interface WordsHastOptions {
@@ -1744,6 +1747,7 @@ export function wordsHast(markdown: string, options: WordsHastOptions): Root {
   addHeadingIds(hast);
   addTextDirection(hast as never);
   groupChipPunctuation(hast as never);
+  if (extensions.promachosBubbles) groupPromachosBubbles(hast);
   return hast;
 }
 
