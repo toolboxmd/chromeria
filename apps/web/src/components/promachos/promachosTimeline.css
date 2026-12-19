@@ -1,0 +1,39 @@
+/* Trap elevated row z-indexes inside the Promachos timeline so sibling overlays (banners, drawers) stay above it. */
+[data-promachos-timeline] {
+  isolation: isolate;
+}
+
+/* Elevate hovered/focused Promachos timeline rows above LegendList's inline item z-index and release paint containment so out-of-flow hover toolbars are neither clipped nor intercepted by following rows. Hover outranks stale focus-within on a sibling row. */
+[data-promachos-timeline]
+  .messages-timeline-scroll
+  div:has(> .messages-timeline-row-frame:focus-within) {
+  contain: layout style !important;
+  z-index: 100000 !important;
+}
+
+[data-promachos-timeline] .messages-timeline-scroll div:has(> .messages-timeline-row-frame:hover) {
+  contain: layout style !important;
+  z-index: 100001 !important;
+}
+
+/* When a Promachos reply ends with a full-width table card, seat the floating hover meta
+   inside the card's bottom-right copy bar and move the copy trigger to the start so neither
+   overlaps table cells, the card border, or each other. */
+@media not (pointer: coarse) {
+  [data-promachos-timeline]
+    div:has(.chat-markdown > [data-promachos-card]:last-child)
+    > [data-promachos-assistant-meta] {
+    inset-inline-end: 0.875rem;
+    bottom: 0.375rem;
+    flex-direction: row;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  [data-promachos-timeline]
+    [data-promachos-card]:last-child
+    .chat-markdown-table-container
+    > :last-child {
+    justify-content: flex-start;
+  }
+}

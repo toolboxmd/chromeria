@@ -3,14 +3,15 @@ import { mSource, msg, plural, part } from "gt-react";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import type { AssetResource } from "@t3tools/contracts/assets";
 import type { RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2Checkpoint,
-  OrchestrationV2ExecutionNode,
-  OrchestrationV2PlanArtifact,
-  OrchestrationV2ProjectedTurnItem,
-  OrchestrationV2RunAttempt,
-  OrchestrationV2TurnItem,
-  OrchestrationV2RunStatus,
+import {
+  type OrchestrationV2Checkpoint,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2PlanArtifact,
+  type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2RunAttempt,
+  type OrchestrationV2TurnItem,
+  type OrchestrationV2RunStatus,
+  requestAnsweredByLabel,
 } from "@t3tools/contracts/orchestrationV2";
 import type {
   ToolActivitySurface,
@@ -305,6 +306,8 @@ const STANDALONE_V2_ITEM_TYPES = new Set<OrchestrationV2ProjectedTurnItem["item"
   "feedback_request",
   "handoff_request",
   "link_request",
+  "outbound_message",
+  "inbound_message",
   "subagent",
 ]);
 
@@ -316,6 +319,8 @@ const PERSISTENT_RESOURCE_V2_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"
   "feedback_request",
   "handoff_request",
   "link_request",
+  "outbound_message",
+  "inbound_message",
 ]);
 
 export function timelineEntryIsPersistentResourceCard(entry: TimelineEntry): boolean {
@@ -518,7 +523,11 @@ function projectedWorkEntry(
     case "approval_request":
       return {
         ...common,
-        label: title ?? resolve(msg("Approval requested")),
+        label:
+          title ??
+          (item.answeredBy
+            ? requestAnsweredByLabel(item.answeredBy)
+            : resolve(msg("Approval requested"))),
         detail: item.prompt ?? item.requestKind,
         toolData: item,
       };
@@ -527,9 +536,11 @@ function projectedWorkEntry(
         ...common,
         label:
           title ??
-          (item.questionAnswer
-            ? resolve(msg("Answered questions"))
-            : resolve(msg("Input requested"))),
+          (item.answeredBy
+            ? requestAnsweredByLabel(item.answeredBy)
+            : item.questionAnswer
+              ? resolve(msg("Answered questions"))
+              : resolve(msg("Input requested"))),
         ...(item.questionAnswer ? { questionAnswer: item.questionAnswer } : {}),
         toolData: item,
       };
