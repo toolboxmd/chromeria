@@ -124,5 +124,14 @@ export function secretProviderUses(
           ]
         : [];
     }),
+    ...(isSecretReference(settings.cloudSpeechCredentials.gemini) &&
+    settings.cloudSpeechCredentials.gemini.provider === providerId
+      ? [
+          {
+            id: "voice:gemini",
+            label: resolve(msg`Promachos voice · Gemini`),
+          },
+        ]
+      : []),
   ];
 }
