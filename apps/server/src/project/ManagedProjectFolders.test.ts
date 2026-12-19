@@ -25,6 +25,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
+import * as NativeReceipts from "../orchestration-v2/CommandReceiptStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -60,6 +61,9 @@ const layerEnrichment = ProjectEnrichmentService.layer.pipe(
 const layerRealGit = GitVcsDriver.layer.pipe(Layer.provide(VcsProcess.layer));
 
 interface HarnessOptions {
+  readonly disk?: boolean;
+  readonly fileSystem?: (real: FileSystem.FileSystem) => FileSystem.FileSystem;
+  /** The processes repository detection runs, such as a machine with no Git. */
   readonly vcsProcess?: Layer.Layer<VcsProcess.VcsProcess>;
   readonly projects?: (
     real: ProjectService.ProjectService["Service"],
@@ -68,6 +72,7 @@ interface HarnessOptions {
 
 const layer = (baseDir: string, options?: HarnessOptions) =>
   ManagedProjectFolders.layer.pipe(
+    Layer.provide(NativeReceipts.layer),
     Layer.provide(
       options?.projects === undefined
         ? Layer.empty
@@ -81,10 +86,21 @@ const layer = (baseDir: string, options?: HarnessOptions) =>
     Layer.provideMerge(WorkspacePaths.layer),
     Layer.provideMerge(layerGitWorkflow(options?.vcsProcess)),
     Layer.provideMerge(layerRealGit),
-    Layer.provideMerge(SqlitePersistence.layerMemory),
+    Layer.provideMerge(
+      options?.disk ? SqlitePersistence.layerConfig : SqlitePersistence.layerMemory,
+    ),
     Layer.provideMerge(ServerSettings.layerTest()),
     Layer.provideMerge(ServerConfig.layerTest(baseDir, baseDir)),
-    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provideMerge(NodeCrypto.layer),
+    Layer.provideMerge(
+      options?.fileSystem === undefined
+        ? Layer.empty
+        : Layer.effect(
+            FileSystem.FileSystem,
+            FileSystem.FileSystem.pipe(Effect.map(options.fileSystem)),
+          ),
+    ),
+    Layer.provideMerge(NodeServices.layer),
   );
 
 const withScratch = <A, E>(

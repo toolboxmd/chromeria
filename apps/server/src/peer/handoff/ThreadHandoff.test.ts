@@ -52,6 +52,7 @@ import {
   makeCapturingCodexAdapter,
 } from "../../../testkit/CapturingCodexAdapter.ts";
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
+import * as BareLaunchTestkit from "../../orchestration-v2/BareLaunch.testkit.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
@@ -266,7 +267,8 @@ const serveBox = (
     const layerBoxSupport = McpToolkitSupport.layerMcpToolkitSupport.pipe(
       Layer.provideMerge(seedProjects(projects)),
       Layer.provide(ServerConfig.layerTest(process.cwd(), stateDir)),
-      Layer.provide(layerBoxPeerLinks),
+      // Fork: the box's own tools read its links too.
+      Layer.provideMerge(layerBoxPeerLinks),
       Layer.provide(layerBoxEnv),
       Layer.provide(FetchHttpClient.layer),
     );
@@ -279,6 +281,8 @@ const serveBox = (
       Layer.provide(layerBoxSupport),
       Layer.provide(layerCore),
       Layer.provide(layerUploads),
+      // Fork: the orchestrator tools can launch bare threads; no case here does.
+      Layer.provide(BareLaunchTestkit.layerUnused),
       Layer.provide(NodeCrypto.layer),
     );
     const served = yield* servePeer(descriptor, tools, ServerHttp.layerAttachmentUploadRoute).pipe(
@@ -426,6 +430,7 @@ const makeLaptop = (
       Layer.provide(NodeCrypto.layer),
       // Uploads go to the box's own address, not the test server's.
       Layer.provide(FetchHttpClient.layer),
+      Layer.provide(BareLaunchTestkit.layerUnused),
       Layer.provideMerge(NodeServices.layer),
       Layer.fresh,
     );
@@ -485,7 +490,8 @@ const until = (
   id: ThreadId,
   done: (projection: OrchestrationV2ThreadProjection) => boolean,
 ) =>
-  orchestrator.streamStoredEvents.pipe(
+  // Fork: the orchestrator streams stored events only from a given sequence.
+  orchestrator.streamStoredEventsFrom({ afterSequence: 0 }).pipe(
     Stream.filter((stored) => stored.event.threadId === id),
     Stream.mapEffect(() => orchestrator.getThreadProjection(id)),
     Stream.filter(done),
@@ -695,10 +701,16 @@ it.live("a thread whose subagents were stopped moves with their task and their w
         parentThreadId: threadId,
         taskId: task!.id,
       });
-      yield* a.threads.stopDelegatedTasks({
+      // Fork: a propagated stop reaches a subagent only after its parent's own Stop with the
+      // same command retired the parent, as the thread-stop tool does.
+      const stopCommandId = CommandId.make("command:delegate:laptop-login:stop");
+      yield* a.threads.dispatch({
+        type: "thread.stop",
+        commandId: stopCommandId,
         threadId,
-        commandId: CommandId.make("command:delegate:laptop-login:stop"),
+        stopDelegatedTasks: false,
       });
+      yield* a.threads.stopDelegatedTasks({ threadId, commandId: stopCommandId });
       // The subagent worked in a checkout of its own, and left a file there.
       const child = task!.childThreadId!;
       const own = path.join(root, "laptop-subagent");

@@ -57,7 +57,7 @@ export function useSubagentStop(props: {
   const label =
     props.subagent?.workflow?.name ??
     (props.subagent !== null
-      ? resolveSubagentRowPresentation(props.subagent, false, messages).title
+      ? resolveSubagentRowPresentation(props.subagent, false, undefined, messages).title
       : props.childShell?.title?.trim() || gt`Subagent`);
   const stop = async () => {
     setPhase("stopping");
