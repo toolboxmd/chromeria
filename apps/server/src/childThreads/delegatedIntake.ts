@@ -12,8 +12,13 @@ export const dispatchDelegatedRequest = Effect.fn("childThreads.dispatchDelegate
     const threads = yield* ThreadManagementService;
     const projects = yield* ProjectStoreV2;
     const launches = yield* ThreadLaunchService;
-    const parent = yield* threads.getThreadProjection(command.parentThreadId);
-    const projectId = command.projectId ?? parent.thread.projectId;
+    const parent = yield* threads.getThreadShell(command.parentThreadId);
+    if (parent === null)
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "Parent thread was not found.",
+      });
+    const projectId = command.projectId ?? parent.projectId;
     const destination = yield* projects.getShell(projectId).pipe(
       Effect.mapError(
         () =>

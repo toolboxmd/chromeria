@@ -65,7 +65,7 @@ import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
-import { cancelledBeforeStart } from "../../orchestration-v2/RestartBackgroundNote.ts";
+
 import * as Prism from "../../prism/PrismService.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import { requireSettingsSecret } from "../../secrets/settingsSecretValue.ts";
@@ -317,16 +317,8 @@ const make = Effect.gen(function* () {
   });
 
   const latestActiveOrCompletedRun = (threadId: ThreadId) =>
-    projections.getThreadRecords(threadId, ["runs"]).pipe(
-      Effect.map((records) =>
-        records.runs.findLast(
-          (run) =>
-            run.status !== "rolled_back" &&
-            run.status !== "queued" &&
-            run.status !== "cancelled" &&
-            !cancelledBeforeStart(run),
-        ),
-      ),
+    projections.getThreadRecords(threadId, ["runs"], { latestNonCancelledRunOnly: true }).pipe(
+      Effect.map(({ runs }) => runs[0]),
       Effect.orElseSucceed(() => undefined),
     );
 
@@ -525,11 +517,10 @@ const make = Effect.gen(function* () {
       return yield* receiptRecoverySemaphore.withPermits(1)(
         Effect.gen(function* () {
           const receiptTurnItemId = TurnItemId.make(`voice-call:${call.callId}`);
-          const existingRecords = yield* projections
-            .getThreadRecords(call.threadId, ["turnItems"])
+          const existing = yield* projections
+            .getTurnItem({ threadId: call.threadId, itemId: receiptTurnItemId })
             .pipe(Effect.orElseSucceed(() => null));
-          const alreadyInChat =
-            existingRecords?.turnItems.some((item) => item.id === receiptTurnItemId) ?? false;
+          const alreadyInChat = existing !== null;
 
           let receiptDurablyWritten = alreadyInChat;
           if (!alreadyInChat) {
@@ -2221,9 +2212,13 @@ const make = Effect.gen(function* () {
 
         // 3. Cursor-tracked thread event narration fiber.
         const initialTurnItems = yield* projections
-          .getThreadRecords(binding.threadId, ["turnItems"])
+          .getTimelinePage(binding.threadId, {
+            view: "activity",
+            beforePosition: Number.POSITIVE_INFINITY,
+            limit: 100,
+          })
           .pipe(
-            Effect.map((records) => records.turnItems),
+            Effect.map((page) => page.items.map(({ item }) => item)),
             Effect.orElseSucceed(() => undefined),
           );
         const narrationState = createNarrationState(initialEventCursor, initialTurnItems);

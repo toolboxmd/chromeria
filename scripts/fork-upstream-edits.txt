@@ -1142,3 +1142,4 @@ packages/provider-opencode/src/server/v2/textGeneration.ts
 apps/server/testkit/fixtures/opencode2_command/opencode_transcript.ndjson
 apps/server/testkit/fixtures/opencode2_nested_background/opencode_transcript.ndjson
 apps/server/testkit/fixtures/opencode2_skill/opencode_transcript.ndjson
+apps/server/src/git/GitManager.ts

@@ -154,7 +154,7 @@ const make = Effect.gen(function* () {
       if (seen.size >= 256) return yield* denied();
       seen.add(id);
       const records = yield* threads
-        .getThreadRecords(id, ["subagents"])
+        .getThreadRecords(id, ["subagents"], { delegationEdgesOnly: true })
         .pipe(Effect.mapError(unavailable));
       if (records.thread.deletedAt !== null || records.thread.archivedAt !== null) continue;
       for (const task of records.subagents) {
@@ -385,7 +385,7 @@ const make = Effect.gen(function* () {
   )(
     function* (sessionId, input) {
       const parent = yield* threads
-        .getThreadRecords(input.parentThreadId, ["subagents"])
+        .getThreadRecords(input.parentThreadId, ["subagents"], { subagentIds: [input.taskId] })
         .pipe(Effect.mapError(unavailable));
       const task = parent.subagents.find(
         (task) => task.id === input.taskId && task.origin === "app_owned",

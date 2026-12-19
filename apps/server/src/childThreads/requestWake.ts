@@ -15,7 +15,7 @@ import { CommandReceiptStoreV2 } from "../orchestration-v2/CommandReceiptStore.t
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ThreadCommandExecutor } from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { readRetirementState } from "./retirement.ts";
-import { readStopDescendants } from "./stopDescendants.ts";
+import { readStopDescendantIds } from "./stopDescendants.ts";
 
 const isUndeliveredKind = (request: { readonly kind: string }) =>
   request.kind === "dynamic_tool_call" || request.kind === "auth_refresh";
@@ -54,7 +54,10 @@ export const reconcileChildRequests = Effect.fn("childThreads.reconcileRequests"
         Effect.gen(function* () {
           const current = yield* projections.getThreadRecords(childId, ["runtimeRequests"]);
           const retirement = yield* readRetirementState(childId);
-          const parent = yield* projections.getThreadRecords(parentId, ["runs", "subagents"]);
+          const parent = yield* projections.getThreadRecords(parentId, ["runs", "subagents"], {
+            runStatuses: ["queued"],
+            subagentChildThreadIds: [childId],
+          });
           const parentRetirement = yield* readRetirementState(parentId);
           const nativeTask = parent.subagents.find(
             (task) => task.origin === "app_owned" && task.childThreadId === childId,
@@ -175,19 +178,7 @@ export const reconcileSubtreeChildRequests = Effect.fn("childThreads.reconcileSu
       request: OrchestrationV2RuntimeRequest,
     ) => Effect.Effect<unknown, E>,
   ) {
-    const projections = yield* ProjectionStoreV2;
-    const snapshot = yield* projections.getShellSnapshot();
-    const descendants = yield* readStopDescendants(
-      threadId,
-      [...snapshot.threads, ...snapshot.archivedThreads],
-      (id) =>
-        projections
-          .getThread(id)
-          .pipe(
-            Effect.asSome,
-            Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeedNone }),
-          ),
-    );
+    const descendants = yield* readStopDescendantIds(threadId);
     for (const id of [threadId, ...descendants])
       yield* reconcileChildRequests(id, dispatch, reconcileNativeQuestion);
   },

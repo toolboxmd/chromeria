@@ -617,6 +617,7 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/ws.fork.test.ts"
   ],
   "upstreamFiles": [
+    "apps/server/src/git/GitManager.ts",
     "apps/server/src/orchestration-v2/ProjectionMaintenance.ts",
     "apps/server/src/orchestration-v2/ProjectionRecovery.test.ts",
     "apps/server/src/persistence/Migrations.ts",

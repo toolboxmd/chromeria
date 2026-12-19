@@ -23510,7 +23510,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   // Stop and resume change retirement for one thread and its descendants only.
   const requestSubtreeWake = (threadId: ThreadId) =>
-    runWake(reconcileSubtreeChildRequests(threadId, dispatchWithReceiptEffect, reconcileQuestion));
+    runWake(
+      reconcileSubtreeChildRequests(threadId, dispatchWithReceiptEffect, reconcileQuestion).pipe(
+        Effect.provideService(SqlClient.SqlClient, forkSql),
+      ),
+    );
 
   const handleRunUpdate = Effect.fn("Orchestrator.handleRunUpdate")(
     function* (stored: OrchestrationV2StoredEvent, afterCaptureFailure = false) {
