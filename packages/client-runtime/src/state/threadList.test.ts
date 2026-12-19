@@ -2,6 +2,7 @@ import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentThreadShell } from "./models.ts";
+import { activeSortKeys, pinOrderKeyBetween } from "./threadSort.ts";
 import { partitionThreadList } from "./threadList.ts";
 
 function shell(id: string, snoozedUntil: string | null): EnvironmentThreadShell {
@@ -19,6 +20,32 @@ function shell(id: string, snoozedUntil: string | null): EnvironmentThreadShell 
 }
 
 describe("partitionThreadList", () => {
+  it("preserves Promachos group moves when the first member settles", () => {
+    const member = (id: string, day: number) => ({
+      ...shell(id, null),
+      group: { id: "g", name: "Group" },
+      createdAt: `2026-04-0${day}T00:00:00.000Z`,
+    });
+    const first = member("a", 1);
+    const second = member("b", 2);
+    const third = member("c", 3);
+    const fourth = member("d", 4);
+    const firstKey = activeSortKeys([first, second, third, fourth]).get(first)!;
+    const before = pinOrderKeyBetween(null, firstKey)!;
+    const activeOrderAt = "2026-04-08T00:00:00.000Z";
+    const partition = partitionThreadList({
+      threads: [
+        { ...first, settledOverride: "settled" },
+        { ...second, activeOrderKey: before, activeOrderAt },
+        third,
+        { ...fourth, activeOrderKey: pinOrderKeyBetween(before, firstKey), activeOrderAt },
+      ],
+      now: "2026-04-10T12:00:00.000Z",
+      promachosProjectKeys: new Set(["env-a:project-a"]),
+    });
+    expect(partition.promachosThreads.map((thread) => thread.id)).toEqual(["b", "d", "c"]);
+  });
+
   it("orders snoozed threads by wake time, missing or invalid wakes first, ties in input order", () => {
     const partition = partitionThreadList({
       threads: [
