@@ -1,4 +1,6 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { ChromeriaFeatureMark } from "../ChromeriaFeatureMark";
+import { WightLimitSetting } from "./WightLimitSetting";
 import { Spinner } from "~/components/ui/spinner";
 
 import {
@@ -1305,11 +1307,7 @@ export function ProviderInstanceCard({
           <ManagedControl reason={enabled ? undefined : managedDriverReason}>
             <Switch
               checked={enabled}
-              disabled={
-                instance.driver === "grok" ||
-                readOnly ||
-                (projectOverride !== undefined && !canWriteSettings)
-              }
+              disabled={readOnly || (projectOverride !== undefined && !canWriteSettings)}
               onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
               aria-label={gt`Enable ${{ provider: displayName }}`}
             />
@@ -1420,17 +1418,15 @@ export function ProviderInstanceCard({
     <SettingsRow
       title={gt`Driver`}
       description={
-        (instance.driver === "grok" ? liveProvider?.unavailableReason : undefined) ?? (
-          <span>
-            <T>
-              This instance uses{" "}
-              <code className="text-foreground">
-                <Var>{String(instance.driver)}</Var>
-              </code>
-              , which is not available in this build. Its configuration is preserved.
-            </T>
-          </span>
-        )
+        <span>
+          <T>
+            This instance uses{" "}
+            <code className="text-foreground">
+              <Var>{String(instance.driver)}</Var>
+            </code>
+            , which is not available in this build. Its configuration is preserved.
+          </T>
+        </span>
       }
     />
   );
@@ -1484,6 +1480,15 @@ export function ProviderInstanceCard({
             }
           />
         ) : null}
+      </SettingsSection>
+
+      <SettingsSection title={gt`Wight mode`} titleAction={<ChromeriaFeatureMark />}>
+        <WightLimitSetting
+          value={instance.wightLimitPercent}
+          provider={liveProvider}
+          disabled={readOnly}
+          onChange={(wightLimitPercent) => onUpdate({ ...instance, wightLimitPercent })}
+        />
       </SettingsSection>
 
       {setup || environmentFields.length > 0 ? (

@@ -11,6 +11,11 @@ import {
 } from "@t3tools/client-runtime/worktree-setup";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import {
+  isPromachosNoticeEqual,
+  type PromachosNotice,
+} from "@t3tools/client-runtime/promachos/items";
+import { keepWarmPingRunIds, keepWarmPingsLabel } from "@t3tools/client-runtime/thread-idle-mode";
+import {
   isLiveSubagentTurnItem,
   countLiveSubagentTurnItems,
   createSubagentWakeMatcher,
@@ -19,6 +24,7 @@ import {
 import * as Equal from "effect/Equal";
 import { shallow } from "zustand/vanilla/shallow";
 import { claudeResumeCompactionAge } from "@t3tools/shared/claudeCompaction";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import {
   IDLE_COMPACTING_LABELS,
   IDLE_COMPACTION_TITLES,
@@ -636,6 +642,8 @@ type MessagesTimelineRowContent =
       createdAt: string | null;
       /** Replaces "Thinking" while the run has done nothing since launching children that still run. */
       label?: string;
+      /** Structured Promachos inline notice metadata (tone + optional child thread target). */
+      promachosNotice?: PromachosNotice;
       groupId?: string;
       expanded?: boolean;
     }
@@ -758,6 +766,13 @@ type MessagesTimelineRowContent =
       id: string;
       createdAt: string;
       widgetId: string;
+    }
+  | {
+      /** Consecutive keep-warm pings, folded with their replies into one gray line. */
+      kind: "keep-warm";
+      id: string;
+      createdAt: string;
+      label: string;
     }
   | {
       kind: "mcp-app";
@@ -1820,7 +1835,13 @@ export function liveAnswerPreview(entries: ReadonlyArray<TimelineEntry>): string
     const entry = entries[index]!;
     const text =
       entry.kind === "message" && entry.message.role === "assistant"
-        ? entry.message.text
+        ? (() => {
+            const presented = presentAssistantReply(entry.message.text, {
+              streaming: entry.message.streaming,
+              runHasUser: false,
+            });
+            return presented.kind === "text" ? presented.text : "";
+          })()
         : entry.kind === "work" && entry.entry.itemType === "reasoning"
           ? (entry.entry.detail ?? "")
           : "";
@@ -1944,7 +1965,48 @@ function deriveTimelineTurnFolds(
   });
 }
 
+/** Keep-warm pings fold into one line per run of consecutive pings, placed where the first was. */
 export function deriveMessagesTimelineRows(
+  input: Parameters<typeof deriveConversationRows>[0],
+  resolve: MessageResolver = mSource,
+): MessagesTimelineRow[] {
+  const pingRunIds = keepWarmPingRunIds(
+    input.timelineEntries.flatMap((entry) => (entry.kind === "message" ? [entry.message] : [])),
+  );
+  if (pingRunIds.size === 0) return deriveConversationRows(input, resolve);
+  const groups: Array<{ id: string; createdAt: string; count: number }> = [];
+  const kept: TimelineEntry[] = [];
+  let open: (typeof groups)[number] | null = null;
+  for (const entry of input.timelineEntries) {
+    const runId = entry.kind === "message" ? entry.message.runId : timelineEntryRunId(entry);
+    if (runId == null || !pingRunIds.has(runId)) {
+      open = null;
+      kept.push(entry);
+      continue;
+    }
+    if (entry.kind !== "message" || entry.message.role !== "user") continue;
+    if (open === null) {
+      open = { id: `keep-warm:${entry.id}`, createdAt: entry.createdAt, count: 0 };
+      groups.push(open);
+    }
+    open.count += 1;
+  }
+  const rows = deriveConversationRows({ ...input, timelineEntries: kept }, resolve);
+  for (const group of groups.toReversed()) {
+    const index = rows.findIndex(
+      (row) => row.createdAt !== null && row.createdAt > group.createdAt,
+    );
+    rows.splice(index === -1 ? rows.length : index, 0, {
+      kind: "keep-warm",
+      id: group.id,
+      createdAt: group.createdAt,
+      label: keepWarmPingsLabel(group.count, resolve),
+    });
+  }
+  return rows;
+}
+
+function deriveConversationRows(
   input: {
     locale?: string;
     timelineEntries: ReadonlyArray<TimelineEntry>;
@@ -1989,9 +2051,22 @@ export function deriveMessagesTimelineRows(
   }
   const timelineEntries = timelineRowEntries(input);
   const embeddedResultRunIds = new Set<RunId>();
-  for (const entry of timelineEntries) {
+  for (const entry of input.timelineEntries) {
     if ((entry.kind === "html-render" || entry.kind === "mcp-app") && entry.runId !== null) {
       embeddedResultRunIds.add(entry.runId);
+    } else if (
+      entry.kind === "event" &&
+      entry.projectedItem.item.type === "subagent" &&
+      entry.projectedItem.item.runId !== null
+    ) {
+      embeddedResultRunIds.add(entry.projectedItem.item.runId);
+    } else if (
+      entry.kind === "work" &&
+      (entry.entry.projectedItem?.item.type === "subagent" ||
+        entry.entry.itemType === "subagent") &&
+      entry.entry.runId != null
+    ) {
+      embeddedResultRunIds.add(entry.entry.runId);
     }
   }
   const isPendingApproval = (entry: WorkLogEntry) => {
@@ -3339,7 +3414,8 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.createdAt === bt.createdAt &&
         a.groupId === bt.groupId &&
         a.expanded === bt.expanded &&
-        a.label === bt.label
+        a.label === bt.label &&
+        isPromachosNoticeEqual(a.promachosNotice, bt.promachosNotice)
       );
     }
     case "worktree-setup": {
@@ -3405,6 +3481,9 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       const bh = b as typeof a;
       return a.createdAt === bh.createdAt && htmlRenderReferencesEqual(a.htmlRender, bh.htmlRender);
     }
+
+    case "keep-warm":
+      return a.label === (b as typeof a).label;
 
     case "sent-message": {
       const bs = b as typeof a;
