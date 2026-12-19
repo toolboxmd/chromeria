@@ -3,25 +3,31 @@ import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import type { CommandOutputView } from "@t3tools/client-runtime/state/command-output";
 import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
+import { findBackgroundSubagentItem } from "@t3tools/client-runtime/state/remote-tasks";
 import {
   type EnvironmentId,
+  NodeId,
   type OrchestrationV2PendingBackgroundTask,
+  type ScopedThreadRef,
   type ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import {
   backgroundWorkHoldsCompletion,
   isPullRequestWatchTask,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 import { T, useGT, useMessages } from "gt-react";
-import { useId, useState, type ComponentProps } from "react";
+import { useId, useState, type ComponentProps, type ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
 import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import { useChildThreadInputs, useQuietThreadShell } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
+import { environmentThreadDetails } from "../../state/threads";
+import { useSubagentOpen } from "./useSubagentOpen";
 import { InlineButton } from "../ui/button";
 import { BackgroundWorkStatus } from "./AgentElapsed";
 import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPanel";
@@ -31,6 +37,58 @@ import { useThreadNowDisclosure } from "./ThreadNow";
 import { threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import { SubagentTurnItemLink } from "./V2LifecycleRow";
 import { WatchedPullRequests } from "./WatchedPullRequests";
+
+/** Fork: a subagent without a turn item here, such as a task running in a linked environment. */
+function RemoteBackgroundAgent(props: {
+  readonly parentRef: ScopedThreadRef;
+  readonly task: Extract<OrchestrationV2PendingBackgroundTask, { kind: "subagent" }>;
+  readonly title: string;
+  readonly action: ReactNode;
+  readonly onOpenThread: ComponentProps<typeof SubagentTurnItemLink>["onOpenThread"];
+}) {
+  const { parentRef, task } = props;
+  const m = useMessages();
+  const taskId = NodeId.make(task.taskId);
+  const agent = useAtomValue(
+    environmentThreadDetails.threadAtom(parentRef),
+    (thread) => thread?.projection.subagents.find((candidate) => candidate.id === taskId) ?? null,
+  );
+  const navigation = useSubagentOpen(
+    parentRef,
+    agent,
+    props.onOpenThread,
+    task.childThreadId === undefined
+      ? null
+      : { threadId: task.childThreadId, environmentId: task.childEnvironmentId ?? null },
+  );
+  const trigger = useSideThreadTrigger();
+  const child = useQuietThreadShell(
+    task.childThreadId
+      ? scopeThreadRef(task.childEnvironmentId ?? parentRef.environmentId, task.childThreadId)
+      : null,
+  )?.source;
+  const status = child?.activityRunStatus ?? child?.status ?? null;
+  return (
+    <>
+      {navigation.viewer}
+      <ThreadDetailsControl
+        part="backgroundAgent"
+        {...(navigation.canOpen
+          ? trigger((intent) => navigation.openWithIntent(intent), { panel: navigation.readOnly })
+          : { render: <div /> })}
+      >
+        <span className="min-w-0 flex-1 truncate text-xs font-normal text-muted-foreground transition-colors group-hover/subagent:text-foreground">
+          {formatSubagentDisplayTitle(props.title)}
+        </span>
+        {props.action ?? (
+          <span className="shrink-0 text-xs font-normal text-muted-foreground/70">
+            {threadRelationshipStatusLabel(status, m)}
+          </span>
+        )}
+      </ThreadDetailsControl>
+    </>
+  );
+}
 
 interface BackgroundWorkCommonProps {
   readonly environmentId: EnvironmentId;
@@ -46,6 +104,7 @@ export interface BackgroundWorkDetailsProps extends BackgroundWorkCommonProps {
 }
 
 function buildBackgroundSections(
+  environmentId: EnvironmentId,
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
   turnItems: ThreadStructure["turnItems"],
   streamsOutput: boolean,
@@ -70,15 +129,14 @@ function buildBackgroundSections(
     .filter((task) => !isPullRequestWatchTask(task))
     .map((task) => {
       const itemKey = task.nativeItemId ?? task.taskId;
-      const item = turnItems.findLast((candidate) =>
-        task.itemId === undefined
-          ? candidate.id === itemKey ||
-            candidate.nativeItemRef?.nativeId === itemKey ||
-            (task.kind === "subagent" &&
-              candidate.type === "subagent" &&
-              candidate.subagentId === task.taskId)
-          : candidate.id === task.itemId,
-      );
+      const item =
+        task.kind === "subagent"
+          ? findBackgroundSubagentItem(turnItems, task.taskId, task.itemId)
+          : turnItems.findLast((candidate) =>
+              task.itemId === undefined
+                ? candidate.id === itemKey || candidate.nativeItemRef?.nativeId === itemKey
+                : candidate.id === task.itemId,
+            );
       const command = task.command ?? (item?.type === "command_execution" ? item.input : undefined);
       const description = task.description?.trim();
       const describedApart = !!description && description !== command?.trim();
@@ -91,14 +149,31 @@ function buildBackgroundSections(
         streamsOutput && item?.type === "command_execution" && item.status === "running"
           ? item.id
           : undefined;
-      const agent = task.kind === "subagent" && item?.type === "subagent" ? item : undefined;
+      const turnAgent = task.kind === "subagent" && item?.type === "subagent" ? item : undefined;
+      // Fork: a remote child's thread id names a thread in its own environment; the turn item
+      // learns it only once the remote launch attaches, so fill it in from the task meanwhile.
+      const remoteChild = turnAgent?.remoteChild;
+      const agent =
+        turnAgent &&
+        task.kind === "subagent" &&
+        remoteChild !== undefined &&
+        remoteChild.threadId === undefined &&
+        task.childThreadId !== undefined &&
+        remoteChild.environmentId === task.childEnvironmentId
+          ? { ...turnAgent, remoteChild: { ...remoteChild, threadId: task.childThreadId } }
+          : turnAgent;
       const childThreadId =
-        task.kind === "subagent" ? (task.childThreadId ?? agent?.childThreadId) : undefined;
+        task.kind === "subagent"
+          ? ((task.childEnvironmentId === undefined || task.childEnvironmentId === environmentId
+              ? task.childThreadId
+              : undefined) ?? agent?.childThreadId)
+          : undefined;
       const addsToLine =
         (describedApart && description !== lineLabel) ||
         (!!command && command.trim() !== lineLabel) ||
         !!childThreadId ||
-        !!agent;
+        !!agent ||
+        (task.kind === "subagent" && task.childEnvironmentId !== undefined);
       return {
         task,
         item,
@@ -180,6 +255,7 @@ export function BackgroundWorkDetailsTrigger(props: BackgroundWorkCommonProps) {
   const { open, setOpen, panelId } = useThreadNowDisclosure();
   const streamsOutput = useCommandOutputStreaming(props.environmentId);
   const sections = buildBackgroundSections(
+    props.environmentId,
     props.tasks,
     props.turnItems,
     streamsOutput,
@@ -233,6 +309,7 @@ function BackgroundWorkDetailsContent(
   const requests = useChildThreadInputs(parentRef);
   const watches = props.tasks.filter(isPullRequestWatchTask);
   const sections = buildBackgroundSections(
+    props.environmentId,
     props.tasks,
     props.turnItems,
     streamsOutput,
@@ -281,26 +358,35 @@ function BackgroundWorkDetailsContent(
               {agents.map(({ task, agent, title, childThreadId, action }, index) => {
                 const isLast =
                   index === agents.length - 1 && other.length === 0 && watches.length === 0;
-                const row = !agent ? (
-                  <PendingSubagentRow
-                    environmentId={props.environmentId}
-                    childThreadId={childThreadId}
-                    title={title}
-                    action={action}
-                    onOpenThread={props.onOpenThread}
-                  />
-                ) : (
-                  <SubagentTurnItemLink
-                    parentRef={parentRef}
-                    item={agent}
-                    onOpenThread={props.onOpenThread}
-                    background={{
-                      action,
-                      fallbackTitle: title,
-                      childThreadId,
-                    }}
-                  />
-                );
+                const row =
+                  !agent && !childThreadId && task.kind === "subagent" ? (
+                    <RemoteBackgroundAgent
+                      parentRef={parentRef}
+                      task={task}
+                      title={title}
+                      action={action}
+                      onOpenThread={props.onOpenThread}
+                    />
+                  ) : !agent ? (
+                    <PendingSubagentRow
+                      environmentId={props.environmentId}
+                      childThreadId={childThreadId}
+                      title={title}
+                      action={action}
+                      onOpenThread={props.onOpenThread}
+                    />
+                  ) : (
+                    <SubagentTurnItemLink
+                      parentRef={parentRef}
+                      item={agent}
+                      onOpenThread={props.onOpenThread}
+                      background={{
+                        action,
+                        fallbackTitle: title,
+                        childThreadId,
+                      }}
+                    />
+                  );
                 return (
                   <BackgroundWorkBranchRow key={task.taskId} isLast={isLast}>
                     {row}

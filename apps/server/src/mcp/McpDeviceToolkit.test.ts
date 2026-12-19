@@ -20,7 +20,8 @@ import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { McpSchema, McpServer } from "effect/ai";
+import * as Schema from "effect/Schema";
+import { McpSchema, McpServer, Tool } from "effect/ai";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as DeviceService from "../device/DeviceService.ts";
@@ -29,6 +30,12 @@ import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
+import { DeviceToolkit } from "./toolkits/device/tools.ts";
+
+// Fork: tool failures carry a JSON body with the message (typed failures).
+const decodeFailureText = Schema.decodeSync(
+  Schema.fromJsonString(Schema.Struct({ message: Schema.String })),
+);
 
 const EPOCH = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
 const projectId = ProjectId.make("project:device-test");
@@ -268,7 +275,7 @@ const defaultDeviceOverrides: Partial<DeviceService.DeviceService["Service"]> = 
         : Option.none(),
     ),
   screenshot: () => Effect.succeed({ device, png }),
-  close: () => Effect.void,
+  close: () => Effect.succeed({ closedSessions: [], stoppedMirrors: [] }),
   // As for an Expo device, agent-device knows the device by a different id than T3.
   agentTarget: () =>
     Effect.succeed({
@@ -282,12 +289,28 @@ const defaultDeviceOverrides: Partial<DeviceService.DeviceService["Service"]> = 
 
 const layerTest = makeToolkitLayer(defaultDeviceOverrides);
 
+// Fork: app-owned typed device commands.
+it.effect("offers app-owned typed device commands through the registered toolkit", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    expect(Tool.getJsonSchema(DeviceToolkit.tools.device_execute)).toMatchObject({
+      type: "object",
+    });
+    expect(server.tools.map(({ tool }) => tool.name)).toEqual(
+      expect.arrayContaining(["device_commands", "device_execute"]),
+    );
+  }).pipe(Effect.scoped, Effect.provide(layerTest)),
+);
+
 it.effect("registers the device tools and returns the screenshot as image content", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
       const names = server.tools.map(({ tool }) => tool.name).toSorted();
-      expect(names).toEqual(["device_close", "device_list", "device_open", "device_screenshot"]);
+      // Fork: the toolkit also carries device_commands and device_execute.
+      expect(names).toEqual(
+        expect.arrayContaining(["device_close", "device_list", "device_open", "device_screenshot"]),
+      );
 
       const callWith = (capabilities: ReadonlyArray<McpInvocationContext.McpCapability>) =>
         Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(capabilities));
@@ -359,11 +382,14 @@ it.effect("registers the device tools and returns the screenshot as image conten
       expect(denied.isError).toBe(true);
       // The agent can't see Settings, and a running session keeps the capabilities it started with,
       // so the error says where the user turns access on and when it applies.
-      expect(denied.content).toEqual([
-        {
-          type: "text",
-          text: "Agent device access is turned off for this environment. Ask the user to turn on the Device hub and Agent device access in Settings > Integrations > Devices; it applies when the agent session next starts, such as in a new thread.",
-        },
+      // Fork: the failure text is a JSON body carrying the message.
+      expect(denied.content.map((entry) => entry.type)).toEqual(["text"]);
+      expect(
+        denied.content.map((entry) =>
+          entry.type === "text" ? decodeFailureText(entry.text).message : undefined,
+        ),
+      ).toEqual([
+        "Agent device access is turned off for this environment. Ask the user to turn on the Device hub and Agent device access in Settings > Integrations > Devices; it applies when the agent session next starts, such as in a new thread.",
       ]);
     }),
   ).pipe(Effect.provide(layerTest)),
@@ -506,6 +532,7 @@ describe("device targeting across hosts", () => {
       close: (input) =>
         Effect.sync(() => {
           closed.push({ hostId: input.hostId, deviceId: input.deviceId });
+          return { closedSessions: [], stoppedMirrors: [] };
         }),
       agentTarget: () =>
         Effect.succeed({
@@ -527,8 +554,15 @@ describe("device targeting across hosts", () => {
       Effect.provide(makeToolkitLayer(deviceOverrides, seedExtraThreads)),
     );
   };
-  const text = (result: McpSchema.CallToolResult) =>
-    result.content.flatMap((entry) => (entry.type === "text" ? [entry.text] : [])).join("\n");
+  // Fork: typed failures carry their message in a JSON body.
+  const text = (result: McpSchema.CallToolResult) => {
+    const content = result.content
+      .flatMap((entry) => (entry.type === "text" ? [entry.text] : []))
+      .join("\n");
+    return result.isError && result.structuredContent === undefined
+      ? decodeFailureText(content).message
+      : content;
+  };
 
   const localOpen = { hostId: device.hostId, deviceId: device.id };
   const macOpen = { hostId: macIphone.hostId, deviceId: macIphone.id };
