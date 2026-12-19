@@ -1,4 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as ContextmdServing from "../contextmd/ContextmdServing.ts";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -177,6 +179,19 @@ const layerFor = (state: State) => {
       ),
     ),
     Layer.fresh(CheckpointRollbackService.layer).pipe(
+      // Chromeria: rollback refreshes ContextMD serving; these fixtures serve no configuration.
+      Layer.provide(
+        ContextmdServing.layer.pipe(
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                CONTEXTMD_SERVING_CONFIG: "/nonexistent/t3-checkpoint-rollback/serving.json",
+              }),
+            ),
+          ),
+          Layer.provide(layerDatabase),
+        ),
+      ),
       Layer.provide(
         Layer.mergeAll(
           layerRuntime,

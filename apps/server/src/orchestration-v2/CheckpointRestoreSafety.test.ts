@@ -27,6 +27,8 @@ import * as Path from "effect/Path";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ContextmdServing from "../contextmd/ContextmdServing.ts";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -240,6 +242,19 @@ const makeRealGitRollbackLayer = (options: {
     runtimeLayer,
     checkpointsLayer,
     Layer.fresh(CheckpointRollbackService.layer).pipe(
+      // Chromeria: rollback refreshes ContextMD serving; these fixtures serve no configuration.
+      Layer.provide(
+        ContextmdServing.layer.pipe(
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                CONTEXTMD_SERVING_CONFIG: "/nonexistent/t3-checkpoint-rollback/serving.json",
+              }),
+            ),
+          ),
+          Layer.provide(databaseLayer),
+        ),
+      ),
       Layer.provide(
         Layer.mergeAll(
           NodeServices.layer,
