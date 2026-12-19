@@ -13,6 +13,7 @@ import { translatableMessage } from "../errors/translatable.ts";
 import { EnvironmentRpcUnavailableError, isLostTransportCause } from "../rpc/client.ts";
 import { createOptimisticThreadLifecycle } from "./threadLifecycle.ts";
 import { type EnvironmentShellState, shellCommandHistoryInvalidated } from "./environmentShells.ts";
+import { withGuardedRequests } from "../spectrumStop.ts";
 
 import {
   type AtomCommand,
@@ -293,7 +294,15 @@ export function createThreadEnvironmentAtoms<R, E>(
     setToolOverrides: threadCommand("set-tool-overrides", setThreadToolOverrides),
     confirmSideChatTurn: threadCommand("confirm-side-chat-turn", confirmSideChatTurn),
     startTurn: threadCommand("start-turn", startThreadTurn),
-    interruptTurn: threadCommand("interrupt-turn", interruptTurn),
+    interruptTurn: inThreadOrder(
+      createEnvironmentCommand(runtime, {
+        label: "environment-data:commands:thread:interrupt-turn",
+        // Fork (toolboxmd/chromeria#176): Stop may send the guarded Spectrum bridge.
+        execute: (input: InterruptThreadTurnInput, registry) =>
+          interruptTurn(input).pipe(withGuardedRequests(runtime, registry)),
+      }),
+      (input) => input.threadId,
+    ),
     respondToApproval: threadCommand("respond-to-approval", respondToThreadApproval),
     respondToUserInput: threadCommand("respond-to-user-input", respondToThreadUserInput),
     dismissUserInput: threadCommand("dismiss-user-input", dismissThreadUserInput),
