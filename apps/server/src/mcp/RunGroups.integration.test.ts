@@ -2117,7 +2117,7 @@ describe("Run groups", () => {
             });
             expect(groupCall.isError).toBe(false);
             const group = yield* decodeGroup(groupCall.structuredContent).pipe(Effect.orDie);
-            const [raisedMemberId, otherMemberId] = group.tasks.map(
+            const [otherMemberId, raisedMemberId] = group.tasks.map(
               (member) => member.childThreadId!,
             );
             for (const memberThreadId of [raisedMemberId!, otherMemberId!]) {
@@ -2126,8 +2126,8 @@ describe("Run groups", () => {
               );
             }
 
-            // Simulate the user raising member 0 to full-access after unlocked preflight while
-            // the parent, worker and member 1 remain in approval-required mode.
+            // Only Codex supports a live mode change. Keep Claude at full access while
+            // the parent, worker and member 0 run in approval-required mode.
             for (const threadId of [parentThreadId, workerThreadId, otherMemberId!]) {
               yield* orchestrator.dispatch({
                 type: "thread.runtime-mode.set",

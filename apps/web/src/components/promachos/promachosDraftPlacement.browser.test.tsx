@@ -18,6 +18,7 @@ function ListedDrafts(props: {
     props.scopedProjectKeys ?? null,
     null,
     NO_TERMINAL_LABELS,
+    undefined,
     props.hiddenProjectKeys,
   );
   return <output aria-label="drafts">[{draftIds.join(",")}]</output>;
