@@ -17,6 +17,7 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  type ServerProvider,
   type ThreadGroup,
   TurnItemId,
   withMessageSenderNote,
@@ -46,6 +47,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ThreadForkService from "../orchestration-v2/ThreadForkService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -195,8 +197,37 @@ const makeTestLayer = () => {
     Layer.provide(layerSeed),
     Layer.provide(layerLaunches),
     Layer.provideMerge(layerSupport),
+    // Fork: Prism validates the launch's adapter and provider, read at call time.
+    Layer.merge(Layer.merge(ProviderAdapterRegistry.layerFromAdapters([adapter]), layerProviders)),
   );
 };
+
+/** Fork: Prism admits only a ready, installed provider, also after a workspace scan. */
+const layerProviders = Layer.effect(
+  ProviderRegistry.ProviderRegistry,
+  Effect.map(ProviderRegistry.ProviderRegistry, (empty) => {
+    const providers = Effect.succeed<ReadonlyArray<ServerProvider>>([
+      {
+        instanceId,
+        driver: adapter.driver,
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-10-18T00:00:00Z",
+        models: [{ slug: "gpt-5", name: "test", isCustom: false, capabilities: null }],
+        skills: [],
+        slashCommands: [],
+      },
+    ]);
+    return ProviderRegistry.ProviderRegistry.of({
+      ...empty,
+      getProviders: providers,
+      refreshWorkspaceSnapshot: () => providers,
+    });
+  }),
+).pipe(Layer.provide(ProviderRegistry.layerEmpty));
 
 const mcpClient = McpSchema.McpServerClient.of({
   clientId: 1,
@@ -540,7 +571,10 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       assert.deepEqual(
         whileOff
           .filter((tool) =>
-            /group/i.test(JSON.stringify([tool.name, tool.description, tool.inputSchema])),
+            // Fork: Run groups are a different feature; only thread groups count here.
+            /thread.?group|"group"/i.test(
+              JSON.stringify([tool.name, tool.description, tool.inputSchema]),
+            ),
           )
           .map((tool) => tool.name),
         [],
@@ -853,13 +887,8 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
         },
       });
 
-      const sender = {
-        environmentId: EnvironmentId.make("environment-laptop"),
-        threadId: ThreadId.make("thread:laptop-asker"),
-        title: "Laptop asker",
-      };
-      const answering = { ...trusted, client: { ...trusted.client!, senderThread: sender } };
-      const answered = yield* call(answering, "t3_pending_request", {
+      // Fork: a linked client answers only through verified ancestry, so a local client answers.
+      const answered = yield* call(claudeCode, "t3_pending_request", {
         action: "respond",
         threadId,
         requestId,
@@ -869,7 +898,6 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
 
       const { messages, turnItems } = yield* projections.getThreadProjection(threadId);
       const question = turnItems.find((item) => item.type === "user_input_request");
-      assert.deepEqual(question?.answeredBy, sender);
       const reply = messages.find((message) => message.role === "user");
       assert.equal(reply?.text, "Which colour?\nGreen");
       assert.equal(reply?.createdBy, "agent");

@@ -24,7 +24,11 @@ import {
   deriveProviderInstanceEntries,
   type ProviderInstanceEntry,
 } from "../providerInstances";
-import { readThreadShell, usePaletteThreadShells } from "../state/entities";
+import {
+  readThreadShell,
+  useDelegatedUnderParent,
+  usePaletteThreadShells,
+} from "../state/entities";
 import { useEnvironments } from "../state/environments";
 import { environmentPresentations } from "../state/presentation";
 import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
@@ -114,7 +118,6 @@ function PaletteThreadPullRequestNumber({ thread }: { thread: SidebarThreadSumma
 }
 
 function useConnectedThreadSearch(query: string) {
-  const { environments } = useEnvironments();
   const { projectEnvironmentLocationById } = useEnvironmentLookups();
   const environmentIds: ReadonlyArray<EnvironmentId> = environments
     .filter((environment) => environment.connection.phase === "connected")
@@ -153,6 +156,7 @@ function useThreadActionItems(input: {
   const messages = useMessages();
   const gt = useGT();
   const threads = usePaletteThreadShells();
+  const delegatedUnderParent = useDelegatedUnderParent();
   const { projectEnvironmentLocationById } = useEnvironmentLookups();
   const providerEntryByEnvironmentAndInstanceId = useAtomValue(
     providerEntryByEnvironmentAndInstanceIdAtom,
@@ -161,6 +165,7 @@ function useThreadActionItems(input: {
   return buildThreadActionItems(
     {
       threads,
+          delegatedUnderParent,
       ...(projectEnvironmentLocationById.size > 1
         ? {
             environmentLabelOf: (thread: (typeof threads)[number]) =>

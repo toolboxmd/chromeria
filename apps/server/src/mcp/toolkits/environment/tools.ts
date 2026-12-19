@@ -1,12 +1,16 @@
+import * as McpRouting from "../../McpRouting.ts";
 import {
+  AutoBalanceSettings,
   BackgroundActivityProfile,
   BackgroundActivityProfileSelection,
   ExecutionEnvironmentDescriptor,
   HostPressureLevel,
   McpServerName,
+  HostResourcesSnapshot,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   ProjectId,
+  McpConfirmedOperation,
   ServerSettings,
   SecretRef,
   ServerSettingsPatch,
@@ -36,6 +40,8 @@ const PreferenceFields = {
     customInstructions: Schema.String,
     truncated: Schema.Boolean,
   }),
+  // Older linked environments omit it.
+  loadBalancing: Schema.optionalKey(AutoBalanceSettings),
 };
 const shared = {
   failure: OrchestratorMcpFailure,
@@ -79,6 +85,7 @@ const EnvironmentReadTool = Tool.make("t3_environment_read", {
     preferences: Schema.Struct(PreferenceFields),
     /** Absent from older servers. */
     machine: Schema.optionalKey(Machine),
+    hostResources: Schema.optionalKey(HostResourcesSnapshot),
   }),
 })
   .annotate(Tool.Readonly, true)
@@ -87,16 +94,16 @@ const EnvironmentPreferencesTool = Tool.make("t3_environment_preferences_update"
   ...shared,
   description:
     "Update environment preferences. Live full-access or default caller only. Omitted fields stay; `''` clears.",
-  parameters: Schema.Struct({
-    environmentId: OrchestratorMcpEnvironmentTarget,
-    environmentName: ServerSettingsPatch.fields.environmentName,
-    defaultThreadEnvMode: ServerSettingsPatch.fields.defaultThreadEnvMode,
-    newWorktreesStartFromOrigin: ServerSettingsPatch.fields.newWorktreesStartFromOrigin,
-    enableProviderUpdateChecks: ServerSettingsPatch.fields.enableProviderUpdateChecks,
-    backgroundActivity: Schema.optionalKey(Schema.Struct({ profile: BackgroundActivityProfile })),
-    sourceControlWritingStyle: ServerSettingsPatch.fields.sourceControlWritingStyle,
-  }),
-  success: Schema.Struct(PreferenceFields),
+  parameters: McpRouting.parameters(
+    Schema.Struct({
+      defaultThreadEnvMode: ServerSettingsPatch.fields.defaultThreadEnvMode,
+      newWorktreesStartFromOrigin: ServerSettingsPatch.fields.newWorktreesStartFromOrigin,
+      enableProviderUpdateChecks: ServerSettingsPatch.fields.enableProviderUpdateChecks,
+      backgroundActivity: Schema.optionalKey(Schema.Struct({ profile: BackgroundActivityProfile })),
+      sourceControlWritingStyle: ServerSettingsPatch.fields.sourceControlWritingStyle,
+    }),
+  ),
+  success: Schema.Union([Schema.Struct(PreferenceFields), McpConfirmedOperation]),
 }).annotate(Tool.Destructive, true);
 // A secret is never a plain value: settings.json holds plain values as written.
 const McpValueRead = Schema.Union([Schema.String, Schema.Struct({ stored: Schema.Boolean })]);

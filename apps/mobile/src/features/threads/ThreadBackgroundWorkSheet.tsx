@@ -1,12 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  findBackgroundSubagentItem,
+  resolveSubagentOpen,
+} from "@t3tools/client-runtime/state/remote-tasks";
 import { subagentCardDetail } from "@t3tools/client-runtime/state/subagent-display";
 import { presentPendingBackgroundWork } from "@t3tools/client-runtime/state/thread-execution";
-import {
-  subagentThreadTarget,
-  type SubagentThreadTarget,
-} from "@t3tools/client-runtime/state/thread-subagents";
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import { pullRequestAuthorPriority } from "@t3tools/client-runtime/thread-pull-requests";
 import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
 import type { EnvironmentId, ThreadId, ThreadPullRequestLink } from "@t3tools/contracts";
@@ -16,7 +17,7 @@ import {
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Haptics from "expo-haptics";
 import { T, Var, useGT, useMessages, plural, part } from "gt-react-native";
-import { useState, type ReactNode } from "react";
+import { useState, type ComponentProps, type ReactNode } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -27,7 +28,8 @@ import { ScreenContent } from "../../components/ui/ScreenContent";
 import { cn } from "../../lib/cn";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { useChildThreadInputs } from "../../state/entities";
-import { useLinkedThreadReach } from "../../state/linkedThread";
+import { useEnvironments } from "../../state/environments";
+import { useLinkedEnvironments } from "../../state/peerLinks";
 import { useReconciledThreadPullRequests } from "../../state/pull-request-observations";
 import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
 import { PullRequestDiffStats } from "../pull-requests/PullRequestPresentation";
@@ -39,7 +41,12 @@ import {
 } from "../pull-requests/pullRequestStatus";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { useSubagentElapsed } from "./ThreadAgentsSheet";
-import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
+import { backgroundWorkLinkTargets, backgroundWorkThreadTarget } from "./backgroundWorkTarget";
+import { RemoteTaskViewer } from "./RemoteTaskViewer";
+import {
+  resolveSubagentRowPresentation,
+  type SubagentThreadTarget,
+} from "./threadAgentsPresentation";
 import { ThreadCommandOutput, useCommandOutputStreaming } from "./thread-command-output";
 import { CommandCodeText } from "./thread-work-log";
 import { useOpenLinkedThreadRead } from "./useOpenLinkedThread";
@@ -72,6 +79,16 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
   const openPr = useOpenPullRequest({ replace: true, context: thread ?? undefined });
   const links = useReconciledThreadPullRequests(target.environmentId, thread?.pullRequests ?? []);
   const [expanded, setExpanded] = useState(true);
+  const [selectedTask, setSelectedTask] = useState<
+    ComponentProps<typeof RemoteTaskViewer>["task"] | null
+  >(null);
+  const viewingTask =
+    detail?.projection.subagents.find((agent) => agent.id === selectedTask?.id) ?? selectedTask;
+  const { presentationById } = useEnvironments();
+  const ownConnection = (environmentId: EnvironmentId) => {
+    const own = presentationById.get(environmentId);
+    return own && { connected: own.connection.phase === "connected" };
+  };
   const byTask = new Map(pendingTasks.map((task) => [task.taskId, task]));
   const byWatch = new Map(links.map((link) => [pullRequestWatchTaskId(link), link]));
   const items = presentation?.items ?? [];
@@ -93,19 +110,21 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
     .map((item) => {
       const pending = byTask.get(item.taskId);
       const itemKey = pending?.nativeItemId ?? item.taskId;
-      const turnItem = turnItems.findLast((candidate) =>
-        pending?.itemId === undefined
-          ? candidate.id === itemKey ||
-            candidate.nativeItemRef?.nativeId === itemKey ||
-            (candidate.type === "subagent" && candidate.subagentId === item.taskId)
-          : candidate.id === pending.itemId,
-      );
+      const turnItem =
+        item.kind === "subagent"
+          ? findBackgroundSubagentItem(turnItems, item.taskId, pending?.itemId)
+          : turnItems.findLast((candidate) =>
+              pending?.itemId === undefined
+                ? candidate.id === itemKey || candidate.nativeItemRef?.nativeId === itemKey
+                : candidate.id === pending.itemId,
+            );
       const agent = turnItem?.type === "subagent" ? turnItem : undefined;
       const childThreadId = item.childThreadId ?? agent?.childThreadId ?? null;
       const remoteChild = agent?.remoteChild;
       const request = requests.find(
         (child) =>
-          child.environmentId === (remoteChild?.environmentId ?? target.environmentId) &&
+          child.environmentId ===
+            (remoteChild?.environmentId ?? item.childEnvironmentId ?? target.environmentId) &&
           child.id === (remoteChild?.threadId ?? childThreadId),
       );
       return { item, pending, turnItem, agent, childThreadId, remoteChild, request };
@@ -114,7 +133,45 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
     .filter((row) => row.item.kind === "subagent")
     .sort((a, b) => Number(!!b.request) - Number(!!a.request));
   const work = rows.filter((row) => row.item.kind !== "subagent");
-  const reach = useLinkedThreadReach(target.environmentId, agents);
+  const remote = backgroundWorkLinkTargets(
+    agents.map((row) => row.item),
+    ownConnection,
+  );
+  const linkedEnvironments = useLinkedEnvironments(
+    remote.length > 0 ? target.environmentId : null,
+    remote,
+  );
+  // Fork: the live task decides where a subagent opens; a remote one without a local link or
+  // connection opens read-only in this environment's source viewer.
+  const openFor = ({ item, agent }: (typeof agents)[number]) => {
+    const taskId = agent?.subagentId ?? item.taskId;
+    const live = detail?.projection.subagents.find((candidate) => candidate.id === taskId);
+    const subagent = live ?? (agent === undefined ? undefined : { ...agent, id: agent.subagentId });
+    const route =
+      subagent === undefined
+        ? null
+        : resolveSubagentOpen(
+            subagentChildTarget(subagent),
+            subagent.remoteChild,
+            target.environmentId,
+            (id) => ownConnection(id)?.connected === true,
+          );
+    const child: SubagentThreadTarget | null =
+      route?.kind === "direct"
+        ? {
+            threadId: route.target.threadId,
+            environmentId: route.target.environmentId ?? target.environmentId,
+          }
+        : route?.kind === "linked"
+          ? { ...route.target, linked: route.target }
+          : subagent === undefined
+            ? backgroundWorkThreadTarget(item, target.environmentId, ownConnection, (id) =>
+                linkedEnvironments.get(id),
+              )
+            : null;
+    if (route?.kind === "source" && subagent !== undefined) return () => setSelectedTask(subagent);
+    return child === null ? undefined : () => openThread(child, item.label);
+  };
   const openThread = (child: SubagentThreadTarget, title: string) => {
     void Haptics.selectionAsync();
     if (child.linked !== undefined) {
@@ -152,13 +209,8 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
               >{gt`Subagents`}</Text>
               {agents.map((row) => {
                 const { agent, request, item } = row;
-                const child = subagentThreadTarget(
-                  row,
-                  target.environmentId,
-                  reach.ownConnection,
-                  reach.isLinked,
-                );
-                const info = agent ? resolveSubagentRowPresentation(agent, !!child, m) : null;
+                const child = openFor(row);
+                const info = agent ? resolveSubagentRowPresentation(agent, !!child, null, m) : null;
                 const title = agent?.title ? info?.title : item.label;
                 const progress = subagentCardDetail(info?.detail || agent?.prompt.slice(0, 500));
                 const status =
@@ -172,9 +224,7 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
                     key={item.taskId}
                     disabled={!child}
                     accessibilityRole={child ? "link" : "text"}
-                    onPress={() => {
-                      if (child) openThread(child, item.label);
-                    }}
+                    onPress={child}
                     className="min-h-14 justify-center gap-0.5 py-1.5 active:opacity-60"
                   >
                     <View className="flex-row items-center gap-2">
@@ -299,6 +349,13 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
           ) : null}
         </ScrollView>
       </ScreenContent>
+      {viewingTask ? (
+        <RemoteTaskViewer
+          environmentId={target.environmentId}
+          task={viewingTask}
+          onClose={() => setSelectedTask(null)}
+        />
+      ) : null}
     </View>
   );
 }

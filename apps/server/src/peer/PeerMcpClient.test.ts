@@ -1,4 +1,4 @@
-import { NodeHttpServer } from "@effect/platform-node";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -14,12 +14,16 @@ import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+import * as SqlClient from "effect/sql/SqlClient";
+import { OrchestratorMcpFailure } from "@t3tools/contracts";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as PeerLinks from "./PeerLinks.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import { layerLoopbackServerTest } from "../testUtils/loopbackHttpServer.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
 
@@ -28,11 +32,17 @@ const toolkit = Toolkit.make(
   Tool.make("probe", {
     description: "Returns this request's mode limits.",
     success: Result,
+    // Fork: peer tools return their typed failure.
+    failure: OrchestratorMcpFailure,
+    failureMode: "return",
     dependencies: [McpInvocationContext.McpInvocationContext],
   }),
   Tool.make("hold", {
     description: "Holds a tool request open.",
     success: Result,
+    // Fork: peer tools return their typed failure.
+    failure: OrchestratorMcpFailure,
+    failureMode: "return",
     dependencies: [McpInvocationContext.McpInvocationContext],
   }),
 );
@@ -70,6 +80,8 @@ const layerFixedPeerLink = (
             expiresAt: DateTime.makeUnsafe(1),
             lastReachedAt: null,
             lastError: null,
+            // Fork: links carry the peer's launch identity.
+            launchIdentity: "fixture",
           },
           url: "https://peer.example",
           token: "fixture",
@@ -164,7 +176,7 @@ it.effect("reuses an initialized session before its first call finishes", () =>
       yield* Deferred.succeed(release, undefined);
       expect(yield* Fiber.join(held)).toEqual({ modes: "auto/default" });
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("keeps the expiry the peer answers with, so a used link outlives its first 30 days", () =>
@@ -175,7 +187,11 @@ it.effect("keeps the expiry the peer answers with, so a used link outlives its f
         hold: McpToolAccess.reads(() => Effect.succeed({ modes: "" })),
       });
       const box = descriptorOf("environment-box", "Box");
-      const b = yield* servePeer(box, McpHttpServer.toolkitRegistration(toolkit, handlers));
+      // Fork: the peer's own database, so the case can stamp its session's expiry.
+      const peerDatabase = yield* Layer.build(Sqlite.layerMemory);
+      const b = yield* servePeer(box, McpHttpServer.toolkitRegistration(toolkit, handlers), {
+        database: Layer.succeedContext(peerDatabase),
+      });
       const context = yield* Layer.build(
         layerLinkingEnvironment(descriptorOf("environment-a", "A")),
       );
@@ -183,6 +199,17 @@ it.effect("keeps the expiry the peer answers with, so a used link outlives its f
       const client = Context.get(context, PeerMcpClient.PeerMcpClient);
       const linked = yield* linkTo(links, b);
       const day = 24 * 60 * 60 * 1000;
+      // Fork: pairing-code links never expire; session-approved or upstream-issued ones last 30 days.
+      const finite = DateTime.formatIso(
+        DateTime.makeUnsafe(linked.linkedAt.epochMilliseconds + 30 * day),
+      );
+      const linkSession = (yield* b.linkedSessions)[0]!.sessionId;
+      yield* Context.get(peerDatabase, SqlClient.SqlClient)`
+        UPDATE auth_sessions SET expires_at = ${finite} WHERE session_id = ${linkSession}
+      `;
+      yield* Context.get(context, SqlClient.SqlClient)`
+        UPDATE peer_environment_links SET expires_at = ${finite}
+      `;
       const call = client.call({
         environmentId: box.environmentId,
         tool: "probe",
@@ -216,7 +243,7 @@ it.effect("keeps the expiry the peer answers with, so a used link outlives its f
       expect((yield* links.list)[0]?.status).toBe("expired");
       expect(yield* b.linkedSessions).toEqual([]);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("renews a missing peer session once and reuses its replacement", () =>
@@ -282,7 +309,7 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
       "renewed",
       "renewed",
     ]);
-  }),
+  }).pipe(Effect.provide(NodeCrypto.layer)),
 );
 
 it.effect("bounds the session handshake, not a tool call that waits longer", () =>
@@ -324,7 +351,7 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
     yield* TestClock.adjust(Duration.minutes(1));
     yield* Deferred.succeed(answer, undefined);
     expect(yield* Fiber.join(waiting)).toEqual({ modes: "approval-required/plan" });
-  }),
+  }).pipe(Effect.provide(NodeCrypto.layer)),
 );
 
 /** Answers each request in order with a status, or drops the connection for "drop". */
@@ -381,5 +408,5 @@ it.effect.each([
     for (const said of failure.says) expect(failed.message).toMatch(said);
     // A lost transport says nothing lasting about the link, so the listing stays clean.
     expect(outcomes).toEqual([]);
-  }),
+  }).pipe(Effect.provide(NodeCrypto.layer)),
 );

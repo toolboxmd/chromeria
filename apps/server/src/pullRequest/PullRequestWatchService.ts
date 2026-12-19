@@ -4,6 +4,7 @@ import {
   type PullRequestChecksState,
   type PullRequestUnavailableError,
   type PullRequestWatchUntil,
+  type SavedPurposeIntent,
 } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Cause from "effect/Cause";
@@ -64,6 +65,9 @@ export class PullRequestWatchService extends Context.Service<
       readonly target: PullRequestTarget;
       readonly watching: boolean;
       readonly until?: PullRequestWatchUntil | undefined;
+      /** Fork: a caller-derived id keeps a replayed MCP request idempotent. */
+      readonly commandId?: CommandId | undefined;
+      readonly purposeIntent?: SavedPurposeIntent | undefined;
     }) => Effect.Effect<
       ResolvedTarget & {
         readonly watching: boolean;
@@ -118,6 +122,8 @@ const make = Effect.gen(function* () {
     readonly target: PullRequestTarget;
     readonly watching: boolean;
     readonly until?: PullRequestWatchUntil | undefined;
+    readonly commandId?: CommandId | undefined;
+    readonly purposeIntent?: SavedPurposeIntent | undefined;
   }) {
     const { watching } = input;
     const call = yield* Effect.acquireRelease(
@@ -212,7 +218,7 @@ const make = Effect.gen(function* () {
       const result = yield* engine
         .dispatch({
           type: "thread.pull-request.watch",
-          commandId: CommandId.make(`server:mcp-pr-watch:${thread.id}:${uuid}`),
+          ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }), commandId: input.commandId ?? CommandId.make(`server:mcp-pr-watch:${thread.id}:${uuid}`),
           threadId: thread.id,
           host: key.host,
           repository: key.repository,
