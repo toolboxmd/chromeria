@@ -57,7 +57,8 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
         attachments: [screenshot, missing, unsupported],
         modelSelection: {
           instanceId: ProviderInstanceId.make("opencode"),
-          model: "opencode/big-pickle",
+          model: "opencode/space-bunny-free",
+          options: [{ id: "variant", value: "t3:default" }],
         },
       });
       assert.equal(title.title, "Fix OAuth Login Redirect Loop");
@@ -69,7 +70,7 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
 
   it.effect("times out when the prompt request and its interrupt never answer", () =>
     Effect.gen(function* () {
-      const [subscribe, connected, create, created] = OPENCODE2_TITLE_GENERATION;
+      const opening = OPENCODE2_TITLE_GENERATION.slice(0, 6);
       const sessionId = "ses_f0ec85cf6ffebfalpvV2E9nocu";
       const prompted = yield* Deferred.make<void>();
       const server = yield* OpenCode2AdapterTestkit.replayServer(
@@ -79,10 +80,7 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
           version: "2.0.18",
           scenario: "opencode2_title_generation_stalled",
           entries: [
-            subscribe!,
-            connected!,
-            create!,
-            created!,
+            ...opening,
             {
               type: "expect_outbound",
               frame: { type: "session.prompt", input: { sessionID: sessionId, text: "<any>" } },
@@ -121,7 +119,7 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
           message: "fix the login redirect loop after oauth",
           modelSelection: {
             instanceId: ProviderInstanceId.make("opencode"),
-            model: "opencode/big-pickle",
+            model: "opencode/space-bunny-free",
           },
         })
         .pipe(Effect.flip, Effect.forkScoped);
@@ -187,7 +185,7 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
           message: "fix the login redirect loop after oauth",
           modelSelection: {
             instanceId: ProviderInstanceId.make("opencode"),
-            model: "opencode/big-pickle",
+            model: "opencode/space-bunny-free",
           },
         })
         .pipe(Effect.flip);
