@@ -261,7 +261,7 @@ describe("ACP registry replay fixtures", () => {
         // the run's settlement, which writes that closing roster again.
         let listed = false;
         let settled = false;
-        yield* orchestrator.streamStoredEventsFrom({ threadId }).pipe(
+        yield* orchestrator.streamStoredEventsFrom({ threadId, afterSequence: 0 }).pipe(
           Stream.takeUntil(({ event }) => {
             if (event.type === "run.updated" && event.payload.status === "completed")
               settled = true;
