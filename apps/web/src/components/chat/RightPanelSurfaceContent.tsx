@@ -39,8 +39,10 @@ import { isOfficeDocumentSurface, keptDocumentSurfaceIds } from "./rightPanelKep
 import {
   IssueDetailPanel,
   loadPullRequestDetailPanel,
-  ThreadPullRequestsPanel,
 } from "./rightPanelSurfacePreload";
+import { FeatureMapPanel } from "../featureMap/FeatureMapPanel";
+import { ThreadIssuePanel } from "../issues/ThreadIssuePanel";
+import { ThreadLinksPanel } from "../issues/ThreadLinksPanel";
 
 const PreviewPanel = lazyPanel(async () => ({
   default: (await import("../preview/PreviewPanel")).PreviewPanel,
@@ -58,6 +60,7 @@ type RightPanelTerminalProps = Omit<
 >;
 
 interface RightPanelPullRequestProps {
+  readonly issueLinks: boolean;
   readonly capabilityKnown: boolean;
   readonly supported: boolean;
   readonly projectId: ProjectId | null;
@@ -109,6 +112,7 @@ interface RightPanelSurfaceContentProps {
   readonly onOpenInMainView?:
     | ((surface: Extract<RightPanelSurface, { kind: "thread" | "linked-thread" }>) => void)
     | undefined;
+  readonly map: { readonly supported: boolean };
 }
 
 type FilePanelSurface = Extract<RightPanelSurface, { kind: "files" | "file" }>;
@@ -261,6 +265,9 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
             mode="embedded"
             threadRef={threadRef}
             tabId={surface.resourceId}
+            {...(!("resource" in surface) || surface.resource === undefined
+              ? {}
+              : { resource: surface.resource })}
             configuredUrls={getConfiguredPreviewUrls(props.previewScripts)}
             visible={visible}
             onSendAnnotation={props.onSendAnnotation}
@@ -403,13 +410,20 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
         </Suspense>
       );
     case "pull-requests":
+      return <ThreadLinksPanel threadRef={threadRef} issueLinks={props.pullRequest.issueLinks} />;
+    case "map":
       return (
-        <Suspense fallback={null}>
-          <ThreadPullRequestsPanel threadRef={threadRef} />
-        </Suspense>
+        <FeatureMapPanel
+          environmentId={props.environmentId}
+          projectId={props.pullRequest.projectId}
+          threadRef={threadRef}
+          supported={props.map.supported}
+        />
       );
     case "subagents":
       return <ThreadSubagentsPanel key={scopedThreadKey(threadRef)} threadRef={threadRef} />;
+    case "github-issue":
+      return <ThreadIssuePanel environmentId={surface.environmentId} url={surface.url} />;
     case "thread":
       // Not lazy: revealing a suspended tiptap editor tears down its view and crashes the composer.
       return (
