@@ -215,7 +215,7 @@ const make = Effect.gen(function* () {
     onNone: () =>
       readManagedPolicy(
         platform,
-        [...ManagedProviders.knownDriverLabels().map(({ driver }) => driver), "grok"],
+        ManagedProviders.knownDriverLabels().map(({ driver }) => driver),
         checkRemote,
       ).pipe(
         Effect.flatMap((found) =>
