@@ -8,6 +8,9 @@ import * as Schedules from "../scheduledTasks/ScheduledTaskService.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import * as Mcp from "./OrchestratorMcpService.ts";
 
+// Fork: every schedule save names a purpose.
+const forkUnscopedPurpose = { version: 1, intent: { type: "unscoped" } } as const;
+
 const environment = descriptorOf("schedule-test", "Schedule test");
 
 const layerCore = McpToolkitSupport.makeMcpTestBaseLayer({
@@ -36,6 +39,7 @@ const fixture = Effect.gen(function* () {
     workspaceStrategy: { type: "root" },
     modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
     runtimeMode: "full-access",
+    purposeIntent: forkUnscopedPurpose,
     interactionMode: "default",
   });
   return { schedules, id: task.id };

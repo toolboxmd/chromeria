@@ -156,6 +156,7 @@ it.effect("shares a pending preload with a send, retries failed loads, and clean
       instanceId: INSTANCE_ID,
       driver: DRIVER,
       hasNeedsOwnTurn: true,
+      bareSupport: Effect.succeed({ supported: false, reason: "before load" }),
       getCapabilities: () => Effect.succeed(CAPABILITIES),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
       loadModule: () => (++imports === 1 ? coldImport.promise : Promise.resolve()),
@@ -179,6 +180,7 @@ it.effect("shares a pending preload with a send, retries failed loads, and clean
             getCapabilities: () => Effect.succeed(CAPABILITIES),
             planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
             needsOwnTurn: ({ text }) => Effect.succeed(text.startsWith("/skill")),
+            bareSupport: Effect.succeed({ supported: true }),
             openSession: () =>
               Effect.sync(() => {
                 openedLabels.push(dep.label);
@@ -206,6 +208,10 @@ it.effect("shares a pending preload with a send, retries failed loads, and clean
         providerThreadId: ProviderThreadId.make("pt-1"),
       }),
     );
+    assert.deepStrictEqual(yield* adapter.bareSupport!, {
+      supported: false,
+      reason: "before load",
+    });
     assert.strictEqual(loadAttempts, 0);
 
     assert.strictEqual(imports, 0);
@@ -254,6 +260,7 @@ it.effect("shares a pending preload with a send, retries failed loads, and clean
     assert.deepStrictEqual(openedLabels, ["captured-service", "captured-service"]);
     assert.deepStrictEqual(finalized, ["attempt-1"]);
 
+    assert.deepStrictEqual(yield* adapter.bareSupport!, { supported: true });
     assert.isTrue(
       yield* adapter.needsOwnTurn!({
         text: "/skill run",
@@ -300,6 +307,7 @@ it.effect(
             generateReviewGuide: () => unsupported("generateReviewGuide"),
             generateTranscriptionPostProcessing: () =>
               unsupported("generateTranscriptionPostProcessing"),
+            generateCaptchaAnswer: () => unsupported("generateCaptchaAnswer"),
           } satisfies ProviderTextGeneration;
         }),
       }).pipe(
