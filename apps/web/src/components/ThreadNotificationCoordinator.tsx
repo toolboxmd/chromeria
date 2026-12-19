@@ -12,6 +12,11 @@ import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entitie
 import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
+import {
+  type CommandHealth,
+  commandTasksTurnedFailing,
+} from "@t3tools/client-runtime/scheduled-task-fork";
+import { AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
 import type { AtomRegistry } from "effect/reactivity";
 import {
@@ -24,6 +29,7 @@ import {
 import { getClientSettings, subscribeClientSettings } from "../hooks/useSettings";
 import { isWindowsPlatform } from "../lib/utils";
 import { environmentSummaries } from "../state/presentation";
+import { serverEnvironment } from "../state/server";
 import { environmentShell } from "../state/shell";
 import { environmentThreadShells } from "../state/threads";
 import {
@@ -39,6 +45,7 @@ import {
   resolveThreadListStatus,
   type ThreadListStatus,
 } from "@t3tools/client-runtime/state/thread-status";
+import { presentScheduledCommandFailures } from "./ScheduledCommandNotifications";
 import {
   createThreadNotificationGate,
   isSnoozedForNotification,
@@ -84,7 +91,7 @@ export function startThreadNotifications(
     string,
     {
       environmentId: EnvironmentId;
-      threadId: ThreadId;
+      threadId: ThreadId | null;
       notification: Notification;
       visitedAtMs: number;
     }
@@ -109,6 +116,17 @@ export function startThreadNotifications(
       threadId: thread.id,
       notification,
       visitedAtMs: visitedAtMs(thread),
+    });
+    setNotificationBadge(pending.size);
+  };
+  // Fork: a scheduled command's notification belongs to no thread.
+  const trackCommandNotification = (environmentId: EnvironmentId, notification: Notification) => {
+    pending.get(notification.tag)?.notification.close();
+    pending.set(notification.tag, {
+      environmentId,
+      threadId: null,
+      notification,
+      visitedAtMs: Number.NEGATIVE_INFINITY,
     });
     setNotificationBadge(pending.size);
   };
@@ -165,7 +183,11 @@ export function startThreadNotifications(
     closeToasts(shouldClose);
     const count = pending.size;
     for (const [tag, entry] of pending) {
-      if (!shouldClose(threadKey(entry))) continue;
+      if (
+        entry.threadId === null ||
+        !shouldClose(threadKey({ environmentId: entry.environmentId, threadId: entry.threadId }))
+      )
+        continue;
       entry.notification.close();
       pending.delete(tag);
     }
@@ -437,7 +459,23 @@ export function startThreadNotifications(
       environmentThreadShells.delegatedUnderParentAtom,
       reobserve,
     );
+    let commandHealth: CommandHealth | null = null;
+    const unsubscribeCommands = registry.subscribe(
+      serverEnvironment.scheduledTasksLive({ environmentId, input: {} }),
+      (result) => {
+        if (!AsyncResult.isSuccess(result)) return;
+        const { health, failing } = commandTasksTurnedFailing(commandHealth, result.value.tasks);
+        commandHealth = health;
+        void presentScheduledCommandFailures(environmentId, failing, {
+          ...getClientSettings(),
+          open: () => void router.navigate({ to: "/scheduled-tasks", search: { environmentId } }),
+          onNotification: trackCommandNotification,
+        });
+      },
+      { immediate: true },
+    );
     entry.unsubscribe = () => {
+      unsubscribeCommands();
       unsubscribeShell();
       unsubscribeRequests();
       unsubscribeDelegated();
