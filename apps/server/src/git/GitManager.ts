@@ -1003,7 +1003,13 @@ export const make = Effect.gen(function* () {
   const readThreadContext = Effect.fnUntraced(
     function* (threadId: ThreadId | undefined) {
       if (threadId === undefined) return NO_THREAD_CONTEXT;
-      const { thread, runs, visibleTurnItems } = yield* threads.getThreadProjection(threadId);
+      const thread = yield* threads.getThreadShell(threadId);
+      if (thread === null) return NO_THREAD_CONTEXT;
+      const { items: visibleTurnItems } = yield* threads.getTimelinePage(threadId, {
+        view: "activity",
+        beforePosition: Number.POSITIVE_INFINITY,
+        limit: 100,
+      });
       const selected = selectHistory({
         messages: visibleTurnItems.flatMap(
           ({ item }) => historicalMessage(limitCommandOutput(item)) ?? [],
@@ -1012,14 +1018,17 @@ export const make = Effect.gen(function* () {
         budget: PR_THREAD_CONTEXT_BYTES,
       });
       // A thread can switch models mid-way, and a fork inherits its ancestors' history; credit
-      // every model behind a turn still visible here. Ancestor runs are best-effort.
+      // every model represented in the digest window. Ancestor runs are best-effort.
       const visibleRunIds = new Set(visibleTurnItems.flatMap(({ item }) => item.runId ?? []));
+      const { runs } = yield* threads.getThreadRecords(threadId, ["runs"], {
+        runIds: [...visibleRunIds],
+      });
       const ancestorRuns = yield* Effect.forEach(
         new Set(
           visibleTurnItems.flatMap(({ item }) => (item.threadId === threadId ? [] : item.threadId)),
         ),
         (ancestorId) =>
-          threads.getThreadRecords(ancestorId, ["runs"]).pipe(
+          threads.getThreadRecords(ancestorId, ["runs"], { runIds: [...visibleRunIds] }).pipe(
             Effect.map((records) => records.runs),
             Effect.orElseSucceed(() => []),
           ),
