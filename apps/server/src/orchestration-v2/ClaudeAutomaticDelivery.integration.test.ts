@@ -58,6 +58,12 @@ import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
 
 const sessionId = "automatic-delivery-session";
+
+function makeSessionIdAllocator() {
+  let ordinal = 0;
+  return Effect.sync(() => (++ordinal === 1 ? sessionId : `${sessionId}-${ordinal}`));
+}
+
 const settings = Schema.decodeSync(ClaudeSettings)({});
 const decodeScheduledTask = Schema.decodeEffect(ScheduledTaskUpsertInput);
 const refusal =
@@ -171,7 +177,7 @@ it.effect.each(["active", "completed-before-effect", "completed-before-effect-se
           random: yield* SecureRandom.SecureRandom,
           idAllocator: yield* IdAllocator.IdAllocatorV2,
           queryRunner: {
-            allocateSessionId: Effect.succeed(sessionId),
+            allocateSessionId: makeSessionIdAllocator(),
             open: (input) =>
               Effect.gen(function* () {
                 openedEfforts.push(input.options.effort);
@@ -1376,7 +1382,7 @@ it.effect.each([
         random: yield* SecureRandom.SecureRandom,
         idAllocator: yield* IdAllocator.IdAllocatorV2,
         queryRunner: {
-          allocateSessionId: Effect.succeed(sessionId),
+          allocateSessionId: makeSessionIdAllocator(),
           open: (input) =>
             Effect.gen(function* () {
               openedEfforts.push(input.options.effort);
