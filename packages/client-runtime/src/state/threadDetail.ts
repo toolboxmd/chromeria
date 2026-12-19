@@ -9,6 +9,7 @@ import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { runAtomCommand } from "./runtime.ts";
 import type { createThreadEnvironmentAtoms } from "./threadCommands.ts";
+import { selectPendingRemoteTasks } from "./remoteTasks.ts";
 import { sameData, sameDataIgnoring } from "./sameData.ts";
 
 import {
@@ -47,6 +48,7 @@ import {
   derivePendingThreadRequests,
   type PendingThreadRequests,
 } from "./threadRequests.ts";
+import { createRestartCutProjector } from "./restartCutPresentation.ts";
 import { arrayElementsEqual, parseThreadKey, threadKey } from "./entities.ts";
 import {
   getProjectionArrayReplacementIndex,
@@ -515,6 +517,7 @@ export function makeUsageLimitNoticeRowsSelector() {
  */
 export function makeVisibleTurnItemsSelector() {
   const projectQuestionHistory = createQuestionHistoryProjector();
+  const projectRestartCuts = createRestartCutProjector();
   let previousRows: OrchestrationV2ThreadProjection["visibleTurnItems"] | null = null;
   let previousNotice: UsageLimitNoticeRows | null = null;
   let previous = EMPTY_VISIBLE_TURN_ITEMS;
@@ -522,7 +525,10 @@ export function makeVisibleTurnItemsSelector() {
     projection: OrchestrationV2ThreadProjection,
     notice: UsageLimitNoticeRows | null,
   ): OrchestrationV2ThreadProjection["visibleTurnItems"] => {
-    const rows = projectQuestionHistory(projection);
+    const rows = projectRestartCuts({
+      ...projection,
+      visibleTurnItems: projectQuestionHistory(projection),
+    });
     if (rows !== previousRows || notice !== previousNotice) {
       previousRows = rows;
       previousNotice = notice;
@@ -1023,6 +1029,19 @@ export function createEnvironmentThreadDetailAtoms<E>(
       select(get(threadStateValueAtomFamily(key)), get(quietThreadAtomFamily(key))),
     ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue:${key}`));
   });
+
+  const pendingRemoteTasksAtomFamily = Atom.family((key: string) => {
+    let previous: OrchestrationV2ThreadProjection["subagents"] | undefined;
+    let value: OrchestrationV2ThreadProjection["subagents"] = [];
+    return Atom.make((get) => {
+      const tasks = Option.getOrNull(get(threadStateValueAtomFamily(key)).data)?.subagents;
+      if (tasks !== previous) {
+        previous = tasks;
+        value = selectPendingRemoteTasks(tasks);
+      }
+      return value;
+    }).pipe(Atom.setIdleTTL(0));
+  });
   // Read from the structure, which holds through streamed text.
   const structureFamily = <A>(
     label: string,
@@ -1133,6 +1152,7 @@ export function createEnvironmentThreadDetailAtoms<E>(
     turnSubagentsAtom: (ref: ScopedThreadRef) => turnSubagentsAtomFamily(threadKey(ref)),
     checkpointSummariesAtom: (ref: ScopedThreadRef) =>
       checkpointSummariesAtomFamily(threadKey(ref)),
+    pendingRemoteTasksAtom: (ref: ScopedThreadRef) => pendingRemoteTasksAtomFamily(threadKey(ref)),
     stateAtom: (ref: ScopedThreadRef) => threadStateValueAtomFamily(threadKey(ref)),
     threadAtom: (ref: ScopedThreadRef) => threadAtomFamily(threadKey(ref)),
     latestForkTargetAtom: (ref: ScopedThreadRef | null) =>

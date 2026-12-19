@@ -1,6 +1,13 @@
-import { CommandId, type MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { purposeFromCauses } from "./ExecutionPurpose.ts";
+import {
+  CommandId,
+  type MessageId,
+  type NodeId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Run,
+  OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
@@ -19,6 +26,19 @@ import { delegatedCompletionText, isUndeliveredMailboxSteer } from "./Notificati
 import { forkParked } from "../serverActivation.ts";
 
 const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
+
+const TERMINAL_TASK_STATUSES = new Set<OrchestrationV2Subagent["status"]>([
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
+
+const LIVE_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
+  "preparing",
+  "starting",
+  "running",
+]);
 
 function currentDelegatedCompletionDelivery(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "providerTurns">,
@@ -53,6 +73,16 @@ function delegatedCompletionRetryKey(
   return `${request.threadId}:${completion.parentRunId}:${completion.generation}:${completion.messageId}`;
 }
 
+// App-owned mailbox offers use the same producer-owned eligibility hook as
+// adapter-buffered wakes. Check before loading records, including on a retry.
+const withCurrentDelegatedOffer = <A, E, R>(
+  request: ProviderContinuationRequests.ProviderContinuationRequest,
+  effect: Effect.Effect<A, E, R>,
+) =>
+  request.delegatedCompletion !== undefined && request.dispatchIfCurrent !== undefined
+    ? request.dispatchIfCurrent(effect)
+    : effect.pipe(Effect.asSome);
+
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const ids = yield* IdAllocator.IdAllocatorV2;
@@ -61,6 +91,7 @@ export const layer = Layer.effectDiscard(
     const outbox = yield* EffectOutbox.EffectOutboxV2;
     // The attempts of a delivery are shared by every request for it.
     const retryAttempts = new Map<string, number>();
+    const clearRetryAttempt = (key: string) => Effect.sync(() => { retryAttempts.delete(key); });
     const delayedRetryKeys = new Set<string>();
     const continuations = yield* KeyedLock.makeRunner<ThreadId>();
 
@@ -154,6 +185,58 @@ export const layer = Layer.effectDiscard(
             },
       );
     });
+    // A refused wake disposes what one wake used to carry: its results and every waiting result
+    // of the cohort a wake may carry, including those disposal folds into the same delivery. A
+    // settled_only result of a live spawning run stays pending for that run's wait.
+    const disposeRefusedWake = Effect.fn("ProviderContinuationService.disposeRefusedWake")(
+      function* (
+        request: ProviderContinuationRequests.ProviderContinuationRequest,
+        completion: NonNullable<
+          ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
+        >,
+        firstTaskIds: ReadonlyArray<NodeId>,
+      ) {
+        const disposed = new Set<NodeId>();
+        let taskIds = firstTaskIds;
+        while (taskIds.length > 0) {
+          for (const taskId of taskIds) {
+            disposed.add(taskId);
+            const commandId = yield* ids.allocate.command({
+              fixtureName: "delegated-completion",
+              commandName: "dispose-disabled",
+            });
+            yield* threads.dispatch({
+              type: "delegated_task.completion-delivery.dispose",
+              commandId,
+              parentThreadId: request.threadId,
+              taskId,
+            });
+          }
+          const projection = yield* threads.getThreadRecords(
+            request.threadId,
+            ["messages", "runs", "providerTurns", "subagents"],
+            { messageIds: [completion.messageId], subagentRunIds: [completion.parentRunId] },
+          );
+          const spawningRun = projection.runs.find((run) => run.id === completion.parentRunId);
+          const spawningRunLive =
+            spawningRun !== undefined && LIVE_RUN_STATUSES.has(spawningRun.status);
+          const waiting = (projection.subagents ?? []).filter(
+            (task) =>
+              task.origin === "app_owned" &&
+              task.runId === completion.parentRunId &&
+              task.completionDelivery?.state === "pending" &&
+              TERMINAL_TASK_STATUSES.has(task.status) &&
+              (!spawningRunLive || task.completionWake === "always"),
+          );
+          taskIds = [
+            ...new Set([
+              ...(currentDelegatedCompletionDelivery(projection, completion)?.taskIds ?? []),
+              ...waiting.map((task) => task.id),
+            ]),
+          ].filter((taskId) => !disposed.has(taskId));
+        }
+      },
+    );
 
     const dispatchContinuation = Effect.fn("ProviderContinuationService.dispatchContinuation")(
       function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
@@ -226,26 +309,7 @@ export const layer = Layer.effectDiscard(
                     },
                   ).pipe(
                     Effect.andThen(
-                      Effect.forEach(
-                        delivery.taskIds,
-                        (taskId) =>
-                          ids.allocate
-                            .command({
-                              fixtureName: "delegated-completion",
-                              commandName: "dispose-disabled",
-                            })
-                            .pipe(
-                              Effect.flatMap((disposeCommandId) =>
-                                threads.dispatch({
-                                  type: "delegated_task.completion-delivery.dispose",
-                                  commandId: disposeCommandId,
-                                  parentThreadId: request.threadId,
-                                  taskId,
-                                }),
-                              ),
-                            ),
-                        { discard: true },
-                      ),
+                      disposeRefusedWake(request, request.delegatedCompletion!, delivery.taskIds),
                     ),
                     Effect.andThen(clearWake(request)),
                   ),
@@ -263,6 +327,10 @@ export const layer = Layer.effectDiscard(
         const commandId = CommandId.make(`provider-continuation:${messageId}`);
         const dispatch = threads
           .dispatch({
+            purposeSource: purposeFromCauses(
+              (request.nativeCauses ?? []).map((cause) => cause.purpose),
+              (request.nativeCauses ?? []).map((cause) => cause.operationId),
+            ),
             type: "message.dispatch",
             commandId,
             threadId: request.threadId,
@@ -289,15 +357,20 @@ export const layer = Layer.effectDiscard(
                 providerThreadId: request.providerThreadId,
                 projectId: error.projectId,
                 instanceId: error.instanceId,
-              }).pipe(Effect.andThen(request.clearIfCurrent?.() ?? Effect.void)),
+              }).pipe(Effect.andThen(request.recordDisposition?.("dropped_disabled") ?? Effect.void), Effect.andThen(request.clearIfCurrent?.() ?? Effect.void)),
           }),
         );
       },
     );
 
     yield* requests.take.pipe(
-      Effect.flatMap(({ request, release, settle }) =>
-        dispatchContinuation(request).pipe(
+      Effect.flatMap(({ request, release }) =>
+        withCurrentDelegatedOffer(request, dispatchContinuation(request)).pipe(
+          Effect.tap((current) =>
+            Option.isNone(current) && request.delegatedCompletion !== undefined
+              ? clearRetryAttempt(delegatedCompletionRetryKey(request, request.delegatedCompletion))
+              : Effect.void,
+          ),
           Effect.catchCause((cause) =>
             Effect.gen(function* () {
               yield* Effect.logWarning("orchestration-v2.provider-continuation.dispatch-failed", {
@@ -311,12 +384,20 @@ export const layer = Layer.effectDiscard(
                 const retryDelay = nextRetryDelay(retryKey);
                 yield* Effect.gen(function* () {
                   yield* Effect.sleep(`${retryDelay} millis`);
-                  const projection = yield* readContinuation(request);
-                  if (currentDelegatedCompletionDelivery(projection, completion) !== undefined) {
-                    yield* requests.offer(request);
-                  } else {
-                    retryAttempts.delete(retryKey);
-                  }
+                  const retried = yield* withCurrentDelegatedOffer(
+                    request,
+                    Effect.gen(function* () {
+                      const projection = yield* readContinuation(request);
+                      if (
+                        currentDelegatedCompletionDelivery(projection, completion) !== undefined
+                      ) {
+                        yield* requests.offer(request);
+                      } else {
+                        yield* clearRetryAttempt(retryKey);
+                      }
+                    }),
+                  );
+                  if (Option.isNone(retried)) yield* clearRetryAttempt(retryKey);
                 }).pipe(
                   Effect.catchCause((retryCause) =>
                     Effect.logWarning("orchestration-v2.provider-continuation.retry-check-failed", {

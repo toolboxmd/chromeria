@@ -1,5 +1,4 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
-
 import type {
   EventId,
   MessageId,
@@ -23,6 +22,8 @@ import {
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
 } from "@t3tools/contracts/orchestrationV2";
+import { threadOwner } from "@t3tools/contracts/people";
+import { restartCutView } from "@t3tools/shared/restartCut";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
@@ -30,6 +31,20 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Struct from "effect/Struct";
 import { derive } from "./IdAllocator.ts";
+
+/** Include the earlier outputs a restart replacement can refer to without a provider start. */
+export function restartResultRunIds(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  resultRunIds: ReadonlyArray<OrchestrationV2Run["id"]>,
+) {
+  const ids = new Set(resultRunIds);
+  const byId = new Map(runs.map((run) => [run.id, run]));
+  for (const id of ids) {
+    const source = byId.get(id)?.restartContinuationOfRunId;
+    if (source !== undefined) ids.add(source);
+  }
+  return [...ids];
+}
 
 function trimmed(value: string | null | undefined): string | undefined {
   const result = value?.trim();
@@ -72,6 +87,9 @@ export function makeSubagentChildThread(input: {
   } = input.parentThread;
   return {
     ...inherited,
+    // Fork: children belong to the parent's owner and start unshared (toolboxmd/chromeria#170).
+    owner: threadOwner(input.parentThread),
+    coOwners: [],
     createdBy: input.createdBy,
     creationSource: input.creationSource,
     id: input.childThreadId,
@@ -313,16 +331,20 @@ export function delegatedTaskReportRuns(
 }
 
 /**
- * `runs` scopes where a run that completed without saying anything finds its report, see
- * `delegatedTaskReportRuns`. The projection must hold the assistant records of every run given.
+ * `reportRuns` (default: `delegatedTaskReportRuns` over `projection.runs`) scopes where a run
+ * that completed without saying anything finds its report. The projection must hold the
+ * assistant records of every run given; `runs` stays complete for restart cuts.
  */
 export function subagentResultForRun(
-  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns"> & {
-    readonly runs?: ReadonlyArray<OrchestrationV2Run>;
-  },
+  projection: Pick<
+    OrchestrationV2ThreadProjection,
+    "messages" | "turnItems" | "runs" | "providerTurns"
+  >,
   run: OrchestrationV2Run,
+  resolvedCut?: ReturnType<typeof restartCutView>,
+  reportRuns?: ReadonlyArray<OrchestrationV2Run>,
 ) {
-  const result = resultOfRun(projection, run);
+  const result = resultOfRun(projection, run, resolvedCut);
   if (
     run.status !== "completed" ||
     result.messageId !== null ||
@@ -330,10 +352,8 @@ export function subagentResultForRun(
     subagentStopNotice(projection, run) !== undefined
   )
     return result;
-  for (const earlier of delegatedTaskReportRuns(
-    { runs: projection.runs ?? [], messages: projection.messages },
-    run,
-  )) {
+  for (const earlier of reportRuns ??
+    delegatedTaskReportRuns({ runs: projection.runs, messages: projection.messages }, run)) {
     const report = resultOfRun(projection, earlier);
     if (report.messageId !== null || report.turnItemId !== null) return report;
   }
@@ -341,12 +361,17 @@ export function subagentResultForRun(
 }
 
 function resultOfRun(
-  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns">,
+  projection: Pick<
+    OrchestrationV2ThreadProjection,
+    "messages" | "turnItems" | "runs" | "providerTurns"
+  >,
   run: OrchestrationV2Run,
+  resolvedCut?: ReturnType<typeof restartCutView>,
 ): {
   readonly text: string;
   readonly messageId: OrchestrationV2ConversationMessage["id"] | null;
   readonly turnItemId: OrchestrationV2TurnItem["id"] | null;
+  readonly restartNote: string | null;
 } {
   const turnItem =
     projection.turnItems
@@ -385,7 +410,7 @@ function resultOfRun(
       ? (message?.text ?? turnItem.text)
       : undefined;
   const report = message?.text ?? turnItem?.text;
-  const text =
+  const resultText =
     (failure?.type === "error"
       ? reportBeforeFailure === undefined
         ? failure.failure.message
@@ -399,15 +424,65 @@ function resultOfRun(
           ? "Child task completed without an assistant result."
           : `Child task ended with status ${run.status}.`),
     );
+  const cut = resolvedCut ?? restartCutView(run, projection.runs);
+  const restartNote =
+    cut !== undefined
+      ? cut.state === "declined"
+        ? `A server restart cut this task and it was not continued: ${cut.reason}`
+        : cut.state === "continuation_pending"
+          ? "A server restart cut this task; its continuation is pending."
+          : "A server restart cut this task; its continuation started."
+      : run.restartContinuationOfRunId !== undefined &&
+          ["completed", "failed", "cancelled", "interrupted"].includes(run.status)
+        ? `A server restart cut this task; its continuation ${run.status} ${run.startedAt === null ? "before starting" : "after starting"}.`
+        : null;
+  let partial = message?.text ?? turnItem?.text;
+  if (restartNote !== null && run.startedAt === null && partial === undefined) {
+    const sources = restartResultRunIds(projection.runs, [run.id]).filter((id) => id !== run.id);
+    for (const sourceId of sources) {
+      const sourceMessage = projection.messages
+        .filter(
+          (candidate) =>
+            candidate.runId === sourceId &&
+            candidate.role === "assistant" &&
+            candidate.text.trim().length > 0,
+        )
+        .toSorted(
+          (a, b) => DateTime.toEpochMillis(b.updatedAt) - DateTime.toEpochMillis(a.updatedAt),
+        )[0];
+      const sourceItem = projection.turnItems
+        .filter(
+          (item): item is Extract<OrchestrationV2TurnItem, { type: "assistant_message" }> =>
+            item.runId === sourceId &&
+            item.type === "assistant_message" &&
+            item.text.trim().length > 0,
+        )
+        .toSorted((a, b) => b.ordinal - a.ordinal)[0];
+      partial = sourceMessage?.text ?? sourceItem?.text;
+      if (partial !== undefined) break;
+    }
+  }
   const executedModel = latestProviderTurnForAttempt(
     projection.providerTurns,
     run.activeAttemptId,
   )?.model;
+  const modelText =
+    executedModel === undefined
+      ? resultText
+      : withExecutedModelNote(resultText, run.modelSelection.model, executedModel);
+  const text =
+    restartNote === null
+      ? modelText
+      : run.restartContinuationOfRunId !== undefined &&
+          run.startedAt !== null &&
+          run.status !== "cancelled"
+        ? `${restartNote}\n\n${modelText}`
+        : partial === undefined
+          ? restartNote
+          : `${restartNote}\n\nLast output before the restart:\n${partial}`;
   return {
-    text:
-      executedModel === undefined
-        ? text
-        : withExecutedModelNote(text, run.modelSelection.model, executedModel),
+    text,
+    restartNote,
     messageId: failure === undefined ? (message?.id ?? turnItem?.messageId ?? null) : null,
     turnItemId: failure?.id ?? turnItem?.id ?? null,
   };
@@ -474,7 +549,14 @@ export function delegatedTaskProgress(
       backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
     );
   const resultRun = workRuns
-    .filter((run) => terminal(run.status) && (run.startedAt !== null || run.ordinal === 1))
+    .filter(
+      (run) =>
+        terminal(run.status) &&
+        (run.startedAt !== null ||
+          run.ordinal === 1 ||
+          run.restartContinuationOfRunId !== undefined ||
+          (run.status === "cancelled" && run.restartCut !== undefined)),
+    )
     .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
   return {
     state:
