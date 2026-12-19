@@ -82,7 +82,10 @@ export const consumerAccepted = Effect.fn("AttachmentStaging.consumerAccepted")(
     return false;
   const threads = yield* Effect.serviceOption(Threads.ThreadManagementService);
   if (Option.isNone(threads)) return false;
-  const records = yield* threads.value.getThreadRecords(ThreadId.make(threadId), ["messages"]);
+  const records = yield* threads.value.getThreadRecords(ThreadId.make(threadId), ["messages"], {
+    messageAttachmentId: claimedId,
+    recentMessageLimit: 1,
+  });
   return records.messages.some((message) =>
     message.attachments.some((attachment) => attachment.id === claimedId),
   );
@@ -364,7 +367,9 @@ const make = Effect.gen(function* () {
         const threads = yield* Effect.serviceOption(Threads.ThreadManagementService);
         if (scope.thread === undefined || Option.isNone(threads)) return yield* denied();
         const records = yield* threads.value
-          .getThreadRecords(scope.thread.threadId, ["messages"])
+          .getThreadRecords(scope.thread.threadId, ["messages"], {
+            messageAttachmentId: attachment.id,
+          })
           .pipe(Effect.mapError(unavailable));
         if (
           !records.messages.some((message) =>

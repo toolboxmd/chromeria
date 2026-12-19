@@ -1,10 +1,14 @@
+import * as Effect from "effect/Effect";
+import type { ProjectionStoreV2Shape } from "../../orchestration-v2/ProjectionStore.ts";
 import type {
+  ThreadId,
   OrchestrationV2DomainEvent,
   OrchestrationV2StoredEvent,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import {
   deriveAssistantReplyRunFacts,
+  isExactNoReplyMarker,
   isFailedSendToUserToolItem,
   presentAssistantReply,
   type AssistantReplyRunFactEntry,
@@ -51,33 +55,33 @@ export function createNarrationState(
   initialCursor: number,
   initialTurnItems?: ReadonlyArray<OrchestrationV2TurnItem> | undefined,
 ): PromachosVoiceNarrationState {
-  const observedRunStarts = new Set<string>();
-  const runsWithUserMessage = new Set<string>();
-  const runsWithFailedSendToUser = new Set<string>();
-  if (initialTurnItems !== undefined) {
-    for (const item of initialTurnItems) {
-      if (item.runId === null) continue;
-      observedRunStarts.add(item.runId);
-      if (item.type === "user_message" && item.createdBy === "user") {
-        runsWithUserMessage.add(item.runId);
-      }
-      if (isFailedSendToUserToolItem(item)) {
-        runsWithFailedSendToUser.add(item.runId);
-      }
-    }
-  }
-  return {
+  const state: PromachosVoiceNarrationState = {
     cursor: initialCursor,
     initialCursor,
     seededFromSnapshot: initialTurnItems !== undefined,
     seenItemStates: new Map(),
     seenRunStatuses: new Map(),
-    observedRunStarts,
-    runsWithUserMessage,
-    runsWithFailedSendToUser,
+    observedRunStarts: new Set(),
+    runsWithUserMessage: new Set(),
+    runsWithFailedSendToUser: new Set(),
     runsWithRealReply: new Set(),
     runsWithMarkerOnlyReply: new Set(),
   };
+  if (initialTurnItems) rememberRunFacts(state, initialTurnItems);
+  return state;
+}
+
+function rememberRunFacts(
+  state: PromachosVoiceNarrationState,
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+) {
+  for (const item of items) {
+    if (item.runId === null) continue;
+    state.observedRunStarts.add(item.runId);
+    if (item.type === "user_message" && item.createdBy === "user")
+      state.runsWithUserMessage.add(item.runId);
+    if (isFailedSendToUserToolItem(item)) state.runsWithFailedSendToUser.add(item.runId);
+  }
 }
 
 /**
@@ -255,4 +259,45 @@ function formatTurnItemForNarration(
     default:
       return null;
   }
+}
+
+// A voice call can join arbitrarily far into a run. Only an exact marker needs
+// facts from before the event cursor, and a recent timeline page can miss them.
+export function makeThreadNarrator(
+  projections: ProjectionStoreV2Shape,
+  threadId: ThreadId,
+  cursor: number,
+) {
+  const state = createNarrationState(cursor);
+  return Effect.fnUntraced(function* (stored: OrchestrationV2StoredEvent) {
+    const event = stored.event;
+    if (
+      stored.sequence > state.cursor &&
+      event.type === "turn-item.updated" &&
+      event.payload.type === "assistant_message" &&
+      event.payload.status === "completed" &&
+      isExactNoReplyMarker(event.payload.text)
+    ) {
+      const runId = event.payload.runId;
+      if (
+        runId !== null &&
+        cursor > 0 &&
+        !state.observedRunStarts.has(runId) &&
+        !state.runsWithUserMessage.has(runId) &&
+        !state.runsWithFailedSendToUser.has(runId)
+      ) {
+        const records = yield* projections
+          .getThreadRecords(threadId, ["turnItems"], {
+            turnItemRunId: runId,
+            replyFactCandidatesOnly: true,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (records !== null) {
+          state.observedRunStarts.add(runId);
+          rememberRunFacts(state, records.turnItems);
+        }
+      }
+    }
+    return formatThreadEventForNarration(stored, state);
+  });
 }

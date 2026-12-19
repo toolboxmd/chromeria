@@ -15,7 +15,6 @@ import {
 } from "../persistence/OrchestrationEventStore.ts";
 import {
   compactSettledToolOutputs,
-  type CompactionCursor,
   runBoundedIncrementalVacuum,
 } from "./forkProjectionCompaction.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -103,7 +102,6 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
   ProjectionMaintenanceV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const compactionCursor: CompactionCursor = {};
 
     const writeMetadata = (name: string, sequence: number, at: DateTime.Utc) => sql`
       INSERT INTO orchestration_v2_projection_metadata (
@@ -885,12 +883,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           yield* writeMetadata(LEGACY_RECEIPTS_THROUGH, legacy.legacyReceiptsThrough, now);
         }
 
-        const compactedItemCount = yield* compactSettledToolOutputs(
-          sql,
-          now,
-          betweenPages,
-          compactionCursor,
-        );
+        const compactedItemCount = yield* compactSettledToolOutputs(sql, now, betweenPages, {
+          offline,
+          drain: true,
+        });
         if (
           deletedEventCount > 0 ||
           legacy.deletedReceiptCount > 0 ||

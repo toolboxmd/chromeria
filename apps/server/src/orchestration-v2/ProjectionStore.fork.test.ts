@@ -674,6 +674,31 @@ it.layer(layerTest)("ProjectionStoreV2 fork", (it) => {
           },
         });
         yield* check([pending(second), pending(third), localPending]);
+        for (const owner of [memory, store]) {
+          const edges = yield* owner.getThreadRecords(parent, ["subagents"], {
+            delegationEdgesOnly: true,
+          });
+          assert.deepEqual(
+            edges.subagents.map((task) => task.id).toSorted(),
+            [second.id, third.id, localId].toSorted(),
+          );
+          const native = yield* owner.getThreadRecords(parent, ["subagents", "runs"], {
+            subagentChildThreadIds: [localChild],
+            runStatuses: ["queued"],
+          });
+          assert.deepEqual(
+            native.subagents.map((task) => task.id),
+            [localId],
+          );
+          assert.deepEqual(native.runs, []);
+          const remote = yield* owner.getThreadRecords(parent, ["subagents"], {
+            subagentIds: [second.id],
+          });
+          assert.deepEqual(
+            remote.subagents.map((task) => task.id),
+            [second.id],
+          );
+        }
       }),
   );
 

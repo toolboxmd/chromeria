@@ -11,7 +11,7 @@ const PREVIEW_TAIL_BYTES = 3072;
 const COMPACT_BATCH_SIZE = 50;
 const COMPACT_MAX_ITEMS_PER_PASS = 500;
 const COMPACT_MAX_THREADS_PER_PASS = 50;
-export type CompactionCursor = {
+type CompactionCursor = {
   threadId?: string;
   item?: { ordinal: number; turn_item_id: string };
 };
@@ -107,7 +107,45 @@ export const compactSettledToolOutputs = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   now: DateTime.Utc,
   betweenPages: Effect.Effect<void> = Effect.void,
-  cursor: CompactionCursor = {},
+  options: { offline?: boolean; drain?: boolean } = {},
+): Effect.fn.Return<number, SqlError.SqlError> {
+  yield* sql`CREATE TABLE IF NOT EXISTS fork_tool_output_cursor (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1), thread_id TEXT NOT NULL,
+    ordinal INTEGER, turn_item_id TEXT
+  )`;
+  // Doctor must also visit items that settled behind the background cursor.
+  const [saved] = options.offline
+    ? []
+    : yield* sql<{
+        thread_id: string;
+        ordinal: number | null;
+        turn_item_id: string | null;
+      }>`SELECT thread_id, ordinal, turn_item_id FROM fork_tool_output_cursor WHERE singleton = 1`;
+  const cursor: CompactionCursor = {};
+  if (saved) {
+    cursor.threadId = saved.thread_id;
+    if (saved.ordinal !== null && saved.turn_item_id !== null)
+      cursor.item = { ordinal: saved.ordinal, turn_item_id: saved.turn_item_id };
+  }
+  let total = 0;
+  do {
+    total += yield* compactPass(sql, now, betweenPages, cursor);
+    if (cursor.threadId === undefined) {
+      yield* sql`DELETE FROM fork_tool_output_cursor`;
+      break;
+    }
+    yield* sql`INSERT OR REPLACE INTO fork_tool_output_cursor VALUES
+      (1, ${cursor.threadId}, ${cursor.item?.ordinal ?? null}, ${cursor.item?.turn_item_id ?? null})`;
+    yield* betweenPages;
+  } while (options.offline || options.drain);
+  return total;
+});
+
+const compactPass = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  now: DateTime.Utc,
+  betweenPages: Effect.Effect<void>,
+  cursor: CompactionCursor,
 ): Effect.fn.Return<number, SqlError.SqlError> {
   const cutoffIso = DateTime.formatIso(
     DateTime.makeUnsafe(
@@ -144,7 +182,10 @@ export const compactSettledToolOutputs = Effect.fnUntraced(function* (
           ${cursor.item ? sql`AND (ordinal, turn_item_id) > (${cursor.item.ordinal}, ${cursor.item.turn_item_id})` : sql``}
         ORDER BY ordinal, turn_item_id LIMIT ${limit}
       `.pipe(NodeSqliteClient.readOnly);
-      if (rows.length === 0) break;
+      if (rows.length === 0) {
+        yield* betweenPages;
+        break;
+      }
       scanned += rows.length;
       const updates = rows.flatMap((row) => {
         if (row.payload_json === null) return [];
@@ -169,8 +210,8 @@ export const compactSettledToolOutputs = Effect.fnUntraced(function* (
       const last = rows.at(-1)!;
       cursor.item = { ordinal: last.ordinal, turn_item_id: last.turn_item_id };
       if (scanned === COMPACT_MAX_ITEMS_PER_PASS) return compacted;
-      if (rows.length < limit) break;
       yield* betweenPages;
+      if (rows.length < limit) break;
     }
   }
   delete cursor.item;

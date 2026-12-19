@@ -65,7 +65,7 @@ import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
-import { cancelledBeforeStart } from "../../orchestration-v2/RestartBackgroundNote.ts";
+
 import * as Prism from "../../prism/PrismService.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import { requireSettingsSecret } from "../../secrets/settingsSecretValue.ts";
@@ -87,7 +87,7 @@ import {
   type PromachosVoiceContextmdCueMatch,
 } from "./PromachosVoiceContextmd.ts";
 import { PromachosVoiceMcpBridge } from "./PromachosVoiceMcpBridge.ts";
-import { createNarrationState, formatThreadEventForNarration } from "./PromachosVoiceNarration.ts";
+import { makeThreadNarrator } from "./PromachosVoiceNarration.ts";
 import {
   buildPromachosVoiceSystemInstruction,
   PROMACHOS_VOICE_TOOL_DECLARATIONS,
@@ -317,16 +317,8 @@ const make = Effect.gen(function* () {
   });
 
   const latestActiveOrCompletedRun = (threadId: ThreadId) =>
-    projections.getThreadRecords(threadId, ["runs"]).pipe(
-      Effect.map((records) =>
-        records.runs.findLast(
-          (run) =>
-            run.status !== "rolled_back" &&
-            run.status !== "queued" &&
-            run.status !== "cancelled" &&
-            !cancelledBeforeStart(run),
-        ),
-      ),
+    projections.getThreadRecords(threadId, ["runs"], { latestNonCancelledRunOnly: true }).pipe(
+      Effect.map(({ runs }) => runs[0]),
       Effect.orElseSucceed(() => undefined),
     );
 
@@ -525,11 +517,10 @@ const make = Effect.gen(function* () {
       return yield* receiptRecoverySemaphore.withPermits(1)(
         Effect.gen(function* () {
           const receiptTurnItemId = TurnItemId.make(`voice-call:${call.callId}`);
-          const existingRecords = yield* projections
-            .getThreadRecords(call.threadId, ["turnItems"])
+          const existing = yield* projections
+            .getTurnItem({ threadId: call.threadId, itemId: receiptTurnItemId })
             .pipe(Effect.orElseSucceed(() => null));
-          const alreadyInChat =
-            existingRecords?.turnItems.some((item) => item.id === receiptTurnItemId) ?? false;
+          const alreadyInChat = existing !== null;
 
           let receiptDurablyWritten = alreadyInChat;
           if (!alreadyInChat) {
@@ -2220,19 +2211,13 @@ const make = Effect.gen(function* () {
         yield* emitState("listening");
 
         // 3. Cursor-tracked thread event narration fiber.
-        const initialTurnItems = yield* projections
-          .getThreadRecords(binding.threadId, ["turnItems"])
-          .pipe(
-            Effect.map((records) => records.turnItems),
-            Effect.orElseSucceed(() => undefined),
-          );
-        const narrationState = createNarrationState(initialEventCursor, initialTurnItems);
+        const narrate = makeThreadNarrator(projections, binding.threadId, initialEventCursor);
         const narrationFiber = yield* eventSink
           .stream({ threadId: binding.threadId, afterSequence: initialEventCursor })
           .pipe(
             Stream.runForEach((stored) =>
               Effect.gen(function* () {
-                const text = formatThreadEventForNarration(stored, narrationState);
+                const text = yield* narrate(stored);
                 if (text === null) return;
                 yield* touchActivity;
                 const upstream = yield* getActiveUpstream;

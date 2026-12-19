@@ -1,3 +1,9 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
+import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -275,11 +281,17 @@ it.effect(
   "does not starve eligible oversized outputs behind >500 large-input small-output items",
   () =>
     Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-compaction-" });
+      const dbPath = path.join(dir, "statev2.sqlite");
       const now = DateTime.makeUnsafe("2026-12-16T00:00:00.000Z");
-      const oldIso = "2026-11-01T00:00:00.000Z";
+      yield* TestClock.setTime(DateTime.toEpochMillis(now));
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const oldIso = "2026-11-01T00:00:00.000Z";
 
-      yield* sql`
+        yield* sql`
         INSERT INTO orchestration_v2_projection_threads (
           thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
           created_at, updated_at, archived_at, deleted_at, payload_json
@@ -297,18 +309,18 @@ it.effect(
         )
       `;
 
-      const largeInputPayload = JSON.stringify({
-        id: "big-input",
-        type: "dynamic_tool",
-        toolName: "write_file",
-        input: { content: "A".repeat(10_000) },
-        output: "ok",
-      });
-      yield* sql.withTransaction(
-        Effect.forEach(
-          Array.from({ length: 520 }, (_, i) => i),
-          (i) =>
-            sql`
+        const largeInputPayload = JSON.stringify({
+          id: "big-input",
+          type: "dynamic_tool",
+          toolName: "write_file",
+          input: { content: "A".repeat(10_000) },
+          output: "ok",
+        });
+        yield* sql.withTransaction(
+          Effect.forEach(
+            Array.from({ length: 520 }, (_, i) => i),
+            (i) =>
+              sql`
               INSERT INTO orchestration_v2_projection_turn_items (
                 thread_id, turn_item_id, run_id, ordinal, type, status, updated_at, inline_work_output, payload_json
               ) VALUES (
@@ -316,12 +328,12 @@ it.effect(
                 ${oldIso}, 0, ${largeInputPayload}
               )
             `,
-          { discard: true },
-        ),
-      );
+            { discard: true },
+          ),
+        );
 
-      for (const id of ["eligible-1", "eligible-2"]) {
-        yield* sql`
+        for (const id of ["eligible-1", "eligible-2"]) {
+          yield* sql`
           INSERT INTO orchestration_v2_projection_turn_items (
             thread_id, turn_item_id, run_id, ordinal, type, status, updated_at, inline_work_output, payload_json
           ) VALUES (
@@ -335,28 +347,46 @@ it.effect(
             })}
           )
         `;
-      }
+        }
 
-      const replaceOutput = sql`
+        assert.equal(yield* compactSettledToolOutputs(sql, now), 0);
+      }).pipe(Effect.provide(Sqlite.layerFromPath(dbPath)));
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const replaceOutput = sql`
         UPDATE orchestration_v2_projection_turn_items SET payload_json = '{"output":"newer"}'
         WHERE turn_item_id = 'eligible-1'
       `.pipe(Effect.orDie, Effect.asVoid);
-      const cursor = {};
-      assert.equal(yield* compactSettledToolOutputs(sql, now, Effect.void, cursor), 0);
-      const race: Statement.Transformer = (statement) =>
-        statement.compile()[0].includes("UPDATE orchestration_v2_projection_turn_items")
-          ? replaceOutput.pipe(
-              Effect.provideService(Statement.CurrentTransformer, (s) => Effect.succeed(s)),
-              Effect.as(statement),
-            )
-          : Effect.succeed(statement);
-      const count = yield* compactSettledToolOutputs(sql, now, Effect.void, cursor).pipe(
-        Effect.provideService(Statement.CurrentTransformer, race),
-      );
-      assert.equal(count, 1);
-      const [saved] =
-        yield* sql`SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'eligible-1'`;
-      assert.equal(saved?.payload_json, '{"output":"newer"}');
-      assert.equal(yield* compactSettledToolOutputs(sql, now), 0);
-    }).pipe(Effect.provide(Sqlite.layerMemory)),
+
+        const race: Statement.Transformer = (statement) =>
+          statement.compile()[0].includes("UPDATE orchestration_v2_projection_turn_items")
+            ? replaceOutput.pipe(
+                Effect.provideService(Statement.CurrentTransformer, (s) => Effect.succeed(s)),
+                Effect.as(statement),
+              )
+            : Effect.succeed(statement);
+        const count = yield* compactSettledToolOutputs(sql, now).pipe(
+          Effect.provideService(Statement.CurrentTransformer, race),
+        );
+        assert.equal(count, 1);
+        const [saved] =
+          yield* sql`SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'eligible-1'`;
+        assert.equal(saved?.payload_json, '{"output":"newer"}');
+        yield* sql`UPDATE orchestration_v2_projection_turn_items
+        SET payload_json = ${JSON.stringify({ type: "dynamic_tool", toolName: "preview_snapshot", output: { text: makeLargeOutput("snapshot") } })}
+        WHERE turn_item_id LIKE 'large-input-%'`;
+      }).pipe(Effect.provide(Sqlite.layerFromPath(dbPath)));
+
+      const doctor = yield* DatabaseMaintenance.DatabaseMaintenance;
+      yield* doctor.compact(dbPath, yield* doctor.inspect(dbPath));
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const [result] =
+          yield* sql`SELECT count(*) AS compacted FROM orchestration_v2_projection_turn_items
+          WHERE type='dynamic_tool' AND length(CAST(json_extract(payload_json,'$.output') AS BLOB)) <= ${SETTLED_TOOL_OUTPUT_MAX_BYTES}
+          AND json_extract(payload_json,'$.output') LIKE '%compacted%'`;
+        assert.equal(result?.compacted, 520);
+      }).pipe(Effect.provide(Sqlite.layerFromPath(dbPath)));
+    }).pipe(Effect.provide(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
 );

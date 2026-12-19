@@ -956,6 +956,13 @@ it.effect.each([layerTest, ProjectionStore.layerMemory])(
         records.runs.map((run) => run.id),
         ["run:idle-compaction:rolled-back", "run:idle-compaction:4"],
       );
+      const receiptOwner = yield* store.getThreadRecords(threadId, ["runs"], {
+        latestNonCancelledRunOnly: true,
+      });
+      assert.deepEqual(
+        receiptOwner.runs.map((run) => run.id),
+        ["run:idle-compaction:4"],
+      );
       // Fork: query plans exist only in the SQLite store; the memory store runs the same reads.
       const sqlClient = yield* Effect.serviceOption(SqlClient.SqlClient);
       if (Option.isSome(sqlClient)) {
@@ -5802,6 +5809,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]) {
         assert.deepEqual(yield* readMessageIds(filter), [lastMessageId, firstMessageId]);
       }
+      assert.deepEqual(yield* readMessageIds({ messageAttachmentId: "absent" }), []);
       assert.deepEqual(yield* readMessageIds({ messageIds: [] }), []);
       assert.deepEqual(yield* readMessageIds({ messageIds: [firstMessageId] }), [firstMessageId]);
       yield* sql`
@@ -5931,6 +5939,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           .subagents,
         [],
       );
+      const edges = yield* projectionStore.getThreadRecords(threadId, ["subagents"], {
+        delegationEdgesOnly: true,
+      });
+      assert.deepEqual(edges.subagents, []);
       const subagentPage = yield* historyPage(
         threadId,
         encodeThreadHistoryCursor({
@@ -6009,6 +6021,17 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.strictEqual(outputScans, 0);
         assert.deepEqual(yield* read(), page);
       }
+      const digest = yield* recordPageStatements(
+        projectionStore.getTimelinePage(threadId, {
+          beforePosition: Number.POSITIVE_INFINITY,
+          view: "activity",
+          limit: 100,
+        }),
+      );
+      assert.deepEqual(
+        digest.items.map((row) => row.item.ordinal),
+        ordinalsFrom(901, 100),
+      );
       for (const [view, ordinals] of [
         ["activity", ordinalsFrom(902, 20)],
         ["messages", [1000]],

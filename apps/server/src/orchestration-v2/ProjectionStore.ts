@@ -544,6 +544,7 @@ const PROMPT_NARROWING_BLOCKING_FILTERS = [
   "scheduledRunMessageId",
   "runStatuses",
   "latestRunLimit",
+  "latestNonCancelledRunOnly",
   "turnItemRunId",
   "turnItemRunIds",
   "turnItemNodeIds",
@@ -568,6 +569,9 @@ export interface ProjectionRecordFilter {
   /** User messages that are monitor notifications or delegated-completion wakes, through their partial index. */
   readonly delegatedTaskMessagesOnly?: true;
   readonly turnItemRunId?: RunId;
+  readonly messageAttachmentId?: string;
+  readonly delegationEdgesOnly?: true;
+  readonly latestNonCancelledRunOnly?: true;
   readonly messageIds?: ReadonlyArray<MessageId>;
   readonly messageRunIds?: ReadonlyArray<RunId>;
   readonly turnItemRunIds?: ReadonlyArray<RunId | null>;
@@ -607,6 +611,7 @@ export interface ProjectionRecordFilter {
   readonly nodeIds?: ReadonlyArray<NodeId>;
   readonly nodeRunId?: RunId;
   readonly turnItemRequestIds?: ReadonlyArray<RuntimeRequestId>;
+  readonly replyFactCandidatesOnly?: true;
   readonly turnItemTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
   readonly turnItemStatuses?: ReadonlyArray<OrchestrationV2TurnItem["status"]>;
   /** Keep app-owned tasks, live nodes, attempts of queued or preparing runs and workspace preparation commands. */
@@ -5386,6 +5391,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             : sql``
         }
         ${filter?.turnItemRequestIds === undefined ? sql`` : sql`AND json_extract(payload_json, '$.requestId') IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemRequestIds)}))`}
+        ${
+          filter?.replyFactCandidatesOnly
+            ? sql`AND (type = 'user_message' OR
+          (type = 'dynamic_tool' AND instr(json_extract(payload_json, '$.toolName'), 'send_to_user') > 0))`
+            : sql``
+        }
         ${filter?.turnItemTypes === undefined ? sql`` : sql`AND type IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemTypes)}))`}
         ${filter?.turnItemStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemStatuses)}))`}
         ${filter?.turnItemRunId === undefined ? sql`` : sql`AND run_id = ${filter.turnItemRunId}`}
@@ -6012,8 +6023,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     AND json_extract(payload_json, '$.userMessageId') = ${filter.scheduledRunMessageId}`
               }
               ${
-                filter?.latestRunLimit !== undefined
-                  ? sql`AND run_id IN (
+                filter?.latestNonCancelledRunOnly
+                  ? sql`AND status NOT IN ('cancelled','queued','rolled_back') ORDER BY ordinal DESC LIMIT 1`
+                  : filter?.latestRunLimit !== undefined
+                    ? sql`AND run_id IN (
                       SELECT run_id FROM (
                         SELECT run_id FROM orchestration_v2_projection_runs
                         WHERE thread_id = ${threadId}
@@ -6030,15 +6043,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       }
                     )
                     ORDER BY ordinal ASC`
-                  : filter?.runStatuses === undefined
-                    ? sql`ORDER BY ordinal ASC`
-                    : filter.includeLatestRun !== true && filter.includeLatestExecutedRun !== true
-                      ? // `+ordinal` stops SQLite from walking every run in the (thread_id, ordinal)
-                        // index to skip a sort; a status index reads only matching runs.
-                        sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.runStatuses)}))
+                    : filter?.runStatuses === undefined
+                      ? sql`ORDER BY ordinal ASC`
+                      : filter.includeLatestRun !== true && filter.includeLatestExecutedRun !== true
+                        ? // `+ordinal` stops SQLite from walking every run in the (thread_id, ordinal)
+                          // index to skip a sort; a status index reads only matching runs.
+                          sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.runStatuses)}))
                     ORDER BY +ordinal ASC`
-                      : filter.includeLatestExecutedRun === true
-                        ? sql`AND run_id IN (
+                        : filter.includeLatestExecutedRun === true
+                          ? sql`AND run_id IN (
                       SELECT run_id FROM orchestration_v2_projection_runs
                       WHERE thread_id = ${threadId}
                         AND status IN (SELECT value FROM json_each(${encodeIdList(filter.runStatuses)}))
@@ -6058,7 +6071,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       )
                     )
                     ORDER BY ordinal ASC`
-                        : sql`AND run_id IN (
+                          : sql`AND run_id IN (
                       SELECT run_id FROM orchestration_v2_projection_runs
                       WHERE thread_id = ${threadId}
                         AND status IN (SELECT value FROM json_each(${encodeIdList(filter.runStatuses)}))
@@ -6236,6 +6249,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             SELECT payload_json
             FROM orchestration_v2_projection_subagents AS subagent
             WHERE ${threadColumn(filter?.subagentIds ?? filter?.subagentChildThreadIds)} = ${threadId}
+              ${
+                filter?.delegationEdgesOnly
+                  ? sql`AND origin = 'app_owned' AND status NOT IN ('cancelled','interrupted')
+                AND (child_thread_id IS NOT NULL OR json_extract(payload_json,'$.remoteChild.threadId') IS NOT NULL)
+                AND json_extract(payload_json,'$.completionDelivery.state') IS NOT 'disposed'`
+                  : sql``
+              }
               ${filter?.subagentStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.subagentStatuses)}))`}
               ${filter?.subagentIds === undefined ? sql`` : sql`AND subagent_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentIds)}))`}
               ${filter?.subagentChildThreadIds === undefined ? sql`` : sql`AND child_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentChildThreadIds)}))`}
@@ -6501,6 +6521,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ${filter?.messageRunIds === undefined ? recentRunIndex("messages_run_idx") : sql`INDEXED BY orchestration_v2_projection_messages_run_idx`}
                 WHERE ${recentRunIds === null ? threadColumn(filter?.messageIds) : sql.literal("thread_id")} = ${threadId}
                   ${inRecentRuns("run_id")}
+                  ${
+                    filter?.messageAttachmentId === undefined
+                      ? sql``
+                      : sql`AND EXISTS (
+                    SELECT 1 FROM json_each(payload_json, '$.attachments') AS attachment
+                    WHERE json_extract(attachment.value, '$.id') = ${filter.messageAttachmentId}
+                  )`
+                  }
                   ${filter?.messageIds === undefined ? sql`` : sql`AND message_id IN (SELECT value FROM json_each(${encodeIdList(filter.messageIds)}))`}
                   ${filter?.messageRoles === undefined ? sql`` : sql`AND role IN (SELECT value FROM json_each(${encodeIdList(filter.messageRoles)}))`}
                   ${filter?.monitorNotificationsOnly === true ? sql`AND json_extract(payload_json, '$.notification.source.kind') = 'monitor'` : sql``}
@@ -15888,6 +15916,11 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
           const projection = (yield* Ref.get(replayState)).projections.get(threadId);
           if (projection === undefined)
             return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+          const latestNonCancelled = filter?.latestNonCancelledRunOnly
+            ? projection.runs.findLast(
+                (run) => !["cancelled", "queued", "rolled_back"].includes(run.status),
+              )
+            : undefined;
           const latestRun = projection.runs
             .filter((run) => run.status !== "cancelled" || run.startedAt !== null)
             .reduce<OrchestrationV2Run | undefined>(
@@ -15905,23 +15938,30 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
               (filter?.providerTurnStatuses === undefined ||
                 filter.providerTurnStatuses.includes(row.status)),
           );
+          const messages = projection.messages.filter(
+            (row) =>
+              (filter?.messageRunIds === undefined ||
+                (row.runId !== null && filter.messageRunIds.includes(row.runId))) &&
+              (filter?.messageAttachmentId === undefined ||
+                row.attachments.some((a) => a.id === filter.messageAttachmentId)) &&
+              (filter?.messageIds === undefined || filter.messageIds.includes(row.id)) &&
+              (filter?.messageRoles === undefined || filter.messageRoles.includes(row.role)) &&
+              (filter?.monitorNotificationsOnly !== true ||
+                row.notification?.source.kind === "monitor") &&
+              (filter?.delegatedTaskMessagesOnly !== true ||
+                (row.role === "user" &&
+                  (row.notification?.source.kind === "monitor" ||
+                    row.delegatedCompletion !== undefined))),
+          );
           const selected = {
             ...projection,
-            messages: projection.messages.filter(
-              (row) =>
-                (filter?.messageRunIds === undefined ||
-                  (row.runId !== null && filter.messageRunIds.includes(row.runId))) &&
-                (filter?.messageIds === undefined || filter.messageIds.includes(row.id)) &&
-                (filter?.messageRoles === undefined || filter.messageRoles.includes(row.role)) &&
-                (filter?.monitorNotificationsOnly !== true ||
-                  row.notification?.source.kind === "monitor") &&
-                (filter?.delegatedTaskMessagesOnly !== true ||
-                  (row.role === "user" &&
-                    (row.notification?.source.kind === "monitor" ||
-                      row.delegatedCompletion !== undefined))),
-            ),
+            messages:
+              filter?.recentMessageLimit === undefined
+                ? messages
+                : messages.slice(Math.max(0, messages.length - filter.recentMessageLimit)),
             runs: projection.runs.filter(
               (row) =>
+                (!filter?.latestNonCancelledRunOnly || row === latestNonCancelled) &&
                 (filter?.runIds === undefined || filter.runIds.includes(row.id)) &&
                 (filter?.runStatuses === undefined ||
                   filter.runStatuses.includes(row.status) ||
@@ -15956,6 +15996,14 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
             ),
             subagents: projection.subagents.filter(
               (row) =>
+                (filter?.subagentChildThreadIds === undefined ||
+                  (row.childThreadId !== null &&
+                    filter.subagentChildThreadIds.includes(row.childThreadId))) &&
+                (!filter?.delegationEdgesOnly ||
+                  (row.origin === "app_owned" &&
+                    !["cancelled", "interrupted"].includes(row.status) &&
+                    row.completionDelivery?.state !== "disposed" &&
+                    (row.childThreadId !== null || row.remoteChild?.threadId !== undefined))) &&
                 (filter?.subagentIds === undefined || filter.subagentIds.includes(row.id)) &&
                 (filter?.subagentRunIds === undefined ||
                   (row.runId !== null && filter.subagentRunIds.includes(row.runId))) &&
@@ -15982,6 +16030,9 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
                   filter.turnItemRunIds.includes(row.runId)) &&
                 (filter?.turnItemNodeIds === undefined ||
                   (row.nodeId !== null && filter.turnItemNodeIds.includes(row.nodeId))) &&
+                (!filter?.replyFactCandidatesOnly ||
+                  row.type === "user_message" ||
+                  (row.type === "dynamic_tool" && row.toolName?.includes("send_to_user"))) &&
                 (filter?.turnItemTypes === undefined || filter.turnItemTypes.includes(row.type)) &&
                 (filter?.turnItemStatuses === undefined ||
                   filter.turnItemStatuses.includes(row.status)) &&
