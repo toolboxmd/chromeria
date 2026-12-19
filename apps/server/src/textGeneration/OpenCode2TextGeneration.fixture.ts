@@ -11,6 +11,45 @@ export const OPENCODE2_TITLE_GENERATION: ReadonlyArray<ProviderReplayEntry> = [
       event: { id: "evt_0f137a1d2001lU10ZRa5EiLHAw", type: "server.connected", data: {} },
     },
   },
+  { type: "expect_outbound", frame: { type: "model.list", input: "<any>" } },
+  {
+    type: "emit_inbound",
+    frame: {
+      type: "sdk.response",
+      operation: "model.list",
+      data: {
+        location: { directory: "/work" },
+        data: [
+          {
+            id: "space-bunny-free",
+            modelID: "space-bunny-free",
+            providerID: "opencode",
+            name: "Space Bunny Free",
+            compatibility: { reasoningField: "reasoning_content" },
+            package: "@opencode/ai/providers/openai-compatible",
+            settings: {
+              apiKey: "public",
+              baseURL: "https://opencode.ai/zen/v1",
+              provider: "opencode",
+            },
+            capabilities: { tools: true, input: ["text", "image", "video"], output: ["text"] },
+            variants: [
+              { id: "low", settings: { reasoningEffort: "low" } },
+              { id: "medium", settings: { reasoningEffort: "medium" } },
+              { id: "high", settings: { reasoningEffort: "high" } },
+              { id: "xhigh", settings: { reasoningEffort: "xhigh" } },
+              { id: "max", settings: { reasoningEffort: "max" } },
+            ],
+            time: { released: 1790121600000 },
+            cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
+            status: "active",
+            enabled: true,
+            limit: { context: 1048576, input: 524288, output: 524288 },
+          },
+        ],
+      },
+    },
+  },
   {
     type: "expect_outbound",
     label: "session.create",
@@ -19,7 +58,7 @@ export const OPENCODE2_TITLE_GENERATION: ReadonlyArray<ProviderReplayEntry> = [
       input: {
         title: "T3 Code generateThreadTitle",
         location: { directory: "<any>" },
-        model: { providerID: "opencode", id: "big-pickle" },
+        model: { providerID: "opencode", id: "space-bunny-free", variant: "medium" },
         permissions: [{ action: "*", resource: "*", effect: "ask" }],
       },
     },
@@ -34,7 +73,7 @@ export const OPENCODE2_TITLE_GENERATION: ReadonlyArray<ProviderReplayEntry> = [
         data: {
           id: "ses_f0ec85cf6ffebfalpvV2E9nocu",
           projectID: "global",
-          model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+          model: { id: "space-bunny-free", providerID: "opencode", variant: "medium" },
           cost: 0,
           tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
           time: { created: 1790753350431, updated: 1790753350431 },
@@ -64,7 +103,7 @@ export const OPENCODE2_TITLE_GENERATION: ReadonlyArray<ProviderReplayEntry> = [
           subpath: "",
           title: "T3 Code generateThreadTitle",
           permissions: [{ action: "*", resource: "*", effect: "ask" }],
-          model: { id: "big-pickle", providerID: "opencode" },
+          model: { id: "space-bunny-free", providerID: "opencode" },
         },
         durable: { aggregateID: "ses_f0ec85cf6ffebfalpvV2E9nocu", seq: 0, version: 1 },
       },
@@ -212,7 +251,7 @@ export const OPENCODE2_TITLE_GENERATION: ReadonlyArray<ProviderReplayEntry> = [
         data: {
           sessionID: "ses_f0ec85cf6ffebfalpvV2E9nocu",
           agent: "build",
-          model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+          model: { id: "space-bunny-free", providerID: "opencode", variant: "medium" },
           assistantMessageID: "msg_0f137a376001CNO3tIF0OHqFsx",
           snapshot: "5ecf8511987b833d27b391b832f802775c5ca199",
           started: 1790753350567,

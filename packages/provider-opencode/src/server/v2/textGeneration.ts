@@ -77,7 +77,7 @@ const runOnServer = Effect.fn("Opencode2TextGeneration.runOnServer")(function* (
       detail: "OpenCode model selection must use the 'provider/model' format.",
     });
   }
-  const variant = OpenCodeRuntime.openCodeVariant(input.modelSelection);
+  const selected = OpenCodeRuntime.openCodeVariant(input.modelSelection);
   const outcome = yield* Deferred.make<Outcome>();
   let sessionId: string | undefined;
   const texts = new Map<string, string>();
@@ -155,9 +155,28 @@ const runOnServer = Effect.fn("Opencode2TextGeneration.runOnServer")(function* (
   // The limit covers creating the session and sending the prompt as well, since
   // either request can stall while the event stream stays connected.
   const generate = Effect.gen(function* () {
+    const location = Location.PublicRef.make({ directory: AbsolutePath.make(input.cwd) });
+    const variant =
+      selected ??
+      (yield* client.model.list({ location }).pipe(
+        Effect.timeout("5 seconds"),
+        Effect.map(({ data }) => {
+          const model = data.find(
+            (entry) => entry.providerID === parsed.providerID && entry.id === parsed.modelID,
+          );
+          return (
+            model &&
+            OpenCodeRuntime.inferDefaultVariant(
+              parsed.providerID,
+              new Set(model.variants.map((item) => item.id)),
+            )
+          );
+        }),
+        Effect.orElseSucceed(() => undefined),
+      ));
     const session = yield* client.session.create({
       title: `T3 Code ${input.operation}`,
-      location: Location.PublicRef.make({ directory: AbsolutePath.make(input.cwd) }),
+      location,
       model: Model.Ref.make({
         providerID: Provider.ID.make(parsed.providerID),
         id: Model.ID.make(parsed.modelID),
