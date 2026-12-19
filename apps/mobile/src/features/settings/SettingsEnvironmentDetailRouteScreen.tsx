@@ -4,8 +4,13 @@ import { serverUpdateFailureText } from "@t3tools/client-runtime/state/server";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { useAtom, useAtomValue } from "@effect/atom-react";
+import { PeerGrantSettings } from "./PeerGrantSettings";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import { AuthProvidersManageScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import {
+  AuthProvidersManageScope,
+  AuthAccessReadScope,
+  AuthOrchestrationReadScope,
+} from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -100,6 +105,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
     ) ?? false;
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const canReadAccess = useEnvironmentScope(environmentId, AuthAccessReadScope);
   // Provider updates run concurrently on the server; only environment-wide actions wait for them.
   const providerUpdateBlocked = !connected || pending !== null || running;
   const busy = providerUpdateBlocked || providerBusy || updatingProviders.size > 0;
@@ -240,6 +246,9 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                 }
               />
             </SettingsSection>
+            {connected && canReadAccess && capabilities?.peerAuthority === 1 ? (
+              <PeerGrantSettings environmentId={environmentId} />
+            ) : null}
             <EnvironmentRoutesSection
               environmentId={environmentId}
               connected={connected}

@@ -1,6 +1,7 @@
 import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  delegatedRoleLine,
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpInteractionMode,
@@ -125,13 +126,6 @@ export function refuseAgentModePick(input: {
       );
 }
 
-/** `options` without the agent's own mode, for work that starts where only full access may pick one. */
-export const withoutAgentModePicks = (
-  options: ReadonlyArray<ProviderOptionSelection> | undefined,
-  descriptors: ReadonlyArray<ProviderOptionDescriptor>,
-): ReadonlyArray<ProviderOptionSelection> | undefined =>
-  options?.filter((selection) => !isAgentModePick(selection, descriptors));
-
 /** Every option a provider instance advertises, across its models. */
 export const providerOptionDescriptors = (
   provider:
@@ -149,10 +143,14 @@ export const providerOptionDescriptors = (
 
 /** The task as its child receives it, with the role the caller asked for. */
 export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
-  // Providers run a native slash command only when the prompt starts with one.
-  return input.role === undefined ||
-    input.role === "general" ||
-    SLASH_COMMAND_PATTERN.test(input.task.trimStart())
+  // Fork: Children assigned by default need their role so they do the work directly.
+  const role =
+    input.prismRole === "computer-use" ||
+    input.prismRole === "writer" ||
+    input.prismRole === "auditor"
+      ? input.prismRole
+      : input.role;
+  return input.bare !== undefined || role === undefined || role === "general" || SLASH_COMMAND_PATTERN.test(input.task.trimStart())
     ? input.task
-    : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
+    : `${delegatedRoleLine(role)}${input.task}`;
 }

@@ -16,7 +16,6 @@ import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { canLeadThreadList } from "@t3tools/client-runtime/state/thread-list";
 import { foldSearchQuery, rankMessageMatches } from "@t3tools/shared/paletteSearch";
 import { useMemo, useState } from "react";
-
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useThreadSearch } from "../../state/queries";
 
@@ -75,14 +74,17 @@ export function useThreadListSearchMatches(input: {
   const subjectByKey = useMemo(
     () =>
       new Map(
-        (hasMatches ? filterSearchableThreads(input.threads) : []).map((thread) => [
-          threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
-          threadSearchSubject(
-            thread,
-            projectTitleByKey.get(scopedProjectKey(thread.environmentId, thread.projectId)) ?? null,
-            environmentLabelById?.get(thread.environmentId) ?? null,
-          ),
-        ]),
+        (hasMatches ? filterSearchableThreads(input.threads, { keepDelegated: true }) : []).map(
+          (thread) => [
+            threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
+            threadSearchSubject(
+              thread,
+              projectTitleByKey.get(scopedProjectKey(thread.environmentId, thread.projectId)) ??
+                null,
+              environmentLabelById?.get(thread.environmentId) ?? null,
+            ),
+          ],
+        ),
       ),
     [environmentLabelById, hasMatches, input.threads, projectTitleByKey],
   );

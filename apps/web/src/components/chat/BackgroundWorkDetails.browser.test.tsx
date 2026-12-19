@@ -1,5 +1,11 @@
 import "~/index.css";
-import { EnvironmentId, NodeId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import {
+  EnvironmentId,
+  NodeId,
+  ProjectId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { CommandOutputView } from "@t3tools/client-runtime/state/command-output";
 import { EMPTY_TERMINAL_OUTPUT } from "@t3tools/shared/terminalOutput";
@@ -8,6 +14,11 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
+const state = vi.hoisted(() => ({ connected: [] as EnvironmentId[] }));
+vi.mock(import("../../state/environments"), async (original) => ({
+  ...(await original()),
+  useConnectedEnvironmentIds: () => state.connected,
+}));
 vi.mock(import("./CommandOutputPanel"), () => ({
   useCommandOutputStreaming: () => true,
   CommandOutputPanel: () => <div>Command output stream</div>,
@@ -35,8 +46,24 @@ import { render } from "../../../test/render";
 import { backgroundWorkNowItems } from "./ThreadActivityBanners";
 import { ThreadNow } from "./ThreadNow";
 
-it("offers to open a subagent running in a linked environment", async () => {
+// Fork: linked reads, source viewers and connected destinations for remote children.
+it.each([
+  { name: "offers a linked read for initial background work", followup: false, connected: false },
+  {
+    name: "opens the source viewer for sparse negotiated follow-up work",
+    followup: true,
+    connected: false,
+  },
+  {
+    name: "opens the destination thread for connected follow-up work",
+    followup: true,
+    connected: true,
+  },
+])("$name", async ({ followup, connected }) => {
+  state.connected = connected ? [EnvironmentId.make("boat")] : [];
   const remoteItemId = TurnItemId.make("subagent-item-1");
+  const subagentId = NodeId.make("subagent-1");
+  const onOpenThread = vi.fn();
   await using screen = await render(
     <ThreadNow
       attention={null}
@@ -48,10 +75,14 @@ it("offers to open a subagent running in a linked environment", async () => {
           locale: undefined,
           tasks: [
             {
-              taskId: "remote-task",
-              itemId: remoteItemId,
+              ...(followup
+                ? { taskId: subagentId }
+                : { taskId: "remote-task", itemId: remoteItemId }),
               kind: "subagent",
               description: "Implement Anzen",
+              // As derivePendingBackgroundWork emits an attached remote child.
+              childThreadId: ThreadId.make("remote-child"),
+              childEnvironmentId: EnvironmentId.make("boat"),
             },
           ],
           turnItems: [
@@ -65,13 +96,13 @@ it("offers to open a subagent running in a linked environment", async () => {
               nativeItemRef: null,
               parentItemId: null,
               ordinal: 1,
-              status: "running",
+              status: followup ? "completed" : "running",
               title: "Implement Anzen",
               startedAt: DateTime.makeUnsafe("2026-11-09T00:00:00Z"),
               completedAt: null,
               updatedAt: DateTime.makeUnsafe("2026-11-09T00:00:00Z"),
               type: "subagent",
-              subagentId: NodeId.make("subagent-1"),
+              subagentId,
               origin: "app_owned",
               driver: ProviderDriverKind.make("remote"),
               providerInstanceId: ProviderInstanceId.make("remote"),
@@ -80,6 +111,23 @@ it("offers to open a subagent running in a linked environment", async () => {
                 environmentId: EnvironmentId.make("boat"),
                 threadId: ThreadId.make("remote-child"),
                 label: "Boat",
+                ...(followup
+                  ? {
+                      launch: {
+                        lifecycleVersion: 1,
+                        requestNamespace: "delegation",
+                        clientRequestId: "request",
+                        linkIdentity: "link",
+                        projectId: ProjectId.make("destination-project"),
+                        title: "Implement Anzen",
+                        delegatedFrom: {
+                          environmentId: EnvironmentId.make("mac"),
+                          threadId: ThreadId.make("parent"),
+                          title: "Parent",
+                        },
+                      },
+                    }
+                  : {}),
               },
               prompt: "",
               result: null,
@@ -88,7 +136,8 @@ it("offers to open a subagent running in a linked environment", async () => {
           stopDisabled: false,
           stopping: false,
           onStop: async () => undefined,
-          onOpenThread: () => undefined,
+          onOpenThread,
+          reachableEnvironments: new Set(),
         }).background
       }
     />,
@@ -97,9 +146,19 @@ it("offers to open a subagent running in a linked environment", async () => {
   const details = page.getByRole("region", { name: "Background work" });
   await expect.element(details.getByRole("heading", { name: "Subagents" })).toBeVisible();
   const agent = details.getByRole("button", { name: "Open subagent: Implement Anzen" });
-  await expect.element(agent.getByText("Running")).toBeVisible();
-  await screen.getByRole("button", { name: "Hide", exact: true }).click();
-  await expect.element(details).not.toBeInTheDocument();
+  if (!followup) await expect.element(agent.getByText("Running")).toBeVisible();
+  await agent.click();
+  if (connected) {
+    expect(onOpenThread).toHaveBeenCalledWith(
+      ThreadId.make("remote-child"),
+      EnvironmentId.make("boat"),
+    );
+  } else {
+    if (followup) {
+      await expect.element(page.getByRole("dialog", { name: "Implement Anzen" })).toBeVisible();
+    }
+    expect(onOpenThread).not.toHaveBeenCalled();
+  }
 });
 
 it("offers Details for a task the line already shows only when the line is cut off", async () => {
@@ -148,6 +207,7 @@ it("offers Details for a task the line already shows only when the line is cut o
             stopping: false,
             onStop: async () => undefined,
             onOpenThread: () => undefined,
+            reachableEnvironments: new Set(),
           }).background
         }
       />
@@ -185,6 +245,7 @@ it("keeps the ticking timer out of the alert that says a task waits on you", asy
         backgroundWorkNowItems({
           environmentId: EnvironmentId.make("test"),
           threadId: ThreadId.make("thread"),
+          reachableEnvironments: new Set(),
           locale: "en",
           tasks: [
             {

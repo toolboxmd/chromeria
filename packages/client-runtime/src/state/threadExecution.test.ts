@@ -1,20 +1,21 @@
 import {
+  EnvironmentId,
   TurnItemId,
   NodeId,
   MessageId,
   ProviderThreadId,
   ProviderSessionId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
-} from "@t3tools/contracts/baseSchemas";
-import {
   WORKSPACE_MISSING_ERROR_CODE,
+  ThreadId,
   type OrchestrationV2RunStatus,
   type OrchestrationV2RuntimeRequest,
-} from "@t3tools/contracts/orchestrationV2";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import {
   usageLimitBlockedRun,
@@ -25,12 +26,14 @@ import { describe, expect, it } from "vite-plus/test";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 import {
   canResumeThread,
+  notificationSubagentId,
   deriveLatestThreadRun,
   deriveResumableRunId,
   deriveThreadActivityRun,
   deriveThreadRuntime,
   formatSelectedEffort,
   isBackgroundWorkStopPending,
+  presentPendingBackgroundWork,
   presentRunStop,
   threadRuntimeHasInterruptibleRun,
   deriveThreadPendingBackgroundTasks,
@@ -493,6 +496,29 @@ describe("presentRunStop", () => {
   });
 });
 
+it("carries a remote subagent's environment through to its item", () => {
+  const childThreadId = ThreadId.make("thread:remote");
+  const childEnvironmentId = EnvironmentId.make("environment:cavallo");
+  const presentation = presentPendingBackgroundWork([
+    {
+      taskId: "remote",
+      kind: "subagent",
+      description: "Remote roast",
+      childThreadId,
+      childEnvironmentId,
+    },
+  ]);
+
+  expect(presentation?.items[0]).toEqual({
+    taskId: "remote",
+    kind: "subagent",
+    label: "Remote roast",
+    needsUserAction: false,
+    childThreadId,
+    childEnvironmentId,
+  });
+});
+
 describe("isBackgroundWorkStopPending", () => {
   const sent = { threadKey: "env:thread", taskIds: ["dev-server"], retryAt: null };
   const accepted = { ...sent, retryAt: 10_000 };
@@ -710,5 +736,16 @@ describe("usageLimitNoticeResetAt", () => {
         nowMs: Date.parse(now),
       }),
     ).toBe(expected);
+describe("notificationSubagentId", () => {
+  it("names the one delegated task a notification reports", () => {
+    const taskId = NodeId.make("task-remote");
+    expect(notificationSubagentId({ kind: "delegated_task", taskIds: [taskId] })).toBe(taskId);
+    expect(
+      notificationSubagentId({
+        kind: "delegated_task",
+        taskIds: [taskId, NodeId.make("task-other")],
+      }),
+    ).toBeUndefined();
+    expect(notificationSubagentId({ kind: "command" })).toBeUndefined();
   });
 });

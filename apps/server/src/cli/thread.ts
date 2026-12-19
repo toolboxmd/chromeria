@@ -1364,7 +1364,8 @@ const threadSendCommand = Command.make("send", {
             },
             OrchestratorMcpThreadSendResult,
           );
-          if (flags.wait) {
+          // A pending cross-environment send has no run to wait on yet.
+          if (flags.wait && sent.runId !== null) {
             return yield* finishRun(tools, {
               threadId,
               runId: sent.runId,
