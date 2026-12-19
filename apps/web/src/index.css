@@ -2541,6 +2541,26 @@ code {
   overflow-wrap: break-word;
 }
 
+/* Let context chips wrap inside table cells instead of holding a single-line
+   width up to 24rem and squeezing neighboring prose columns. */
+.chat-markdown :is(th, td) :is(a, button, span):has(> [data-slot="context-chip-label"]) {
+  align-items: flex-start;
+  white-space: normal;
+}
+
+.chat-markdown
+  :is(th, td)
+  :is(a, button, span):has(> [data-slot="context-chip-label"]):not(.chat-markdown-file-link)
+  > :not([data-slot="context-chip-label"]) {
+  align-self: flex-start;
+  margin-top: calc((1lh - 1em) / 2);
+}
+
+.chat-markdown :is(th, td) [data-slot="context-chip-label"] {
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
 .chat-markdown [data-markdown-math] {
   font-weight: normal;
   font-style: normal;

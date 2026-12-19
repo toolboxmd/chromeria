@@ -281,6 +281,22 @@ it("joins soft line breaks when an insight appears only inside a code block", ()
   ]);
 });
 
+it("excludes exact and streaming-prefix no-reply markers while keeping boundary markers unmodified in Code find", () => {
+  expect(
+    searchableMessageSegments({ role: "assistant", text: "[[no-reply]]", streaming: false }),
+  ).toEqual([]);
+  expect(
+    searchableMessageSegments({ role: "assistant", text: "[[no-re", streaming: true }),
+  ).toEqual([]);
+  expect(
+    searchableMessageSegments({
+      role: "assistant",
+      text: "[[no-reply]]\nDeploy finished.\n[[no-reply]]",
+      streaming: false,
+    }),
+  ).toEqual(["[[no-reply]] Deploy finished. [[no-reply]]"]);
+});
+
 it("matches plain-text paragraph and line-break splitting across user and assistant messages", () => {
   expect(searchableMessageSegments({ role: "user", text: "", streaming: false })).toEqual([]);
   expect(

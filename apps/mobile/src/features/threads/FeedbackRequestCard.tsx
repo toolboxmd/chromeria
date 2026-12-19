@@ -20,7 +20,7 @@ import type {
   OrchestrationV2ProjectedTurnItem,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
-import { useRef, useState } from "react";
+import { use, useRef, useState } from "react";
 import { Pressable, View, type ColorValue } from "react-native";
 
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
@@ -29,6 +29,7 @@ import { Button } from "../../components/ui/Button";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { feedRowClassName, PromachosChatContext } from "../promachos/PromachosBubbles";
 
 const TITLE = msg("Feedback for the T3 team");
 const LOCK_SYMBOL: AppSymbolName = { ios: "lock", android: "lock" };
@@ -53,7 +54,7 @@ export function FeedbackRequestCard(props: {
         ? "checkmark"
         : "minus";
   return (
-    <View className="mb-3 gap-2 px-1">
+    <View className={feedRowClassName(use(PromachosChatContext), "mb-3", "gap-2 px-1")}>
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
@@ -115,7 +116,13 @@ function PendingFeedbackRequest(props: {
   };
 
   return (
-    <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">
+    <View
+      className={feedRowClassName(
+        use(PromachosChatContext),
+        "mb-3",
+        "gap-3 rounded-[20px] border border-border bg-card-alt p-4",
+      )}
+    >
       <View className="gap-1">
         <Text className="font-t3-bold text-base text-foreground">
           <T>Send this report to the T3 team?</T>
