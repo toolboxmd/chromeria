@@ -139,6 +139,19 @@ describe("mobile connection storage", () => {
       }).pipe(Effect.provide(PreferencesLayer)),
   );
 
+  it.effect("keeps Promachos shelf expansion independent and persists collapse", () => Effect.gen(function* () {
+    yield* savePreferencesPatch({
+      threadListPromachosShelfExpanded: true,
+      threadListSnoozedShelfExpanded: true,
+    });
+    yield* savePreferencesPatch({ threadListPromachosShelfExpanded: false });
+    expect(yield* loadPreferences).toEqual({
+      threadListPromachosShelfExpanded: false,
+      threadListSnoozedShelfExpanded: true,
+    });
+  }).pipe(Effect.provide(PreferencesLayer)));
+
+
   it.effect("reads a fresh install's empty preferences once and saves its first toggle once", () =>
     Effect.gen(function* () {
       const launch = yield* Effect.all(
