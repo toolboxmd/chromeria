@@ -29,6 +29,7 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import { makeLazyProviderAdapter } from "@t3tools/provider-core/server/lazyAdapter";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
+  codexBareSupport,
   codexViewedIdlePolicy,
   CodexProviderCapabilities,
   type CodexAdapterDriverEnv,
@@ -41,9 +42,11 @@ import {
   makePendingCodexProvider,
   makeCodexSkillsProbe,
   probeCodexUsageLimits,
+  readCodexAccountLimits,
   shouldRefreshCodexProviderOnInterval,
   withCodexAppServerClient,
 } from "../CodexProvider.ts";
+import { registerCodexCreditRead } from "../../prism/CodexCredits.ts";
 import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
 import {
   watchDirectoryEntry,
@@ -298,6 +301,7 @@ export const CodexDriver: ProviderDriver<
       driver: DRIVER_KIND,
       checksVersionAtHandshake: true,
       requiresInstallationWhileRunning: true,
+      bareSupport: codexBareSupport(fileSystem, homeConfig, processEnv),
       viewedIdlePolicy: () => codexViewedIdlePolicy(Deferred.await(login.changed)),
       getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
@@ -494,6 +498,28 @@ export const CodexDriver: ProviderDriver<
             ),
           ),
         );
+
+    yield* registerCodexCreditRead(
+      instanceId,
+      readCodexAccountLimits({
+        binaryPath: effectiveConfig.binaryPath,
+        homePath: effectiveConfig.homePath,
+        launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+        cwd: process.cwd(),
+        environment: processEnv,
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.mapError(
+          (cause) =>
+            new ProviderDriverError({
+              driver: DRIVER_KIND,
+              instanceId,
+              detail: "Codex could not read its account limits.",
+              cause,
+            }),
+        ),
+      ),
+    );
 
     // `codex login` and `codex logout` rewrite auth.json outside T3.
     // A missing home cannot be watched, so wait for it, watch it, and recheck once that watch
