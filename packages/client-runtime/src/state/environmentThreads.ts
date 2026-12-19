@@ -336,16 +336,19 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   // Only a removal counts: an environment the registry never listed still saves its cache.
   const isEnvironmentRegistered = (yield* inRegistry) ? inRegistry : Effect.succeed(true);
   const candidate = resumeCache?.snapshot;
+  // A project restore can undo a deletion, so a remount asks the server, never the stale disk copy.
+  const resumedDeletion = candidate?.state.status === "deleted";
   const retained =
-    candidate &&
-    Option.isSome(candidate.state.data) &&
-    hasMissingPendingQuestionCard(candidate.state.data.value)
+    resumedDeletion ||
+    (candidate &&
+      Option.isSome(candidate.state.data) &&
+      hasMissingPendingQuestionCard(candidate.state.data.value))
       ? undefined
       : candidate;
   const owner = {};
   if (resumeCache) resumeCache.owner = owner;
   const loaded =
-    retained === undefined
+    retained === undefined && !resumedDeletion
       ? yield* cache.loadThread(environmentId, threadId).pipe(
           Effect.catch((error) =>
             Effect.logWarning("Could not load cached thread.").pipe(
@@ -1982,7 +1985,7 @@ const make = Effect.gen(function* () {
         }),
       );
       const state = yield* SubscriptionRef.make(
-        resume.snapshot === undefined
+        resume.snapshot === undefined || resume.snapshot.state.status === "deleted"
           ? EMPTY_ENVIRONMENT_THREAD_STATE
           : cachedThreadState(resume.snapshot.state),
       );
