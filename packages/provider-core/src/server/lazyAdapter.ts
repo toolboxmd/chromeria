@@ -1,4 +1,5 @@
 import {
+  type BareSupport,
   type OrchestrationV2ProviderCapabilities,
   type ProviderDriverKind,
   type ProviderInstanceId,
@@ -22,6 +23,7 @@ import type {
   ProviderSelectionTransitionPlan,
 } from "./selectionTransition.ts";
 import type { ProviderTextGeneration } from "./textGeneration.ts";
+import { unsupportedBare } from "./bareLaunch.ts";
 
 const isTextGenerationError = Schema.is(TextGenerationError);
 
@@ -51,6 +53,8 @@ export interface LazyProviderAdapterOptions<Module, E, R> {
   readonly requiresInstallationWhileRunning?: boolean;
   readonly viewedIdlePolicy?: NonNullable<ProviderAdapter["Service"]["viewedIdlePolicy"]>;
   readonly retired?: Effect.Effect<void>;
+  /** Bare support reported until the adapter loads; omit when the adapter has none. */
+  readonly bareSupport?: Effect.Effect<BareSupport>;
   /**
    * Capabilities reported until the adapter loads. Omit to load the adapter on the first call.
    */
@@ -121,6 +125,7 @@ export const makeLazyProviderAdapter = Effect.fn("ProviderAdapter.makeLazy")(fun
     },
   );
 
+  const staticBareSupport = options.bareSupport ?? Effect.succeed(unsupportedBare(options.driver));
   return ProviderAdapter.of({
     instanceId: options.instanceId,
     preload,
@@ -131,6 +136,9 @@ export const makeLazyProviderAdapter = Effect.fn("ProviderAdapter.makeLazy")(fun
     ...(options.viewedIdlePolicy && { viewedIdlePolicy: options.viewedIdlePolicy }),
     ...(options.requiresInstallationWhileRunning && { requiresInstallationWhileRunning: true }),
     ...(options.retired === undefined ? {} : { retired: options.retired }),
+    ...(options.bareSupport && {
+      bareSupport: Effect.suspend(() => loaded?.bareSupport ?? staticBareSupport),
+    }),
     // Once loaded, the adapter is authoritative: it can learn capabilities from the live runtime.
     getCapabilities: Effect.fn("ProviderAdapter.lazyGetCapabilities")(function* () {
       if (loaded !== undefined) return yield* loaded.getCapabilities();
@@ -231,6 +239,10 @@ export const makeLazyProviderTextGeneration = Effect.fn("ProviderTextGeneration.
       generateReviewGuide: (input) =>
         Effect.flatMap(resolve("generateReviewGuide"), (service) =>
           service.generateReviewGuide(input),
+        ),
+      generateCaptchaAnswer: (input) =>
+        Effect.flatMap(resolve("generateCaptchaAnswer"), (service) =>
+          service.generateCaptchaAnswer(input),
         ),
     } satisfies ProviderTextGeneration;
   },
