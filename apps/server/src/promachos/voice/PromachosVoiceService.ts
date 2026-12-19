@@ -87,7 +87,7 @@ import {
   type PromachosVoiceContextmdCueMatch,
 } from "./PromachosVoiceContextmd.ts";
 import { PromachosVoiceMcpBridge } from "./PromachosVoiceMcpBridge.ts";
-import { createNarrationState, formatThreadEventForNarration } from "./PromachosVoiceNarration.ts";
+import { makeThreadNarrator } from "./PromachosVoiceNarration.ts";
 import {
   buildPromachosVoiceSystemInstruction,
   PROMACHOS_VOICE_TOOL_DECLARATIONS,
@@ -2211,23 +2211,13 @@ const make = Effect.gen(function* () {
         yield* emitState("listening");
 
         // 3. Cursor-tracked thread event narration fiber.
-        const initialTurnItems = yield* projections
-          .getTimelinePage(binding.threadId, {
-            view: "activity",
-            beforePosition: Number.POSITIVE_INFINITY,
-            limit: 100,
-          })
-          .pipe(
-            Effect.map((page) => page.items.map(({ item }) => item)),
-            Effect.orElseSucceed(() => undefined),
-          );
-        const narrationState = createNarrationState(initialEventCursor, initialTurnItems);
+        const narrate = makeThreadNarrator(projections, binding.threadId, initialEventCursor);
         const narrationFiber = yield* eventSink
           .stream({ threadId: binding.threadId, afterSequence: initialEventCursor })
           .pipe(
             Stream.runForEach((stored) =>
               Effect.gen(function* () {
-                const text = formatThreadEventForNarration(stored, narrationState);
+                const text = yield* narrate(stored);
                 if (text === null) return;
                 yield* touchActivity;
                 const upstream = yield* getActiveUpstream;

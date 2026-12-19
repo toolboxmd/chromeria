@@ -611,6 +611,7 @@ export interface ProjectionRecordFilter {
   readonly nodeIds?: ReadonlyArray<NodeId>;
   readonly nodeRunId?: RunId;
   readonly turnItemRequestIds?: ReadonlyArray<RuntimeRequestId>;
+  readonly replyFactCandidatesOnly?: true;
   readonly turnItemTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
   readonly turnItemStatuses?: ReadonlyArray<OrchestrationV2TurnItem["status"]>;
   /** Keep app-owned tasks, live nodes, attempts of queued or preparing runs and workspace preparation commands. */
@@ -5390,6 +5391,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             : sql``
         }
         ${filter?.turnItemRequestIds === undefined ? sql`` : sql`AND json_extract(payload_json, '$.requestId') IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemRequestIds)}))`}
+        ${
+          filter?.replyFactCandidatesOnly
+            ? sql`AND (type = 'user_message' OR
+          (type = 'dynamic_tool' AND instr(json_extract(payload_json, '$.toolName'), 'send_to_user') > 0))`
+            : sql``
+        }
         ${filter?.turnItemTypes === undefined ? sql`` : sql`AND type IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemTypes)}))`}
         ${filter?.turnItemStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemStatuses)}))`}
         ${filter?.turnItemRunId === undefined ? sql`` : sql`AND run_id = ${filter.turnItemRunId}`}
@@ -15931,23 +15938,27 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
               (filter?.providerTurnStatuses === undefined ||
                 filter.providerTurnStatuses.includes(row.status)),
           );
+          const messages = projection.messages.filter(
+            (row) =>
+              (filter?.messageRunIds === undefined ||
+                (row.runId !== null && filter.messageRunIds.includes(row.runId))) &&
+              (filter?.messageAttachmentId === undefined ||
+                row.attachments.some((a) => a.id === filter.messageAttachmentId)) &&
+              (filter?.messageIds === undefined || filter.messageIds.includes(row.id)) &&
+              (filter?.messageRoles === undefined || filter.messageRoles.includes(row.role)) &&
+              (filter?.monitorNotificationsOnly !== true ||
+                row.notification?.source.kind === "monitor") &&
+              (filter?.delegatedTaskMessagesOnly !== true ||
+                (row.role === "user" &&
+                  (row.notification?.source.kind === "monitor" ||
+                    row.delegatedCompletion !== undefined))),
+          );
           const selected = {
             ...projection,
-            messages: projection.messages.filter(
-              (row) =>
-                (filter?.messageRunIds === undefined ||
-                  (row.runId !== null && filter.messageRunIds.includes(row.runId))) &&
-                (filter?.messageAttachmentId === undefined ||
-                  row.attachments.some((a) => a.id === filter.messageAttachmentId)) &&
-                (filter?.messageIds === undefined || filter.messageIds.includes(row.id)) &&
-                (filter?.messageRoles === undefined || filter.messageRoles.includes(row.role)) &&
-                (filter?.monitorNotificationsOnly !== true ||
-                  row.notification?.source.kind === "monitor") &&
-                (filter?.delegatedTaskMessagesOnly !== true ||
-                  (row.role === "user" &&
-                    (row.notification?.source.kind === "monitor" ||
-                      row.delegatedCompletion !== undefined))),
-            ),
+            messages:
+              filter?.recentMessageLimit === undefined
+                ? messages
+                : messages.slice(Math.max(0, messages.length - filter.recentMessageLimit)),
             runs: projection.runs.filter(
               (row) =>
                 (!filter?.latestNonCancelledRunOnly || row === latestNonCancelled) &&
@@ -16019,6 +16030,9 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
                   filter.turnItemRunIds.includes(row.runId)) &&
                 (filter?.turnItemNodeIds === undefined ||
                   (row.nodeId !== null && filter.turnItemNodeIds.includes(row.nodeId))) &&
+                (!filter?.replyFactCandidatesOnly ||
+                  row.type === "user_message" ||
+                  (row.type === "dynamic_tool" && row.toolName?.includes("send_to_user"))) &&
                 (filter?.turnItemTypes === undefined || filter.turnItemTypes.includes(row.type)) &&
                 (filter?.turnItemStatuses === undefined ||
                   filter.turnItemStatuses.includes(row.status)) &&
