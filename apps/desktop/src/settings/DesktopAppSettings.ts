@@ -1,4 +1,5 @@
 import {
+  ChromeCookieKeyCommand,
   DesktopServerExposureModeSchema,
   DesktopUpdateChannelSchema,
   type DesktopServerExposureMode,
@@ -35,6 +36,7 @@ export type CustomFrontend = typeof CustomFrontend.Type;
 
 export interface DesktopSettings {
   readonly customFrontend: CustomFrontend | null;
+  readonly chromeCookieKeyCommand?: ChromeCookieKeyCommand;
   readonly localEnvironmentEnabled: boolean;
   readonly linuxPasswordStore: LinuxPasswordStorePreference;
   readonly mainWindowBounds: DesktopWindowBounds | null;
@@ -103,8 +105,10 @@ const DesktopWindowBoundsDocument = Schema.Struct({
 const optionalReadableKey = <S extends Schema.Top>(schema: S) =>
   Schema.optionalKey(schema.pipe(Schema.catchDecoding(() => Effect.succeedNone)));
 
+const isChromeCookieKeyCommand = Schema.is(ChromeCookieKeyCommand);
 const DesktopSettingsDocument = Schema.Struct({
   customFrontend: optionalReadableKey(CustomFrontend),
+  chromeCookieKeyCommand: optionalReadableKey(Schema.Unknown),
   localEnvironmentEnabled: optionalReadableKey(Schema.Boolean),
   linuxPasswordStore: optionalReadableKey(Schema.Unknown),
   mainWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
@@ -238,6 +242,14 @@ function normalizeDesktopSettingsDocument(
 
   return {
     customFrontend: parsed.customFrontend ?? null,
+    // A configured but invalid command must not silently select Keychain.
+    ...(parsed.chromeCookieKeyCommand === undefined
+      ? {}
+      : {
+          chromeCookieKeyCommand: isChromeCookieKeyCommand(parsed.chromeCookieKeyCommand)
+            ? parsed.chromeCookieKeyCommand
+            : [],
+        }),
     localEnvironmentEnabled: parsed.localEnvironmentEnabled !== false,
     linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
     mainWindowBounds,
@@ -261,6 +273,8 @@ function toDesktopSettingsDocument(
   defaults: DesktopSettings,
 ): DesktopSettingsDocument {
   const document: Mutable<DesktopSettingsDocument> = {};
+  if (settings.chromeCookieKeyCommand !== undefined)
+    document.chromeCookieKeyCommand = settings.chromeCookieKeyCommand;
 
   if (settings.customFrontend) document.customFrontend = settings.customFrontend;
   if (settings.localEnvironmentEnabled !== defaults.localEnvironmentEnabled) {
