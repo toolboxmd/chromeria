@@ -1,3 +1,4 @@
+import { executionPurposeOf } from "@t3tools/contracts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { Quiescence } from "@t3tools/shared/Quiescence";
 import {
@@ -21,6 +22,7 @@ import * as Stream from "effect/Stream";
 
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as PromachosVoiceStore from "../promachos/voice/PromachosVoiceStore.ts";
 import * as EventSink from "./EventSink.ts";
 import { isLaunchCompletion, withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -53,6 +55,7 @@ export interface ProviderTurnControlServiceV2Shape {
     };
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
+    readonly replacementProviderSessionId?: ProviderSessionId;
     readonly providerThreadId: ProviderThreadId;
     readonly providerTurnId: ProviderTurnId;
   }) => Effect.Effect<
@@ -96,6 +99,7 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerThreadId: ProviderThreadId;
     readonly providerTurnId: ProviderTurnId;
     readonly interruptedAttemptId: RunAttemptId;
+    readonly interruption?: "stop";
   }) => Effect.Effect<void, ProviderTurnControlError>;
 }
 
@@ -118,6 +122,9 @@ export const layer: Layer.Layer<
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
+    const promachosVoiceStore = yield* Effect.serviceOption(
+      PromachosVoiceStore.PromachosVoiceStore,
+    );
 
     const load = Effect.fn("ProviderTurnControlService.load")(function* (input: {
       readonly threadId: ThreadId;
@@ -132,7 +139,7 @@ export const layer: Layer.Layer<
       const { providerThread, providerTurn } = context;
       const targetsRecordedSession = providerThread?.providerSessionId === input.providerSessionId;
       const targetsCommittedReplacement =
-        input.operation === "restart" &&
+        (input.operation === "restart" || input.operation === "interrupt") &&
         input.replacementProviderSessionId !== undefined &&
         providerThread?.providerSessionId === input.replacementProviderSessionId;
       if (
@@ -148,10 +155,9 @@ export const layer: Layer.Layer<
           cause: "The recorded provider execution target is no longer valid.",
         });
       }
-      // A restart-session command commits the replacement binding before its
-      // process-bound effect runs. The old live runtime must still receive
-      // the interrupt, but only when the projection matches the exact
-      // replacement captured by that same durable effect.
+      // A restart-session command commits the replacement binding before its process-bound effect runs.
+      // The old runtime still gets the interrupt, but only when the projection matches the replacement
+      // that effect captured; Stop uses that capture while the old runtime owns the interrupted work.
       const interruptProviderThread = targetsRecordedSession
         ? providerThread
         : { ...providerThread, providerSessionId: input.providerSessionId };
@@ -354,7 +360,53 @@ export const layer: Layer.Layer<
       interruptAndAwaitTerminal: Effect.fn("ProviderTurnControlService.interruptAndAwaitTerminal")(
         function* (input) {
           const loaded = yield* load({ ...input, operation: "restart" });
+          const stopScope =
+            input.interruption === "stop"
+              ? ({ requestRuntimeRestart: true, replacementFollows: true } as const)
+              : {};
           if (Option.isNone(loaded.session)) {
+            if (input.interruption === "stop" && loaded.providerTurn.status !== "running") {
+              // A captured target can end before its effect, while its runtime
+              // still holds native work. Reach that owner before replacement,
+              // preserving newer work from another attempt.
+              const session = yield* sessions.get(input.providerSessionId);
+              if (Option.isNone(session)) return;
+              const current = yield* projections.getRuntimeRecoveryProjection(input.threadId);
+              const attempt = current.attempts.find(
+                (candidate) => candidate.id === input.interruptedAttemptId,
+              );
+              const run = current.runs.find((candidate) => candidate.id === attempt?.runId);
+              if (
+                run?.status !== "starting" ||
+                run.activeAttemptId === null ||
+                run.activeAttemptId === input.interruptedAttemptId ||
+                current.providerTurns.some(
+                  (turn) =>
+                    turn.providerThreadId === input.providerThreadId &&
+                    turn.status === "running" &&
+                    turn.ordinal > loaded.providerTurn.ordinal &&
+                    turn.runAttemptId !== input.interruptedAttemptId,
+                )
+              ) {
+                return;
+              }
+              if (
+                loaded.providerTurn.status !== "completed" &&
+                (session.value.endedTurnHold === undefined ||
+                  (yield* session.value.endedTurnHold({
+                    providerThread: loaded.providerThread,
+                    providerTurnId: loaded.providerTurn.id,
+                  })) === undefined)
+              ) {
+                return;
+              }
+              yield* session.value.interruptTurn({
+                providerThread: loaded.providerThread,
+                providerTurnId: loaded.providerTurn.id,
+                ...stopScope,
+              });
+              return;
+            }
             // Without a live adapter, no terminal event can arrive; proceed to detach/start without polling.
             if (loaded.providerTurn.status === "running") {
               yield* Effect.logWarning(
@@ -372,6 +424,7 @@ export const layer: Layer.Layer<
           yield* loaded.session.value.interruptTurn({
             providerThread: loaded.providerThread,
             providerTurnId: loaded.providerTurn.id,
+            ...stopScope,
           });
 
           const settled = yield* awaitSettled(input.threadId, {
@@ -432,12 +485,29 @@ export const layer: Layer.Layer<
             });
           }
           const message = withMessageReferences(storedMessage, loaded.session.value, false);
-          const appContext = yield* McpAppModelContext.forProvider(
-            mcpAppModelContext,
-            input.threadId,
-          );
+          // Fork: a bare thread gets no app model context or sender note, as at turn start; app notices
+          // name their source in their own header.
+          const { bare } = yield* projections.getThread(input.threadId);
+          const steerText = projectComposerContextForProvider({
+            text: message.text,
+            records: message.context?.records ?? [],
+          });
+          const mcpAppContext =
+            bare !== undefined
+              ? []
+              : yield* McpAppModelContext.forProvider(mcpAppModelContext, input.threadId);
+          const voiceContext =
+            bare !== undefined || steerText.trim().startsWith("/")
+              ? { callIds: [], entries: [] }
+              : yield* PromachosVoiceStore.forProvider(promachosVoiceStore, {
+                  threadId: input.threadId,
+                  providerThreadId: loaded.providerThread.id,
+                  nativeThreadId: loaded.providerThread.nativeThreadRef?.nativeId,
+                });
+          const appContext = [...mcpAppContext, ...voiceContext.entries];
           yield* loaded.session.value
             .steerTurn({
+              purpose: executionPurposeOf(run),
               threadId: input.threadId,
               runId: run.id,
               providerThread: loaded.providerThread,
@@ -449,13 +519,10 @@ export const layer: Layer.Layer<
               ...(isLaunchCompletion(storedMessage) ? { requeuedIfUnread: true } : {}),
               message: {
                 messageId: message.id,
-                text: withMessageSenderNote(
-                  message,
-                  projectComposerContextForProvider({
-                    text: message.text,
-                    records: message.context?.records ?? [],
-                  }),
-                ),
+                text:
+                  bare !== undefined || message.notification !== undefined
+                    ? steerText
+                    : withMessageSenderNote(message, steerText),
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,
@@ -468,6 +535,13 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
+              Effect.tap(() =>
+                PromachosVoiceStore.markDeliveredForProvider(promachosVoiceStore, {
+                  callIds: voiceContext.callIds,
+                  providerThreadId: loaded.providerThread.id,
+                  nativeThreadId: loaded.providerThread.nativeThreadRef?.nativeId,
+                }),
+              ),
               Effect.catchTags({
                 ProviderAdapterSteerDeclinedError: (cause) =>
                   Effect.fail(
