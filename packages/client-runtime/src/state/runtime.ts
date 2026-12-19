@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { ClientGuardedRpcTag } from "@t3tools/contracts/clientRpcPermissions";
 import { OrchestrationV2DispatchCommandError } from "@t3tools/contracts/orchestrationV2";
+import * as DateTime from "effect/DateTime";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -636,28 +637,40 @@ const refreshOnSignalWhileRead =
 
 const refreshEveryUntilFinal =
   <V>(intervalMs: number, isFinal: (value: V) => boolean) =>
-  <A extends V>(self: Atom.Atom<A>): Atom.Atom<A> =>
-    Atom.transform(
+  <A extends V>(self: Atom.Atom<A>): Atom.Atom<A> => {
+    const refreshing = Atom.withRefresh(self, intervalMs);
+    return Atom.transform(
       self,
       (get) => {
         const value = get(self);
-        if (!isFinal(value)) {
-          // oxlint-disable-next-line effecttsgo/global-timers -- Mirrors `Atom.withRefresh`, outside an Effect runtime.
-          const handle = setTimeout(() => get.refresh(self), intervalMs);
-          get.addFinalizer(() => clearTimeout(handle));
-        }
-        return value;
+        return isFinal(value) ? value : get(refreshing);
       },
       { initialValueTarget: self },
     );
+  };
+// A shared server lookup can return another caller's interruption. Only a live atom retries.
+function retryInterruptedRead<A, E, R>(
+  get: Atom.AtomContext,
+  read: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> {
+  let disposed = false;
+  get.addFinalizer(() => {
+    disposed = true;
+  });
+  return read.pipe(
+    Effect.catchCauseIf(
+      (cause) => !disposed && Cause.hasInterruptsOnly(cause),
+      () => read,
+    ),
+  );
+}
 
 const isStale = (result: AsyncResult.AsyncResult<unknown, unknown>, staleTimeMs: number) => {
   if (result.waiting) return false;
   const success =
     result._tag === "Failure" ? Option.getOrUndefined(result.previousSuccess) : result;
   if (success?._tag !== "Success") return result._tag === "Failure";
-  // oxlint-disable-next-line effecttsgo/global-date -- `AsyncResult` timestamps come from `Date.now`.
-  return Date.now() - success.timestamp >= staleTimeMs;
+  return DateTime.toEpochMillis(DateTime.nowUnsafe()) - success.timestamp >= staleTimeMs;
 };
 
 /**
@@ -864,18 +877,21 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
           switch (connectionState.phase) {
             case "connected":
               return Option.isSome(session)
-                ? runInEnvironment(
-                    target.environmentId,
-                    options
-                      .execute(
-                        target.input,
-                        emit,
-                        Option.flatMap(
-                          get.self<AsyncResult.AsyncResult<A, unknown>>(),
-                          AsyncResult.value,
-                        ),
-                      )
-                      .pipe(pendingOnceSessionReplaced(session.value)),
+                ? retryInterruptedRead(
+                    get,
+                    runInEnvironment(
+                      target.environmentId,
+                      options
+                        .execute(
+                          target.input,
+                          emit,
+                          Option.flatMap(
+                            get.self<AsyncResult.AsyncResult<A, unknown>>(),
+                            AsyncResult.value,
+                          ),
+                        )
+                        .pipe(pendingOnceSessionReplaced(session.value)),
+                    ),
                   )
                 : Effect.never;
             case "connecting":
