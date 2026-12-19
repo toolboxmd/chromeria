@@ -1,5 +1,4 @@
 import * as DocumentText from "../provider/DocumentText.ts";
-import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -30,6 +29,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import * as BareLaunchTestkit from "../orchestration-v2/BareLaunch.testkit.ts";
+// Fork: tests bind 127.0.0.1, so a stray listener on the wildcard port cannot answer them.
+import { layerLoopbackServerTest } from "../testUtils/loopbackHttpServer.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -54,7 +56,13 @@ import * as SourceControlRepositoryService from "../sourceControl/SourceControlR
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
-import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
+import {
+  descriptorOf,
+  layerLaunchCatalog,
+  layerLinkingEnvironment,
+  linkTo,
+  servePeer,
+} from "./PeerLinks.testkit.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box");
@@ -271,13 +279,17 @@ const wrapBoxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
             ...current,
             stops: [...current.stops, `delegated-tasks.stop ${input.threadId}`],
           })),
+        // Fork: the run finishes on the third wait, so a long wait goes out in pieces.
         waitForThread: (input) =>
-          Ref.update(seen, (current) => ({ ...current, waits: [...current.waits, input] })).pipe(
-            Effect.as({
+          Ref.updateAndGet(seen, (current) => ({
+            ...current,
+            waits: [...current.waits, input],
+          })).pipe(
+            Effect.map(({ waits }) => ({
               threadId: input.threadId,
-              run: makeRun(input.threadId, "completed"),
-              timedOut: false,
-            }),
+              run: makeRun(input.threadId, waits.length < 3 ? "running" : "completed"),
+              timedOut: waits.length < 3,
+            })),
           ),
       });
     }),
@@ -452,7 +464,8 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
     );
     const layerBoxSupport = McpToolkitSupport.layerMcpToolkitSupport.pipe(
       Layer.provideMerge(seedBoxState),
-      Layer.provide(layerBoxPeerLinks),
+      // Fork: the box's own tools read its links too.
+      Layer.provideMerge(layerBoxPeerLinks),
       Layer.provide(layerBoxEnv),
       Layer.provide(FetchHttpClient.layer),
     );
@@ -462,12 +475,16 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       McpHttpServer.layerThreadToolkit,
     ).pipe(
       Layer.provide(DocumentText.layer),
+      // Fork: Prism checks a launch's provider before the launch.
+      Layer.provide(layerLaunchCatalog),
       Layer.provide(wrapBoxThreads(seen, linkSession)),
       Layer.provide(wrapBoxLaunches(seen)),
       Layer.provide(wrapBoxProjects(seen)),
       Layer.provide(layerNamedProjectsRoot),
       Layer.provide(layerBoxSupport),
       Layer.provide(layerBoxCore),
+      // Fork: the orchestrator tools can launch bare threads; no case here does.
+      Layer.provide(BareLaunchTestkit.layerUnused),
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
     return yield* servePeer(box, tools);
@@ -556,6 +573,8 @@ const makeLaptop = Effect.gen(function* () {
         Layer.provide(NodeServices.layer),
       ),
     ),
+    // Fork: the orchestrator tools can launch bare threads; no case here does.
+    Layer.provide(BareLaunchTestkit.layerUnused),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     Layer.fresh,
   );
@@ -688,7 +707,7 @@ it.effect("an agent here works on a linked environment's threads within its own 
         `delegated-tasks.stop ${boxThread}`,
       ]);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect(
@@ -760,7 +779,7 @@ it.effect(
         expect.soft(yield* Ref.get(b.probes)).toBe(0);
         expect(yield* Ref.get(b.bearers)).toHaveLength(0);
       }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("keeps a forwarded wait short and its retries scoped to the caller", () =>
@@ -768,19 +787,12 @@ it.effect("keeps a forwarded wait short and its retries scoped to the caller", (
     Effect.gen(function* () {
       const { a, seen } = yield* setupLinked("auto");
 
-      const overCap = yield* a.call("thread:laptop-full", "t3_thread_wait", {
-        environmentId: box.environmentId,
-        threadId: boxThread,
-        timeoutMs: 600_000,
-      });
-      expect(failureOf(overCap)).toMatchObject({ code: "invalid_request" });
-      expect(failureOf(overCap)?.message).toContain("45000");
-      expect((yield* Ref.get(seen)).waits).toEqual([]);
-
+      // Fork: a wait longer than one forwarded request goes out in pieces instead of failing.
       const waited = yield* a.call("thread:laptop-full", "t3_thread_wait", {
         environmentId: box.environmentId,
         threadId: boxThread,
-        timeoutMs: 45_000,
+        timeoutMs: 600_000,
+        untilDelegatedWorkSettled: true,
       });
       expect(waited.structuredContent).toEqual({
         threadId: boxThread,
@@ -788,7 +800,20 @@ it.effect("keeps a forwarded wait short and its retries scoped to the caller", (
         status: "completed",
         timedOut: false,
       });
-      expect((yield* Ref.get(seen)).waits.map(({ timeoutMs }) => timeoutMs)).toEqual([45_000]);
+      // Three pieces of at most 50 s each, the later ones pinned to the run
+      // the first one found.
+      expect(
+        (yield* Ref.get(seen)).waits.map(({ timeoutMs, runId }) => [timeoutMs, runId]),
+      ).toEqual([
+        [PeerForwarding.FORWARDED_WAIT_CHUNK_MS, undefined],
+        [PeerForwarding.FORWARDED_WAIT_CHUNK_MS, boxRun],
+        [PeerForwarding.FORWARDED_WAIT_CHUNK_MS, boxRun],
+      ]);
+      expect((yield* Ref.get(seen)).waits.map((input) => input.untilDelegatedWorkSettled)).toEqual([
+        true,
+        true,
+        true,
+      ]);
 
       const send = (caller: string, clientRequestId: string) =>
         a.call(caller, "t3_thread_send", {
@@ -808,7 +833,7 @@ it.effect("keeps a forwarded wait short and its retries scoped to the caller", (
       expect(other).not.toBe(first);
       expect(first).not.toContain("same-key");
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("launches in a linked environment with the caller's modes, retry-safe", () =>
@@ -828,7 +853,7 @@ it.effect("launches in a linked environment with the caller's modes, retry-safe"
         });
 
       const first = yield* launch("thread:laptop-plan");
-      expect(first.isError).toBe(false);
+      expect(first.isError, JSON.stringify(first)).toBe(false);
       expect(first.structuredContent).toMatchObject({
         projectId: boxProject,
         modelSelection: codex,
@@ -856,7 +881,7 @@ it.effect("launches in a linked environment with the caller's modes, retry-safe"
       expect(yield* Ref.get(b.bearers)).toEqual([]);
       expect((yield* Ref.get(seen)).launches).toHaveLength(2);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("brings a repository to a linked environment, only through full access", () =>
@@ -907,7 +932,7 @@ it.effect("brings a repository to a linked environment, only through full access
       expect((yield* Ref.get(seen)).clones).toHaveLength(1);
       expect((yield* Ref.get(seen)).projects).toHaveLength(1);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("runs any tool that takes a linked environment there", () =>
@@ -952,7 +977,7 @@ it.effect("runs any tool that takes a linked environment there", () =>
         runtimeMode: "full-access",
       });
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("refuses what a linked environment cannot take before anything leaves", () =>
@@ -1019,5 +1044,5 @@ it.effect("refuses what a linked environment cannot take before anything leaves"
       }
       expect(yield* Ref.get(b.bearers)).toEqual([]);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );

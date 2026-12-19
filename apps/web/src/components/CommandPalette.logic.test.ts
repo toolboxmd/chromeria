@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
 import type { Thread } from "../types";
 import { makeThreadFixture } from "../test-fixtures";
 import {
@@ -216,6 +217,10 @@ describe("buildThreadActionItems", () => {
       projectByKey: new Map(),
       icon: null,
       runThread: async () => undefined,
+      // Fork: a delegated task the client lists under its parent opens from there.
+      delegatedUnderParent: new Set([
+        threadKey({ environmentId: LOCAL_ENVIRONMENT_ID, threadId: delegatedId }),
+      ]),
     });
 
     expect(items.map((item) => item.value).toSorted()).toEqual([
@@ -264,7 +269,8 @@ describe("buildThreadActionItems", () => {
     ]);
   });
 
-  it("excludes orphan remote delegates and departed handoff copies even outside delegatedUnderParent", () => {
+  // Fork: an orphan remote delegate stays searchable (LegacySidebar.test.ts); departed copies do not.
+  it("keeps orphan remote delegates but excludes departed handoff copies", () => {
     const items = buildThreadActionItems({
       threads: [
         makeThread({ id: ThreadId.make("listed"), title: "Deploy fix" }),
@@ -294,7 +300,10 @@ describe("buildThreadActionItems", () => {
       runThread: async () => undefined,
     });
 
-    expect(items.map((item) => item.value)).toEqual(["thread:environment-local:listed"]);
+    expect(items.map((item) => item.value)).toEqual([
+      "thread:environment-local:listed",
+      "thread:environment-local:orphan-delegate",
+    ]);
   });
 
   it("strips home-directory prefixes from project search terms while preserving description", () => {
