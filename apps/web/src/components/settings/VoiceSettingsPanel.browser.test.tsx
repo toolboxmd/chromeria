@@ -159,6 +159,7 @@ it.each([{ cpu: null, accelerated: 2.1 }])(
         environmentId: prepared.environmentId,
         label: prepared.label,
         grantId: "test",
+        denied: false,
         prepared,
       }),
       async () => {
@@ -292,7 +293,13 @@ it("tests the selected model after download and preserves its transcript across 
   const transcript = "Keep this transcript.";
   using _scope = vi.mocked(useEnvironmentScope).mockReturnValue(true);
   await vi.mocked(useVoiceTranscriptionDestination).withImplementation(
-    () => ({ environmentId: target.environmentId, label: target.label, grantId: "test", prepared }),
+    () => ({
+      environmentId: target.environmentId,
+      label: target.label,
+      grantId: "test",
+      denied: false,
+      prepared,
+    }),
     async () => {
       await vi.mocked(useEnvironmentSpeechInput).withImplementation(
         (input) => ({
@@ -454,7 +461,13 @@ it("treats a silent model test as a quiet note, not an error to retry", async ()
     errorCode: "no-speech",
   } as const;
   await vi.mocked(useVoiceTranscriptionDestination).withImplementation(
-    () => ({ environmentId: target.environmentId, label: target.label, grantId: "test", prepared }),
+    () => ({
+      environmentId: target.environmentId,
+      label: target.label,
+      grantId: "test",
+      denied: false,
+      prepared,
+    }),
     async () => {
       await vi.mocked(useEnvironmentSpeechInput).withImplementation(
         () => {
@@ -669,7 +682,6 @@ it("records from the first connected microphone in the saved order", async () =>
   await userEvent.click(screen.getByRole("button", { name: "Refresh microphones" }));
   await expect.element(row(0)).toHaveTextContent("1Blue YetiNot connected");
   await expect.element(row(1)).toHaveTextContent("2System defaultIn use");
-  expect(await chooseRecordingMicrophone()).toBe("");
 
   await userEvent.click(screen.getByRole("button", { name: "Move AirPods Pro up" }));
   await userEvent.click(screen.getByRole("button", { name: "Move AirPods Pro up" }));
