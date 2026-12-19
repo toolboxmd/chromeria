@@ -66,6 +66,7 @@ import { GuestMessageName } from "./guestMessageStyle";
 import { ModelMentionChip } from "./ModelMentionChip";
 import { TimelineRowTimestamp } from "./TimelineRowParts";
 import { FoldedMessageHeader, useScheduledTaskTitle } from "./TimelineUserMessageRow";
+import { useChildRequestNotice } from "./useChildRequestNotice";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
 
 export interface EditQueuedRunRequest {
@@ -621,9 +622,10 @@ function QueuedMessage(props: {
   const presentation = props.message ? resolveUserMessagePresentation(props.message) : null;
   const attribution = presentation?.attribution ?? null;
   const scheduledTaskId = presentation?.scheduledTaskId;
+  const childNotice = useChildRequestNotice(props.environmentId, presentation?.childRequest);
   const sender =
     attribution === "agent" && props.message ? messageSenderReference(props.message) : null;
-  const senderRef = sender === null ? null : threadReferenceRef(sender, props.environmentId);
+  const senderRef = childNotice?.childRef ?? (sender === null ? null : threadReferenceRef(sender, props.environmentId));
   const [expanded, setExpanded] = useState(false);
   const taskTitle = useScheduledTaskTitle(props.environmentId, scheduledTaskId);
   const senderTitle = useThreadTitle(senderRef, props.environmentId) || sender?.title?.trim();
@@ -648,7 +650,14 @@ function QueuedMessage(props: {
             fitLabel: !senderTitle,
             summary: summaryText.split(/\r?\n/).find((line) => line.trim()) ?? "",
           }
-        : null;
+        : childNotice !== null
+          ? {
+              icon: childNotice.icon,
+              label: childNotice.title ?? gt`Child thread`,
+              fitLabel: childNotice.title === null,
+              summary: childNotice.summary,
+            }
+          : null;
   const bodyVisible = fold === null || expanded;
 
   return (
@@ -739,7 +748,7 @@ function QueuedMessage(props: {
                 tone="muted"
                 render={
                   <Link
-                    to="/settings/scheduled-tasks"
+                    to="/scheduled-tasks"
                     search={{ environmentId: props.environmentId, taskId: scheduledTaskId }}
                   />
                 }

@@ -164,7 +164,9 @@ describe("Spec: Queue and Holds", () => {
         Story.succeed(story.providers.codex.interruptTurn),
         Story.emit(Provider.turnInterrupted(t2)),
         Story.when(Thread.setModel(t2, altModel)),
-        Story.when(Thread.resumeQueue(t2)),
+        // Fork (child-threads): Stop retires the thread, and only a person's explicit send of
+        // the held message reopens it; a bare queue.resume carries no such intent.
+        Story.when(Thread.startQueued(t2)),
         Story.call(story.providers.codex.unloadThread, { threadId: t2 }),
         Story.succeed(story.providers.codex.unloadThread),
         Story.call(story.providers.codex_alt.startTurn, {
