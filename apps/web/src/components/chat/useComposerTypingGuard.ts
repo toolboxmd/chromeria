@@ -5,29 +5,53 @@ import {
   updateComposerTypingGuard,
 } from "./composerTypingGuard";
 
-export function useComposerTypingGuard(scope: string, requestIds: readonly string[]) {
+export function useComposerTypingGuard(
+  scope: string,
+  requestIds: readonly string[],
+  dictating = false,
+) {
   const requestsKey = JSON.stringify(requestIds);
   const [snapshot, setSnapshot] = useState(() => ({
     scope,
     requestsKey,
-    state: updateComposerTypingGuard(createComposerTypingGuardState(), {
-      type: "requests",
-      requestIds,
-      now: Date.now(),
-    }),
+    dictating,
+    state: updateComposerTypingGuard(
+      { ...createComposerTypingGuardState(), dictating },
+      {
+        type: "requests",
+        requestIds,
+        now: Date.now(),
+      },
+    ),
   }));
   const state = snapshot.state;
-  if (snapshot.scope !== scope || snapshot.requestsKey !== requestsKey) {
-    setSnapshot((current) => ({
-      scope,
-      requestsKey,
-      state: updateComposerTypingGuard(
+  if (
+    snapshot.scope !== scope ||
+    snapshot.requestsKey !== requestsKey ||
+    snapshot.dictating !== dictating
+  ) {
+    setSnapshot((current) => {
+      const now = Date.now();
+      let nextState =
         current.scope === scope
           ? current.state
-          : { ...createComposerTypingGuardState(), focused: current.state.focused },
-        { type: "requests", requestIds, now: Date.now() },
-      ),
-    }));
+          : { ...createComposerTypingGuardState(), focused: current.state.focused, dictating };
+      if (current.scope === scope && nextState.dictating !== dictating) {
+        nextState = updateComposerTypingGuard(nextState, {
+          type: "dictation",
+          active: dictating,
+          now,
+        });
+      }
+      if (current.scope !== scope || current.requestsKey !== requestsKey) {
+        nextState = updateComposerTypingGuard(nextState, {
+          type: "requests",
+          requestIds,
+          now,
+        });
+      }
+      return { scope, requestsKey, dictating, state: nextState };
+    });
   }
   const dispatch = (event: Parameters<typeof updateComposerTypingGuard>[1]) => {
     setSnapshot((current) => ({
@@ -41,12 +65,12 @@ export function useComposerTypingGuard(scope: string, requestIds: readonly strin
   const onSend = () => dispatch({ type: "send" });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- schedules a timer that releases held requests once typing has been idle long enough
   useEffect(() => {
-    if (state.held.size === 0) return;
+    if (state.held.size === 0 || state.dictating) return;
     const timeout = window.setTimeout(
       () => dispatch({ type: "idle" }),
       Math.max(0, state.lastTypedAt + COMPOSER_TYPING_IDLE_MS - Date.now()),
     );
     return () => window.clearTimeout(timeout);
-  }, [state.held, state.lastTypedAt, dispatch]);
+  }, [state.held, state.dictating, state.lastTypedAt, dispatch]);
   return { heldRequestIds: state.held, onDraftChange, onFocus, onBlur, onSend };
 }

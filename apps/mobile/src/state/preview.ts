@@ -4,6 +4,7 @@ import { PREVIEW_STREAM_BASE_PATH } from "@t3tools/client-runtime/preview/server
 import { createPreviewEnvironmentAtoms } from "@t3tools/client-runtime/state/preview";
 import { resolveDeviceHubAccess } from "@t3tools/client-runtime/state/deviceHubAccess";
 import type {
+  PreviewViewerResource,
   EnvironmentId,
   PreviewEvent,
   PreviewListResult,
@@ -13,9 +14,9 @@ import type {
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { useId } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
-import { appAtomRegistry } from "./atom-registry";
 import { useEnvironmentQuery } from "./query";
 import { environmentSession, usePreparedConnection } from "./session";
 
@@ -26,6 +27,8 @@ interface ThreadPreviewTabs {
   readonly revision: number;
   readonly sessions: ReadonlyArray<PreviewSessionSnapshot>;
   readonly listed: boolean;
+  /** Receive order of the last settled live list; 0 before one arrives. */
+  readonly listSeq: number;
 }
 
 const EMPTY_TABS: ThreadPreviewTabs = {
@@ -33,7 +36,11 @@ const EMPTY_TABS: ThreadPreviewTabs = {
   revision: 0,
   sessions: [],
   listed: false,
+  listSeq: 0,
 };
+
+// Shared by every thread and never reset, so any two receipts compare.
+let receivedLists = 0;
 const emptyTabsAtom = Atom.make(EMPTY_TABS).pipe(Atom.withLabel("mobile-preview-tabs:empty"));
 
 const MAX_REPLAY_EVENTS = 200;
@@ -95,7 +102,11 @@ const threadPreviewTabsAtom = Atom.family((threadKey: string) => {
       events = events.filter(
         (event) => event.serverEpoch === result.serverEpoch && event.revision > result.revision,
       );
-      return events.reduce<ThreadPreviewTabs>(applyEvent, { ...result, listed: true });
+      return events.reduce<ThreadPreviewTabs>(applyEvent, {
+        ...result,
+        listed: true,
+        listSeq: state.listSeq,
+      });
     };
     get.addFinalizer(() => {
       disposed = true;
@@ -103,8 +114,9 @@ const threadPreviewTabsAtom = Atom.family((threadKey: string) => {
     get.subscribe(listAtom, (result) => {
       if (!AsyncResult.isSuccess(result)) return;
       sawLiveList = true;
-      const next = applyList(result.value);
-      if (next) publish(next);
+      const next = applyList(result.value) ?? state;
+      // A refresh in flight still holds the old list; only a settled one counts as received.
+      publish(result.waiting ? next : { ...next, listSeq: ++receivedLists });
     });
     get.subscribe(eventsAtom, (result) => {
       if (!AsyncResult.isSuccess(result) || result.value.threadId !== ref.threadId) return;
@@ -163,6 +175,24 @@ const serverBrowserTabCountAtom = Atom.family((threadKey: string) =>
 );
 const noServerBrowserTabsAtom = Atom.make(0);
 
+interface ThreadServerList {
+  readonly serverEpoch: string | null;
+  readonly listSeq: number;
+}
+
+export const threadServerListAtom = Atom.family((threadKey: string) =>
+  Atom.make((get): ThreadServerList => {
+    const { serverEpoch, listSeq } = get(threadPreviewTabsAtom(threadKey));
+    return { serverEpoch, listSeq };
+  }).pipe(
+    Atom.withEquality(
+      (previous: ThreadServerList, next: ThreadServerList) =>
+        previous.serverEpoch === next.serverEpoch && previous.listSeq === next.listSeq,
+    ),
+  ),
+);
+const noServerListAtom = Atom.make<ThreadServerList>({ serverEpoch: null, listSeq: 0 });
+
 export function useThreadServerBrowserTabs(input: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -192,10 +222,20 @@ export function useThreadServerBrowserTabCount(input: {
   );
 }
 
-// The earliest time the next access request may go out.
-const previewStreamNotBeforeAtom = Atom.family((environmentId: EnvironmentId) =>
-  Atom.make(0).pipe(Atom.withLabel(`mobile-preview-stream-retry:${environmentId}`)),
-);
+/** The epoch and receive order of the thread's last server tab list. */
+export function useThreadServerList(input: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly enabled: boolean;
+}): ThreadServerList {
+  return useAtomValue(
+    input.enabled
+      ? threadServerListAtom(
+          scopedThreadKey({ environmentId: input.environmentId, threadId: input.threadId }),
+        )
+      : noServerListAtom,
+  );
+}
 
 const previewStreamAccessAtom = Atom.family((environmentId: EnvironmentId) =>
   connectionAtomRuntime
@@ -203,29 +243,48 @@ const previewStreamAccessAtom = Atom.family((environmentId: EnvironmentId) =>
       const prepared = Option.getOrNull(
         get(environmentSession.preparedConnectionValueAtom(environmentId)),
       );
-      const notBefore = get(previewStreamNotBeforeAtom(environmentId));
       if (prepared === null) return Effect.never;
-      const resolve = resolveDeviceHubAccess({ prepared, hubBasePath: PREVIEW_STREAM_BASE_PATH });
-      // A recompute interrupts the wait, so only the newest retry resolves.
-      const wait = notBefore - Date.now();
-      return wait > 0 ? Effect.andThen(Effect.sleep(wait), resolve) : resolve;
+      return resolveDeviceHubAccess({ prepared, hubBasePath: PREVIEW_STREAM_BASE_PATH });
     })
     .pipe(Atom.setIdleTTL(60_000), Atom.withLabel(`mobile-preview-stream-access:${environmentId}`)),
 );
 
-/** Resolves fresh stream access once `delayMs` has passed. */
-function retryPreviewStreamAccess(environmentId: EnvironmentId, delayMs: number) {
-  appAtomRegistry.set(previewStreamNotBeforeAtom(environmentId), Date.now() + delayMs);
-}
-
-export function usePreviewStreamAccess(environmentId: EnvironmentId) {
+const EMPTY_ACCESS = Atom.make(
+  AsyncResult.initial<
+    import("@t3tools/client-runtime/state/deviceHubAccess").DeviceHubAccess,
+    never
+  >(),
+);
+export function usePreviewStreamAccess(
+  environmentId: EnvironmentId,
+  resource?: PreviewViewerResource,
+  visible = true,
+) {
+  const viewerKey = useId();
   const prepared = usePreparedConnection(environmentId);
-  const query = useEnvironmentQuery(previewStreamAccessAtom(environmentId));
-  const access = query.data && query.error === null && Option.isSome(prepared) ? query.data : null;
-  return {
-    access,
-    error: query.error,
-    refresh: query.refresh,
-    retryAfter: (delayMs: number) => retryPreviewStreamAccess(environmentId, delayMs),
-  };
+  const canControl = useAtomValue(
+    previewEnvironment.viewerOpen.permissionAtom(
+      environmentId,
+      resource === undefined ? undefined : { resource, operation: "control" },
+    ),
+  );
+  type AccessResult =
+    | Atom.Type<ReturnType<typeof previewStreamAccessAtom>>
+    | Atom.Type<ReturnType<typeof previewEnvironment.viewerAccess>>;
+  const query = useEnvironmentQuery<
+    import("@t3tools/client-runtime/state/deviceHubAccess").DeviceHubAccess,
+    AsyncResult.AsyncResult.Failure<AccessResult>
+  >(
+    !visible
+      ? EMPTY_ACCESS
+      : resource === undefined
+        ? previewStreamAccessAtom(environmentId)
+        : previewEnvironment.viewerAccess({
+            environmentId,
+            viewerKey,
+            input: { resource, operation: canControl ? "control" : "view" },
+          }),
+  );
+  const access = query.isSuccess && query.data && Option.isSome(prepared) ? query.data : null;
+  return { access, error: query.error, refresh: query.refresh };
 }
