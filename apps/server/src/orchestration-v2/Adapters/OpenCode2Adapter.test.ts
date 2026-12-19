@@ -51,7 +51,6 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
-
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { openCode2ReplayAdapter } from "./OpenCode2Adapter.testkit.ts";
 
@@ -134,6 +133,38 @@ const automationRules = [
 ];
 const mcpRules = [...externalMcpRules, ...automationRules];
 const externalT3Rules = [rule("*", "*", "allow"), ...externalMcpRules];
+// Fork: T3 sessions deny native tools Chromeria replaces. Glob, grep and edit stay.
+// Names match OpenCode 2.3.2 effective permission actions. No wildcard.
+const hiddenNativeActions = [
+  "browser",
+  "websearch",
+  "subagent",
+  "todowrite",
+  "webfetch",
+  "experimental_image_generate",
+  "opencode_session_rename",
+  "opencode_session_move",
+  "opencode_worktree_create",
+  "opencode_worktree_list",
+  "opencode_models",
+  "opencode_automation_create",
+  "opencode_automation_list",
+  "opencode_automation_pause",
+  "opencode_automation_resume",
+  "opencode_automation_delete",
+  "opencode_artifact_create",
+  "opencode_artifact_read",
+  "opencode_artifact_update",
+  "opencode_artifact_delete",
+  "console_watch_watch",
+  "console_watch_unwatch",
+  "console_watch_watches",
+  "console_watch_events",
+] as const;
+const desktopBrowserRules = [
+  ...hiddenNativeActions.map((action) => rule(action, "*", "deny")),
+  rule("skill", "browser", "deny"),
+];
 const t3Rules = [rule("*", "*", "allow"), ...mcpRules];
 const buildPaths = [
   rule("external_directory", "/home/.local/share/opencode/tool-output/*", "allow"),
@@ -383,26 +414,16 @@ const withInstructions = (
         "rpc.call",
       ].includes(String(e.frame.type)),
   );
-  const after = entries.findIndex(
-    (e, i) =>
-      i < first &&
-      e.type === "emit_inbound" &&
-      typeof e.frame === "object" &&
-      e.frame !== null &&
-      "operation" in e.frame &&
-      e.frame.operation === "mcp.add",
-  );
-  const at = after < 0 ? first : after + 1;
   return first < 0
     ? entries
     : [
-        ...entries.slice(0, at),
+        ...entries.slice(0, first),
         ...req("session.instructions.entry.put", {
           sessionID: SESSION,
           key: "t3-code",
           value: "<any>",
         }),
-        ...entries.slice(at),
+        ...entries.slice(first),
       ];
 };
 
@@ -1888,6 +1909,32 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         const term = yield* turn.awaitTerminal();
         assert.equal(term.status, "failed");
         assert.include(term.failure?.message ?? "", "asked for a link to open");
+        // session.get sends t3Rules; this turn's session.update sends supervisedRules.
+        // OpenCode hides a tool when the last rule for its action denies resource "*".
+        const matches = (action: string, pattern: string) => {
+          let escaped = pattern
+            .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+            .replaceAll("*", ".*")
+            .replaceAll("?", ".");
+          if (escaped.endsWith(" .*")) escaped = `${escaped.slice(0, -3)}( .*)?`;
+          return new RegExp(`^${escaped}$`, "s").test(action);
+        };
+        const visible = (
+          rules: ReadonlyArray<{ action: string; resource: string; effect: string }>,
+          action: string,
+        ) => {
+          const last = rules.findLast((rule) => matches(action, rule.action));
+          return !(last?.resource === "*" && last.effect === "deny");
+        };
+        for (const rules of [t3Rules, supervisedRules]) {
+          assert.equal(visible(rules, "opencode_docs_search"), true);
+          assert.equal(visible(rules, "opencode_session_move"), true);
+          assert.equal(visible(rules, "websearch"), true);
+          assert.equal(visible(rules, "opencode_list_mcp_resources"), true);
+          assert.equal(visible(rules, "opencode_read_mcp_resource"), true);
+          assert.equal(visible(rules, "opencode_watch_mcp_event"), true);
+          assert.equal(visible(rules, "edit"), true);
+        }
       }),
   );
 
@@ -3153,7 +3200,10 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
           config: {
             type: "remote",
             url: "http://127.0.0.1:3773/mcp",
-            headers: { Authorization: "Bearer thread-credential" },
+            headers: {
+              Authorization: "Bearer thread-credential",
+              "t3-tool-exposure": "deferred",
+            },
             oauth: false,
           },
         });
@@ -3162,10 +3212,15 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
           [
             addT3,
             reply("mcp.add", null),
+            ...req("session.update", {
+              sessionID: SESSION,
+              permissions: [...t3Rules, ...desktopBrowserRules],
+            }),
             ...promptSeq(),
             execOk(),
             addT3,
             reply("mcp.add", { status: 500, body: { message: "MCP unavailable" } }),
+            ...req("session.update", { sessionID: SESSION, permissions: t3Rules }),
             ...req("session.instructions.entry.put", {
               sessionID: SESSION,
               key: "t3-code",
@@ -3202,7 +3257,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       }),
   );
 
-  it.effect("keeps a thread's own MCP servers and skill switches in step with settings", () =>
+  it.effect("keeps native tools and applies user MCP settings on an external server", () =>
     Effect.gen(function* () {
       const mcp = yield* McpProviderSessions.McpProviderSessions;
       yield* Effect.addFinalizer(() => mcp.clear(threadId));
