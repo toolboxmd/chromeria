@@ -26,7 +26,6 @@ import {
   formatElapsedDurationLabel,
   formatExpiresInLabel,
 } from "@t3tools/client-runtime/relative-time";
-
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { AUTH_SCOPE_OPTIONS as PAIRING_SCOPE_OPTIONS } from "@t3tools/shared/authScopeOptions";
 import { CheckIcon, PlugIcon, PlusIcon, QrCodeIcon } from "lucide-react";
@@ -45,7 +44,6 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-
 import { useBroadcastModeEnabled } from "../../hooks/useBroadcastMode";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useClientSettings } from "../../hooks/useSettings";
@@ -76,6 +74,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { ManagedControl } from "../ManagedPolicy";
 import { openUseInAnotherApp } from "../mcp/useInAnotherAppDialogStore";
 import { ConnectionStatusDot } from "../ConnectionStatusDot";
+import { ClientPersonSelect } from "../people/ClientPersonSelect";
 import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "./itemRows";
 import { formatAccessTimestamp } from "./ConnectionsSettings.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -576,6 +575,14 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
           </p>
         </div>
         <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
+          {environmentId !== null ? (
+            <ClientPersonSelect
+              environmentId={environmentId}
+              sessionId={clientSession.sessionId}
+              person={clientSession.person}
+              current={clientSession.current}
+            />
+          ) : null}
           {!clientSession.current ? (
             <Button
               size="xs"

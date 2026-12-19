@@ -20,6 +20,7 @@ import {
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
+import { PeerGrantSettings } from "./PeerGrantSettings";
 import { SessionPermissions } from "./SessionPermissions";
 import { useLocation, useNavigate, useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon, EllipsisIcon, PencilIcon, PinIcon, PinOffIcon } from "lucide-react";
@@ -36,6 +37,7 @@ import {
   type AuthPairingCredentialResult,
 } from "@t3tools/contracts/auth";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { COOKIE_MIRROR_CHILD_SUBJECT_PREFIX } from "@t3tools/contracts/browserCookieMirror";
 import type { DesktopServerExposureState, DesktopWslState } from "@t3tools/contracts/ipc";
 import { allowsPreviewTunnel, isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
 import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
@@ -537,14 +539,26 @@ function ConnectionsSettingsContent({
     desktopAccessManagementMutationError ?? authAccessChanges.error;
   const isLoadingDesktopAccessManagement =
     authAccessChanges.isPending && authAccessChanges.data === null;
-  const accessLists =
-    authAccessChanges.data?.type === "snapshot"
-      ? environmentAccessLists(authAccessChanges.data.payload)
-      : null;
-  const visibleDesktopPairingLinks = accessLists?.pairingLinks ?? [];
-  const connectDeviceRequests = accessLists?.connectDeviceRequests ?? [];
-  const desktopClientSessions = accessLists?.clientSessions ?? [];
-  const connectDevices = accessLists?.connectDevices ?? null;
+  const desktopPairingLinks = (() => {
+    const event = authAccessChanges.data;
+    if (event?.type !== "snapshot") return [];
+    return sortDesktopPairingLinks(
+      event.payload.pairingLinks.map((pairingLink: AuthPairingLink) =>
+        toDesktopPairingLinkRecord(pairingLink),
+      ),
+    );
+  })();
+  const desktopClientSessions = (() => {
+    const event = authAccessChanges.data;
+    if (event?.type !== "snapshot") return [];
+    return sortDesktopClientSessions(
+      event.payload.clientSessions
+        .filter(
+          (clientSession) => !clientSession.subject.startsWith(COOKIE_MIRROR_CHILD_SUBJECT_PREFIX),
+        )
+        .map((clientSession: AuthClientSession) => toDesktopClientSessionRecord(clientSession)),
+    );
+  })();
   const isLocalBackendNetworkAccessible = desktopBridge
     ? desktopServerExposureState?.mode === "network-accessible"
     : isServerNetworkAccessible({
@@ -1179,7 +1193,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
     clientSessions: typeof desktopClientSessions,
   ) => (
     <PairingClientsList
-      environmentId={accessEnvironmentId}
+      environmentId={accessEnvironmentId!}
       servedByEnvironment={isPrimaryAccess}
       endpointUrl={desktopServerExposureState?.endpointUrl}
       endpoints={visibleDesktopAdvertisedEndpoints}
@@ -1524,6 +1538,9 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                 )}
               </ScrollArea>
             </FoldedSettingsSection>
+          ) : null}
+          {canReadAccess && accessServerConfig?.environment.capabilities.peerAuthority === 1 ? (
+            <PeerGrantSettings environmentId={accessEnvironmentId} />
           ) : null}
           {canReadAccess &&
           connectDevices !== null &&
