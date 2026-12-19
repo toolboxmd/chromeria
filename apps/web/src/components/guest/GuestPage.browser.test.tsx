@@ -21,6 +21,7 @@ import { userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 
 import { act, render } from "../../../test/render";
+import { APP_BASE_NAME } from "../../branding";
 import { makeThreadProjectionFixture } from "../../test-fixtures";
 import { GuestPage } from "./GuestPage";
 
@@ -222,7 +223,7 @@ describe("GuestPage", () => {
         .getByRole("heading", { level: 3 })
         .elements()
         .map((heading) => heading.textContent),
-    ).toEqual(["Owner", "T3 Code", "T3 Code"]);
+    ).toEqual(["Owner", APP_BASE_NAME, APP_BASE_NAME]);
     // A finished turn folds its work, as it does for the owner; the command is inside.
     await userEvent.click(screen.getByRole("button", { name: /Worked for/ }));
     await expect.element(screen.getByText("vp run check:changed")).toBeVisible();
