@@ -351,7 +351,9 @@ function SubagentRowLayout(props: {
 function RemoteSubagentRow(props: {
   readonly row: ThreadSubagentOverviewRow;
   readonly subagent: OrchestrationV2Subagent & {
-    readonly remoteChild: NonNullable<OrchestrationV2Subagent["remoteChild"]>;
+    readonly remoteChild: NonNullable<OrchestrationV2Subagent["remoteChild"]> & {
+      readonly threadId: ThreadId;
+    };
   };
 }) {
   const ctx = use(PanelCtx)!;
@@ -455,9 +457,16 @@ function SubagentRowItem(props: {
     ctx.expandedWorkflows.get(row.key) ?? (workflowGroup !== null && row.subtreeActive);
   const phaseOpen = ctx.openPhases.get(row.key);
 
-  if (subagent?.remoteChild !== undefined) {
+  // Fork: a remote task opens here once its launch there is attached.
+  if (subagent?.remoteChild?.threadId !== undefined) {
     return (
-      <RemoteSubagentRow row={row} subagent={{ ...subagent, remoteChild: subagent.remoteChild }} />
+      <RemoteSubagentRow
+        row={row}
+        subagent={{
+          ...subagent,
+          remoteChild: { ...subagent.remoteChild, threadId: subagent.remoteChild.threadId },
+        }}
+      />
     );
   }
 
@@ -507,7 +516,9 @@ function SubagentRowItem(props: {
   const preview = formatCompactPreview(
     (subagent ? subagentDetailPreview(subagent) : null) ??
       (childShell?.latestVisibleMessage?.role === "assistant"
-        ? childShell.latestVisibleMessage.text
+        ? childShell.latestVisibleMessage.noReply
+          ? gt`No reply`
+          : childShell.latestVisibleMessage.text
         : null),
   );
   const timing = toSubagentElapsedInput(row);
