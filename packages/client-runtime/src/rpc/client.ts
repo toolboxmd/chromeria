@@ -17,7 +17,9 @@ import {
   clientRpcRequiredScopes,
   type ClientGuardedRpcTag,
 } from "@t3tools/contracts/clientRpcPermissions";
+import { ISSUE_LINKS_WS_METHODS } from "@t3tools/contracts/issueLinks";
 import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
+import { OUTBOUND_MESSAGE_WS_METHODS } from "@t3tools/contracts/outboundMessage";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -93,7 +95,11 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.subscribeWorktreeSetup
   | typeof WS_METHODS.subscribeProjectClones
   | typeof WS_METHODS.terminalAttach
-  | typeof WS_METHODS.terminalObserve;
+  | typeof WS_METHODS.terminalObserve
+  // Fork: Issue link changes (toolboxmd/t3code#28).
+  | typeof ISSUE_LINKS_WS_METHODS.subscribeChanges
+  // Fork: mail card row (toolboxmd/chromeria#1339).
+  | typeof OUTBOUND_MESSAGE_WS_METHODS.watch;
 
 export type EnvironmentStreamCommandRpcTag =
   | typeof WS_METHODS.chatGptHandoffSubscribe
