@@ -10,7 +10,15 @@ import {
   type ScheduledTaskUpsertSchedule,
   type ScheduledTaskWebhookSignature,
 } from "@t3tools/contracts/scheduledTask";
-
+import {
+  type ScheduledTaskForkSchedule,
+  isForkScheduledTaskSchedule,
+} from "@t3tools/contracts/scheduledTaskChecks";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  purposeScopeOfSavedIntent,
+  type ExecutionPurposeScope,
+} from "@t3tools/contracts/executionPurpose";
 import {
   parseMaxDeliveryAge,
   parseWebhookFilterDrafts,
@@ -23,7 +31,7 @@ import {
 } from "@t3tools/client-runtime/scheduled-task-webhook";
 
 export type ScheduleDraft = WebhookDedupeDraft & {
-  readonly mode: "fixed_time" | "once" | "interval" | "webhook";
+  readonly mode: "fixed_time" | "once" | "interval" | "webhook" | "preserved";
   readonly timeOfDay: string;
   /** ISO time for a one-time run. Empty until the user picks the "Once" mode. */
   readonly runAt: string;
@@ -34,6 +42,8 @@ export type ScheduleDraft = WebhookDedupeDraft & {
   readonly filters: ReadonlyArray<WebhookFilterDraft>;
   /** The filter rows the form opened with. */
   readonly savedFilters: ReadonlyArray<WebhookFilterDraft>;
+  /** A fork trigger saved back exactly as loaded. */
+  readonly preserved: ScheduledTaskForkSchedule | null;
 };
 
 export const DEFAULT_SCHEDULE: ScheduleDraft = {
@@ -49,9 +59,12 @@ export const DEFAULT_SCHEDULE: ScheduleDraft = {
   coalesceWindowSeconds: "",
   filters: [],
   savedFilters: [],
+  preserved: null,
 };
 
 export function scheduleDraftForTask(task: Pick<ScheduledTask, "schedule">): ScheduleDraft {
+  if (isForkScheduledTaskSchedule(task.schedule))
+    return { ...DEFAULT_SCHEDULE, mode: "preserved", preserved: task.schedule };
   switch (task.schedule.type) {
     case "fixed_time":
       return {
@@ -93,6 +106,7 @@ export function scheduleFromDraft(
   draft: ScheduleDraft,
   sendWebhookSettings = false,
 ): ScheduledTaskUpsertSchedule | null {
+  if (draft.mode === "preserved") return draft.preserved;
   if (draft.mode === "webhook") {
     const maxDeliveryAgeMinutes = parseMaxDeliveryAge(draft.maxDeliveryAgeMinutes);
     if (maxDeliveryAgeMinutes === undefined) return null;
@@ -164,6 +178,7 @@ export function scheduleFromDraft(
 
 type Workspace = "worktree" | "root" | "existing_worktree";
 export type ScheduledTaskDraft = {
+  readonly purposeScope?: ExecutionPurposeScope;
   readonly task: ScheduledTask | null;
   readonly title: string;
   readonly prompt: string;
@@ -186,6 +201,7 @@ export type ScheduledTaskDraft = {
 function draftSignature(draft: ScheduledTaskDraft): string {
   return JSON.stringify([
     draft.title,
+    draft.purposeScope,
     draft.prompt,
     draft.projectId,
     draft.threadId,
@@ -260,7 +276,14 @@ export function changeDraftProject(
     };
     return draft.threadMode === "new_thread" ? unbindDraftFromThread(restored) : restored;
   }
-  return { ...unbindDraftFromThread(draft), projectId, baseRef: "", checkoutPath: "" };
+  const unbound = unbindDraftFromThread(draft);
+  return {
+    ...unbound,
+    projectId,
+    workspace: unbound.workspace === "existing_worktree" ? "worktree" : unbound.workspace,
+    baseRef: "",
+    checkoutPath: "",
+  };
 }
 
 export function createDraft(
@@ -268,6 +291,7 @@ export function createDraft(
   modelSelection: ModelSelection | null,
 ): ScheduledTaskDraft {
   return {
+    purposeScope: { type: "unscoped", reason: "deliberate" },
     task: null,
     title: "",
     prompt: "",
@@ -290,6 +314,7 @@ export function createDraft(
 
 export function editDraft(task: ScheduledTask): ScheduledTaskDraft {
   return {
+    purposeScope: purposeScopeOfSavedIntent(task.purposeIntent),
     task,
     title: task.title,
     prompt: task.prompt,
