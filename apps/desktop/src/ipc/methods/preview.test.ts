@@ -1,3 +1,4 @@
+import { resolvePartitionScope } from "../../preview/PartitionScope.ts";
 import { it as effectIt } from "@effect/vitest";
 import {
   DEFAULT_BROWSER_PROFILE_ID,
@@ -104,16 +105,15 @@ describe("preview IPC methods", () => {
   });
 
   it("keeps the legacy default partition scope and incognito persistence", () => {
-    expect(PreviewIpc.resolvePartitionScope("environment::legacy", undefined)).toEqual({
+    expect(resolvePartitionScope("environment::legacy", undefined)).toEqual({
       scope: "environment::legacy",
       persistent: true,
     });
-    expect(
-      PreviewIpc.resolvePartitionScope("environment::legacy", DEFAULT_BROWSER_PROFILE_ID),
-    ).toEqual({ scope: "environment::legacy", persistent: true });
-    expect(
-      PreviewIpc.resolvePartitionScope("environment::legacy", INCOGNITO_BROWSER_PROFILE_ID),
-    ).toEqual({
+    expect(resolvePartitionScope("environment::legacy", DEFAULT_BROWSER_PROFILE_ID)).toEqual({
+      scope: "environment::legacy",
+      persistent: true,
+    });
+    expect(resolvePartitionScope("environment::legacy", INCOGNITO_BROWSER_PROFILE_ID)).toEqual({
       scope: '["environment::legacy","incognito"]',
       persistent: false,
       namespace: "profile",
