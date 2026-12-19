@@ -42,6 +42,9 @@ import {
 } from "../../testkit/ScheduledTaskHarness.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 
+// Fork: every schedule save names a purpose.
+const forkUnscopedPurpose = { version: 1, intent: { type: "unscoped" } } as const;
+
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
 
 it.effect("keeps one queued occurrence of a recurring task while its bound thread is busy", () =>
@@ -168,6 +171,7 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
         workspaceStrategy: { type: "root" },
         modelSelection: { instanceId: "codex", model: "gpt-5.4" },
         runtimeMode: "full-access",
+        purposeIntent: forkUnscopedPurpose,
         interactionMode: "default",
       });
       const createdFrom = { threadId: ThreadId.make("thread:scheduler") };
@@ -321,6 +325,7 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
           workspaceStrategy: { type: "root" },
           modelSelection: { instanceId: "codex", model: "gpt-5.4" },
           runtimeMode: "full-access",
+          purposeIntent: forkUnscopedPurpose,
           interactionMode: "default",
         }),
       );
@@ -363,6 +368,7 @@ it.effect(
             workspaceStrategy: { type: "root" },
             modelSelection: { instanceId: "codex", model: "gpt-5.4" },
             runtimeMode: "full-access",
+            purposeIntent: forkUnscopedPurpose,
             interactionMode: "default",
           }),
         );
@@ -376,6 +382,7 @@ it.effect(
             workspaceStrategy: { type: "root" },
             modelSelection: { instanceId: "codex", model: "gpt-5.4" },
             runtimeMode: "full-access",
+            purposeIntent: forkUnscopedPurpose,
             interactionMode: "default",
           }),
         );
@@ -431,6 +438,7 @@ it.effect("a fixed-time slot missed while the server was off shows on the task",
             workspaceStrategy: { type: "root" },
             modelSelection: { instanceId: "codex", model: "gpt-5.4" },
             runtimeMode: "full-access",
+            purposeIntent: forkUnscopedPurpose,
             interactionMode: "default",
           }),
         );
@@ -608,6 +616,7 @@ it.effect(
             workspaceStrategy: { type: "root" },
             modelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" },
             runtimeMode: "full-access",
+            purposeIntent: forkUnscopedPurpose,
             interactionMode: "default",
           }),
         );
@@ -652,6 +661,7 @@ it.effect("a dispatch that never returns does not stop other due tasks", () =>
           workspaceStrategy: { type: "root" },
           modelSelection: { instanceId: "codex", model: "gpt-5.4" },
           runtimeMode: "full-access",
+          purposeIntent: forkUnscopedPurpose,
           interactionMode: "default",
         }).pipe(Effect.flatMap(service.upsert));
       yield* upsert("Hangs");

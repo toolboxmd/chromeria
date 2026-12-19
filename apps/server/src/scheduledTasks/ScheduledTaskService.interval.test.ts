@@ -28,6 +28,9 @@ import {
 } from "../../testkit/ScheduledTaskHarness.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 
+// Fork: every schedule save names a purpose.
+const forkUnscopedPurpose = { version: 1, intent: { type: "unscoped" } } as const;
+
 afterEach(() => vi.unstubAllEnvs());
 
 const processRunOutput = (code: number): ProcessRunner.ProcessRunOutput => ({
@@ -59,6 +62,7 @@ const input = {
   workspaceStrategy: { type: "root" },
   modelSelection: { instanceId: "codex", model: "gpt-5.4" },
   runtimeMode: "full-access",
+  purposeIntent: forkUnscopedPurpose,
   interactionMode: "default",
 };
 
@@ -229,9 +233,11 @@ it.effect("keeps a one-time task due when an edited-out gate skips the run", () 
       decorateLaunch: (real) => ({
         ...real,
         launch: (request) =>
-          Ref.update(prompts, (all) => [...all, request.initialMessage?.text ?? ""]).pipe(
-            Effect.andThen(Effect.die("synthetic")),
-          ),
+          Ref.update(prompts, (all) => [
+            ...all,
+            // Fork: scheduled runs append a self-settle note after the prompt.
+            (request.initialMessage?.text ?? "").split("\n\n[T3 Code scheduled run]")[0]!,
+          ]).pipe(Effect.andThen(Effect.die("synthetic"))),
         isNonGitProject: () => Effect.succeed(false),
       }),
       processRunner: {
