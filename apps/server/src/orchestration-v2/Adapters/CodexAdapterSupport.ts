@@ -15,6 +15,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import type * as CodexClient from "effect-codex-app-server/client";
+import { nativeHome } from "@t3tools/provider-core/server/BareProviderRuntime";
 import * as Context from "effect/Context";
 import type * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -23,7 +24,6 @@ import * as Layer from "effect/Layer";
 import type * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as Scope from "effect/Scope";
-
 import type * as ServerSettings from "../../serverSettings.ts";
 import type { ServerConfig } from "../../config.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
@@ -37,6 +37,13 @@ export const codexViewedIdlePolicy = (invalidated: Effect.Effect<void> = Effect.
 });
 
 export const CodexProviderCapabilities = {
+  purposeEvidence: {
+    version: 1,
+    nativeInputs: "native_turn",
+    childSegments: "initial_turn_only",
+    backgroundInventory: "observed_causes",
+    nativeUsageFinality: "main_agent_only",
+  },
   sessions: {
     supportsMultipleProviderThreadsPerSession: true,
     supportsModelSwitchInSession: true,
@@ -215,3 +222,20 @@ export function enabledSkillNames(
 ): ReadonlySet<string> {
   return new Set(skills.flatMap((skill) => (skill.enabled ? [skill.name] : [])));
 }
+
+/** Fork: bare launch needs an `auth.json` credential owner unless T3 manages the Codex home. */
+export const codexBareSupport = Effect.fn("CodexAdapter.bareSupport")(function* (
+  fileSystem: FileSystem.FileSystem,
+  settings: Pick<CodexSettings, "setupMode" | "homePath">,
+  environment: NodeJS.ProcessEnv,
+) {
+  if (settings.setupMode === "managed") return { supported: true as const };
+  const source = settings.homePath || nativeHome(environment, "CODEX_HOME", ".codex");
+  return (yield* fileSystem.exists(`${source}/auth.json`).pipe(Effect.orElseSucceed(() => false)))
+    ? { supported: true as const }
+    : {
+        supported: false as const,
+        reason:
+          "Codex native keyring-only auth is unsupported for bare; no auth.json credential owner.",
+      };
+});
