@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -272,6 +273,13 @@ export const make = Effect.gen(function* () {
           );
           yield* fileSystem.chmod(tempPath, 0o600);
           yield* fileSystem.link(tempPath, secretPath);
+          // Windows does not support fsync on a directory handle.
+          if ((yield* HostProcess.Platform) !== "win32") {
+            yield* fileSystem.open(serverConfig.secretsDir, { flag: "r" }).pipe(
+              Effect.flatMap((directory) => directory.sync),
+              Effect.scoped,
+            );
+          }
         }).pipe(
           Effect.ensuring(fileSystem.remove(tempPath).pipe(Effect.ignore)),
           Effect.mapError(
