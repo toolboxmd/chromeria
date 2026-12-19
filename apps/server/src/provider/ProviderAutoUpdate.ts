@@ -1,33 +1,25 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as KeepAwake from "../background/KeepAwake.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as Settings from "../serverSettings.ts";
-import { machineHasWork, workLease } from "./providerMaintenanceCommandCoordinator.ts";
+import { workLease } from "./providerMaintenanceCommandCoordinator.ts";
 import * as ProviderMaintenanceRunner from "./providerMaintenanceRunner.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 
 const DAY_MS = 86_400_000;
 
-export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (
-  machineBusy: Effect.Effect<boolean>,
-) {
-  const settings = yield* Settings.ServerSettingsService;
+export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* () {
   const sql = yield* SqlClient.SqlClient;
-  const isEligible = Effect.gen(function* () {
-    const current = yield* settings.getSettings;
-    return (
-      current.autoUpdateProviders &&
-      current.enableProviderUpdateChecks &&
-      !(yield* KeepAwake.hasProviderWork) &&
-      // Other T3 servers on this machine run the same CLIs and publish their work as a lease.
-      !(yield* machineBusy)
-    );
-  }).pipe(
-    Effect.provideService(SqlClient.SqlClient, sql),
+  const settings = yield* Settings.ServerSettingsService;
+  // Fork: provider work here or on another server never defers an automatic update; it runs
+  // like the Update button (toolboxmd/chromeria#638).
+  const isEligible = settings.getSettings.pipe(
+    Effect.map((current) => current.autoUpdateProviders && current.enableProviderUpdateChecks),
     Effect.orElseSucceed(() => false),
   );
   if (!(yield* isEligible)) return;
@@ -58,15 +50,12 @@ export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (
       continue;
     }
     if (skippedInstallations.has(installation)) continue;
-    // Compatibility ranges are open-ended, so a release must stay the latest for a day before it
-    // is installed: one pulled or marked broken in that time never is. Whenever the latest release
-    // changes, or comes back, its day starts again. A failed install is retried once, a day later.
-    // Stored, because a server that is closed every day never runs for a whole day.
+    // Chromeria installs immediately and persists the next retry across restarts.
     let [release] = yield* sql<{ version: string; installAt: number; attempts: number }>`
       SELECT version, install_at AS "installAt", attempts
       FROM provider_auto_update_releases WHERE installation = ${installation}`;
     if (release?.version !== latest) {
-      release = { version: latest, installAt: now + DAY_MS, attempts: 0 };
+      release = { version: latest, installAt: now, attempts: 0 };
       yield* sql`
         INSERT OR REPLACE INTO provider_auto_update_releases
           (installation, version, install_at, attempts)
@@ -80,8 +69,8 @@ export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (
         provider: next.driver,
         instanceId,
         dropIfBusy: true,
-        // Only the release that waited out its day. An installer that names no version before
-        // installing is trusted with the one checked here.
+        // Only the release checked here. An installer that names no version before installing is
+        // trusted with it.
         canStart: (version) =>
           version === null || version.replace(/^v/, "") === latest.replace(/^v/, "")
             ? isEligible
@@ -119,7 +108,7 @@ export const layer = Layer.effectDiscard(
     // The first pass waits out startup's provider probes; later ones run every 30 minutes.
     yield* Effect.sleep("5 minutes").pipe(
       Effect.andThen(
-        sweep(machineHasWork()).pipe(
+        sweep().pipe(
           Effect.catchCause((cause) => Effect.logWarning("Provider auto-update failed", { cause })),
           Effect.andThen(Effect.sleep("30 minutes")),
           Effect.forever,
