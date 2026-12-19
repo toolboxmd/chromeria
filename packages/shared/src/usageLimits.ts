@@ -1,7 +1,12 @@
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import {
+  type ProviderOptionDescriptor,
+  type ProviderOptionSelection,
+  PROVIDER_DISPLAY_NAMES,
+} from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { resolveFallbackInstanceChain } from "@t3tools/contracts/prism";
+import { type ProviderInstanceId, isProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type {
   UsageLimitsReport,
   ProviderConsumeResetCreditInput,
@@ -120,6 +125,11 @@ export function exhaustedUsageWindow(
     case "claudeAgent":
       return exhausted.find((window) => windowLimitsModel(window, model));
     case "cursor": {
+      if (
+        !windows.some(({ id }) => id === "apiPercentUsed") ||
+        !windows.some(({ id }) => id === "autoPercentUsed")
+      )
+        return exhausted.find(({ id }) => id === "totalPercentUsed");
       const api = exhausted.find((window) => window.id === "apiPercentUsed");
       const auto = exhausted.find((window) => window.id === "autoPercentUsed");
       const total =
@@ -152,6 +162,29 @@ export function exhaustedUsageWindow(
   }
 }
 
+function selectionOptionsCompatible(
+  selections: ReadonlyArray<ProviderOptionSelection> | undefined,
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+): boolean {
+  if (!selections || selections.length === 0) return true;
+  const seen = new Set<string>();
+  for (const selection of selections) {
+    if (seen.has(selection.id)) return false;
+    seen.add(selection.id);
+    if (descriptors === undefined) continue;
+    const descriptor = descriptors.find((candidate) => candidate.id === selection.id);
+    if (descriptor === undefined) return false;
+    if (descriptor.type === "boolean" && typeof selection.value !== "boolean") return false;
+    if (
+      descriptor.type === "select" &&
+      !descriptor.options.some((choice) => choice.id === selection.value)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function resolveNewThreadModelSelection(input: {
   readonly defaultSelection: ModelSelection | null;
   readonly explicitSelection?: ModelSelection | null;
@@ -160,34 +193,101 @@ export function resolveNewThreadModelSelection(input: {
   readonly now: number;
   readonly settings?: ServerSettings;
   readonly projectId?: ProjectId | null;
+  readonly workspaceRoot?: string | null | undefined;
 }) {
   const selection = input.explicitSelection ?? input.defaultSelection;
   const unchanged = { selection, fallback: null };
-  if (input.explicitSelection || !selection || !input.fallbackSelection) return unchanged;
-  const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
-  const window = exhaustedUsageWindow(provider, input.now, selection.model);
-  const fallback = input.providers.find(
-    (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
-  );
-  if (
-    !provider ||
-    !window ||
-    !fallback?.enabled ||
-    !fallback.installed ||
-    fallback.auth.status === "unauthenticated" ||
-    !isProviderAvailable(fallback) ||
-    exhaustedUsageWindow(fallback, input.now, input.fallbackSelection.model) ||
-    (input.settings &&
-      !resolveProjectProviderInstanceEnabled(
+  if (input.explicitSelection || !selection) return unchanged;
+  const withWorkspaceCatalog = (candidate: ServerProvider): ServerProvider => {
+    if (!input.workspaceRoot) return candidate;
+    const models = candidate.workspaceSnapshots?.find(
+      (snapshot) => snapshot.cwd === input.workspaceRoot,
+    )?.models;
+    return models === undefined ? candidate : { ...candidate, models };
+  };
+  const rawProvider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
+  if (!rawProvider) return unchanged;
+  const provider = withWorkspaceCatalog(rawProvider);
+  const findProviderModel = (
+    candidate: ServerProvider,
+    model: string,
+    options?: { readonly exactSlugOnly?: boolean },
+  ) => {
+    const exact = candidate.models.find((entry) => entry.slug === model);
+    if (exact || options?.exactSlugOnly) return exact;
+    const normalized = model.toLowerCase();
+    return candidate.models.find((entry) =>
+      entry.aliases?.some((alias) => alias.toLowerCase() === normalized),
+    );
+  };
+  const primaryMatch = findProviderModel(provider, selection.model);
+  const resolvedSourceModel = primaryMatch?.slug ?? selection.model;
+  const window = exhaustedUsageWindow(provider, input.now, resolvedSourceModel);
+  if (!window) return unchanged;
+  const canUseProvider = (
+    candidate: ServerProvider | undefined,
+    model: string,
+  ): candidate is ServerProvider =>
+    candidate !== undefined &&
+    candidate.enabled &&
+    candidate.installed &&
+    candidate.status !== "error" &&
+    candidate.status !== "disabled" &&
+    candidate.auth.status !== "unauthenticated" &&
+    isProviderAvailable(candidate) &&
+    !exhaustedUsageWindow(candidate, input.now, model) &&
+    (!input.settings ||
+      resolveProjectProviderInstanceEnabled(
         input.settings,
         input.projectId ?? null,
-        fallback.instanceId,
-      ))
-  )
+        candidate.instanceId,
+      ));
+  const driverForInstance = (instanceId: ProviderInstanceId) =>
+    input.providers.find((entry) => entry.instanceId === instanceId)?.driver ??
+    input.settings?.providerInstances[instanceId]?.driver ??
+    (isProviderDriverKind(instanceId) ? instanceId : undefined);
+  for (const fallbackInstanceId of resolveFallbackInstanceChain(
+    selection.instanceId,
+    input.settings?.prismInstanceFallbacks,
+    (targetId) => driverForInstance(targetId) === provider.driver,
+  )) {
+    const rawCandidate = input.providers.find((entry) => entry.instanceId === fallbackInstanceId);
+    if (!rawCandidate || rawCandidate.driver !== provider.driver) continue;
+    const candidate = withWorkspaceCatalog(rawCandidate);
+    const advertised = findProviderModel(candidate, resolvedSourceModel, {
+      exactSlugOnly: primaryMatch !== undefined,
+    });
+    if (!advertised) continue;
+    if (
+      !selectionOptionsCompatible(selection.options, advertised.capabilities?.optionDescriptors)
+    ) {
+      continue;
+    }
+    const model = advertised.slug;
+    if (!canUseProvider(candidate, model)) continue;
+    return {
+      selection: { ...selection, instanceId: fallbackInstanceId, model },
+      fallback: { provider: rawProvider, resetsAt: window.resetsAt ?? null },
+    };
+  }
+  if (!input.fallbackSelection) return unchanged;
+  const rawFallback = input.providers.find(
+    (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
+  );
+  const fallback = rawFallback ? withWorkspaceCatalog(rawFallback) : undefined;
+  if (
+    !fallback ||
+    !canUseProvider(
+      fallback,
+      findProviderModel(fallback, input.fallbackSelection.model)?.slug ??
+        input.fallbackSelection.model,
+    )
+  ) {
     return unchanged;
+  }
   return {
     selection: input.fallbackSelection,
-    fallback: { provider, resetsAt: window.resetsAt ?? null },
+    fallback: { provider: rawProvider, resetsAt: window.resetsAt ?? null },
   };
 }
 
