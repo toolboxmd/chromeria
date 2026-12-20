@@ -1,14 +1,7 @@
 import * as PeerLinkEvents from "../peer/PeerLinkEvents.ts";
-import { checkAutomationCommit } from "../scheduledTasks/DestinationAutomationAuthority.ts";
-import {
-  PeerDispatchAuthority,
-  PeerAcceptedAutomation,
-  NativeAuthorityValidation,
-  nativeAuthorityOwners,
-} from "../peer/peerEffectAuthority.ts";
 import {
   initializePeerEffectAuthority,
-  recordPeerEffectAuthority,
+  recordPeerRequestOwners,
 } from "../peer/peerEffectAuthority.ts";
 import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import {
@@ -375,7 +368,6 @@ const layerBase: Layer.Layer<
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const threadViewers = yield* ThreadViewers.ThreadViewers;
-    const nativeAuthority = yield* Effect.serviceOption(NativeAuthorityValidation);
     const peerLinkEvents = yield* Effect.serviceOption(PeerLinkEvents.PeerLinkEvents);
     yield* initializePeerEffectAuthority.pipe(Effect.orDie);
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
@@ -715,6 +707,9 @@ const layerBase: Layer.Layer<
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
         yield* projectionStore.applyStoredEvents(storedEvents);
+        yield* recordPeerRequestOwners(storedEvents.map(({ event }) => event)).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+        );
         // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
         return yield* runOutcomes.prepare(storedEvents);
       });
@@ -974,9 +969,6 @@ const layerBase: Layer.Layer<
             `;
           }
           const outcomes = yield* applyStoredEvents(committed);
-          yield* recordPeerEffectAuthority(input.events, input.effects).pipe(
-            Effect.provideService(SqlClient.SqlClient, sql),
-          );
           yield* effectOutbox.enqueue(input.effects);
           return { committed, outcomes };
         }).pipe(Effect.withTracerEnabled(false)),
@@ -1068,9 +1060,6 @@ const layerBase: Layer.Layer<
             const cancelledEffectIds = yield* cancelUnsettledEffects(
               input.threadId,
               input.cancelUnsettledEffects,
-            );
-            yield* recordPeerEffectAuthority(input.events, input.effects ?? []).pipe(
-              Effect.provideService(SqlClient.SqlClient, sql),
             );
             yield* effectOutbox.enqueue(input.effects ?? []);
             return { committed: true as const, storedEvents, outcomes, cancelledEffectIds };
@@ -1343,64 +1332,6 @@ const layerBase: Layer.Layer<
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
     ) {
       let drained: Effect.Effect<void> = Effect.void;
-      const execution = input.effects.some((effect) =>
-        [
-          "provider-turn.start",
-          "provider-runtime.continue",
-          "provider-turn.steer",
-          "provider-turn.restart",
-          "runtime-request.respond",
-          "provider-thread.rollback",
-        ].includes(effect.request.type),
-      );
-      const dispatch = yield* PeerDispatchAuthority;
-      const automation = yield* PeerAcceptedAutomation;
-      const explicit = [dispatch, automation].filter((id) => id !== undefined);
-      const threadIds = [
-        ...new Set([input.threadId, ...input.events.map((event) => event.threadId)]),
-      ];
-      const runIds = input.events.flatMap((event) => [
-        ...(event.runId == null ? [] : [event.runId]),
-        ...(event.type === "run.created"
-          ? [
-              event.payload.restartContinuationOfRunId,
-              event.payload.forkPrismContinuationSourceRunId,
-            ].filter((id) => id !== undefined)
-          : []),
-      ]);
-      runIds.push(
-        ...input.effects.flatMap((effect) =>
-          effect.request.type === "provider-runtime.continue"
-            ? [effect.request.sourceRunId]
-            : "runId" in effect.request
-              ? [effect.request.runId]
-              : [],
-        ),
-      );
-      const guarded = dispatch !== undefined || automation !== undefined || execution;
-      const capturedOwners = guarded
-        ? yield* nativeAuthorityOwners(explicit, threadIds, runIds).pipe(
-            Effect.provideService(SqlClient.SqlClient, sql),
-          )
-        : [];
-      const admission =
-        guarded && Option.isSome(nativeAuthority)
-          ? yield* nativeAuthority.value.preflight(capturedOwners, threadIds).pipe(
-              Effect.mapError(
-                () =>
-                  // oxlint-disable-next-line t3code/require-error-cause -- ForkCommitGuardRejected carries only a reason code the fork commit plan matches on
-                  new ForkCommitGuardRejected({
-                    threadId: input.threadId,
-                    kind: "invalid_transition",
-                  }),
-              ),
-            )
-          : undefined;
-      // A Stop from a linked machine leaves the turns of threads it may not stop.
-      const stoppable =
-        input.cancelUnsettledEffects?.includeSubagentDescendants === true
-          ? yield* admission?.stoppable ?? Effect.undefined
-          : undefined;
       const result = yield* commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
@@ -1500,49 +1431,9 @@ const layerBase: Layer.Layer<
                 Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore),
               );
           }
-          if (guarded) {
-            const owners = yield* nativeAuthorityOwners(explicit, threadIds, runIds).pipe(
-              Effect.provideService(SqlClient.SqlClient, sql),
-            );
-            if (admission !== undefined) {
-              yield* admission.check.pipe(
-                Effect.mapError(
-                  () =>
-                    // oxlint-disable-next-line t3code/require-error-cause -- ForkCommitGuardRejected carries only a reason code the fork commit plan matches on
-                    new ForkCommitGuardRejected({
-                      threadId: input.threadId,
-                      kind: "invalid_transition",
-                    }),
-                ),
-              );
-              const actual = yield* nativeAuthorityOwners(explicit, threadIds, runIds).pipe(
-                Effect.provideService(SqlClient.SqlClient, sql),
-              );
-              if (
-                actual.length !== capturedOwners.length ||
-                actual.some((id, index) => id !== capturedOwners[index])
-              )
-                return yield* new ForkCommitGuardRejected({
-                  threadId: input.threadId,
-                  kind: "invalid_transition",
-                });
-            }
-            yield* checkAutomationCommit(owners, admission?.births).pipe(
-              Effect.provideService(SqlClient.SqlClient, sql),
-              Effect.mapError(
-                () =>
-                  // oxlint-disable-next-line t3code/require-error-cause -- ForkCommitGuardRejected carries only a reason code the fork commit plan matches on
-                  new ForkCommitGuardRejected({
-                    threadId: input.threadId,
-                    kind: "invalid_transition",
-                  }),
-              ),
-            );
-          }
-
-          // Maintenance can purge a deleted source. Only a fork can reuse a run
-          // still shown by another live fork. A merge-back needs a live source.
-          if (input.commandType === "thread.fork" || input.commandType === "thread.merge_back") {
+          // Planning does not lock the source. Once deletion commits, maintenance
+          // can remove its checkpoints, so a new fork must not revive that history.
+          if (input.commandType === "thread.fork") {
             for (const event of input.events) {
               let sourceId: ThreadId;
               let forkRunId: RunId | undefined;
@@ -1622,16 +1513,11 @@ const layerBase: Layer.Layer<
             storedEvents,
             eventStore.latestSequence({ threadId: input.threadId }),
           );
-          yield* recordPeerEffectAuthority(
-            storedEvents.map((stored) => stored.event),
-            input.effects,
-          ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
           const cancelledEffectIds: string[] = [];
           if (input.cancelUnsettledEffects !== undefined) {
             const descendants = input.cancelUnsettledEffects.includeSubagentDescendants
               ? yield* readStopDescendantIds(input.threadId).pipe(
                   Effect.provideService(SqlClient.SqlClient, sql),
-                  Effect.map((ids) => ids.filter((id) => stoppable?.has(id) ?? true)),
                 )
               : [];
             cancelledEffectIds.push(

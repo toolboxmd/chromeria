@@ -29,7 +29,6 @@ import {
   type OrchestrationV2TurnItem,
   OrchestrationV2DomainEvent,
 } from "@t3tools/contracts/orchestrationV2";
-import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import * as Cause from "effect/Cause";
@@ -87,7 +86,6 @@ import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts"
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ContextmdServing from "../contextmd/ContextmdServing.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import { appendScheduledRunSettlement } from "../scheduledTaskChecks/runPrompt.ts";
 import { layerDelegateLaunchesTest } from "../../testkit/DelegateLaunchesFixtures.ts";
 
@@ -1842,55 +1840,6 @@ effectIt.effect(
       expect(harness.startRootRun).not.toHaveBeenCalled();
       expect(harness.projection().providerTurns).toEqual([externalTurn]);
     }).pipe(Effect.provide(layerStartEffectWorker(harness)));
-  },
-);
-
-effectIt.effect.each(["provider-turn.start", "provider-turn.restart"] as const)(
-  "#730: a %s refused before execution fails its run with the refusal",
-  (type) => {
-    const harness = makeLocalCommandHarness({ text: "Continue" });
-    const projection = harness.projection();
-    const run = projection.runs.at(-1)!;
-    const refusal = "The originating run is no longer active.";
-    return Effect.gen(function* () {
-      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      const { storedEffect } = yield* enqueueStart(
-        projection,
-        type === "provider-turn.start"
-          ? undefined
-          : {
-              type,
-              runId: run.id,
-              providerSessionId: ProviderSessionId.make("refused-restart-session"),
-              providerThreadId: projection.providerThreads[0]!.id,
-              providerTurnId: ProviderTurnId.make("refused-restart-turn"),
-              interruptedAttemptId: RunAttemptId.make("refused-restart-attempt"),
-            },
-      );
-      yield* worker.drain();
-      expect(harness.projection().runs.at(-1)?.status).toBe("starting");
-      yield* TestClock.adjust("100 millis");
-      expect(yield* worker.drain()).toBe(1);
-      expect(yield* storedEffect).toMatchObject({ status: "failed", attemptCount: 2 });
-      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
-      expect(harness.projection().turnItems).toMatchObject([
-        { type: "error", title: "Message not delivered", failure: { message: refusal } },
-      ]);
-      expect(harness.startRootRun).not.toHaveBeenCalled();
-    }).pipe(
-      Effect.provide(
-        layerStartEffectWorker(harness).pipe(
-          Layer.provide(
-            Layer.mock(PeerAuthority.PeerAuthority)({
-              checkEffect: () =>
-                Effect.fail(
-                  new OrchestratorMcpFailure({ code: "capability_denied", message: refusal }),
-                ),
-            }),
-          ),
-        ),
-      ),
-    );
   },
 );
 

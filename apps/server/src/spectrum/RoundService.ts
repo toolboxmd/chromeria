@@ -1,5 +1,3 @@
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
-import { PeerDispatchAuthority } from "../peer/peerEffectAuthority.ts";
 import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
@@ -10,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Config from "../config.ts";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
+
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ForkDispatchPlans } from "../fork/ForkDispatchPlans.ts";
@@ -55,7 +53,6 @@ export class SpectrumRoundService extends Context.Service<
 >()("t3/spectrum/RoundService/SpectrumRoundService") {}
 
 const make = Effect.gen(function* () {
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const fs = yield* FileSystem.FileSystem;
   const { attachmentsDir } = yield* Config.ServerConfig;
   const locks = yield* KeyedLock.make<ThreadId>();
@@ -172,18 +169,6 @@ const make = Effect.gen(function* () {
         (yield* sql`SELECT 1 FROM orchestration_command_receipts WHERE command_id=${pending.commandId} AND aggregate_kind='thread' AND aggregate_id=${pending.threadId} AND command_type='message.dispatch' AND status='accepted'`.pipe(
           Effect.mapError((cause) => new SpectrumRoundError({ threadId, cause })),
         )).length === 1;
-      if (!committed && current.automationCertificateId !== undefined && Option.isNone(authority))
-        return yield* new SpectrumRoundError({
-          threadId,
-          cause: "Native automation execution is unavailable",
-        });
-      const owner =
-        committed || current.automationCertificateId === undefined || Option.isNone(authority)
-          ? undefined
-          : yield* authority.value.automationExecution(
-              current.automationCertificateId,
-              pending.commandId,
-            );
       const label = memberOf(current, pending.threadId)!.label;
       const planned = current.round;
       // Fiber-local admission is rebuilt on every replay. No captured scope survives a restart.
@@ -209,7 +194,6 @@ const make = Effect.gen(function* () {
         }
         return yield* threads.dispatch(pending);
       }).pipe(
-        Effect.provideService(PeerDispatchAuthority, owner?.id),
         Effect.provideService(ForkDispatchPlans, [
           spectrumLaunchAdmission(threadId, current.generation, pending),
         ]),

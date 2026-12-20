@@ -37,10 +37,7 @@ export class ScheduledTaskDispatchFailed extends Schema.TaggedError<ScheduledTas
 ) {}
 
 export interface ScheduledTaskDispatchPolicyShape {
-  readonly beforeDefinitionChange: (
-    id: ScheduledTaskId,
-    operation: "move" | "edit" | "resume",
-  ) => Effect.Effect<void, ScheduledTaskError>;
+  readonly beforeDefinitionChange: (id: ScheduledTaskId) => Effect.Effect<void, ScheduledTaskError>;
   readonly decide: (input: {
     readonly task: ScheduledTask;
     readonly trigger: "scheduled" | "manual" | "webhook";

@@ -2201,9 +2201,14 @@ it.effect.each([false, true])(
 
 registerPromachosLaunchTests({ makeHarness, launchInput, modelSelection });
 
-it.effect.each(["new_thread", "continue", "fresh_session"] as const)(
-  "peer schedules retain origin through persistence, edits and restarted real launches: %s",
-  (threadMode) => {
+it.effect.each([
+  { threadMode: "new_thread", access: "full-access" },
+  { threadMode: "continue", access: "full-access" },
+  { threadMode: "fresh_session", access: "full-access" },
+  { threadMode: "continue", access: "auto" },
+] as const)(
+  "peer schedules retain origin through persistence, edits and restarted real launches: $threadMode ($access)",
+  ({ threadMode, access }) => {
     const h = makeHarness();
     const schedulerDeps = Layer.mergeAll(
       ManagedPolicy.layerTest().pipe(Layer.provide(NodeCrypto.layer)),
@@ -2232,11 +2237,11 @@ it.effect.each(["new_thread", "continue", "fresh_session"] as const)(
       ),
     );
     return Effect.gen(function* () {
-      const origin = { sessionId: "peer-schedule", label: "Peer", access: "full-access" as const };
+      const origin = { sessionId: "peer-schedule", label: "Peer", access };
       const scope: Invocation.McpInvocationScope = {
         environmentId: EnvironmentId.make("destination"),
         thread: undefined,
-        client: { ...origin, linked: true, access: "full-access" },
+        client: { ...origin, linked: true },
         capabilities: new Set(["orchestration"]),
         requestNamespace: "peer-schedule",
         issuedAt: 1,
@@ -2364,14 +2369,17 @@ it.effect.each(["new_thread", "continue", "fresh_session"] as const)(
       const userThread = yield* (yield* ThreadLaunch.ThreadLaunchService).launch(
         launchInput({ command: "user-thread", thread: "user-thread" }),
       );
-      const rebound = yield* tasks
-        .upsert({
-          ...form,
-          threadMode: "continue",
-          threadId: userThread.threadId,
-          requireExisting: true,
-        })
-        .pipe(Effect.flip);
+      const rebind = tasks.upsert({
+        ...form,
+        threadMode: "continue",
+        threadId: userThread.threadId,
+        requireExisting: true,
+      });
+      if (access === "full-access") {
+        assert.strictEqual((yield* rebind).task.threadId, userThread.threadId);
+        return;
+      }
+      const rebound = yield* rebind.pipe(Effect.flip);
       assert.include(rebound.message, "own link");
       // A binding changed outside the service is checked again at execution.
       const sql = yield* SqlClient.SqlClient;

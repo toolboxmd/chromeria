@@ -1,5 +1,4 @@
 import { requestDigest } from "../mcp/McpRequestReceipts.ts";
-import * as AutomationAuthority from "../scheduledTasks/DestinationAutomationAuthority.ts";
 import {
   LEGACY_EXECUTION_PURPOSE,
   purposeScopeOfSavedIntent,
@@ -197,32 +196,8 @@ const RUN_STOPPED = "The run was stopped before its outcome check passed.";
 const ORPHANED_COMMAND =
   "This command run was interrupted before its result was recorded, for example by a Chromeria restart. It may or may not have finished, and it was not run again.";
 
-type RunDestination = {
-  readonly task: Pick<ScheduledTask, "projectId" | "createdAt" | "updatedAt">;
-  readonly certificateId?: string | null | undefined;
-};
-
 export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps) {
   const sql = yield* SqlClient.SqlClient;
-  yield* AutomationAuthority.ensureAutomationAuthoritySchema;
-  const claimRun = Effect.fn("ScheduledTaskChecksEngine.claimRun")(
-    function* (taskId: ScheduledTaskId, run: CheckedRun) {
-      const current = yield* AutomationAuthority.currentAutomationCertificate("schedule", taskId);
-      if (run.automationCertificateId === undefined) {
-        if (current !== undefined)
-          return yield* fail(
-            "The unfinished run predates this accepted automation definition and cannot borrow its authority.",
-          );
-        return;
-      }
-      const certificate = yield* AutomationAuthority.claimAutomationCertificate(
-        run.automationCertificateId,
-      );
-      if (certificate.binding.kind !== "schedule" || certificate.binding.resourceId !== taskId)
-        return yield* fail("The run belongs to another accepted automation definition.");
-    },
-    Effect.mapError((error) => fail(error.message)),
-  );
   // Scheduler reconstruction closes the service scope while callers can still use the old handle.
   // Count waiters as well as holders so they always serialize on the same semaphore.
   const locks = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>();
@@ -249,33 +224,17 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
    * reaches the new run. A recovered step needs none; `launched` marks a dispatched command.
    */
   const admissions = new Map<string, { launched: boolean }>();
-  const store = (previous: CheckState, next: CheckState, destination?: RunDestination) => {
+  const store = (previous: CheckState, next: CheckState, destination?: ScheduledTask) => {
     const write = writeCheckState(previous, compact(next));
     // New work and a project move exclude each other at the write. The earlier
-    // snapshot check can race certificate capture or Prism's role selection.
+    // snapshot check can race Prism's role selection.
     const recorded =
       destination === undefined
         ? write
         : sql.withTransaction(
             Effect.gen(function* () {
-              const current = yield* sql`
-                SELECT 1 FROM scheduled_tasks AS task
-                LEFT JOIN fork_automation_bindings AS binding
-                  ON binding.kind = 'schedule' AND binding.resource_id = task.task_id
-                WHERE task.task_id = ${next.taskId} AND task.project_id = ${destination.task.projectId}
-                  AND task.created_at = ${destination.task.createdAt}
-                  AND (
-                    ${destination.certificateId === undefined ? 1 : 0} = 1
-                    OR (
-                      task.updated_at = ${destination.task.updatedAt}
-                      AND binding.certificate_id IS ${destination.certificateId ?? null}
-                    )
-                  )
-              `;
-              if (current.length === 0)
-                return yield* fail(
-                  "The schedule destination or authority changed before the run could start.",
-                );
+              if (!(yield* isCurrentTask(destination)))
+                return yield* fail("The schedule changed before the run could start.");
               return yield* write;
             }),
           );
@@ -302,7 +261,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     run: CheckedRun,
     error: string,
     now: number,
-    destination?: RunDestination,
+    destination?: ScheduledTask,
   ) => {
     const delay = RECOVERY_DELAYS_MS[run.attempt];
     return store(
@@ -324,14 +283,15 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
 
   /** Sends exactly the recorded send; a failure turns into a delayed retry. */
   const deliver = (taskId: ScheduledTaskId, state: CheckState, run: CheckedRun, send: RunSend) =>
-    claimRun(taskId, run).pipe(
-      Effect.andThen(deps.dispatch({ taskId, run, send })),
-      Effect.tapError((error) =>
-        Clock.currentTimeMillis.pipe(
-          Effect.flatMap((now) => retry(state, run, error.message, now)),
+    deps
+      .dispatch({ taskId, run, send })
+      .pipe(
+        Effect.tapError((error) =>
+          Clock.currentTimeMillis.pipe(
+            Effect.flatMap((now) => retry(state, run, error.message, now)),
+          ),
         ),
-      ),
-    );
+      );
 
   /**
    * Records the next send with its whole payload before anything leaves the
@@ -344,9 +304,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     run: CheckedRun,
     now: number,
     threadMissing = false,
-    certificateId?: string | null,
   ) {
-    const destination = { task, certificateId };
     const index = run.sends.length;
     const kind = run.hasWork ? "continue" : "start";
     // A new-thread run launches until its thread exists, each time as a new send.
@@ -355,7 +313,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
       .role(state, task, launching ? null : run.threadId)
       .pipe(Effect.result);
     if (picked._tag === "Failure") {
-      const failed = yield* retry(state, run, picked.failure.message, now, destination);
+      const failed = yield* retry(state, run, picked.failure.message, now, task);
       return { _tag: "refused", state: failed, error: picked.failure } as const;
     }
     const role = picked.success;
@@ -394,9 +352,6 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
       kind,
       createdAt: iso(now),
       payload: {
-        ...(run.automationCertificateId === undefined
-          ? {}
-          : { automationCertificateId: run.automationCertificateId }),
         purposeSource: run.purpose ?? LEGACY_EXECUTION_PURPOSE,
         ...(bareAuthority === undefined ? {} : { bareReadGrant: bareAuthority.readGrant }),
         ...(task.bare === undefined ? {} : { bare: task.bare }),
@@ -413,7 +368,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
       retryAt: null,
       sends: [...run.sends, send],
     };
-    const stored = yield* store(state, replaceRun(state, next), destination);
+    const stored = yield* store(state, replaceRun(state, next), task);
     return { _tag: "recorded", state: stored, run: next, send } as const;
   });
 
@@ -482,7 +437,6 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
               const state = yield* readCheckState(task.id);
               const owned = state?.runs.find((entry) => entry.id === runId);
               if (owned === undefined || owned.stage !== "running") return null;
-              yield* claimRun(task.id, owned);
               return yield* deps.start({
                 command,
                 cwd,
@@ -746,35 +700,14 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
               yield* deps.changed;
               return skipDecision;
             }
-            const certificate = yield* AutomationAuthority.currentAutomationCertificate(
-              "schedule",
-              task.id,
-            ).pipe(Effect.mapError((error) => fail(error.message)));
-            if (certificate !== undefined)
-              yield* AutomationAuthority.claimAutomationCertificate(certificate.id).pipe(
-                Effect.mapError((error) => fail(error.message)),
-              );
-            const run: CheckedRun = {
-              ...newRun(state, task, slot, input.manualRequestId),
-              ...(certificate === undefined ? {} : { automationCertificateId: certificate.id }),
-            };
+            const run = newRun(state, task, slot, input.manualRequestId);
             const withRun: CheckState = { ...state, runs: [...state.runs, run] };
             if (state.kind === "command") {
               // Stored as running before anything is spawned: a restart never runs it twice.
-              yield* store(state, withRun, {
-                task,
-                certificateId: certificate?.id ?? null,
-              });
+              yield* store(state, withRun, task);
               return fork(launchCommand(task, run, state.command!, admit(run.id)), run);
             }
-            const started = yield* startSend(
-              task,
-              withRun,
-              run,
-              now,
-              false,
-              certificate?.id ?? null,
-            );
+            const started = yield* startSend(task, withRun, run, now);
             return started._tag === "refused"
               ? fork(Effect.fail(started.error), run)
               : fork(
@@ -802,7 +735,6 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     const cwd =
       run.checkCwd ??
       (yield* deps.workspace({ projectId: task.projectId, threadId: run.threadId }));
-    yield* claimRun(task.id, run);
     const verdict = yield* deps
       .runCheck({
         command: version.command,

@@ -22,7 +22,6 @@ import * as PeerTaskLifecycle from "./PeerTaskLifecycle.ts";
 import { RecoveryWaitState } from "./recoveryWait.ts";
 import * as RecoveryHistory from "../prism/RecoveryHistory.ts";
 import * as RecoverySignals from "./recoveryWaitSignals.ts";
-import { PeerDispatchAuthority } from "./peerEffectAuthority.ts";
 import { vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Ref from "effect/Ref";
@@ -78,6 +77,7 @@ import {
   attachedChild,
   caller,
   decodeAutomationScheduleReceipt,
+  captureV1Schedule,
   decodeDiscardUpload,
   decodeSavedPngReceipt,
   decodeTaskReceipt,
@@ -1858,7 +1858,7 @@ it.live(
 );
 
 it.live(
-  "lifecycle1127: a Stop cancels pending turns only on the threads it may stop when it is recorded",
+  "lifecycle1127: an accepted Stop cancels pending descendant turns even if modes later change",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1941,15 +1941,15 @@ it.live(
           late: yield* starts(lateId!),
         }).toEqual({
           within: [{ status: "cancelled" }],
-          raised: [{ status: "pending" }],
-          late: [{ status: "pending" }],
+          raised: [{ status: "cancelled" }],
+          late: [{ status: "cancelled" }],
         });
       }),
     ).pipe(Effect.provide(lifecycleServices)),
 );
 
 it.live(
-  "lifecycle1125: a Stop reaches subagents that start while it is authorized, past a refused one",
+  "lifecycle1125: an accepted Stop reaches late subagents and leaves unrelated threads alone",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2031,27 +2031,15 @@ it.live(
         }
         for (const threadId of [startedId, belowId, unrelatedId])
           yield* activeProvider(b, threadId);
-        const refusedSequence = yield* b.threads.getThreadEventSequence(startedId);
+        const unrelatedSequence = yield* b.threads.getThreadEventSequence(unrelatedId);
         yield* drainStops(b);
         const sql = Context.get(b.database, SqlClient.SqlClient);
         expect(
           yield* sql`SELECT thread_id,status FROM orchestration_v2_effect_outbox WHERE effect_type='provider-turn.interrupt' ORDER BY thread_id`,
-        ).toEqual([{ thread_id: belowId, status: "succeeded" }]);
-        expect(yield* b.threads.getThreadEventSequence(startedId)).toBe(refusedSequence);
-        yield* stopState("unconfirmed");
-
-        const [stop] = yield* sql<{
-          record_id: string;
-        }>`SELECT record_id FROM peer_effect_authority WHERE record_id LIKE 'task-stop:%'`;
-        const unrelatedSequence = yield* b.threads.getThreadEventSequence(unrelatedId);
-        const outside = yield* b.threads
-          .dispatch({
-            type: "thread.stop",
-            threadId: unrelatedId,
-            commandId: CommandId.make("late-stop-outside"),
-          })
-          .pipe(Effect.provideService(PeerDispatchAuthority, stop!.record_id), Effect.result);
-        expect(outside._tag).toBe("Failure");
+        ).toEqual([
+          { thread_id: belowId, status: "succeeded" },
+          { thread_id: startedId, status: "succeeded" },
+        ]);
         expect(yield* b.threads.getThreadEventSequence(unrelatedId)).toBe(unrelatedSequence);
       }),
     ).pipe(Effect.provide(lifecycleServices)),
@@ -2482,29 +2470,6 @@ it.live(
           thread_id: string;
         }>`SELECT effect_id,thread_id FROM orchestration_v2_effect_outbox WHERE command_id=${replay.type === "stop" ? replay.commandId : "missing"}`;
         expect(effects.length).toBeGreaterThan(0);
-        for (const effect of effects)
-          yield* b.authority.checkEffect(effect.effect_id, ThreadId.make(effect.thread_id));
-        const stopOwners = yield* Context.get(b.database, SqlClient.SqlClient)<{
-          record_id: string;
-        }>`SELECT owner.record_id FROM peer_effect_authority AS owner JOIN orchestration_v2_effect_outbox AS effect ON effect.effect_id=owner.effect_id WHERE effect.command_id=${replay.type === "stop" ? replay.commandId : "missing"} LIMIT 1`;
-        expect(stopOwners).toHaveLength(1);
-        const illegal = yield* b.threads
-          .dispatch({
-            type: "message.dispatch",
-            threadId: childId,
-            commandId: CommandId.make("stop-cannot-start381"),
-            messageId: MessageId.make("stop-cannot-start381"),
-            text: "Must never start",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "agent",
-            creationSource: "mcp",
-          })
-          .pipe(
-            Effect.provideService(PeerDispatchAuthority, stopOwners[0]!.record_id),
-            Effect.exit,
-          );
-        expect(illegal._tag).toBe("Failure");
         expect(yield* state()).toBe(committed);
         yield* b.threads.dispatch({
           type: "thread.runtime-mode.set",
@@ -2513,11 +2478,11 @@ it.live(
           runtimeMode: "full-access",
         });
         yield* drainStops(b);
-        const deniedEffects = yield* Context.get(b.database, SqlClient.SqlClient)<{
+        const stopEffects = yield* Context.get(b.database, SqlClient.SqlClient)<{
           status: string;
         }>`SELECT status FROM orchestration_v2_effect_outbox WHERE command_id=${replay.type === "stop" ? replay.commandId : "missing"}`;
-        expect(deniedEffects.length).toBeGreaterThan(0);
-        expect(deniedEffects.every((effect) => effect.status === "failed")).toBe(true);
+        expect(stopEffects.length).toBeGreaterThan(0);
+        expect(stopEffects.every((effect) => effect.status === "succeeded")).toBe(true);
         yield* a.threads.dispatch({
           type: "thread.runtime-mode.set",
           threadId: parentId,
@@ -3422,21 +3387,13 @@ it.live("toggle584: a retried keyed disable replays its receipt after a later en
           enabled,
           clientRequestId,
         });
-      const sql = Context.get(b.database, SqlClient.SqlClient);
-      const certificate = sql<{
-        id: string;
-        disabled: number;
-      }>`SELECT c.id,c.disabled FROM fork_automation_bindings b JOIN fork_automation_certificates c ON c.id=b.certificate_id WHERE b.kind='schedule' AND b.resource_id=${scheduledTaskId}`;
       const disable = yield* toggle(false, "toggle584-disable");
       expect(disable.isError, json(disable)).not.toBe(true);
       const enable = yield* toggle(true, "toggle584-enable");
       expect(enable.isError, json(enable)).not.toBe(true);
-      const enabled = yield* certificate;
-      expect(enabled).toEqual([{ id: expect.any(String), disabled: 0 }]);
       // A lost acknowledgement retries the same disable; it must not apply again.
       const retried = yield* toggle(false, "toggle584-disable");
       expect(retried.structuredContent).toEqual(disable.structuredContent);
-      expect(yield* certificate).toEqual(enabled);
       expect((yield* b.scheduled.list()).tasks.find((t) => t.id === scheduledTaskId)?.enabled).toBe(
         true,
       );
@@ -4230,7 +4187,7 @@ it.live(
 );
 
 it.live.each(["single", "bulk", "replacement"] as const)(
-  "Grok382-G3: deleted native acceptance retains every original downstream contributor, %s revocation",
+  "Grok382-G3: deleted local receipt survives upstream, %s revocation",
   (revocation) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -4288,6 +4245,7 @@ it.live.each(["single", "bulk", "replacement"] as const)(
         };
         const accepted = yield* nativeCall(c, second.childId, "schedule_task", create);
         expect(accepted.isError, json(accepted)).not.toBe(true);
+        yield* captureV1Schedule(c, accepted.structuredContent);
         const receipt = yield* decodeAutomationScheduleReceipt(accepted.structuredContent);
         const removed = yield* nativeCall(c, second.childId, "delete_scheduled_task", {
           scheduledTaskId: receipt.scheduledTaskId,
@@ -4358,7 +4316,9 @@ it.live.each(["single", "bulk", "replacement"] as const)(
         expect(
           yield* sourceSql`SELECT * FROM fixture_revoke_order_observed WHERE session_id=${grant.sessionId}`,
         ).toHaveLength(1);
-        expect((yield* nativeCall(c, second.childId, "schedule_task", create)).isError).toBe(true);
+        expect(
+          (yield* nativeCall(c, second.childId, "schedule_task", create)).structuredContent,
+        ).toEqual(accepted.structuredContent);
         expect((yield* c.scheduled.list()).tasks).toHaveLength(0);
         expect(yield* sql`SELECT request_id FROM scheduled_mutation_receipts`).toHaveLength(2);
       }),

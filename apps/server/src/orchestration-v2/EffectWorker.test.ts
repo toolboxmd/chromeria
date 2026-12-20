@@ -311,9 +311,6 @@ it.effect("settles a delegated child once its restart continuation fails for goo
         Exit.isFailure(yield* Effect.exit(executor.execute(effect, { willRetry: false }))),
       );
       assert.deepEqual(yield* Ref.get(recovered), [threadId]);
-      // Fork: a continuation its authority check refused never runs, so its cut is declined too.
-      yield* Ref.set(declined, []);
-      yield* executor.settleRefusedRun!(effect, "refused");
       assert.deepEqual(yield* Ref.get(declined), [`${runId}:${RESTART_CUT_REASONS.EFFECT_FAILED}`]);
     }).pipe(Effect.provide(layer));
   }),
