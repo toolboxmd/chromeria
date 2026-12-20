@@ -175,10 +175,11 @@ export function usePromachosHome(active = true): {
 type LandingInput = Parameters<typeof pickHomeProject>[0];
 
 export function pickCodeLanding(input: LandingInput, refs: ReadonlyArray<ScopedProjectRef>) {
-  const projects = input.projects.filter(
-    (project) => !isInPromachosHome(scopeProjectRef(project.environmentId, project.id), refs),
-  );
-  return pickHomeProject({ ...input, projects }) ?? pickHomeProject(input);
+  return pickHomeProject({
+    ...input,
+    prefer: (project) =>
+      !isInPromachosHome(scopeProjectRef(project.environmentId, project.id), refs),
+  });
 }
 
 export function usePromachosLanding(
