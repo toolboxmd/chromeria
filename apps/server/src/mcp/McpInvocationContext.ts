@@ -2,7 +2,7 @@ import {
   type AgentFeedbackMode,
   type AuthMcpClientAccess,
   type AuthMcpGrantLimits,
-  type EnvironmentId,
+  EnvironmentId,
   McpCapabilityUnavailableError,
   OrchestratorMcpFailure,
   PreviewAutomationUnavailableError,
@@ -17,6 +17,7 @@ import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Schema from "effect/Schema";
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
 
@@ -98,8 +99,11 @@ export const LINK_EXPIRES_AT_HEADER = "t3-link-expires-at";
  * it. Read only from a linked client.
  */
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
-export const SOURCE_ENVIRONMENT_HEADER = "t3-source-environment-id";
-export const LINK_GENERATION_HEADER = "t3-link-generation";
+export const PEER_LINK_HEADER = "t3-peer-link";
+export const PeerLinkIdentity = Schema.Struct({
+  environmentId: EnvironmentId,
+  generation: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2048)),
+});
 export const SECRET_ORIGIN_HEADER = "t3-secret-origin";
 export const REQUEST_OWNER_HEADER = "t3-request-owner";
 export const TASK_ID_HEADER = "t3-task-id";
@@ -201,11 +205,7 @@ const intersectModes = (approved: ClientModes, asked: ClientModes | undefined): 
  */
 export interface McpInvocationScope {
   readonly secretOrigin?: import("@t3tools/contracts").RemoteSecretOrigin;
-  readonly peer?: {
-    readonly environmentId: EnvironmentId;
-    readonly generation: string;
-    readonly credentialIdentity: string;
-  };
+  readonly peer?: typeof PeerLinkIdentity.Type & { readonly credentialIdentity: string };
   readonly requestOwner?: { readonly namespace: string; readonly generation: string };
   readonly requestGeneration?: string;
   readonly taskId?: import("@t3tools/contracts").NodeId;

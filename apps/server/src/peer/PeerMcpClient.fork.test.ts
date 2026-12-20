@@ -238,6 +238,11 @@ it.layer(NodeCrypto.layer)("peer MCP client", (it) => {
             HttpClient.HttpClient,
             HttpClient.make((request) => {
               requests.push(request.url);
+              expect(JSON.parse(request.headers["t3-peer-link"] ?? "null")).toEqual({
+                environmentId: here.environmentId,
+                generation: link.launchIdentity,
+              });
+              expect(request.headers["t3-peer-authority"]).toBeUndefined();
               return Effect.succeed(
                 HttpClientResponse.fromWeb(request, new Response('{"version":1}', { status: 200 })),
               );

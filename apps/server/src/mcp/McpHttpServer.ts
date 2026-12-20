@@ -1,4 +1,4 @@
-import { EnvironmentId, NodeId, RemoteSecretReceiptQuery } from "@t3tools/contracts";
+import { NodeId, RemoteSecretReceiptQuery } from "@t3tools/contracts";
 import {
   RemoteSecretControl,
   RemoteSecretOrigin,
@@ -413,9 +413,8 @@ export const withPromachosThread = (
     client: { ...invocation.client, promachosThreadId: ThreadId.make(header) },
   };
 };
-const decodeSource = Schema.decodeUnknownEffect(EnvironmentId);
-const decodeGeneration = Schema.decodeUnknownEffect(
-  Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2048)),
+const decodePeerLink = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(McpInvocationContext.PeerLinkIdentity),
 );
 const decodeSecretOrigin = Schema.decodeUnknownEffect(Schema.fromJsonString(RemoteSecretOrigin));
 const decodeOwner = Schema.decodeUnknownEffect(
@@ -613,14 +612,12 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     }
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     let bound = limited;
-    const source = request.headers[McpInvocationContext.SOURCE_ENVIRONMENT_HEADER];
-    const generation = request.headers[McpInvocationContext.LINK_GENERATION_HEADER];
+    const peerHeader = request.headers[McpInvocationContext.PEER_LINK_HEADER];
     const secret = request.headers[McpInvocationContext.SECRET_ORIGIN_HEADER];
     const ownerHeader = request.headers[McpInvocationContext.REQUEST_OWNER_HEADER];
     const taskHeader = request.headers[McpInvocationContext.TASK_ID_HEADER];
     if (
-      source !== undefined ||
-      generation !== undefined ||
+      peerHeader !== undefined ||
       secret !== undefined ||
       ownerHeader !== undefined ||
       taskHeader !== undefined
@@ -629,8 +626,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       const sender = limited.client.senderThread;
       const verified = yield* Effect.gen(function* () {
         const peer = {
-          environmentId: yield* decodeSource(source),
-          generation: yield* decodeGeneration(generation),
+          ...(yield* decodePeerLink(peerHeader)),
           credentialIdentity: Hex.encode(sha256(new TextEncoder().encode(token))),
         };
         const owner = ownerHeader === undefined ? undefined : yield* decodeOwner(ownerHeader);

@@ -405,8 +405,7 @@ const make = Effect.gen(function* () {
   const sessions = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
 
   const sourceHeaders = (environmentId: EnvironmentId, generation: string) => ({
-    [McpInvocationContext.SOURCE_ENVIRONMENT_HEADER]: environmentId,
-    [McpInvocationContext.LINK_GENERATION_HEADER]: generation,
+    [McpInvocationContext.PEER_LINK_HEADER]: json({ environmentId, generation }),
   });
   const resourceHeaders = Effect.fnUntraced(function* (
     resolved: PeerLinks.ResolvedPeerLink,
