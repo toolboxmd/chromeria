@@ -2562,6 +2562,7 @@ sources and reasons.
     "apps/server/src/peer/handoff/ThreadHandoff.test.ts",
     "apps/server/src/peer/RemoteDelegation.test.ts",
     "apps/server/src/peer/RemoteDelegation.ts",
+    "apps/server/src/peer/remoteQuestion.ts",
     "packages/client-runtime/src/state/threadSearch.ts",
     "packages/client-runtime/src/device/screenshot.ts",
     "apps/web/src/state/entities.ts",
