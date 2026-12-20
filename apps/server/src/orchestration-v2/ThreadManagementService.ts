@@ -69,7 +69,6 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -874,6 +873,7 @@ const make = Effect.gen(function* () {
     receipts.getByCommandId(commandId).pipe(
       Effect.map((receipt) => Option.isSome(receipt) && receipt.value.status === "accepted"),
       Effect.orElseSucceed(() => false),
+    );
   const receiptThreadId: ThreadManagementServiceShape["receiptThreadId"] = (commandId) =>
     receipts.getByCommandId(commandId).pipe(
       Effect.orElseSucceed(() => Option.none()),

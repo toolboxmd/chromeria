@@ -8,7 +8,6 @@ packages/shared/src/shell.ts
 packages/shared/src/shell.test.ts
 packages/ssh/src/launcherTestHarness.ts
 .github/workflows/ci.yml
-.github/workflows/pr-size.yml
 .github/workflows/pr-vouch.yml
 .github/workflows/mobile-fingerprint-check.yml
 AGENTS.md
@@ -913,7 +912,6 @@ apps/server/src/vcs/VcsProcess.test.ts
 apps/server/src/vcs/VcsProcess.ts
 apps/server/src/vcs/worktreeRemoval.ts
 apps/web/src/hooks/useThreadActionMenu.ts
-apps/web/src/components/Sidebar.browser.test.tsx
 apps/desktop/src/preview/BrowserImport/BrowserImport.test.ts
 apps/web/src/components/chat/McpAppFrame.browser.test.tsx
 apps/server/src/provider/ClaudeTurnTokenUsage.ts

@@ -61,7 +61,8 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     displayText === row.message.text ? row.message : { ...row.message, text: displayText };
   const readAloudId = `${ctx.routeThreadKey}:${row.message.id}`;
   const emptyResponse = !row.message.streaming && displayText.trim().length === 0;
-  const messageText = emptyResponse && !row.suppressEmptyResponse ? gt`(empty response)` : displayText;
+  const messageText =
+    emptyResponse && !row.suppressEmptyResponse ? gt`(empty response)` : displayText;
 
   return (
     <>

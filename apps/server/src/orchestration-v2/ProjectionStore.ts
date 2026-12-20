@@ -168,9 +168,7 @@ import {
 } from "./deferredCommandMessage.ts";
 import { cjkSearchPairs, readableSearchText } from "./messageSearchIndex.ts";
 import { PULL_REQUEST_WATCH_CANDIDATE_CONDITION } from "./pullRequestWatch.ts";
-import {
-  REMOTE_DELEGATED_TASK_CONDITION,
-} from "./remoteDelegatedTask.ts";
+import { REMOTE_DELEGATED_TASK_CONDITION } from "./remoteDelegatedTask.ts";
 import {
   conversationPreviewFromProjection,
   loadLatestConversationPreviewsFromSql,
@@ -17636,10 +17634,47 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
           }),
         };
       }),
+      isRunShownByLiveFork: (threadId, runId) =>
+        Ref.get(replayState).pipe(
+          Effect.map(({ projections }) => {
+            const runs = projections.get(threadId)?.runs;
+            const ordinal = runs?.find((run) => run.id === runId)?.ordinal;
+            if (ordinal === undefined) return false;
+            return [...projections.values()].some(({ thread }) => {
+              if (thread.deletedAt !== null) return false;
+              const seen = new Set<ThreadId>();
+              let source = thread.forkedFrom;
+              while (source?.type === "run" && !seen.has(source.threadId)) {
+                const { threadId: parent, runId: through } = source;
+                if (parent === threadId)
+                  return runs?.some((run) => run.id === through && ordinal <= run.ordinal);
+                seen.add(parent);
+                source = projections.get(parent)?.thread.forkedFrom ?? null;
+              }
+              return false;
+            });
+          }),
+        ),
+      getPullRequestThreadContext: (threadId) =>
+        service.getThreadProjection(threadId).pipe(
+          Effect.map(({ thread, runs, visibleTurnItems }) => {
+            const visibleItems = visibleTurnItems.map(({ item }) => item);
+            const eligible = new Set<string>(HANDOFF_HISTORY_ITEM_TYPES);
+            return {
+              thread,
+              runs,
+              visibleItems,
+              history: visibleItems
+                .filter((item) => eligible.has(item.type))
+                .map(compactHandoffItem),
+            };
+          }),
+        ),
       getTurnStartContext: (threadId, runId) =>
         service.getThreadProjection(threadId).pipe(
           Effect.map((projection) => ({
             ...projection,
+            omittedCompletedRuns: false,
             hasConversation:
               projection.messages.some(
                 (message) =>

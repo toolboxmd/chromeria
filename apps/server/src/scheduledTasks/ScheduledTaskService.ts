@@ -2009,7 +2009,12 @@ export const layer = Layer.effect(
                     Effect.tap((started) =>
                       started
                         ? sql`UPDATE scheduled_task_webhook_pending SET state = 'running' WHERE delivery_id = ${webhook.deliveryId}`.pipe(
-                            Effect.tap((pending) => Effect.sync(() => { persistedWebhook = pending.length > 0; })), Effect.asVoid,
+                            Effect.tap((pending) =>
+                              Effect.sync(() => {
+                                persistedWebhook = pending.length > 0;
+                              }),
+                            ),
+                            Effect.asVoid,
                           )
                         : Effect.void,
                     ),
@@ -2047,7 +2052,7 @@ export const layer = Layer.effect(
         // Effect.exit (not Effect.result) so defects and interruptions in the
         // dispatch are also captured and recorded as a failed run instead of
         // aborting before markCompleted.
-        const result = yield* dispatchTask(active, commandId, messageId, prompt, decision);
+        const dispatch = yield* dispatchTask(active, commandId, messageId, prompt, decision);
 
         // A lost reply can hide a committed command. Check on the writer so a reader
         // failure cannot strand an immediate delivery's replay key without a retry window.
@@ -2079,8 +2084,8 @@ export const layer = Layer.effect(
           if (
             webhook !== undefined &&
             runSucceeded &&
-            boundThreadId === null &&
-            threadMode !== "new_thread"
+            active.threadId === null &&
+            scheduledTaskThreadMode(active) !== "new_thread"
           ) {
             yield* sql`UPDATE scheduled_tasks SET thread_id = ${recoveredWebhookThread}
               WHERE task_id = ${task.id} AND thread_id IS NULL
@@ -2168,7 +2173,8 @@ export const layer = Layer.effect(
         Effect.onError((cause) =>
           // Leave timed runs and persisted webhook windows running on shutdown so
           // startup can recover their receipts and any missing first thread binding.
-          !markedRunning || (trigger === "scheduled" || persistedWebhook) && Cause.hasInterruptsOnly(cause)
+          !markedRunning ||
+          ((trigger === "scheduled" || persistedWebhook) && Cause.hasInterruptsOnly(cause))
             ? Effect.void
             : releaseStuckRun(
                 task,
@@ -2910,25 +2916,6 @@ export const layer = Layer.effect(
       return {
         task: { ...existing, enabled: input.enabled, nextRunAt: next, updatedAt: iso(now) },
       };
-    });
-
-    const setEnabled: ScheduledTaskService["Service"]["setEnabled"] = Effect.fn(
-      "ScheduledTaskService.setEnabled",
-    )(function* (input) {
-      const origin = yield* readWebhookOrigin;
-      const existing = yield* findTask(input.id, origin);
-      if (existing !== null && existing.enabled === input.enabled) return { task: existing };
-      const result = yield* sql
-        .withTransaction(setEnabledInTx(input, origin))
-        .pipe(
-          Effect.mapError((cause) =>
-            isScheduledTaskError(cause)
-              ? cause
-              : taskError("Could not update schedule task.", { taskId: input.id, cause }),
-          ),
-        );
-      if (result.changed) yield* notifyChanged;
-      return { task: result.task };
     });
 
     const forgetWebhookTask = (id: ScheduledTaskId) =>

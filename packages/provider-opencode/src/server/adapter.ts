@@ -4631,7 +4631,9 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
           );
           const payload = {
             ...payloadWithoutVariant,
-            ...(turn.runtimePolicy.bare === undefined ? { system: turnSystemPrompt(turn, selectedVariant) } : {}),
+            ...(turn.runtimePolicy.bare === undefined
+              ? { system: turnSystemPrompt(turn, selectedVariant) }
+              : {}),
             ...(selectedVariant === undefined ? {} : { variant: selectedVariant }),
           };
           const match = messageText.trim().match(/^\/(\S+)(?:\s+([\s\S]*))?$/);

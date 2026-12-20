@@ -3956,6 +3956,20 @@ export const layer: Layer.Layer<
               ),
           );
         // A later accepted bare turn already carried all preceding missed input.
+        const delivered = new Set(
+          projection.providerTurns.filter(isDeliveredProviderTurn).map((turn) => turn.runAttemptId),
+        );
+        const nativeInputRunIds = new Set(
+          projection.attempts
+            .filter(
+              (attempt) =>
+                attempt.providerThreadId === providerThread.id &&
+                delivered.has(attempt.id) &&
+                attempt.nativeThreadId !== undefined &&
+                attempt.nativeThreadId === runningProviderThread.nativeThreadRef?.nativeId,
+            )
+            .map((attempt) => attempt.runId),
+        );
         const recoveredThroughOrdinal = projection.runs.reduce(
           (ordinal, source) =>
             nativeInputRunIds.has(source.id) ? Math.max(ordinal, source.ordinal) : ordinal,
@@ -4191,19 +4205,29 @@ export const layer: Layer.Layer<
             const shared = project ? yield* sharedCheckoutRoots(project, policyPaths) : undefined;
             // Settling a turn a restart cut off, or moving to a compacted session, changes what a
             // start reads, so it starts again; each can happen once.
-            const startup = (prepare?: Semaphore.Semaphore) => { const startAttempt = start(input, captureStartingRun, admissionValid, shared?.paths, onInstructionsStaged, prepare);
-            const startSettled = startAttempt.pipe(
-              Effect.filterOrElse(
-                (started) => started !== CUT_TURN_SETTLED,
-                () => startAttempt,
-              ),
-              Effect.filterOrElse(
-                (started) => started !== CUT_TURN_SETTLED,
-                () => startAttempt,
-              ),
-              Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
-            );
-            return startSettled; }; if (cwd === undefined) return yield* startup();
+            const startup = (prepare?: Semaphore.Semaphore) => {
+              const startAttempt = start(
+                input,
+                captureStartingRun,
+                admissionValid,
+                shared?.paths,
+                onInstructionsStaged,
+                prepare,
+              );
+              const startSettled = startAttempt.pipe(
+                Effect.filterOrElse(
+                  (started) => started !== CUT_TURN_SETTLED,
+                  () => startAttempt,
+                ),
+                Effect.filterOrElse(
+                  (started) => started !== CUT_TURN_SETTLED,
+                  () => startAttempt,
+                ),
+                Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
+              );
+              return startSettled;
+            };
+            if (cwd === undefined) return yield* startup();
             const resolvedCwd = path.resolve(cwd);
             return yield* withTurnStartReservation(
               fileSystem,

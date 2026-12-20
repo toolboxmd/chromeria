@@ -218,7 +218,8 @@ const make = Effect.gen(function* () {
       const result = yield* engine
         .dispatch({
           type: "thread.pull-request.watch",
-          ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }), commandId: input.commandId ?? CommandId.make(`server:mcp-pr-watch:${thread.id}:${uuid}`),
+          ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
+          commandId: input.commandId ?? CommandId.make(`server:mcp-pr-watch:${thread.id}:${uuid}`),
           threadId: thread.id,
           host: key.host,
           repository: key.repository,

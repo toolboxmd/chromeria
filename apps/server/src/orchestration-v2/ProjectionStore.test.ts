@@ -11943,7 +11943,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           new Set(matched.map((thread) => thread.id)),
           new Set([
             delegatedDeliveryParentId,
-            ThreadId.make("thread:awareness-catchup:pr-watched-first"), ThreadId.make("thread:awareness-catchup:pr-watched-second"),
+            ThreadId.make("thread:awareness-catchup:pr-watched-first"),
+            ThreadId.make("thread:awareness-catchup:pr-watched-second"),
             recentCompletedId,
             runningParentId,
             liveChildId,

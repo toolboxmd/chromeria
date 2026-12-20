@@ -77,7 +77,12 @@ function IndexDraftLanding() {
     connectedEnvironmentIds: connected,
     primary,
   });
-  const landingProject = usePromachosLanding(homeProject ? [homeProject, ...projects.filter((project) => project !== homeProject)] : projects); const mostRecentProject = waitingForPrimary && !timedOut ? null : landingProject;
+  const landingProject = usePromachosLanding(
+    homeProject
+      ? [homeProject, ...projects.filter((project) => project !== homeProject)]
+      : projects,
+  );
+  const mostRecentProject = waitingForPrimary && !timedOut ? null : landingProject;
   const attempt = startState.retryRequest;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts a draft thread in the most recent project and navigates to it while still on the index
