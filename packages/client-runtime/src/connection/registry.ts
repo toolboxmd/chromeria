@@ -255,7 +255,7 @@ interface EnvironmentServiceScope {
 }
 
 /** @public */
-export const make = Effect.gen(function* () {
+export const makeWithGeneration = Effect.fnUntraced(function* (generation?: Ref.Ref<number>) {
   const registryScope = yield* Scope.Scope;
   const storage = yield* Persistence.ConnectionTargetStore;
   const registrations = yield* Persistence.ConnectionRegistrationStore;
@@ -690,7 +690,7 @@ export const make = Effect.gen(function* () {
   });
 
   // A sign-out cleanup waits for an adoption save in flight, then ends that listing's generation.
-  const relayGeneration = yield* Ref.make(0);
+  const relayGeneration = generation ?? (yield* Ref.make(0));
   const relayAdoptionLock = yield* Semaphore.make(1);
 
   const register = Effect.fn("EnvironmentRegistry.register")(function* (
@@ -1563,4 +1563,6 @@ export const make = Effect.gen(function* () {
   });
 });
 
+/** @public */
+export const make = makeWithGeneration();
 export const layer = Layer.effect(EnvironmentRegistry, make);

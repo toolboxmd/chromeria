@@ -2119,7 +2119,7 @@ export const layer = Layer.effect(
                   mark.pipe(
                     Effect.tap((started) =>
                       started
-                        ? sql`UPDATE scheduled_task_webhook_pending SET state = 'running' WHERE delivery_id = ${webhook.deliveryId}`.pipe(
+                        ? sql`UPDATE scheduled_task_webhook_pending SET state = 'running' WHERE delivery_id = ${webhook.deliveryId} RETURNING delivery_id`.pipe(
                             Effect.tap((pending) =>
                               Effect.sync(() => {
                                 persistedWebhook = pending.length > 0;
@@ -4474,6 +4474,7 @@ export const layer = Layer.effect(
                 const [receipt] = yield* sql<{ aggregate_id: ThreadId }>`
                   SELECT aggregate_id FROM orchestration_command_receipts
                   WHERE command_id = ${`scheduled-task:${fireKey}`} AND status = 'accepted'
+                    AND (command_type != 'thread.create' OR EXISTS (SELECT 1 FROM orchestration_command_receipts initial WHERE initial.command_id = ${`scheduled-task:${fireKey}:initial-message`} AND initial.status = 'accepted'))
                 `.pipe(NodeSqliteClient.readOnly);
                 if (receipt !== undefined) {
                   const threadId = receipt.aggregate_id;

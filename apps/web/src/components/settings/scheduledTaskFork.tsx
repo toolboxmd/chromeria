@@ -1,3 +1,4 @@
+import { isConfigPending } from "./scopedSettings";
 import { useAtom, useAtomValue } from "@effect/atom-react";
 import { connectionStatusTitle } from "@t3tools/client-runtime/connection";
 import {
@@ -232,7 +233,11 @@ export function ScheduledTaskList({
 
   const loaded = states.filter((state) => state.connected && state.error === null && state.tasks);
   const populated = loaded.some((state) => state.tasks && state.tasks.length > 0);
-  const loading = states.some((state) => state.connected && state.error === null && !state.tasks);
+  const loading = states.some(
+    (state) =>
+      isConfigPending(state.environment) ||
+      (state.connected && state.error === null && !state.tasks),
+  );
   // Until one machine has tasks to show, rows stand in for the list instead of a status line.
   const placeholder = loading && !populated;
   const summaries: Record<keyof typeof SCOPE_SUMMARY_TEMPLATES, string[]> = {
@@ -243,7 +248,9 @@ export function ScheduledTaskList({
   };
   for (const { environment, connected, tasks, error } of states) {
     const label = machineLabels.get(environment.environmentId) ?? environment.label;
-    if (!connected) {
+    if (isConfigPending(environment)) {
+      if (!placeholder) summaries.loading.push(label);
+    } else if (!connected) {
       summaries.notConnected.push(
         `${label} (${connectionStatusTitle(environment.connection, messages)})`,
       );
