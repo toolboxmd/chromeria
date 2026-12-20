@@ -1,4 +1,8 @@
 import {
+  DEFAULT_PRISM_LANE,
+  type PrismLane,
+  type PrismRole,
+  type ScheduledTaskPrismRole,
   isEveryWeekday,
   type ScheduledTask,
   type ScheduledTaskCommand,
@@ -13,7 +17,7 @@ import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import * as Option from "effect/Option";
 import { mSource, msg } from "gt-i18n";
-import type { M } from "gt-i18n";
+import type { M, Msg } from "gt-i18n";
 
 import { scopeThreadRef } from "./environment/scoped.ts";
 import type { EnvironmentThreadShell } from "./state/models.ts";
@@ -22,6 +26,74 @@ import type { EnvironmentThreadShell } from "./state/models.ts";
  * Fork: what web and mobile show for the fork's
  * scheduled task extensions. Upstream screens reach this through one call per label.
  */
+
+const workerLanes = {
+  easy: msg("Easy"),
+  medium: msg("Medium"),
+  hard: msg("Hard"),
+  ui: msg("UI"),
+};
+
+const prismRoleNames: Record<PrismRole, Msg | string> = {
+  planner: msg({ context: "Prism agent role" })`Planner`,
+  researcher: msg({ context: "Prism agent role" })`Researcher`,
+  auditor: msg({ context: "Prism agent role" })`Auditor`,
+  designer: msg({ context: "Prism agent role" })`Designer`,
+  worker: msg({ context: "Prism agent role" })`Worker`,
+  writer: msg({ context: "Prism agent role" })`Writer`,
+  "computer-use": msg({ context: "Prism agent role" })`Computer use`,
+  roast: msg({ context: "Prism agent role" })`Roast`,
+  reviewer: msg({ context: "Prism agent role" })`Reviewer`,
+  judge: msg({ context: "Prism agent role" })`Judge`,
+  promachos: msg({ context: "Prism agent role, a proper name" })`Promachos`,
+};
+
+export const prismRoleName = (role: PrismRole, resolve: M = mSource) =>
+  resolve(prismRoleNames[role]);
+
+export function prismRoleLabel(prismRole: ScheduledTaskPrismRole, resolve: M = mSource): string {
+  const role = prismRoleName(prismRole.role, resolve);
+  if (prismRole.role !== "worker") return resolve(msg`Prism · ${{ role }}`);
+  const lane = resolve(workerLanes[prismRole.lane ?? DEFAULT_PRISM_LANE]);
+  return resolve(msg`Prism · ${{ role }} (${{ lane }})`);
+}
+
+export const prismLaneLabel = (lane: PrismLane, resolve: M = mSource) => resolve(workerLanes[lane]);
+
+/** What a new fresh-thread agent task runs with on a server that offers Prism roles. */
+export const DEFAULT_SCHEDULED_TASK_PRISM_ROLE: ScheduledTaskPrismRole = {
+  role: "worker",
+  lane: DEFAULT_PRISM_LANE,
+};
+
+/** Only the worker has lanes: picking it keeps or defaults one, picking another role drops it. */
+export const withPrismRole = (
+  current: ScheduledTaskPrismRole | null,
+  role: PrismRole,
+): ScheduledTaskPrismRole =>
+  role === "worker" ? { role, lane: current?.lane ?? DEFAULT_PRISM_LANE } : { role };
+
+/**
+ * The `prismRole` a Settings save sends, spread into the upsert. Omitted, the server keeps the
+ * stored role. A bound run uses its thread's model, so a new or newly bound thread clears the
+ * role, which also lifts a Writer or Worker UI role the server refuses on a bound thread. An
+ * already bound task keeps a role it gained before binding.
+ */
+export function scheduledTaskPrismRoleField(input: {
+  readonly offersPrismRoles: boolean;
+  readonly commandTask: boolean;
+  readonly creating: boolean;
+  /** Null while unbound. */
+  readonly threadId: string | null;
+  readonly savedThreadId: string | null;
+  readonly prismRole: ScheduledTaskPrismRole | null;
+}): { readonly prismRole?: ScheduledTaskPrismRole | null } {
+  if (!input.offersPrismRoles || input.commandTask) return {};
+  if (input.threadId === null) return { prismRole: input.prismRole };
+  if (input.creating || input.threadId !== input.savedThreadId || input.prismRole === null)
+    return { prismRole: null };
+  return {};
+}
 
 const WEEKDAYS = [
   msg({ context: "weekday abbreviation" })`Sun`,

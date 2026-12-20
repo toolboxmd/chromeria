@@ -5,7 +5,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { ensureCheckSchema } from "./store.ts";
+import { CheckState } from "./state.ts";
+import { deleteCheckState, ensureCheckSchema } from "./store.ts";
+
+const decodeState = Schema.decodeUnknownOption(Schema.fromJsonString(CheckState));
 
 // The stored forms upstream's row decoder accepts: a schedule, or one wrapped by accepted automation.
 const decodeStored = Schema.decodeUnknownOption(
@@ -43,21 +46,37 @@ export const deleteSpentOnceTask = Effect.fn("ScheduledTaskChecks.deleteSpentOnc
 ) {
   const sql = yield* SqlClient.SqlClient;
   yield* ensureCheckSchema;
-  const [row] = yield* sql<{ schedule_json: string }>`
-    SELECT schedule_json FROM scheduled_tasks
-    WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
-      AND last_run_status = 'succeeded' AND next_run_at IS NULL
-      AND (${messageId ?? null} IS NULL OR pending_outcome_message_id = ${messageId ?? null})
-  `;
-  if (row === undefined || !spentOnce(row.schedule_json, startedAtIso)) return false;
-  const removed = yield* sql`
-    DELETE FROM scheduled_tasks
-    WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
-      AND last_run_status = 'succeeded' AND next_run_at IS NULL
-      AND schedule_json = ${row.schedule_json}
-      AND (${messageId ?? null} IS NULL OR pending_outcome_message_id = ${messageId ?? null})
-      AND NOT EXISTS (SELECT 1 FROM fork_scheduled_task_checks WHERE task_id = ${taskId})
-    RETURNING task_id
-  `;
-  return removed.length > 0;
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const [row] = yield* sql<{ schedule_json: string; state_json: string | null }>`
+        SELECT schedule_json, state_json FROM scheduled_tasks
+        LEFT JOIN fork_scheduled_task_checks USING (task_id)
+        WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+          AND last_run_status = 'succeeded' AND next_run_at IS NULL
+          AND (${messageId ?? null} IS NULL OR pending_outcome_message_id = ${messageId ?? null})
+      `;
+      if (row === undefined || !spentOnce(row.schedule_json, startedAtIso)) return false;
+      if (row.state_json !== null) {
+        const state = Option.getOrUndefined(decodeState(row.state_json));
+        if (
+          state === undefined ||
+          state.kind === "command" ||
+          state.checks.length > 0 ||
+          state.runs.length > 0
+        )
+          return false;
+      }
+      const removed = yield* sql`
+        DELETE FROM scheduled_tasks
+        WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+          AND last_run_status = 'succeeded' AND next_run_at IS NULL
+          AND schedule_json = ${row.schedule_json}
+          AND (${messageId ?? null} IS NULL OR pending_outcome_message_id = ${messageId ?? null})
+        RETURNING task_id
+      `;
+      if (removed.length === 0) return false;
+      if (row.state_json !== null) yield* deleteCheckState(taskId);
+      return true;
+    }),
+  );
 });

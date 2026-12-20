@@ -5,6 +5,8 @@ import { BareLaunchRequest } from "@t3tools/contracts";
 import {
   OrchestrationV2LinkOrigin,
   CommandId,
+  DEFAULT_PRISM_LANE,
+  type ScheduledTaskPrismRole,
   IsoDateTime,
   MessageId,
   ModelSelection,
@@ -232,6 +234,13 @@ export const truncateOutput = (text: string) => {
   while (Buffer.byteLength(output) > CHECK_OUTPUT_BYTES) output = output.slice(0, -1);
   return output;
 };
+
+export function prismRoleSummary(state: CheckState): ScheduledTaskPrismRole | undefined {
+  if (state.kind !== "agent" || state.role === null) return undefined;
+  return state.role === "worker"
+    ? { role: state.role, lane: state.lane ?? DEFAULT_PRISM_LANE }
+    : { role: state.role };
+}
 
 /** The read-model summary of an agent task's outcome check, if it has one. */
 export function outcomeCheckSummary(state: CheckState): ScheduledTaskOutcomeCheck | undefined {

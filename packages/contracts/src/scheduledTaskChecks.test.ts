@@ -1,12 +1,48 @@
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { OrchestratorMcpScheduleTaskInput } from "./orchestratorMcp.ts";
-import { ScheduledTaskSchedule, ScheduledTaskUpsertSchedule } from "./scheduledTask.ts";
-import { isForkScheduledTaskSchedule } from "./scheduledTaskChecks.ts";
+import { ExecutionEnvironmentCapabilities } from "./environment.ts";
+import {
+  OrchestratorMcpScheduledTask,
+  OrchestratorMcpSaveScheduledTaskInput,
+  OrchestratorMcpScheduleTaskInput,
+  OrchestratorMcpUpdateScheduledTaskInput,
+} from "./orchestratorMcp.ts";
+import {
+  ScheduledTask,
+  ScheduledTaskUpsertInput,
+  ScheduledTaskSchedule,
+  ScheduledTaskUpsertSchedule,
+} from "./scheduledTask.ts";
+import { isForkScheduledTaskSchedule, ScheduledTaskPrismRole } from "./scheduledTaskChecks.ts";
 
 const decode = Schema.decodeUnknownSync(ScheduledTaskSchedule);
 const decodeUpsert = Schema.decodeUnknownSync(ScheduledTaskUpsertSchedule);
+
+const encodeRole = Schema.encodeSync(ScheduledTaskPrismRole);
+const decodeRole = Schema.decodeSync(ScheduledTaskPrismRole);
+const decodeTaskRole = Schema.decodeSync(ScheduledTask.fields.prismRole);
+const decodeMcpRole = Schema.decodeSync(OrchestratorMcpScheduledTask.fields.prismRole);
+const upsert = Schema.decodeSync(ScheduledTaskUpsertInput.fields.prismRole);
+const capabilities = Schema.decodeSync(ExecutionEnvironmentCapabilities);
+const create = Schema.decodeSync(OrchestratorMcpScheduleTaskInput);
+const update = Schema.decodeSync(OrchestratorMcpUpdateScheduledTaskInput);
+
+it("round-trips Prism roles and distinguishes omission from a fixed-model request", () => {
+  const role = { role: "worker", lane: "hard" } as const;
+  expect(encodeRole(decodeRole(role))).toEqual(role);
+  expect(decodeTaskRole(role)).toEqual(role);
+  expect(decodeMcpRole(role)).toEqual(role);
+  expect(upsert(role)).toEqual(role);
+  expect(upsert(null)).toBeNull();
+  expect(upsert(undefined)).toBeUndefined();
+  expect(capabilities({ scheduledTaskPrismRoles: true }).scheduledTaskPrismRoles).toBe(true);
+  expect(create({ prompt: "Run", schedule: { type: "webhook" }, role: null }).role).toBeNull();
+  expect(update({ scheduledTaskId: "task", role: null }).role).toBeNull();
+  expect(Schema.toJsonSchemaDocument(OrchestratorMcpSaveScheduledTaskInput).schema).toMatchObject({
+    properties: { role: { description: expect.any(String) } },
+  });
+});
 
 describe("fork scheduled task triggers", () => {
   it("decode a one-shot only with an offset, so the instant never depends on the server's zone", () => {
