@@ -91,23 +91,36 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
       );
     }
   }
+  const pruneLeavesOnly =
+    options.fix &&
+    status.hasNodePruningWork &&
+    status.reclaimableBytes < DATABASE_COMPACTION_RECOMMENDED_BYTES;
   const repairs = [
-    ...(incrementalVacuumEnabled && status.reclaimableBytes === 0
-      ? []
-      : [
+    ...(pruneLeavesOnly
+      ? [
           {
             id: "database" as const,
-            title: "Reclaim database space",
-            description: `${
-              incrementalVacuumEnabled
-                ? "Returns unused space to disk."
-                : "Returns unused space to disk and turns on automatic shrinking."
-            }\n  Rewrites the whole ${formatBytes(status.databaseBytes)} database, which can take more than an hour on a large database or slow disk.\n  Pauses the background service, if installed, while it runs and may need temporary disk space.`,
-            recommended:
-              !incrementalVacuumEnabled ||
-              status.reclaimableBytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES,
+            title: "Prune settled execution records",
+            description: "Pauses the background service and returns free pages to disk.",
+            recommended: true,
           },
-        ]),
+        ]
+      : incrementalVacuumEnabled && status.reclaimableBytes === 0
+        ? []
+        : [
+            {
+              id: "database" as const,
+              title: "Reclaim database space",
+              description: `${
+                incrementalVacuumEnabled
+                  ? "Returns unused space to disk."
+                  : "Returns unused space to disk and turns on automatic shrinking."
+              }\n  Rewrites the whole ${formatBytes(status.databaseBytes)} database, which can take more than an hour on a large database or slow disk.\n  Pauses the background service, if installed, while it runs and may need temporary disk space.`,
+              recommended:
+                !incrementalVacuumEnabled ||
+                status.reclaimableBytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES,
+            },
+          ]),
     ...(status.legacyDatabaseBytes === null ||
     legacyRecords === null ||
     legacyRecords.projects > 0 ||
@@ -180,12 +193,14 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
     // Report the repair before restarting, which can fail independently.
     yield* service.withStopped(
       lockServerHome(paths).pipe(
-        Effect.andThen(maintenance.compact(databasePath, status, reportStep)),
+        Effect.andThen(
+          maintenance.compact(databasePath, { ...status, pruneLeavesOnly }, reportStep),
+        ),
         Effect.tap((result) =>
           Clock.monotonicTimeNanos.pipe(
             Effect.flatMap((now) =>
               Console.log(
-                `Done in ${formatElapsed(now - startedAt)}: ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}, ${result.deletedEventCount} superseded ${result.deletedEventCount === 1 ? "event" : "events"} removed.`,
+                `Done in ${formatElapsed(now - startedAt)}: ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}, ${result.deletedEventCount} superseded ${result.deletedEventCount === 1 ? "event" : "events"} removed.${result.prunedNodeCount ? ` Pruned ${result.prunedNodeCount} execution records.` : ""}`,
               ),
             ),
           ),

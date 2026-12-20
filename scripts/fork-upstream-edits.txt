@@ -511,6 +511,9 @@ packages/shared/src/orchestrationV2PendingBackgroundWork.test.ts
 packages/shared/src/orchestrationV2PendingBackgroundWork.ts
 
 apps/server/src/orchestration-v2/ProjectionMaintenance.ts
+apps/server/src/cli/doctor.ts
+apps/server/src/persistence/DatabaseMaintenance.ts
+apps/server/src/persistence/DatabaseStorage.ts
 apps/server/src/orchestration-v2/ProjectionRecovery.test.ts
 apps/server/src/persistence/Migrations.ts
 packages/source-control-github/package.json

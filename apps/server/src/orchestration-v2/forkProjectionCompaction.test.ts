@@ -1,3 +1,13 @@
+import {
+  EventId,
+  MessageId,
+  NodeId,
+  ProviderThreadId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -7,9 +17,27 @@ import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Statement from "effect/sql/Statement";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import {
+  makePersistenceLayers,
+  makeThread,
+  makeRun,
+  makeNode,
+  makeMessage,
+  makeDynamicToolItem,
+  threadCreatedEvent,
+  runEvent,
+  nodeUpdatedEvent,
+  messageUpdatedEvent,
+  turnItemUpdatedEvent,
+  TEST_PROVIDER_INSTANCE_ID,
+} from "../../testkit/PersistenceFixtures.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
+import { THREAD_HISTORY_INLINE_WORK_ITEM_LIMIT } from "./threadHistoryPaging.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import {
   compactSettledToolOutputs,
@@ -389,4 +417,248 @@ it.effect(
         assert.equal(result?.compacted, 520);
       }).pipe(Effect.provide(Sqlite.layerFromPath(dbPath)));
     }).pipe(Effect.provide(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
+const old = DateTime.makeUnsafe("2026-11-01T00:00:00.000Z");
+const nowForPruning = DateTime.makeUnsafe("2026-12-16T00:00:00.000Z");
+
+it.effect(
+  "prunes only terminal leaves and keeps the conversation and deferred work identical",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(nowForPruning));
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const threadId = ThreadId.make("old");
+      const runId = RunId.make("run");
+      const rootNodeId = NodeId.make("root");
+      const attemptId = RunAttemptId.make("attempt");
+      yield* store.apply(
+        threadCreatedEvent("thread", makeThread(threadId, old, { settledAt: old })),
+      );
+      yield* store.apply(
+        runEvent(
+          "run",
+          "run.created",
+          makeRun(threadId, runId, old, { rootNodeId, activeAttemptId: attemptId }),
+        ),
+      );
+      yield* store.apply({
+        id: EventId.make("attempt"),
+        type: "run-attempt.created",
+        threadId,
+        runId,
+        occurredAt: old,
+        payload: {
+          id: attemptId,
+          runId,
+          attemptOrdinal: 1,
+          rootNodeId,
+          providerInstanceId: TEST_PROVIDER_INSTANCE_ID,
+          providerThreadId: ProviderThreadId.make("provider"),
+          providerTurnId: null,
+          reason: "initial",
+          status: "completed",
+          startedAt: old,
+          completedAt: old,
+        },
+      });
+      for (const [id, kind, status, parent] of [
+        ["root", "root_turn", "completed", null],
+        ["tool", "tool_call", "completed", "root"],
+        ["reply", "assistant_message", "completed", "root"],
+        ["thought", "reasoning", "completed", "root"],
+        ["parent", "tool_call", "completed", "root"],
+        ["approval", "approval_request", "completed", "parent"],
+        ["task", "subagent", "completed", "root"],
+        ["input", "user_input_request", "completed", "root"],
+        ["todo", "todo_list", "completed", "root"],
+        ["plan", "plan", "completed", "root"],
+        ["live", "tool_call", "running", "root"],
+      ] as const) {
+        yield* store.apply(
+          nodeUpdatedEvent(
+            id,
+            makeNode(threadId, NodeId.make(id), old, {
+              runId,
+              rootNodeId,
+              kind,
+              status,
+              parentNodeId: parent === null ? null : NodeId.make(parent),
+            }),
+          ),
+        );
+      }
+      const message = makeMessage(threadId, MessageId.make("answer"), old, {
+        runId,
+        nodeId: NodeId.make("reply"),
+        text: "finished",
+      });
+      yield* store.apply(messageUpdatedEvent("answer", message));
+      // The last tool belongs to the root. Losing the leaf-to-attempt association splits this fold.
+      const count = THREAD_HISTORY_INLINE_WORK_ITEM_LIMIT;
+      yield* store.apply(
+        turnItemUpdatedEvent("prompt", {
+          ...makeDynamicToolItem(threadId, TurnItemId.make("prompt"), old, {
+            runId,
+            nodeId: rootNodeId,
+          }),
+          type: "user_message",
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make("prompt"),
+          inputIntent: "turn_start",
+          text: "check",
+          attachments: [],
+        }),
+      );
+      for (let i = 1; i <= count; i++) {
+        const tool = makeDynamicToolItem(threadId, TurnItemId.make("tool-" + i), old, {
+          runId,
+          ordinal: i + 1,
+          nodeId: i === count ? rootNodeId : NodeId.make("tool"),
+          output: { value: i },
+        });
+        yield* store.apply(turnItemUpdatedEvent("item-" + i, tool));
+      }
+      const base = makeDynamicToolItem(threadId, TurnItemId.make("thought"), old, {
+        runId,
+        nodeId: NodeId.make("thought"),
+        ordinal: count + 2,
+      });
+      yield* store.apply(
+        turnItemUpdatedEvent("reasoning", {
+          ...base,
+          type: "reasoning",
+          text: "checked",
+          streaming: false,
+        }),
+      );
+      yield* store.apply(
+        turnItemUpdatedEvent("assistant", {
+          ...base,
+          id: TurnItemId.make("reply"),
+          nodeId: message.nodeId,
+          ordinal: count + 3,
+          type: "assistant_message",
+          messageId: message.id,
+          text: message.text,
+          streaming: false,
+        }),
+      );
+      const read = Effect.gen(function* () {
+        const projection = yield* store.getThreadProjection(threadId);
+        const window = yield* store.getThreadSnapshotWindow(threadId, {
+          rowLimit: 500,
+          userTurnLimit: 10,
+          deferWork: true,
+        });
+        return {
+          messages: projection.messages,
+          items: projection.turnItems,
+          records: yield* store.getThreadRecords(threadId, ["messages", "turnItems"]),
+          page: yield* store.getTimelinePage(threadId, { view: "activity", limit: 500 }),
+          folded: window.projection.visibleTurnItems,
+        };
+      });
+      const before = yield* read;
+      assert.equal(before.messages[0]?.text, "finished");
+      assert.lengthOf(before.page.items, count + 3);
+      assert.isTrue(before.folded.some((row) => row.item.deferredWork?.itemCount === count + 1));
+      assert.equal((yield* maintenance.pruneEventStore()).prunedNodeCount, 3);
+      assert.deepEqual(
+        (yield* store.getThreadRecords(threadId, ["nodes"])).nodes.map((n) => n.id).sort(),
+        ["approval", "input", "live", "parent", "plan", "root", "task", "todo"],
+      );
+      assert.deepEqual(yield* read, before);
+    }).pipe(Effect.provide(makePersistenceLayers().layerAll)),
+);
+
+it.effect("resumes pruning after reopening SQLite and doctor drains both sides of the cursor", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-prune-" });
+    const dbPath = path.join(dir, "statev2.sqlite");
+    yield* TestClock.setTime(DateTime.toEpochMillis(nowForPruning));
+    const db = Sqlite.layerFromPath(dbPath);
+    const pass = Effect.gen(function* () {
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const sql = yield* SqlClient.SqlClient;
+      const remaining = sql<{
+        n: number;
+      }>`SELECT count(*) AS n FROM orchestration_v2_projection_nodes
+        WHERE thread_id='old'`.pipe(
+        Effect.map((rows) => rows[0]!.n),
+        Effect.orDie,
+      );
+      const before = yield* remaining;
+      const stopAfterDelete = Effect.gen(function* () {
+        if ((yield* remaining) < before) return yield* Effect.interrupt;
+      });
+      assert.isTrue(
+        Exit.hasInterrupts(yield* Effect.exit(maintenance.pruneEventStore(stopAfterDelete))),
+      );
+      assert.isAtMost(before - (yield* remaining), 50);
+    });
+    const layer = ProjectionMaintenance.layer.pipe(Layer.provideMerge(db));
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      for (const [id, settledAt] of [
+        ["old", DateTime.formatIso(old)],
+        ["boundary", "2026-11-16T00:00:00.000Z"],
+        ["recent", "2026-12-15T00:00:00.000Z"],
+        ["active", null],
+        ["behind", null],
+      ] as const) {
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+          VALUES (${id},'p','title','codex','full-access','default','2026-11-01','2026-11-01',${JSON.stringify({ settledAt })})`;
+      }
+      yield* sql`INSERT INTO orchestration_v2_projection_nodes(node_id,thread_id,run_id,root_node_id,kind,status,payload_json)
+        SELECT thread_id,thread_id,'safe','root','tool_call','completed','{}'
+        FROM orchestration_v2_projection_threads WHERE thread_id<>'old'`;
+      yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
+        (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
+        VALUES ('retry','old','retried',1,'root','codex','pt','superseded','{}')`;
+      yield* sql`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<1200)
+        INSERT INTO orchestration_v2_projection_nodes(node_id,thread_id,run_id,root_node_id,kind,status,payload_json)
+        SELECT printf('leaf-%04d',i),'old',CASE WHEN i=1 THEN 'retried' WHEN i=2 THEN NULL ELSE 'safe' END,'root','reasoning','failed','{}' FROM seq`;
+      yield* pass;
+      assert.lengthOf(
+        yield* sql`SELECT 1 FROM orchestration_v2_projection_nodes WHERE node_id='leaf-0001'`,
+        1,
+      );
+      // This thread becomes eligible behind the cursor. Only the offline pass should revisit it.
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.settledAt',${DateTime.formatIso(old)}) WHERE thread_id='behind'`;
+    }).pipe(Effect.provide(layer));
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      // A child inserted after the initial parent scan must protect a later candidate.
+      yield* sql`INSERT INTO orchestration_v2_projection_nodes
+        (node_id,thread_id,run_id,parent_node_id,root_node_id,kind,status,payload_json)
+        VALUES ('child','active',NULL,'leaf-1199','root','subagent','completed','{}')`;
+      yield* pass;
+      assert.lengthOf(
+        yield* sql`SELECT 1 FROM orchestration_v2_projection_nodes WHERE node_id='behind'`,
+        1,
+      );
+    }).pipe(Effect.provide(layer));
+    const doctor = yield* DatabaseMaintenance.DatabaseMaintenance;
+    yield* doctor.compact(dbPath, yield* doctor.inspect(dbPath));
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      assert.deepEqual(
+        yield* sql`SELECT node_id FROM orchestration_v2_projection_nodes ORDER BY node_id`,
+        [
+          { node_id: "active" },
+          { node_id: "boundary" },
+          { node_id: "child" },
+          { node_id: "leaf-0001" },
+          { node_id: "leaf-1199" },
+          { node_id: "recent" },
+        ],
+      );
+    }).pipe(Effect.provide(db));
+  }).pipe(Effect.provide(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
 );
