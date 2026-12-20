@@ -1,7 +1,5 @@
 import { threadRequestNamespace } from "./requestIdentity.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
-import * as Option from "effect/Option";
-import { ProviderInstanceId, ThreadId, isPeerCapability } from "@t3tools/contracts";
+import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -23,7 +21,6 @@ export interface McpCredentialRequest {
   /** False omits the preview capability wherever the token is honored. Defaults to full access. */
   readonly browserToolsAvailable?: boolean;
   readonly bareToolNames?: ReadonlyArray<string> | undefined;
-  readonly authority?: PeerAuthority.Authority;
   readonly capabilities?: ReadonlySet<McpInvocationContext.McpCapability>;
   readonly subagent?: boolean;
 }
@@ -112,7 +109,6 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
 ) {
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const environmentId = yield* environment.getEnvironmentId;
   const httpServer = yield* HttpServer.HttpServer;
@@ -138,35 +134,6 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
     digest
       .digest(Digest.sha256, new TextEncoder().encode(token))
       .pipe(Effect.map(bytesToHex), Effect.orDie);
-
-  const currentScope = Effect.fn("McpSessionRegistry.currentScope")(function* (
-    scope: McpInvocationContext.McpThreadInvocationScope,
-    fallback?: PeerAuthority.Authority,
-  ) {
-    const frozen = Option.isSome(authority)
-      ? yield* authority.value.forThread(scope.thread.threadId)
-      : (fallback ?? scope.authority);
-    const legacy =
-      frozen === undefined && Option.isSome(authority)
-        ? yield* authority.value.legacyCeiling(scope.thread.threadId)
-        : undefined;
-    const ceiling = frozen?.ceiling ?? legacy;
-    const { authority: _oldAuthority, legacyPeerCeiling: _oldLegacy, ...credential } = scope;
-    return {
-      ...credential,
-      ...(frozen === undefined ? {} : { authority: frozen }),
-      ...(legacy === undefined ? {} : { legacyPeerCeiling: legacy }),
-      capabilities:
-        ceiling === undefined
-          ? scope.capabilities
-          : new Set(
-              [...scope.capabilities].filter(
-                (capability) =>
-                  isPeerCapability(capability) && ceiling.capabilities.includes(capability),
-              ),
-            ),
-    };
-  }, Effect.orDie);
 
   const issue: McpSessionRegistryShape["issue"] = Effect.fn("McpSessionRegistry.issue")(
     function* (request) {
@@ -195,10 +162,9 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         issuedAt: issuedAlive.wallMs,
         ...(request.bareToolNames === undefined ? {} : { bareToolNames: request.bareToolNames }),
       };
-      const bounded = yield* currentScope(scope, request.authority);
       yield* SynchronizedRef.update(state, ({ records }) => {
         const next = new Map(records);
-        next.set(tokenHash, { tokenHash, scope: bounded, lastAlive: issuedAlive, expired: false });
+        next.set(tokenHash, { tokenHash, scope, lastAlive: issuedAlive, expired: false });
         return { records: next };
       });
       return {
@@ -209,8 +175,8 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           providerInstanceId: scope.thread.providerInstanceId,
           endpoint,
           authorizationHeader: `Bearer ${rawToken}`,
-          browserToolsAvailable: bounded.capabilities.has("preview"),
-          capabilities: bounded.capabilities,
+          browserToolsAvailable: scope.capabilities.has("preview"),
+          capabilities: scope.capabilities,
         },
       };
     },
@@ -236,7 +202,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         return [record.scope, { records: next }] as const;
       }),
     );
-    return scope === undefined ? undefined : yield* currentScope(scope);
+    return scope;
   });
 
   const touch: McpSessionRegistryShape["touch"] = Effect.fn("McpSessionRegistry.touch")(
@@ -277,7 +243,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           !record.expired &&
           idleMs(record.lastAlive, alive) <= livenessWindowMs,
       )?.scope;
-      return scope === undefined ? undefined : yield* currentScope(scope);
+      return scope;
     }),
     touch,
     revokeProviderSession: Effect.fn("McpSessionRegistry.revokeProviderSession")(

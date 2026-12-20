@@ -9,7 +9,6 @@ import {
   AuthSessionId,
   EnvironmentId,
   ThreadId,
-  type PeerAuthorityEnvelope,
   type PreviewViewerOpenInput,
   type AuthEnvironmentScope,
   OrchestratorMcpFailure,
@@ -28,7 +27,8 @@ import { PreviewViewers, clientHandlers, layerViewers, routeLayer } from "./Serv
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 
@@ -102,16 +102,6 @@ it.effect.each([
     Effect.gen(function* () {
       const sourceExpiry = DateTime.makeUnsafe("2036-04-07T00:05:00.000Z");
       const destination = EnvironmentId.make("destination");
-      const envelope: PeerAuthorityEnvelope = {
-        version: 1,
-        environmentId: destination,
-        generation: "generation",
-        recordId: "record",
-        actionId: "action",
-        digest: "digest",
-        route: [destination],
-        descendant: false,
-      };
       const input: PreviewViewerOpenInput = {
         resource: {
           type: "preview",
@@ -122,6 +112,7 @@ it.effect.each([
         },
         operation: "view",
       };
+      let launchIdentity = "generation";
       const requests: PreviewViewerOpenInput[] = [];
       const services = yield* Layer.build(
         layerViewers.pipe(
@@ -145,12 +136,6 @@ it.effect.each([
             }),
           ),
           Layer.provide(
-            Layer.mock(PeerAuthority.PeerAuthority, {
-              preparePreviewViewer: () => Effect.succeed(envelope),
-              checkRecord: () => Effect.void,
-            }),
-          ),
-          Layer.provide(
             Layer.mock(PeerLinks.PeerLinks, {
               get: () =>
                 Effect.succeedSome({
@@ -162,7 +147,7 @@ it.effect.each([
                   expiresAt: sourceExpiry,
                   lastReachedAt: null,
                   lastError: null,
-                  launchIdentity: "generation",
+                  launchIdentity,
                 }),
             }),
           ),
@@ -205,10 +190,89 @@ it.effect.each([
         expiresAt: expected,
         streamBasePath: "/api/preview-stream",
       });
+      launchIdentity = "replacement";
+      const replaced = yield* viewers
+        .open(session, { ...input, viewerId: opened.viewerId })
+        .pipe(Effect.flip);
+      expect(replaced.code).toBe("capability_denied");
       expect(requests).toEqual([
         input,
         { ...input, viewerId: "00000000-0000-0000-0000-000000000002" },
       ]);
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "admits a linked viewer only on a matching thread and refuses control above its modes",
+  () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("destination");
+      const threadId = ThreadId.make("thread");
+      const services = yield* Layer.build(
+        layerViewers.pipe(
+          Layer.provide(makeAuth([AuthOrchestrationReadScope]).layer),
+          Layer.provide(
+            Layer.mock(ServerEnvironment.ServerEnvironment, {
+              getEnvironmentId: Effect.succeed(environmentId),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(Threads.ThreadManagementService, {
+              getThreadShell: (id) =>
+                Effect.succeed({
+                  ...liveThreadShell(id),
+                  linkOrigin: { sessionId: "link", label: "source", access: "auto" as const },
+                }),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ServerBrowser.ServerBrowser, { authorizeViewer: () => Effect.void }),
+          ),
+          Layer.provide(
+            Layer.mock(SessionStore.SessionStore, {
+              cookieName: "stream-test",
+              legacyCookieName: undefined,
+              issueViewerToken: () =>
+                Effect.succeed({
+                  viewerId: "viewer",
+                  token: "ticket",
+                  expiresAt: DateTime.makeUnsafe("2036-04-07T00:05:00.000Z"),
+                }),
+              awaitViewerInvalidation: () => Effect.never,
+            }),
+          ),
+        ),
+      );
+      const viewers = Context.get(services, PreviewViewers);
+      const accept = (sessionId: string, operation: "control" | "view") =>
+        viewers.accept(
+          {
+            environmentId,
+            thread: undefined,
+            client: { sessionId, linked: true, label: "source", access: "auto" },
+            peer: {
+              environmentId: EnvironmentId.make("source"),
+              generation: "generation",
+              credentialIdentity: "identity",
+            },
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 0,
+            requestNamespace: sessionId,
+          },
+          {
+            resource: {
+              type: "preview",
+              environmentId,
+              threadId,
+              tabId: "tab",
+              serverEpoch: "epoch",
+            },
+            operation,
+          },
+        );
+      expect((yield* accept("other", "view").pipe(Effect.flip)).code).toBe("capability_denied");
+      expect((yield* accept("link", "control").pipe(Effect.result))._tag).toBe("Failure");
+      expect((yield* accept("link", "view")).viewerId).toBe("viewer");
     }).pipe(Effect.scoped),
 );
 
@@ -248,19 +312,6 @@ it.effect.each<[string, ViewerOpenRow]>([
       peer === undefined || peer === "absent"
         ? Layer.empty
         : Layer.mergeAll(
-            Layer.mock(PeerAuthority.PeerAuthority, {
-              preparePreviewViewer: () =>
-                Effect.succeed({
-                  version: 1,
-                  environmentId: there,
-                  generation: "generation",
-                  recordId: "record",
-                  actionId: "action",
-                  digest: "digest",
-                  route: [there],
-                  descendant: false,
-                }),
-            }),
             Layer.mock(PeerLinks.PeerLinks, {
               get: () =>
                 peer === "unlinked"

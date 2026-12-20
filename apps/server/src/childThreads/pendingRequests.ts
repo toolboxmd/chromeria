@@ -11,10 +11,9 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { PeerAuthority } from "../peer/PeerAuthority.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 
-import { clientModeCeiling, intersectModes } from "../mcp/McpInvocationContext.ts";
+import { clientModeCeiling } from "../mcp/McpInvocationContext.ts";
 import { readThread, unavailable, type Caller } from "../mcp/threadAccess.ts";
 
 // Only native subagent edges connect a local descendant to the returned remote job.
@@ -51,22 +50,13 @@ export const isCallerAncestor = Effect.fn("childThreads.isCallerAncestor")(funct
   if (root === undefined) return false;
   if (root.id === local) return true;
   const parent = root.delegatedFrom;
-  if (client?.linked) {
-    if (
+  if (client?.linked)
+    return (
       sender !== undefined &&
       root.linkOrigin?.sessionId === client.sessionId &&
       parent?.environmentId === sender.environmentId &&
       parent.threadId === sender.threadId
-    )
-      return true;
-    // v1 clients omitted the sender, or named an ancestor above the delegating thread.
-    if (context.scope.authority === undefined) return false;
-    const authority = yield* Effect.serviceOption(PeerAuthority);
-    return (
-      Option.isSome(authority) &&
-      (yield* authority.value.pendingActor(context.scope, targetId)) !== undefined
     );
-  }
   if (local === undefined || parent === undefined) return false;
   const { subagents } = yield* context.threads
     .getThreadRecords(local, ["subagents"], { delegationEdgesOnly: true })
@@ -125,10 +115,7 @@ const linkedPromachos = (context: Caller): OrchestrationV2RequestAnsweredBy | un
   // This environment cannot see the peer's threads, so it trusts the link's claim. Only a
   // full-access link may make it: that link may already change this environment's settings
   // and scheduled tasks (`assertNotLinked`), which is more than answering a question.
-  const ceiling = intersectModes(
-    clientModeCeiling(client),
-    context.scope.authority?.ceiling ?? context.scope.legacyPeerCeiling,
-  );
+  const ceiling = clientModeCeiling(client);
   if (ceiling.runtimeMode !== "full-access" || ceiling.interactionMode !== "default")
     return undefined;
   return { kind: "promachos", threadId: client.promachosThreadId, via: client.label };

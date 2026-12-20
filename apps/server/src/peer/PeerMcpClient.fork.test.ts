@@ -1,4 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { sha256 } from "@noble/hashes/sha2";
+import * as Hex from "effect/encoding/Hex";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import { expect, it } from "@effect/vitest";
@@ -7,6 +9,7 @@ import {
   mergeRemoteSnapshotFirstObservedAt,
   NodeId,
   OrchestratorMcpFailure,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -124,6 +127,72 @@ it.layer(NodeCrypto.layer)("peer MCP client", (it) => {
   );
 
   const here = descriptorOf("environment-here", "Here");
+  it.effect("binds plain request metadata to the linked OAuth call and its mode limit", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const received = yield* Ref.make<McpInvocationContext.McpInvocationScope | undefined>(
+          undefined,
+        );
+        const handlers = McpToolAccess.toLayer(toolkit, {
+          probe: McpToolAccess.reads(() =>
+            Effect.gen(function* () {
+              const scope = yield* McpInvocationContext.McpInvocationContext;
+              yield* Ref.set(received, scope);
+              const modes = McpInvocationContext.clientModeCeiling(scope.client);
+              return { modes: `${modes.runtimeMode}/${modes.interactionMode}` };
+            }),
+          ),
+          hold: McpToolAccess.reads(() => Effect.succeed({ modes: "" })),
+          refuse: McpToolAccess.reads(() => Effect.fail(refusal)),
+        });
+        const box = descriptorOf("environment-box", "Box");
+        const destination = yield* servePeer(
+          box,
+          McpHttpServer.toolkitRegistration(toolkit, handlers),
+        );
+        const context = yield* Layer.build(layerLinkingEnvironment(here));
+        const links = Context.get(context, PeerLinks.PeerLinks);
+        yield* linkTo(links, destination);
+        const { link, token } = yield* links.resolve(box.environmentId);
+        const owner = { namespace: "thread:source", generation: `source:${link.launchIdentity}` };
+        const secretOrigin = {
+          ...owner,
+          threadId: ThreadId.make("source"),
+          runId: RunId.make("run"),
+        };
+        const taskId = NodeId.make("task");
+        const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+        const call = (generation: string) =>
+          client.call({
+            environmentId: box.environmentId,
+            sourceEnvironmentId: here.environmentId,
+            tool: "probe",
+            arguments: {},
+            requestOwner: { ...owner, generation },
+            taskId,
+            secretOrigin,
+            limits: { runtimeMode: "approval-required", interactionMode: "plan" },
+            success: Result,
+          });
+        expect(yield* call(owner.generation)).toEqual({ modes: "approval-required/plan" });
+        expect(yield* Ref.get(received)).toMatchObject({
+          client: { linked: true },
+          peer: {
+            environmentId: here.environmentId,
+            generation: link.launchIdentity,
+            credentialIdentity: Hex.encode(sha256(new TextEncoder().encode(token))),
+          },
+          requestOwner: owner,
+          requestNamespace: owner.namespace,
+          taskId,
+          secretOrigin,
+        });
+        yield* Ref.set(received, undefined);
+        expect((yield* call("source:retired").pipe(Effect.flip)).code).toBe("capability_denied");
+        expect(yield* Ref.get(received)).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(layerLoopbackServerTest)),
+  );
   const peer = EnvironmentId.make("environment-peer");
   const linkedAt = DateTime.makeUnsafe("2026-10-20T00:00:00.000Z");
   const link = {
@@ -169,6 +238,11 @@ it.layer(NodeCrypto.layer)("peer MCP client", (it) => {
             HttpClient.HttpClient,
             HttpClient.make((request) => {
               requests.push(request.url);
+              expect(JSON.parse(request.headers["t3-peer-link"] ?? "null")).toEqual({
+                environmentId: here.environmentId,
+                generation: link.launchIdentity,
+              });
+              expect(request.headers["t3-peer-authority"]).toBeUndefined();
               return Effect.succeed(
                 HttpClientResponse.fromWeb(request, new Response('{"version":1}', { status: 200 })),
               );

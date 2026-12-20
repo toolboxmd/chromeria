@@ -378,6 +378,12 @@ export class ScheduledTaskService extends Context.Service<
   ScheduledTaskService,
   {
     readonly awaitCheckedRunPass?: (threadId: ThreadId) => Effect.Effect<boolean>;
+    readonly mutationAcceptance?: (
+      request: RequestIdentity,
+    ) => Effect.Effect<
+      Effect.Success<ReturnType<typeof MutationReceipts.acceptance>>,
+      OrchestratorMcpFailure
+    >;
     readonly mutationReceipt?: (
       request: RequestIdentity,
     ) => Effect.Effect<Option.Option<McpScheduledMutationReceipt>, OrchestratorMcpFailure>;
@@ -4414,6 +4420,9 @@ export const layer = Layer.effect(
     yield* scheduler.register("webhook-coalescing", dispatchPending());
 
     return ScheduledTaskService.of({
+      mutationAcceptance: Effect.fn("ScheduledTaskService.mutationAcceptance")((request) =>
+        MutationReceipts.acceptance(request).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+      ),
       mutationReceipt: Effect.fn("ScheduledTaskService.mutationReceipt")((request) =>
         MutationReceipts.confirmed(request).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
       ),

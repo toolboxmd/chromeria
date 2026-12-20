@@ -95,7 +95,7 @@ const make = Effect.gen(function* () {
             Effect.logWarning("Remote secret retirement reconciliation remains pending", { cause }),
           ),
         );
-        if (Option.isSome(links)) yield* links.value.automationChanged;
+        if (Option.isSome(links)) yield* links.value.changed;
       }
       if (event.type === "run.updated") {
         if (!["completed", "failed", "waiting"].includes(event.payload.status)) return;
