@@ -3214,6 +3214,17 @@ export const layerOrchestrationDispatchWsRpc = (options: {
   OrchestrationDispatchWsRpcGroup.toLayer(
     Effect.gen(function* () {
       const { currentSession, clientAnalyticsProps: originProps } = options;
+      // CLI sessions are issued as bots even when their subject is customized.
+      const messageSender: ThreadManagementService.ThreadManagementProvenance =
+        currentSession.deviceType === "bot"
+          ? { createdBy: "agent", creationSource: "server" }
+          : {
+              createdBy: "user",
+              creationSource:
+                currentSession.deviceType === "mobile" || currentSession.deviceType === "tablet"
+                  ? "mobile"
+                  : "web",
+            };
       const intakeContext = yield* Effect.context<
         | ThreadManagementService.ThreadManagementService
         | ThreadLaunchService.ThreadLaunchService
@@ -3281,12 +3292,18 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                   (command.type === "prepared-run.retry"
                     ? threadLaunch.retryPreparation(command)
                     : dispatchAsSessionPerson(
-                        ThreadManagementService.withCreationProvenance(command, {
-                          createdBy: "user",
-                          creationSource:
-                            ("creationSource" in command ? command.creationSource : undefined) ??
-                            "web",
-                        }),
+                        ThreadManagementService.withCreationProvenance(
+                          command,
+                          command.type === "message.dispatch"
+                            ? messageSender
+                            : {
+                                createdBy: "user",
+                                creationSource:
+                                  ("creationSource" in command
+                                    ? command.creationSource
+                                    : undefined) ?? "web",
+                              },
+                        ),
                         {
                           managesProviders:
                             currentSession.scopes.includes(AuthProvidersManageScope),
