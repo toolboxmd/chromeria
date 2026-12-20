@@ -5541,7 +5541,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           }),
           Layer.succeed(Orchestrator.OrchestratorV2, {
             ...orchestrator,
-            streamDomainEvents: Stream.fromPubSub(agentEvents),
+            streamReactorEvents: () => Stream.fromPubSub(agentEvents),
           }),
           // Only the read at a command's end asks for one thread's watches.
           Layer.effect(
@@ -6558,7 +6558,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           // that subscribes late misses none.
           Layer.mock(Orchestrator.OrchestratorV2)({
             dispatch: orchestrator.dispatch,
-            streamDomainEvents: Stream.fromPubSub(domainEvents),
+            streamReactorEvents: () => Stream.fromPubSub(domainEvents),
           }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getThreadsWithPullRequests: (id) =>
