@@ -1,6 +1,5 @@
 import {
   DEFAULT_PRISM_LANE,
-  PRISM_ROLE_LABELS,
   type PrismLane,
   type PrismRole,
   type ScheduledTaskPrismRole,
@@ -18,7 +17,7 @@ import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import * as Option from "effect/Option";
 import { mSource, msg } from "gt-i18n";
-import type { M } from "gt-i18n";
+import type { M, Msg } from "gt-i18n";
 
 import { scopeThreadRef } from "./environment/scoped.ts";
 import type { EnvironmentThreadShell } from "./state/models.ts";
@@ -35,8 +34,25 @@ const workerLanes = {
   ui: msg("UI"),
 };
 
+const prismRoleNames: Record<PrismRole, Msg | string> = {
+  planner: msg({ context: "Prism agent role" })`Planner`,
+  researcher: msg({ context: "Prism agent role" })`Researcher`,
+  auditor: msg({ context: "Prism agent role" })`Auditor`,
+  designer: msg({ context: "Prism agent role" })`Designer`,
+  worker: msg({ context: "Prism agent role" })`Worker`,
+  writer: msg({ context: "Prism agent role" })`Writer`,
+  "computer-use": msg({ context: "Prism agent role" })`Computer use`,
+  roast: msg({ context: "Prism agent role" })`Roast`,
+  reviewer: msg({ context: "Prism agent role" })`Reviewer`,
+  judge: msg({ context: "Prism agent role" })`Judge`,
+  promachos: msg({ context: "Prism agent role, a proper name" })`Promachos`,
+};
+
+export const prismRoleName = (role: PrismRole, resolve: M = mSource) =>
+  resolve(prismRoleNames[role]);
+
 export function prismRoleLabel(prismRole: ScheduledTaskPrismRole, resolve: M = mSource): string {
-  const role = PRISM_ROLE_LABELS[prismRole.role];
+  const role = prismRoleName(prismRole.role, resolve);
   if (prismRole.role !== "worker") return resolve(msg`Prism · ${{ role }}`);
   const lane = resolve(workerLanes[prismRole.lane ?? DEFAULT_PRISM_LANE]);
   return resolve(msg`Prism · ${{ role }} (${{ lane }})`);

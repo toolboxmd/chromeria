@@ -180,6 +180,8 @@ const runtime = (
       Prism.PrismService | ProviderRegistry.ProviderRegistry,
       Layer.Error<Database> | ServerSettingsError
     >;
+    /** Collects registered scheduler work for the test to run instead of a background timer. */
+    readonly workers?: Map<string, Effect.Effect<void>>;
   } = {},
 ) => {
   const orchestration = Harness.layerWithRegistry(
@@ -221,7 +223,15 @@ const runtime = (
       : [Layer.succeed(ScheduledTaskSpectra, options.spectra)]),
     NodeCrypto.layer,
     NodeServices.layer,
-    Scheduler.layer,
+    options.workers === undefined
+      ? Scheduler.layer
+      : Layer.succeed(Scheduler.Scheduler, {
+          register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+            Effect.gen(function* () {
+              const context = yield* Effect.context<R>();
+              options.workers!.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
+            }),
+        }),
     options.routing ??
       Layer.mergeAll(
         Layer.mock(Prism.PrismService)(options.prism ?? {}),
@@ -1816,6 +1826,7 @@ it.effect(
       const launches: string[] = [];
       let picks = 0;
       const completed = yield* Queue.unbounded<void>();
+      const workers = new Map<string, Effect.Effect<void>>();
       const tracer = Tracer.make({
         span(options) {
           const span = new Tracer.NativeSpan(options);
@@ -1889,7 +1900,8 @@ it.effect(
               });
             yield* sql`UPDATE scheduled_task_webhook_pending SET state='running' WHERE task_id=${task.id}`;
           }
-          yield* TestClock.adjust("16 seconds");
+          yield* TestClock.adjust("11 seconds");
+          yield* workers.get("webhook-coalescing")!;
           yield* Queue.take(completed);
           const current = (yield* service.list()).tasks.find((t) => t.id === task.id)!;
           const delivery = (yield* service.listWebhookDeliveries({ id: task.id })).deliveries[0]!;
@@ -1918,6 +1930,7 @@ it.effect(
       }).pipe(
         Effect.provide(
           runtime(database, {
+            workers,
             prism: {
               resolve: () =>
                 Effect.suspend(() => {

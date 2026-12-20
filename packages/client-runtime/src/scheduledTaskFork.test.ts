@@ -4,6 +4,7 @@ import {
   type ScheduledTaskOutcomeCheck,
   type ScheduledTaskRunRecord,
 } from "@t3tools/contracts";
+import { mSource, type M } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -13,6 +14,7 @@ import {
   forkTaskSummary,
   outcomeCheckLabel,
   prismRoleLabel,
+  prismRoleName,
   scheduledTaskFrequency,
   scheduledTaskPrismRoleField,
   withPrismRole,
@@ -28,6 +30,16 @@ describe("fork schedule labels", () => {
     expect(prismRoleLabel({ role: "worker" })).toBe("Prism · Worker (Medium)");
     expect(prismRoleLabel({ role: "worker", lane: "ui" })).toBe("Prism · Worker (UI)");
     expect(prismRoleLabel({ role: "computer-use" })).toBe("Prism · Computer use");
+  });
+
+  it("translates role names as well as lanes", () => {
+    const marked = ((message, values) =>
+      message == null ? message : `[${mSource(message, values)}]`) as M;
+    expect(prismRoleName("reviewer", marked)).toBe("[Reviewer]");
+    expect(prismRoleLabel({ role: "worker", lane: "hard" }, marked)).toBe(
+      "[Prism · [Worker] ([Hard])]",
+    );
+    expect(prismRoleLabel({ role: "judge" }, marked)).toBe("[Prism · [Judge]]");
   });
 
   it("keeps a lane only on the worker when the role changes", () => {

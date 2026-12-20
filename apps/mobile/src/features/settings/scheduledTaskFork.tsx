@@ -6,6 +6,7 @@ import {
   forkTaskSummary,
   prismLaneLabel,
   prismRoleLabel,
+  prismRoleName,
   withPrismRole,
   scheduledTaskEntryKey,
   scheduledTaskSections,
@@ -13,7 +14,7 @@ import {
 } from "@t3tools/client-runtime/scheduled-task-fork";
 import {
   type EnvironmentId,
-  PRISM_ROLE_LABELS,
+  DEFAULT_PRISM_LANE,
   PrismLane,
   PrismRole,
   type ProjectId,
@@ -103,7 +104,7 @@ export function PrismModelRows({
     setLastPrismRole(next);
     onChange(next);
   };
-  const lane = prismRole?.lane ?? "medium";
+  const lane = prismRole?.lane ?? DEFAULT_PRISM_LANE;
   return (
     <>
       <View className="border-t border-border-subtle px-4 py-3">
@@ -126,13 +127,13 @@ export function PrismModelRows({
           <SelectRow
             label={gt`Prism role`}
             borderTop
-            value={PRISM_ROLE_LABELS[prismRole.role]}
+            value={prismRoleName(prismRole.role, messages)}
             actions={
               disabled
                 ? []
                 : PrismRole.literals.map((role) => ({
                     id: role,
-                    title: PRISM_ROLE_LABELS[role],
+                    title: prismRoleName(role, messages),
                     state: role === prismRole.role ? "on" : undefined,
                   }))
             }

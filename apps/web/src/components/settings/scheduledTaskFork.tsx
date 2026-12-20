@@ -5,6 +5,7 @@ import {
   isScheduledTaskHistory,
   prismLaneLabel,
   prismRoleLabel,
+  prismRoleName,
   withPrismRole,
   type ScheduledTaskFrequency,
   type ScheduledTaskListEntry,
@@ -16,7 +17,7 @@ import {
 import {
   type EnvironmentId,
   isForkScheduledTaskSchedule,
-  PRISM_ROLE_LABELS,
+  DEFAULT_PRISM_LANE,
   PrismLane,
   PrismRole,
   resolveEnvironmentMachineKind,
@@ -737,26 +738,28 @@ export function PrismModelChoice({
               }}
             >
               <SelectTrigger size="sm" aria-label={gt`Prism role`}>
-                <SelectValue>{PRISM_ROLE_LABELS[prismRole.role]}</SelectValue>
+                <SelectValue>{prismRoleName(prismRole.role, messages)}</SelectValue>
               </SelectTrigger>
               <SelectPopup>
                 {PrismRole.literals.map((role) => (
                   <SelectItem key={role} value={role}>
-                    {PRISM_ROLE_LABELS[role]}
+                    {prismRoleName(role, messages)}
                   </SelectItem>
                 ))}
               </SelectPopup>
             </Select>
             {prismRole.role === "worker" ? (
               <Select
-                value={prismRole.lane ?? "medium"}
+                value={prismRole.lane ?? DEFAULT_PRISM_LANE}
                 disabled={disabled}
                 onValueChange={(lane) => {
                   if (isPrismLane(lane)) choose({ role: "worker", lane });
                 }}
               >
                 <SelectTrigger size="sm" aria-label={gt`Worker lane`}>
-                  <SelectValue>{prismLaneLabel(prismRole.lane ?? "medium", messages)}</SelectValue>
+                  <SelectValue>
+                    {prismLaneLabel(prismRole.lane ?? DEFAULT_PRISM_LANE, messages)}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectPopup>
                   {PrismLane.literals.map((lane) => (
