@@ -602,7 +602,9 @@ export function FoldedMessageHeader(props: {
   const toggleContent = (
     <>
       {/* Mentioned macOS paths can be NFD; compose them like the chips in the body. */}
-      <span className="min-w-0 flex-1 truncate">{props.summary.normalize("NFC")}</span>
+      <span className="min-w-0 flex-1 truncate" dir={textDirection(props.summary)}>
+        {props.summary.normalize("NFC")}
+      </span>
       <ChevronDownIcon
         className={cn(
           "size-3.5 shrink-0 text-muted-foreground transition-transform",
@@ -648,7 +650,12 @@ export function FoldedMessageHeader(props: {
       className="flex w-full min-w-0 items-center gap-1.5 rounded-2xl px-3 py-2 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring"
     >
       <Icon className="size-4 shrink-0 stroke-2 text-muted-foreground" />
-      <span className={labelClassName}>{props.label}</span>
+      <span
+        className={labelClassName}
+        dir={props.fitLabel === true ? undefined : textDirection(props.label)}
+      >
+        {props.label}
+      </span>
       {toggleContent}
     </button>
   );
