@@ -191,6 +191,12 @@ describe("claimPreviewRecording", () => {
       Effect.provide(
         recordingLayer.pipe(
           Layer.provideMerge(Layer.succeed(Invocation.McpInvocationContext, recordingScope)),
+          Layer.provideMerge(ServerSettings.layerTest({ enableAgentBrowserAccess: true })),
+          Layer.provideMerge(
+            Layer.mock(Threads.ThreadManagementService)({
+              getThreadShell: (id) => Effect.succeed(liveThreadShell(id, {})),
+            }),
+          ),
         ),
       ),
     ),

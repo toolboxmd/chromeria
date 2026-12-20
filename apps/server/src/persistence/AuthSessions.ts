@@ -1,5 +1,5 @@
 import * as PeerLinkEvents from "../peer/PeerLinkEvents.ts";
-import { invalidateAutomationSessions } from "../scheduledTasks/DestinationAutomationAuthority.ts";
+import { invalidateSessions } from "../secrets/remoteSecretPersistence.ts";
 import * as Context from "effect/Context";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
@@ -309,9 +309,7 @@ export const make = Effect.gen(function* () {
   });
 
   const linkEvents = yield* Effect.serviceOption(PeerLinkEvents.PeerLinkEvents);
-  const wakeAutomationDisables = Option.isSome(linkEvents)
-    ? linkEvents.value.automationChanged
-    : Effect.void;
+  const wakeSecretRetirement = Option.isSome(linkEvents) ? linkEvents.value.changed : Effect.void;
 
   const revokeActiveSessionsForReplacement = SqlSchema.findAll({
     Request: CreateReplacingActiveAuthSessionInput,
@@ -324,7 +322,7 @@ export const make = Effect.gen(function* () {
       const retiring = yield* sql<{
         session_id: string;
       }>`SELECT session_id FROM auth_sessions WHERE ${replaceSessionId === undefined ? sql`subject=${session.subject}` : sql`session_id=${replaceSessionId}`} AND method=${session.method} AND revoked_at IS NULL AND expires_at>${revokedAt}`;
-      yield* invalidateAutomationSessions(retiring.map((row) => row.session_id)).pipe(
+      yield* invalidateSessions(retiring.map((row) => row.session_id)).pipe(
         Effect.provideService(SqlClient.SqlClient, sql),
       );
       return yield* sql`
@@ -387,9 +385,7 @@ export const make = Effect.gen(function* () {
     Request: RevokeAuthSessionInput,
     Result: Schema.Struct({ sessionId: AuthSessionId }),
     execute: Effect.fn("AuthSessions.execute")(function* ({ sessionId, revokedAt }) {
-      yield* invalidateAutomationSessions([sessionId]).pipe(
-        Effect.provideService(SqlClient.SqlClient, sql),
-      );
+      yield* invalidateSessions([sessionId]).pipe(Effect.provideService(SqlClient.SqlClient, sql));
       return yield* sql`
         UPDATE auth_sessions
         SET revoked_at = ${revokedAt}
@@ -447,7 +443,7 @@ export const make = Effect.gen(function* () {
       const retiring = yield* sql<{
         session_id: string;
       }>`SELECT session_id FROM auth_sessions WHERE session_id<>${currentSessionId} AND revoked_at IS NULL`;
-      yield* invalidateAutomationSessions(retiring.map((row) => row.session_id)).pipe(
+      yield* invalidateSessions(retiring.map((row) => row.session_id)).pipe(
         Effect.provideService(SqlClient.SqlClient, sql),
       );
       return yield* sql`
@@ -485,7 +481,7 @@ export const make = Effect.gen(function* () {
         ),
       )
       .pipe(
-        Effect.tap(() => wakeAutomationDisables),
+        Effect.tap(() => wakeSecretRetirement),
         Effect.mapError(
           toPersistenceSqlOrDecodeError(
             "AuthSessionRepository.createReplacingActive:query",
@@ -561,7 +557,7 @@ export const make = Effect.gen(function* () {
 
   const revoke: AuthSessionRepository["Service"]["revoke"] = (input) =>
     sql.withTransaction(revokeSessionRows(input)).pipe(
-      Effect.tap(() => wakeAutomationDisables),
+      Effect.tap(() => wakeSecretRetirement),
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthSessionRepository.revoke:query",
@@ -586,7 +582,7 @@ export const make = Effect.gen(function* () {
 
   const revokeAllExcept: AuthSessionRepository["Service"]["revokeAllExcept"] = (input) =>
     sql.withTransaction(revokeOtherSessionRows(input)).pipe(
-      Effect.tap(() => wakeAutomationDisables),
+      Effect.tap(() => wakeSecretRetirement),
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthSessionRepository.revokeAllExcept:query",

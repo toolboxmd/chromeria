@@ -255,7 +255,7 @@ export const layer = McpToolAccess.toLayer(
       t3_attachment_prepare_upload: McpToolAccess.stagesAttachments((input) =>
         Effect.gen(function* () {
           const scope = yield* McpInvocationContext.McpInvocationContext;
-          const authorize = McpToolAccess.recheckAttachmentStaging.pipe(
+          const authorize = McpToolAccess.recheckResourceContext.pipe(
             Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
           );
           const staging = yield* Effect.serviceOption(Staging.AttachmentStaging);
@@ -310,10 +310,8 @@ export const layer = McpToolAccess.toLayer(
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const staging = yield* Effect.serviceOption(Staging.AttachmentStaging);
           if (Option.isNone(staging)) return yield* unavailable();
-          if (scope.authority !== undefined && scope.thread === undefined)
-            return yield* unavailable();
           const threads = yield* ThreadManagement.ThreadManagementService;
-          const authorize = McpToolAccess.recheckAttachmentStaging.pipe(
+          const authorize = McpToolAccess.recheckResourceContext.pipe(
             Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
             Effect.provideService(ThreadManagement.ThreadManagementService, threads),
           );

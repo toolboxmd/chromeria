@@ -71,16 +71,16 @@ to the environment's agent browser. To reuse logins from another browser:
   Add profile** and choose **Import from**.
 - An agent can use `preview_import_login` to copy one site's session between
   two saved profiles on the same environment. For example, it can copy a
-  login from a mirrored profile into **Default**. Copying from a linked
-  environment requires **Share browser logins**, separate from **Browser access**.
+  login from a mirrored profile into **Default**. A local agent can also copy
+  a session from a linked environment over a direct **Full access** link.
 
 See [Reuse browser logins](browser-import.md) for setup and limits, including
 logins that cannot move between devices and anti-bot cookies that never move. The agent's rbw login tool,
 `preview_fill_credential`, works only in agent-browser tabs. It refuses native
 desktop tabs. It fills only on https pages in the same registrable domain as one
 of the vault item's URIs, so `www.example.com` covers `portal.example.com`.
-An agent on another linked environment can use it only while that link's
-**Browser access** and **Use credential vault** permissions are both on.
+Agents on linked environments need **Full access** to use the vault.
+The same **Agent browser access** setting applies to local and linked agents.
 Browser tools mask a password or one-time code it filled in their text results.
 When a site shows a captcha, the agent's captcha tool clears it in-page; when the
 tool cannot, the tab appears in the panel for you to solve and the agent continues
@@ -133,8 +133,7 @@ only: a snapshot or recording of the page afterwards still shows it.
 On an agent tab, choose **Take control** before interacting with the page.
 Clicking inside the page does not take control. The agent pauses its actions
 while you control it. Choose **Release control** to let the agent continue.
-If either step fails, for example because the link lost browser access, an
-error says so and control stays where it was.
+If either step fails, an error explains why and control stays where it was.
 Losing the connection, closing the panel or switching threads does not return
 control to the agent. You keep control, and another open panel on that tab, or
 the next one you open, shows **Release control**. If the browser disconnects

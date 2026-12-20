@@ -17,6 +17,7 @@ import {
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import { PROMACHOS_VOICE_WS_PATH } from "@t3tools/contracts/promachosVoice";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -55,6 +56,7 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ResourceWebSocketServer from "../../http/ResourceWebSocketServer.ts";
 import { guardHttpResponseWriteErrors } from "../../httpResponseErrorGuard.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
+import { idleThreadProjection, liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as BareLaunch from "../../orchestration-v2/BareLaunch.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as EventStore from "../../orchestration-v2/EventStore.ts";
@@ -66,7 +68,6 @@ import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { CodexProviderCapabilities } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
-import * as PeerAuthority from "../../peer/PeerAuthority.ts";
 import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
@@ -330,6 +331,19 @@ const connectClientVoiceWs = (url: string) =>
           socket.send(encodeUnknownJson(payload));
         }),
     };
+  });
+
+const voiceProjectionLayer = (current: () => OrchestrationV2ThreadShell) =>
+  Layer.mock(ProjectionStore.ProjectionStoreV2)({
+    findThread: (id) => {
+      const shell = current();
+      return Effect.succeed(id === shell.id ? idleThreadProjection(shell).thread : null);
+    },
+    getThreadShell: (id) => {
+      const shell = current();
+      return Effect.succeed(id === shell.id ? shell : null);
+    },
+    getThreadRecords: () => Effect.succeed(idleThreadProjection(current())),
   });
 
 describe("Direct Promachos voice agent (#1272)", () => {
@@ -1651,22 +1665,12 @@ describe("Direct Promachos voice agent (#1272)", () => {
           const createdTasks: Array<Record<string, unknown>> = [];
 
           const idleThreadShell = {
-            id: threadId,
+            ...liveThreadShell(threadId, { activeRunId: null }),
             projectId,
             title: "Promachos Idle Voice",
             modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
-            providerInstanceId,
-            runtimeMode: "full-access" as const,
-            interactionMode: "default" as const,
-            branch: null,
-            worktreePath: null,
-            lineage: { parentThreadId: null, relationshipToParent: null },
-            createdBy: "user" as const,
+            status: "idle" as const,
             creationSource: "server" as const,
-            activeRunId: null,
-            latestRunId: null,
-            archivedAt: null,
-            deletedAt: null,
             createdAt: now,
             updatedAt: now,
           };
@@ -1737,11 +1741,9 @@ describe("Direct Promachos voice agent (#1272)", () => {
           );
 
           const stubThreadManagement = Layer.mock(ThreadManagement.ThreadManagementService)({
-            getThreadShell: (id) =>
-              Effect.succeed(id === threadId ? (idleThreadShell as never) : null),
-            getProjectThreadRecords: () =>
-              Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
-            getThreadRecords: () => Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
+            getThreadShell: (id) => Effect.succeed(id === threadId ? idleThreadShell : null),
+            getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(idleThreadShell)),
+            getThreadRecords: () => Effect.succeed(idleThreadProjection(idleThreadShell)),
           });
 
           const stubProjectService = Layer.mock(ProjectService.ProjectService)({
@@ -1806,10 +1808,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
               getEnvironmentId: Effect.succeed(envId),
             }),
             Layer.mock(Orchestrator.OrchestratorV2)({}),
-            Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getThreadRecords: () =>
-                Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
-            }),
+            voiceProjectionLayer(() => idleThreadShell),
             stubThreadManagement,
             stubProjectService,
             stubScheduledTasks,
@@ -1930,7 +1929,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
   );
 
   it.effect(
-    "enforces managed runtimeModeCeiling on full-access MCP writes (t3_project_create) AND supports idle remote delegate_task + task_status through real PeerAuthority with worker-reference and revocation enforcement",
+    "enforces managed mode limits and voice session revocation for idle remote delegation",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -1946,22 +1945,12 @@ describe("Direct Promachos voice agent (#1272)", () => {
           const futureExpires = DateTime.makeUnsafe("2027-12-11T10:00:00.000Z");
 
           const idleThreadShell = {
-            id: threadId,
+            ...liveThreadShell(threadId, { activeRunId: null }),
             projectId: localProjId,
             title: "Promachos Idle Peer Voice",
             modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
-            providerInstanceId,
-            runtimeMode: "full-access" as const,
-            interactionMode: "default" as const,
-            branch: null,
-            worktreePath: null,
-            lineage: { parentThreadId: null, relationshipToParent: null },
-            createdBy: "user" as const,
+            status: "idle" as const,
             creationSource: "server" as const,
-            activeRunId: null,
-            latestRunId: null,
-            archivedAt: null,
-            deletedAt: null,
             createdAt: now,
             updatedAt: now,
           };
@@ -1991,13 +1980,9 @@ describe("Direct Promachos voice agent (#1272)", () => {
                 getEnvironmentId: Effect.succeed(localEnvId),
               }),
               Layer.mock(Orchestrator.OrchestratorV2)({}),
-              Layer.mock(ProjectionStore.ProjectionStoreV2)({
-                getThreadRecords: () =>
-                  Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
-              }),
+              voiceProjectionLayer(() => idleThreadShell),
               Layer.mock(ThreadManagement.ThreadManagementService)({
-                getThreadShell: (id) =>
-                  Effect.succeed(id === threadId ? (idleThreadShell as never) : null),
+                getThreadShell: (id) => Effect.succeed(id === threadId ? idleThreadShell : null),
               }),
               Layer.mock(ProjectService.ProjectService)({
                 create: () =>
@@ -2053,11 +2038,9 @@ describe("Direct Promachos voice agent (#1272)", () => {
             assert.equal(projectCreateCalls, 0);
           }).pipe(Effect.provide(ceilingLayer));
 
-          // Part B (Finding #2): Idle remote delegate_task + task_status through REAL PeerAuthority + PeerForwarding + SessionStore.
           const remoteCalls: Array<{
             readonly tool: string;
             readonly arguments: Record<string, unknown>;
-            readonly hasAuthority: boolean;
           }> = [];
           const peerLinkRecord = {
             environmentId: remoteEnvId,
@@ -2090,7 +2073,6 @@ describe("Direct Promachos voice agent (#1272)", () => {
                 repositoryIdentity: true,
                 mcpModeLimitHeader: true,
                 linkFence: true,
-                peerAuthority: 1 as const,
               },
             }),
           });
@@ -2106,19 +2088,11 @@ describe("Direct Promachos voice agent (#1272)", () => {
             archivedAt: DateTime.Utc | null;
           } = idleThreadShell;
           const threadMgmtLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
-            getThreadShell: (id) =>
-              Effect.succeed(id === threadId ? (currentThreadShell as never) : null),
-            getThreadRecords: () =>
-              Effect.succeed({ thread: currentThreadShell, runs: [] } as never),
-            getProjectThreadRecords: () =>
-              Effect.succeed({ thread: currentThreadShell, runs: [] } as never),
+            getThreadShell: (id) => Effect.succeed(id === threadId ? currentThreadShell : null),
+            getThreadRecords: () => Effect.succeed(idleThreadProjection(currentThreadShell)),
+            getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(currentThreadShell)),
           });
-          const projStoreLayer = Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getThreadShell: (id) =>
-              Effect.succeed(id === threadId ? (currentThreadShell as never) : null),
-            getThreadRecords: () =>
-              Effect.succeed({ thread: currentThreadShell, runs: [] } as never),
-          });
+          const projStoreLayer = voiceProjectionLayer(() => currentThreadShell);
           const peerLinksLayer = Layer.mock(PeerLinks.PeerLinks)({
             disabled: undefined,
             get: (id) =>
@@ -2129,7 +2103,6 @@ describe("Direct Promachos voice agent (#1272)", () => {
               id === remoteEnvId
                 ? Effect.succeed({
                     link: peerLinkRecord,
-                    capabilities: { peerAuthority: 1 },
                     token: "peer-token",
                     accessToken: "peer-token",
                   } as never)
@@ -2144,7 +2117,6 @@ describe("Direct Promachos voice agent (#1272)", () => {
                 remoteCalls.push({
                   tool: req.tool,
                   arguments: req.arguments as Record<string, unknown>,
-                  hasAuthority: req.authority !== undefined,
                 });
                 if (req.tool === "orchestrator_capabilities") {
                   return {
@@ -2260,10 +2232,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
             Layer.mock(SecretRequests.SecretRequests)({}),
           );
 
-          const peerAuthorityLayer = PeerAuthority.layer.pipe(Layer.provideMerge(peerCoreDeps));
-          const peerForwardingLayer = PeerForwarding.layer.pipe(
-            Layer.provideMerge(peerAuthorityLayer),
-          );
+          const peerForwardingLayer = PeerForwarding.layer.pipe(Layer.provideMerge(peerCoreDeps));
           const peerMcpRegs = Layer.mergeAll(
             McpHttpServer.layerProjectRegistration,
             McpHttpServer.layerOrchestratorToolkit,
@@ -2288,7 +2257,6 @@ describe("Direct Promachos voice agent (#1272)", () => {
               client: { label: "Voice peer test", deviceType: "desktop" },
             });
 
-            // 1. Permitted idle remote launch (researcher) succeeds through REAL PeerAuthority + PeerForwarding!
             const researcherRes = yield* executePromachosVoiceToolCall({
               threadId,
               sessionId: issued.sessionId,
@@ -2309,9 +2277,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
             assert.equal(researcherRes.response.environmentId, remoteEnvId);
             const launchCall = remoteCalls.find((c) => c.tool === "t3_thread_launch");
             assert.isDefined(launchCall);
-            assert.equal(launchCall!.hasAuthority, true);
 
-            // 2. Follow-up task_status succeeds through REAL PeerAuthority + PeerForwarding!
             const statusRes = yield* executePromachosVoiceToolCall({
               threadId,
               sessionId: issued.sessionId,
@@ -2324,7 +2290,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
               },
             });
             assert.equal(statusRes.status, "completed", JSON.stringify(statusRes.response));
-            assert.isTrue(remoteCalls.some((c) => c.tool === "t3_thread_read" && c.hasAuthority));
+            assert.isTrue(remoteCalls.some((c) => c.tool === "t3_thread_read"));
 
             // 3. Idle remote worker launch WITHOUT purposeIntent reference is refused!
             const workerNoRef = yield* executePromachosVoiceToolCall({
@@ -2419,7 +2385,6 @@ describe("Direct Promachos voice agent (#1272)", () => {
             );
             currentThreadShell = idleThreadShell;
 
-            // 5. Revoking the voice session immediately revokes PeerAuthority for subsequent remote calls!
             yield* sessions.revoke(issued.sessionId);
             const revokedStatus = yield* executePromachosVoiceToolCall({
               threadId,

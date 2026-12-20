@@ -1192,6 +1192,11 @@ const makeLaptop = (
     );
     const layerThreads = ThreadManagement.layer.pipe(Layer.provideMerge(layerOrchestrator));
     const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
+      Layer.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-remote-delegation-here-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
       Layer.provide(DocumentText.layer.pipe(Layer.provide(NodeServices.layer))),
       Layer.provide(
         Layer.mergeAll(
@@ -1239,6 +1244,8 @@ const makeLaptop = (
           ),
         ),
       ),
+      // Stop reads the persisted parent on this laptop, including after a restart.
+      Layer.provide(PeerMcpClient.layer.pipe(Layer.provide(FetchHttpClient.layer))),
       Layer.provide(Layer.succeedContext(linking)),
       Layer.provide(NodeCrypto.layer),
       Layer.provide(Settings.layerTest()),
@@ -3937,7 +3944,7 @@ it.effect("a stop the box refuses remains unconfirmed without a destination effe
       const delegated = yield* delegateToBox(a);
 
       // The external destination refuses the Stop. Source-mode policy is exercised
-      // against real authenticated authority in PeerAuthority.workflow.test.ts.
+      // against real authenticated links in the peer workflow tests.
       yield* Ref.set(thread.gone, true);
       yield* a.orchestrator.dispatch({
         type: "thread.runtime-mode.set",

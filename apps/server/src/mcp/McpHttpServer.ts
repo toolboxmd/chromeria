@@ -1,41 +1,17 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
-import { NodeId } from "@t3tools/contracts/baseSchemas";
-import { isPeerCapability } from "@t3tools/contracts/environment";
-import { RemoteSecretReceiptQuery } from "@t3tools/contracts/remoteSecret";
 import {
+  RemoteSecretReceiptQuery,
   RemoteSecretControl,
-  RemoteSecretOrigin,
   RemoteSecretRetirement,
   RemoteSecretSupport,
+  RemoteSecretOrigin,
 } from "@t3tools/contracts/remoteSecret";
 import * as RemoteSecretRequests from "../secrets/RemoteSecretRequests.ts";
 import { ThreadMcpToolkit } from "./toolkits/threadMcp/tools.ts";
 import * as ThreadMcpHandlers from "./toolkits/threadMcp/handlers.ts";
-
 import { PreviewViewerOpenInput, PreviewViewerCloseInput } from "@t3tools/contracts/preview";
 import * as ServerBrowser from "../preview/ServerBrowser.ts";
 import * as ServerBrowserStream from "../preview/ServerBrowserStream.ts";
-import { DeviceViewerCloseInput } from "@t3tools/contracts/device";
-import * as DeviceHubProxy from "../device/DeviceHubProxy.ts";
-import { DeviceViewerOpenInput } from "@t3tools/contracts/device";
-import * as AutomationAuthority from "../scheduledTasks/DestinationAutomationAuthority.ts";
-import { PendingRequests } from "../childThreads/PendingRequestService.ts";
-import { QualifiedAssetResource } from "@t3tools/contracts/assets";
-import { PeerSavedPreviewAuthorizationRequest } from "@t3tools/contracts/mcpRequest";
-import * as McpRouting from "./McpRouting.ts";
-import * as PeerForwarding from "../peer/PeerForwarding.ts";
-import * as ServerSettings from "../serverSettings.ts";
-import { requestNamespace, requestGeneration } from "./requestIdentity.ts";
-import { McpSavedSnapshotReceipt } from "@t3tools/contracts/mcpRequest";
-import { sha256 } from "@noble/hashes/sha2";
-import * as Hex from "effect/encoding/Hex";
-import * as PeerTaskLifecycle from "../peer/PeerTaskLifecycle.ts";
-import {
-  PEER_TASK_LIFECYCLE_OUTCOMES_HEADER,
-  PeerSettledTasksRequest,
-  PeerTaskLifecycleRequest,
-} from "@t3tools/contracts/peerTask";
-import * as SpectrumToolkit from "../spectrum/mcpToolkit.ts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -68,19 +44,45 @@ import * as HttpBody from "effect/http/HttpBody";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-import { AuthSessionId, ThreadId, type RunId } from "@t3tools/contracts/baseSchemas";
-import { DeviceToolError } from "@t3tools/contracts/device";
+import { AuthSessionId, ThreadId, type RunId, NodeId } from "@t3tools/contracts/baseSchemas";
+import {
+  DeviceToolError,
+  DeviceViewerCloseInput,
+  DeviceViewerOpenInput,
+} from "@t3tools/contracts/device";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { assertSameLink } from "./linkOrigin.ts";
+import { assertTargetWithinLimits, unavailable } from "./threadAccess.ts";
+import { PendingRequests } from "../childThreads/PendingRequestService.ts";
+import { QualifiedAssetResource } from "@t3tools/contracts/assets";
+import {
+  PeerSavedPreviewAuthorizationRequest,
+  McpSavedSnapshotReceipt,
+} from "@t3tools/contracts/mcpRequest";
+import { sha256 } from "@noble/hashes/sha2";
+import * as Hex from "effect/encoding/Hex";
+import * as PeerTaskLifecycle from "../peer/PeerTaskLifecycle.ts";
+import {
+  PEER_TASK_LIFECYCLE_OUTCOMES_HEADER,
+  PeerSettledTasksRequest,
+  PeerTaskLifecycleRequest,
+} from "@t3tools/contracts/peerTask";
+import * as SpectrumToolkit from "../spectrum/mcpToolkit.ts";
+import * as McpRouting from "./McpRouting.ts";
+import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as DeviceHubProxy from "../device/DeviceHubProxy.ts";
 import { managedCapabilityDenial } from "@t3tools/contracts/managedPolicy";
 import { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PreviewAutomationError } from "@t3tools/contracts/previewAutomation";
 import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
-
 import packageJson from "../../package.json" with { type: "json" };
 import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { requestNamespace, requestGeneration } from "./requestIdentity.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
@@ -101,8 +103,6 @@ import {
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
-import { PeerAuthorityEnvelope } from "@t3tools/contracts/peerAuthority";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as ToolFailures from "./ToolFailures.ts";
@@ -147,7 +147,6 @@ import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import * as PreviewWatchHandlers from "./toolkits/preview/watchHandlers.ts";
-import { PreviewWatchToolkit } from "./toolkits/preview/tools.ts";
 import * as PreviewHandlers from "./toolkits/preview/handlers.ts";
 import * as LoginImportHandlers from "./toolkits/loginImport/handlers.ts";
 import { LoginExportToolkit, LoginImportToolkit } from "./toolkits/loginImport/tools.ts";
@@ -156,6 +155,7 @@ import {
   PreviewSnapshotTool,
   PreviewSnapshotToolkit,
   PreviewStandardToolkit,
+  PreviewWatchToolkit,
 } from "./toolkits/preview/tools.ts";
 import * as WorktreeHandlers from "./toolkits/worktree/handlers.ts";
 import { WorktreeToolkit } from "./toolkits/worktree/tools.ts";
@@ -420,8 +420,8 @@ export const withPromachosThread = (
     client: { ...invocation.client, promachosThreadId: ThreadId.make(header) },
   };
 };
-const decodePeerSession = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(PeerAuthority.PeerSession),
+const decodePeerLink = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(McpInvocationContext.PeerLinkIdentity),
 );
 const decodeSecretOrigin = Schema.decodeUnknownEffect(Schema.fromJsonString(RemoteSecretOrigin));
 const decodeOwner = Schema.decodeUnknownEffect(
@@ -433,16 +433,14 @@ const decodeOwner = Schema.decodeUnknownEffect(
   ),
 );
 const decodeTaskId = Schema.decodeUnknownEffect(NodeId);
-const decodePeerEnvelope = Schema.decodeUnknownEffect(Schema.fromJsonString(PeerAuthorityEnvelope));
 const decodeTaskLifecycle = Schema.decodeUnknownEffect(PeerTaskLifecycleRequest);
 const decodeSettledTasks = Schema.decodeUnknownEffect(PeerSettledTasksRequest);
-const decodePeerExchange = Schema.decodeUnknownEffect(PeerAuthority.Exchange);
 const isPeerFailure = Schema.is(OrchestratorMcpFailure);
-const peerAuthorityFailure = (error: unknown) =>
+const peerFailure = (error: unknown) =>
   HttpServerResponse.jsonUnsafe(
     {
       code: isPeerFailure(error) ? error.code : "invalid_request",
-      message: isPeerFailure(error) ? error.message : "Invalid peer authority envelope.",
+      message: isPeerFailure(error) ? error.message : "Invalid peer request metadata.",
     },
     { status: isPeerFailure(error) && error.code === "orchestration_error" ? 503 : 403 },
   );
@@ -450,7 +448,6 @@ const peerAuthorityFailure = (error: unknown) =>
 const decodeSecretRetirement = Schema.decodeUnknownEffect(RemoteSecretRetirement);
 const decodeSecretControl = Schema.decodeUnknownEffect(RemoteSecretControl);
 const decodeSecretReceiptQuery = Schema.decodeUnknownEffect(RemoteSecretReceiptQuery);
-const decodeAutomationDisable = Schema.decodeUnknownEffect(AutomationAuthority.AutomationDisable);
 
 // Unanswered by then, the request goes on with forge tools listed, as when the lookup fails.
 const FORGE_LOOKUP_WAIT = Duration.seconds(1);
@@ -568,7 +565,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       Effect.map(Option.getOrUndefined),
     );
   });
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const remoteSecrets = yield* Effect.serviceOption(RemoteSecretRequests.RemoteSecretRequests);
   const authenticateRequest = Effect.fn("McpHttpServer.authenticateRequest")(function* (
     request: HttpServerRequest.HttpServerRequest,
@@ -588,22 +584,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       return retired._tag === "Success"
         ? HttpServerResponse.jsonUnsafe(retired.success)
         : HttpServerResponse.empty({ status: 403 });
-    }
-    if (request.url.split("?")[0] === "/mcp/peer-control/automation-disable") {
-      if (request.method !== "POST" || Option.isNone(authority) || token.length === 0)
-        return HttpServerResponse.empty({ status: 403 });
-      const result = yield* Effect.gen(function* () {
-        const input = yield* decodeAutomationDisable(yield* request.json);
-        return yield* authority.value.receiveAutomationDisable(
-          input,
-          Hex.encode(sha256(new TextEncoder().encode(token))),
-        );
-      }).pipe(Effect.result);
-      return result._tag === "Failure"
-        ? HttpServerResponse.empty({ status: 403 })
-        : result.success === undefined
-          ? HttpServerResponse.empty({ status: 202 })
-          : HttpServerResponse.jsonUnsafe(result.success);
     }
     const invocation =
       (yield* registry.resolve(token)) ??
@@ -638,77 +618,49 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       return linkedEnvironmentsOff;
     }
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
-    const peerHeader = request.headers[PeerAuthority.LINK_HEADER];
-    const envelopeHeader = request.headers[PeerAuthority.AUTHORITY_HEADER];
     let bound = limited;
-    if (limited.thread !== undefined && Option.isSome(authority)) {
-      const checked = yield* authority.value.forThread(limited.thread.threadId).pipe(Effect.result);
-      if (checked._tag === "Failure") return peerAuthorityFailure(checked.failure);
-      const frozen = checked.success;
-      if (frozen !== undefined)
-        bound = {
-          ...limited,
-          authority: frozen,
-          capabilities: new Set(
-            [...limited.capabilities].filter(
-              (capability) =>
-                isPeerCapability(capability) && frozen.ceiling.capabilities.includes(capability),
-            ),
-          ),
-        };
-    }
-    if (peerHeader !== undefined || envelopeHeader !== undefined) {
-      if (Option.isNone(authority))
-        return HttpServerResponse.jsonUnsafe(
-          { error: "unsupported_peer_authority" },
-          { status: 409 },
-        );
+    const peerHeader = request.headers[McpInvocationContext.PEER_LINK_HEADER];
+    const secret = request.headers[McpInvocationContext.SECRET_ORIGIN_HEADER];
+    const ownerHeader = request.headers[McpInvocationContext.REQUEST_OWNER_HEADER];
+    const taskHeader = request.headers[McpInvocationContext.TASK_ID_HEADER];
+    if (
+      peerHeader !== undefined ||
+      secret !== undefined ||
+      ownerHeader !== undefined ||
+      taskHeader !== undefined
+    ) {
+      if (limited.client?.linked !== true) return HttpServerResponse.empty({ status: 403 });
+      const sender = limited.client.senderThread;
       const verified = yield* Effect.gen(function* () {
-        const credentialIdentity = Hex.encode(sha256(new TextEncoder().encode(token)));
-        const peer = peerHeader === undefined ? undefined : yield* decodePeerSession(peerHeader);
-        if (peer !== undefined) yield* authority.value.enroll(limited, peer, credentialIdentity);
-        if (envelopeHeader === undefined) {
-          if (peer === undefined || limited.client?.linked !== true) return limited;
-          const secret = request.headers[McpInvocationContext.SECRET_ORIGIN_HEADER];
-          const ownerHeader = request.headers[McpInvocationContext.REQUEST_OWNER_HEADER];
-          const taskHeader = request.headers[McpInvocationContext.TASK_ID_HEADER];
-          const owner = ownerHeader === undefined ? undefined : yield* decodeOwner(ownerHeader);
-          const sender = limited.client.senderThread;
-          if (
-            (sender !== undefined && sender.environmentId !== peer.environmentId) ||
-            (owner !== undefined && !owner.generation.endsWith(`:${peer.generation}`))
-          )
-            return yield* new OrchestratorMcpFailure({
-              code: "capability_denied",
-              message: "Peer metadata does not match the authenticated link.",
-            });
-          const grant = yield* authority.value.linkGrant(limited.client.sessionId);
-          return {
-            ...limited,
-            peer: {
-              ...peer,
-              credentialIdentity,
-              restricted: grant.resourceScope === "created-work" || !grant.onward,
-            },
-            ...(secret === undefined ? {} : { secretOrigin: yield* decodeSecretOrigin(secret) }),
-            ...(owner === undefined
-              ? {}
-              : { requestOwner: owner, requestNamespace: owner.namespace }),
-            ...(taskHeader === undefined ? {} : { taskId: yield* decodeTaskId(taskHeader) }),
-          };
-        }
-        const envelope = yield* decodePeerEnvelope(envelopeHeader);
-        const record = yield* authority.value.accept(limited, envelope);
+        const peer = {
+          ...(yield* decodePeerLink(peerHeader)),
+          credentialIdentity: Hex.encode(sha256(new TextEncoder().encode(token))),
+        };
+        const owner = ownerHeader === undefined ? undefined : yield* decodeOwner(ownerHeader);
+        const secretOrigin = secret === undefined ? undefined : yield* decodeSecretOrigin(secret);
+        if (
+          peer.environmentId === limited.environmentId ||
+          (sender !== undefined && sender.environmentId !== peer.environmentId) ||
+          (owner !== undefined && !owner.generation.endsWith(`:${peer.generation}`)) ||
+          (secretOrigin !== undefined &&
+            (secretOrigin.namespace !== owner?.namespace ||
+              secretOrigin.generation !== owner.generation))
+        )
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "Peer metadata does not match the authenticated link.",
+          });
         return {
           ...limited,
-          authority: record,
-          peer: { ...record.peer, credentialIdentity },
-          ...(record.envelope.pair === undefined ? {} : { taskId: record.envelope.pair.taskId }),
-          requestNamespace: record.envelope.requestOwner?.namespace ?? limited.requestNamespace,
-          capabilities: new Set(record.ceiling.capabilities),
+          peer,
+          ...(secretOrigin === undefined ? {} : { secretOrigin }),
+          ...(owner === undefined
+            ? {}
+            : { requestOwner: owner, requestNamespace: owner.namespace }),
+          ...(taskHeader === undefined ? {} : { taskId: yield* decodeTaskId(taskHeader) }),
         };
       }).pipe(Effect.result);
-      if (verified._tag === "Failure") return peerAuthorityFailure(verified.failure);
+      if (verified._tag === "Failure") return peerFailure(verified.failure);
       bound = verified.success;
     }
     const forge =
@@ -742,11 +694,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
       Effect.map(normalizeMcpHttpResponse),
       Effect.map((response) => endWithSession(response, request, admitted.client)),
-      Effect.map((response) =>
-        Option.isSome(authority)
-          ? HttpServerResponse.setHeader(response, PeerAuthority.AUTHORITY_HEADER, "1")
-          : response,
-      ),
       Effect.map((response) =>
         linkExpiresAt === undefined
           ? response
@@ -967,8 +914,9 @@ const unknownArgumentsMessage = (unknown: ReadonlyArray<string>, acceptedText: s
 const decodeJsonText = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
 /**
- * Rejects unknown top-level arguments by name. Schedule edits also reject unknown nested
- * fields before decoding can discard them and let the scheduler confirm a partial edit.
+ * Rejects arguments the advertised schema does not list, by name: top-level ones, those in
+ * `delegate_task`'s `target` (dropping one runs another model), and any in a schedule edit (dropping
+ * one confirms a partial edit). Other nested objects stay lenient: the schema merges tagged unions.
  */
 const advertisedArgumentsOnly = (tool: Tool.Any) => {
   const name: string = tool.name;
@@ -982,17 +930,33 @@ const advertisedArgumentsOnly = (tool: Tool.Any) => {
           { onExcessProperty: "error", reportInput: false },
         )
       : undefined;
+  const targetSchema =
+    tool.name === "delegate_task" && Predicate.isObject(properties) ? properties.target : undefined;
+  const acceptedTarget =
+    Predicate.isObject(targetSchema) && Predicate.isObject(targetSchema.properties)
+      ? new Set(Object.keys(targetSchema.properties).map((key) => `target.${key}`))
+      : undefined;
   return Schema.Record(Schema.String, Schema.Unknown).check(
     Schema.makeFilter((input) => {
       const unknown = Object.keys(input).filter((key) => !accepted.has(key));
-      if (unknown.length === 0) {
-        const decoded =
-          name === "update_scheduled_task" || input.scheduledTaskId != null
-            ? decodeScheduleEdit?.(input)
-            : undefined;
-        return decoded?._tag === "Failure" ? decoded.failure.issue : undefined;
-      }
-      return unknownArgumentsMessage(unknown, acceptedText);
+      if (unknown.length > 0) return unknownArgumentsMessage(unknown, acceptedText);
+      const decoded =
+        name === "update_scheduled_task" || input.scheduledTaskId != null
+          ? decodeScheduleEdit?.(input)
+          : undefined;
+      if (decoded?._tag === "Failure") return decoded.failure.issue;
+      if (acceptedTarget === undefined) return undefined;
+      const target =
+        typeof input.target === "string"
+          ? Option.getOrUndefined(decodeJsonText(input.target))
+          : input.target;
+      if (!Predicate.isObject(target)) return undefined;
+      const unknownTarget = Object.keys(target)
+        .map((key) => `target.${key}`)
+        .filter((key) => !acceptedTarget.has(key));
+      return unknownTarget.length === 0
+        ? undefined
+        : unknownArgumentsMessage(unknownTarget, [...acceptedTarget].join(", "));
     }),
   );
 };
@@ -1083,19 +1047,14 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
     ServerConfig.ServerConfig | FileSystem.FileSystem | Path.Path | SecureRandom.SecureRandom
   >();
   const requestOwner = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
-  const authorityOwner = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const built = yield* decodeAsAdvertised(PreviewSnapshotToolkit);
   const tool = PreviewSnapshotTool;
   const forwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
-  const checkSavedSnapshot = (invocation: McpInvocationContext.McpInvocationScope) => {
-    const checked = PreviewHandlers.authorizeSnapshot.pipe(
+  const checkSavedSnapshot = (invocation: McpInvocationContext.McpInvocationScope) =>
+    PreviewHandlers.authorizeSnapshot.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
       Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
     );
-    return Option.isSome(authorityOwner)
-      ? checked.pipe(Effect.provideService(PeerAuthority.PeerAuthority, authorityOwner.value))
-      : checked;
-  };
   const formatSavedSnapshot = Effect.fn("McpHttpServer.formatSavedSnapshot")(function* (
     receipt: unknown,
     identity: RequestReceipts.RequestIdentity,
@@ -2247,14 +2206,12 @@ const decodeSavedPreviewAuthorization = Schema.decodeUnknownEffect(
 );
 const layerSavedPreviewAuthorization = Layer.unwrap(
   Effect.gen(function* () {
-    const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
     const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
     const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
     const requests = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
     const registry = yield* Effect.serviceOption(McpSessionRegistry.McpSessionRegistry);
     const router = yield* Effect.serviceOption(HttpRouter.HttpRouter);
     if (
-      Option.isNone(authority) ||
       Option.isNone(threads) ||
       Option.isNone(settings) ||
       Option.isNone(requests) ||
@@ -2273,13 +2230,6 @@ const layerSavedPreviewAuthorization = Layer.unwrap(
       "POST",
       "/mcp/peer-control/saved-preview",
       Effect.gen(function* () {
-        if (
-          Option.isNone(authority) ||
-          Option.isNone(threads) ||
-          Option.isNone(settings) ||
-          Option.isNone(requests)
-        )
-          return HttpServerResponse.empty({ status: 409 });
         const http = yield* HttpServerRequest.HttpServerRequest;
         const scope = yield* McpInvocationContext.McpInvocationContext;
         return yield* Effect.gen(function* () {
@@ -2305,7 +2255,7 @@ const layerSavedPreviewAuthorization = Layer.unwrap(
                 "Saved-preview authorization needs its authenticated original destination generation.",
             });
           yield* McpRouting.withContext(
-            scope.authority === undefined ? { ...input, contextCapabilities: ["preview"] } : input,
+            { ...input, contextCapabilities: ["preview"] },
             PreviewHandlers.authorizeSnapshot,
           ).pipe(
             Effect.catchTags({
@@ -2316,18 +2266,16 @@ const layerSavedPreviewAuthorization = Layer.unwrap(
             }),
             Effect.provideService(McpRouting.CurrentTool, PreviewSnapshotTool),
             Effect.provideService(ThreadManagementService.ThreadManagementService, threads.value),
-            Effect.provideService(PeerAuthority.PeerAuthority, authority.value),
             Effect.provideService(ServerSettings.ServerSettingsService, settings.value),
           );
           return HttpServerResponse.jsonUnsafe({ ...input, authorized: true });
-        }).pipe(Effect.orElseSucceed((error) => peerAuthorityFailure(error)));
+        }).pipe(Effect.orElseSucceed((error) => peerFailure(error)));
       }),
     );
     return Layer.merge(support, authorize).pipe(
       Layer.provide(
         layerMcpAuthMiddleware.pipe(
           Layer.provide(Layer.succeed(McpSessionRegistry.McpSessionRegistry, registry.value)),
-          Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, authority.value)),
         ),
       ),
       Layer.provide(Layer.succeed(HttpRouter.HttpRouter, router.value)),
@@ -2373,7 +2321,7 @@ const layerPreviewViewerAuthorization = Layer.unwrap(
               ),
             );
             return HttpServerResponse.jsonUnsafe(yield* viewers.value.accept(scope, input));
-          }).pipe(Effect.orElseSucceed((error) => peerAuthorityFailure(error)));
+          }).pipe(Effect.orElseSucceed((error) => peerFailure(error)));
         }),
       ),
       HttpRouter.add(
@@ -2538,7 +2486,7 @@ const layerDeviceViewerAuthorization = Layer.unwrap(
               ),
             );
             return HttpServerResponse.jsonUnsafe(yield* viewers.value.accept(scope, input));
-          }).pipe(Effect.orElseSucceed((error) => peerAuthorityFailure(error)));
+          }).pipe(Effect.orElseSucceed((error) => peerFailure(error)));
         }),
       ),
       HttpRouter.add(
@@ -2570,7 +2518,6 @@ export const layerDeviceToolkit = Layer.mergeAll(
 
 const layerPeerControl = Layer.unwrap(
   Effect.gen(function* () {
-    const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
     const secrets = yield* Effect.serviceOption(RemoteSecretRequests.RemoteSecretRequests);
     const secretSupport = HttpRouter.add(
       "GET",
@@ -2598,7 +2545,7 @@ const layerPeerControl = Layer.unwrap(
         );
         return HttpServerResponse.jsonUnsafe(result);
       }).pipe(
-        // The source shows a denial's reason, such as a missing link grant, instead of a bare 403.
+        // The source shows a denial's reason, such as insufficient link access, instead of a bare 403.
         Effect.catch((error) =>
           Effect.succeed(
             isPeerFailure(error) && error.code === "capability_denied"
@@ -2629,149 +2576,103 @@ const layerPeerControl = Layer.unwrap(
       "/mcp/peer-control/secrets/retire",
       Effect.succeed(HttpServerResponse.empty({ status: 403 })),
     );
-    const automationSupport = HttpRouter.add(
-      "GET",
-      "/mcp/peer-control/automation",
-      Effect.succeed(
-        Option.isSome(authority)
-          ? HttpServerResponse.jsonUnsafe({ version: 1 })
-          : HttpServerResponse.empty({ status: 409 }),
-      ),
-    );
-    const automationDisable = HttpRouter.add(
-      "POST",
-      "/mcp/peer-control/automation-disable",
-      Effect.succeed(HttpServerResponse.empty({ status: 403 })),
-    );
-    const post = HttpRouter.add(
-      "POST",
-      "/mcp/peer-control",
-      Effect.gen(function* () {
-        if (Option.isNone(authority)) return HttpServerResponse.empty({ status: 409 });
-        const request = yield* HttpServerRequest.HttpServerRequest;
-        const scope = yield* McpInvocationContext.McpInvocationContext;
-        const result = yield* Effect.gen(function* () {
-          const input = yield* decodePeerExchange(yield* request.json);
-          return yield* authority.value.exchange(scope, input, "poll");
-        }).pipe(Effect.result);
-        return result._tag === "Success"
-          ? HttpServerResponse.jsonUnsafe(result.success)
-          : HttpServerResponse.empty({ status: 403 });
-      }),
-    );
-    const streaming = HttpRouter.add(
-      "GET",
-      "/mcp/peer-control/stream",
-      Effect.gen(function* () {
-        if (Option.isNone(authority)) return HttpServerResponse.empty({ status: 409 });
-        const request = yield* HttpServerRequest.HttpServerRequest;
-        const scope = yield* McpInvocationContext.McpInvocationContext;
-        const peer = yield* decodePeerSession(request.headers[PeerAuthority.LINK_HEADER]);
-        yield* authority.value.enroll(scope, peer);
-        if (scope.client !== undefined && authority.value.onControlStreamOpen !== undefined) {
-          yield* authority.value.onControlStreamOpen(scope.client.sessionId);
-        }
-        const encoder = new TextEncoder();
-        const updates = Stream.unfold(0, (cursor) =>
-          authority.value
-            .exchange(scope, { ...peer, answers: [], after: cursor }, "stream")
-            .pipe(
-              Effect.map(
-                (batch) =>
-                  [encoder.encode(`data: ${encodeJsonText(batch)}\n\n`), batch.cursor] as const,
-              ),
-            ),
-        );
-        const onStreamClose =
-          scope.client !== undefined && authority.value.onControlStreamClose !== undefined
-            ? authority.value.onControlStreamClose(scope.client.sessionId)
-            : Effect.void;
-        return HttpServerResponse.stream(
-          Stream.concat(Stream.make(encoder.encode(": peer-control\n\n")), updates).pipe(
-            Stream.ensuring(onStreamClose),
-          ),
-          {
-            headers: {
-              "content-type": "text/event-stream",
-              "cache-control": "no-store, no-transform",
-              "x-accel-buffering": "no",
-            },
-          },
-        );
-      }).pipe(Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 403 }))),
-    );
     const lifecycle = yield* Effect.serviceOption(PeerTaskLifecycle.PeerTaskLifecycle);
     const pendingRequests = yield* Effect.serviceOption(PendingRequests);
     const requests = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
     const attachments = yield* Effect.serviceOption(AttachmentStaging.AttachmentStaging);
     const downloadBrowser = yield* Effect.serviceOption(ServerBrowser.ServerBrowser);
-    if (Option.isNone(authority)) return Layer.merge(post, streaming);
-    const pendingRequestProtocol = HttpRouter.add(
-      "GET",
-      "/mcp/peer-control/pending-requests",
-      Effect.succeed(
-        Option.isSome(pendingRequests)
-          ? HttpServerResponse.jsonUnsafe({ version: 1 })
-          : HttpServerResponse.empty({ status: 409 }),
-      ),
-    );
-    const tasks = Layer.mergeAll(
-      HttpRouter.add(
-        "GET",
-        "/mcp/peer-control/tasks",
-        Effect.succeed(
-          Option.isSome(lifecycle)
-            ? HttpServerResponse.jsonUnsafe({ version: 1, lifecycleOutcomes: 1 })
-            : HttpServerResponse.empty({ status: 409 }),
-        ),
-      ),
-      HttpRouter.add(
-        "POST",
-        "/mcp/peer-control/tasks",
-        Effect.gen(function* () {
-          if (Option.isNone(lifecycle)) return HttpServerResponse.empty({ status: 409 });
-          const request = yield* HttpServerRequest.HttpServerRequest;
-          const scope = yield* McpInvocationContext.McpInvocationContext;
-          return yield* Effect.gen(function* () {
-            const input = yield* decodeTaskLifecycle(yield* request.json);
-            // Negotiated outside the body, which a Stop's replay compares whole.
-            const typedOutcomes = request.headers[PEER_TASK_LIFECYCLE_OUTCOMES_HEADER] === "1";
-            return HttpServerResponse.jsonUnsafe(
-              yield* lifecycle.value.execute(
-                scope,
-                input,
-                typedOutcomes,
-                request.headers[McpInvocationContext.MODE_LIMIT_HEADER] === undefined
-                  ? "v1"
-                  : "header",
-              ),
-            );
-          }).pipe(Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 403 })));
-        }),
-      ),
-      HttpRouter.add(
-        "POST",
-        "/mcp/peer-control/tasks/settled",
-        Effect.gen(function* () {
-          if (Option.isNone(lifecycle)) return HttpServerResponse.empty({ status: 409 });
-          const request = yield* HttpServerRequest.HttpServerRequest;
-          const scope = yield* McpInvocationContext.McpInvocationContext;
-          return yield* Effect.gen(function* () {
-            const input = yield* decodeSettledTasks(yield* request.json);
-            return HttpServerResponse.jsonUnsafe(yield* lifecycle.value.settled(scope, input));
-          }).pipe(Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 403 })));
-        }),
-      ),
-    );
-    const requestProtocol = HttpRouter.add(
-      "GET",
-      "/mcp/peer-control/requests",
-      Effect.succeed(
-        Option.isSome(requests)
-          ? HttpServerResponse.jsonUnsafe({ version: 1, attachments: Option.isSome(attachments) })
-          : HttpServerResponse.empty({ status: 409 }),
-      ),
-    );
+    const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
+    const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+    const authorizeRead = Effect.fn("McpHttpServer.authorizeRead")(function* (
+      scope: McpInvocationContext.McpInvocationScope,
+      resource: QualifiedAssetResource,
+      capability: "preview" | "device",
+    ) {
+      const target = resource._tag === "peer-attachment" ? resource.reference : resource.resource;
+      const denied = new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: "This linked environment cannot read the attachment.",
+      });
+      if (
+        scope.client?.linked !== true ||
+        scope.client.access === "read-only" ||
+        scope.peer === undefined ||
+        target.environmentId !== scope.environmentId ||
+        Option.isNone(threads) ||
+        Option.isNone(settings)
+      )
+        return yield* denied;
+      const threadId =
+        resource._tag === "peer-attachment" ? resource.threadId : resource.resource.threadId;
+      const thread = yield* threads.value
+        .getThreadShell(threadId)
+        .pipe(Effect.mapError(unavailable));
+      if (thread === null || thread.archivedAt !== null || thread.deletedAt !== null)
+        return yield* denied;
+      yield* assertSameLink({ scope, caller: undefined }, thread);
+      yield* assertTargetWithinLimits(McpInvocationContext.clientModeCeiling(scope.client), thread);
+      const current = yield* settings.value.getSettings.pipe(Effect.mapError(unavailable));
+      const effective = resolveProjectSettings(current, thread.projectId).settings;
+      if (
+        !(capability === "preview"
+          ? effective.enableAgentBrowserAccess
+          : effective.enableAgentDeviceAccess)
+      )
+        return yield* denied;
+    });
+    const pendingRequestProtocol = Option.isNone(pendingRequests)
+      ? Layer.empty
+      : HttpRouter.add(
+          "GET",
+          "/mcp/peer-control/pending-requests",
+          Effect.succeed(HttpServerResponse.jsonUnsafe({ version: 1 })),
+        );
+    const tasks = Option.isNone(lifecycle)
+      ? Layer.empty
+      : Layer.mergeAll(
+          HttpRouter.add(
+            "GET",
+            "/mcp/peer-control/tasks",
+            Effect.succeed(HttpServerResponse.jsonUnsafe({ version: 1, lifecycleOutcomes: 1 })),
+          ),
+          HttpRouter.add(
+            "POST",
+            "/mcp/peer-control/tasks",
+            Effect.gen(function* () {
+              const request = yield* HttpServerRequest.HttpServerRequest;
+              const scope = yield* McpInvocationContext.McpInvocationContext;
+              return yield* Effect.gen(function* () {
+                const input = yield* decodeTaskLifecycle(yield* request.json);
+                // Negotiated outside the body, which a Stop's replay compares whole.
+                const typedOutcomes = request.headers[PEER_TASK_LIFECYCLE_OUTCOMES_HEADER] === "1";
+                return HttpServerResponse.jsonUnsafe(
+                  yield* lifecycle.value.execute(scope, input, typedOutcomes),
+                );
+              }).pipe(Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 403 })));
+            }),
+          ),
+          HttpRouter.add(
+            "POST",
+            "/mcp/peer-control/tasks/settled",
+            Effect.gen(function* () {
+              const request = yield* HttpServerRequest.HttpServerRequest;
+              const scope = yield* McpInvocationContext.McpInvocationContext;
+              return yield* Effect.gen(function* () {
+                const input = yield* decodeSettledTasks(yield* request.json);
+                return HttpServerResponse.jsonUnsafe(yield* lifecycle.value.settled(scope, input));
+              }).pipe(Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 403 })));
+            }),
+          ),
+        );
+    const requestProtocol = Option.isNone(requests)
+      ? Layer.empty
+      : HttpRouter.add(
+          "GET",
+          "/mcp/peer-control/requests",
+          Effect.succeed(
+            HttpServerResponse.jsonUnsafe({ version: 1, attachments: Option.isSome(attachments) }),
+          ),
+        );
     const attachmentAccess = Layer.merge(
       HttpRouter.add(
         "GET",
@@ -2813,7 +2714,7 @@ const layerPeerControl = Layer.unwrap(
               downloadBrowser.value.readDownloadBlock === undefined
             )
               return HttpServerResponse.empty({ status: 409 });
-            const authorize = authority.value.recheckAttachmentRead(scope, resource, "preview");
+            const authorize = authorizeRead(scope, resource, "preview");
             yield* downloadBrowser.value.inspectDownload(resource, authorize);
             const headers = {
               "cache-control": "no-store",
@@ -2842,7 +2743,7 @@ const layerPeerControl = Layer.unwrap(
             });
           }
           const authorize = (capability: "device" | "preview") =>
-            authority.value.recheckAttachmentRead(scope, resource, capability);
+            authorizeRead(scope, resource, capability);
           if (request.headers["t3-attachment-check-only"] === "1") {
             const producer = yield* attachments.value.authorizeReference(resource, authorize);
             return HttpServerResponse.empty({
@@ -2868,10 +2769,6 @@ const layerPeerControl = Layer.unwrap(
       secretControl,
       secretRetirement,
       secretReceipt,
-      automationSupport,
-      automationDisable,
-      post,
-      streaming,
       tasks,
       requestProtocol,
       pendingRequestProtocol,

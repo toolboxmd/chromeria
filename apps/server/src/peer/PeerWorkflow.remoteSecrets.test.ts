@@ -1,11 +1,10 @@
 import * as Redacted from "effect/Redacted";
-import { layerFixtureHostServices } from "./PeerAuthority.workflow.fixture.ts";
+import { layerFixtureHostServices } from "./PeerWorkflow.fixture.ts";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as TestClock from "effect/testing/TestClock";
 import * as RemoteRequests from "../secrets/RemoteSecretRequests.ts";
 import { CommandId, MessageId } from "@t3tools/contracts/baseSchemas";
-import { remoteSecretIntent } from "@t3tools/contracts/remoteSecret";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -53,7 +52,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { descriptorOf, linkTo } from "./PeerLinks.testkit.ts";
 import { layerLoopbackServerTest } from "../testUtils/loopbackHttpServer.ts";
 import {
-  caller,
   makeNode,
   nativeCall,
   seedParent,
@@ -61,8 +59,7 @@ import {
   decodePendingWsReply,
   automationWorkspace,
   activate,
-  traceAutomationValidation,
-} from "./PeerAuthority.workflow.fixture.ts";
+} from "./PeerWorkflow.fixture.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 const decodeSecretResult = Schema.decodeUnknownEffect(OrchestratorMcpRequestSecretResult);
 const decodeMutationReceipt = Schema.decodeUnknownEffect(
@@ -72,72 +69,7 @@ const decodeSecretConsumer = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ request: RemoteSecretReceiptIdentity })),
 );
 
-it.live(
-  "secret385 cold-link first control POST validates concurrently without a destination thread",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const b = yield* makeNode(descriptorOf("secret385-b", "B", { peerAuthority: 1 }), "disk", {
-          remoteSecrets: true,
-          productionKernel: true,
-        });
-        const a = yield* makeNode(descriptorOf("secret385-a", "A", { peerAuthority: 1 }), "disk", {
-          remoteSecrets: true,
-          productionKernel: true,
-        });
-        yield* linkTo(a.links, b, "full-access");
-        const link = Option.getOrThrow(yield* a.links.get(b.environmentId));
-        const parent = ThreadId.make("secret385-parent");
-        yield* seedParent(a, parent);
-        const peers = Context.get(a.services, PeerMcpClient.PeerMcpClient);
-        if (peers.remoteSecret === undefined)
-          return yield* Effect.die("Missing native secret route");
-        // Version/family/consumer handshake enrolls the cold link, without a tool call or delegation.
-        yield* peers.remoteSecret(b.environmentId, link.launchIdentity);
-        const [grant] = yield* b.authority.grants;
-        if (grant === undefined) return yield* Effect.die("Missing isolated link grant");
-        yield* b.authority.setGrant({ ...grant, resourceScope: "environment-resources" });
-        const input = {
-          type: "create" as const,
-          projectId: b.project.id,
-          key: "cold-secret",
-          family: "schedule.webhook-signature" as const,
-          label: "Fixture signature",
-          reason: "Native cold-link proof",
-        };
-        const envelope = yield* a.authority.prepare(
-          caller(a, parent),
-          b.environmentId,
-          link.launchIdentity,
-          "remote_secret",
-          input,
-          { runtimeMode: "full-access", interactionMode: "default" },
-          undefined,
-          false,
-          true,
-        );
-        const result = yield* peers.remoteSecret(b.environmentId, link.launchIdentity, {
-          authority: envelope,
-          body: input,
-        });
-        expect(result?.status).toBe("pending");
-        expect(result?.handle.environmentId).toBe(b.environmentId);
-        const bSql = Context.get(b.database, SqlClient.SqlClient);
-        const requests = yield* bSql<{
-          source_record_id: string;
-          origin_json: string;
-        }>`SELECT source_record_id,origin_json FROM remote_secret_requests`;
-        expect(requests).toHaveLength(1);
-        expect(requests[0]?.origin_json).toContain("secret385-parent");
-        expect(yield* bSql`SELECT thread_id FROM orchestration_v2_projection_threads`).toHaveLength(
-          0,
-        );
-        expect(yield* bSql`SELECT run_id FROM orchestration_v2_projection_runs`).toHaveLength(0);
-      }),
-    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
-);
-
-const pair = (id: string, legacy = true) =>
+const pair = (id: string) =>
   Effect.gen(function* () {
     const options = {
       remoteSecrets: true,
@@ -145,27 +77,20 @@ const pair = (id: string, legacy = true) =>
       attachmentRequests: true,
       ownerWorkspace: yield* automationWorkspace,
     };
-    const b = yield* makeNode(
-      descriptorOf(`${id}-b`, "B", legacy ? { peerAuthority: 1 } : {}),
-      "disk",
-      options,
-    );
-    const a = yield* makeNode(descriptorOf(`${id}-a`, "A", { peerAuthority: 1 }), "disk", options);
+    const b = yield* makeNode(descriptorOf(`${id}-b`, "B"), "disk", options);
+    const a = yield* makeNode(descriptorOf(`${id}-a`, "A"), "disk", options);
     yield* linkTo(a.links, b, "full-access");
     const link = Option.getOrThrow(yield* a.links.get(b.environmentId));
     const peers = Context.get(a.services, PeerMcpClient.PeerMcpClient);
     if (peers.remoteSecret === undefined)
       return yield* Effect.die("Missing remote secret protocol");
     yield* peers.remoteSecret(b.environmentId, link.launchIdentity);
-    const [grant] = yield* b.authority.grants;
-    if (grant === undefined) return yield* Effect.die("Missing fixture grant");
-    yield* b.authority.setGrant({ ...grant, resourceScope: "environment-resources", onward: true });
     const parent = ThreadId.make(`${id}-parent`);
     yield* seedParent(a, parent);
     return { a, b, parent, link, peers };
   });
 
-const privateClient = (a: import("./PeerAuthority.workflow.fixture.ts").Node) =>
+const privateClient = (a: import("./PeerWorkflow.fixture.ts").Node) =>
   Effect.gen(function* () {
     const server = yield* layerLoopbackServerTest.pipe(Layer.fresh, Layer.build);
     const secretService = Option.getOrThrow(
@@ -270,7 +195,7 @@ it.live.each([false, true])(
   (loseReply) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { a, b, parent } = yield* pair("secret385-private", false);
+        const { a, b, parent } = yield* pair("secret385-private");
         const reply = yield* nativeCall(a, parent, "request_secret", {
           environmentId: b.environmentId,
           projectId: b.project.id,
@@ -365,7 +290,7 @@ it.live.each([false, true])(
           json(yield* sql`SELECT result_json,resource_json FROM scheduled_mutation_receipts`),
         ).not.toContain(sentinel);
         // The task's protected webhook_secret is authorized storage. Every other SQLite owner,
-        // including event/card projections, control frames and receipts, must remain sanitized.
+        // including event/card projections, receipts, must remain sanitized.
         for (const node of [a, b]) {
           const database = Context.get(node.database, SqlClient.SqlClient);
           const tables = yield* database<{
@@ -398,13 +323,11 @@ it.live.each([false, true])(
             });
           }
         }
-        const attempts = yield* traceAutomationValidation(b);
         yield* endRun(a, parent, "secret385-source-ended");
         const replay = yield* nativeCall(a, parent, "schedule_task", input);
         if (replay.isError) yield* Effect.log(json(replay));
         expect(replay.isError).not.toBe(true);
         expect(replay.structuredContent).toEqual(receipt);
-        expect(yield* attempts).toHaveLength(0);
         const absent = yield* nativeCall(a, parent, "schedule_task", {
           ...input,
           clientRequestId: "no-confirmed-receipt",
@@ -432,13 +355,12 @@ it.live.each([false, true])(
           relayDeliveryId: "secret385-signed-delivery",
         });
         expect(delivered._tag).toBe("accepted");
-        expect(yield* attempts).toHaveLength(0);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
 const endRun = (
-  node: import("./PeerAuthority.workflow.fixture.ts").Node,
+  node: import("./PeerWorkflow.fixture.ts").Node,
   threadId: import("@t3tools/contracts/baseSchemas").ThreadId,
   label: string,
 ) =>
@@ -626,14 +548,7 @@ it.live(
               answer: "save" as const,
               value,
             };
-            const envelope = yield* a.authority.prepareSecretAnswer(
-              saved.answer.sessionId,
-              b.environmentId,
-              setup.link.launchIdentity,
-              body,
-            );
             return yield* remoteSecret(b.environmentId, setup.link.launchIdentity, {
-              authority: envelope,
               body,
             });
           });
@@ -701,9 +616,9 @@ it.live(
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live(
-  "secret385 unlink while unreachable persists retirement across source restart and preserves the new generation",
-  () =>
+it.live.each(["current", "legacy"])(
+  "secret385 unlink while unreachable persists retirement across source restart and preserves the new generation (%s)",
+  (route) =>
     Effect.scoped(
       Effect.gen(function* () {
         const setup = yield* pair("secret385-offline-retirement");
@@ -714,6 +629,15 @@ it.live(
         expect(
           yield* source`SELECT request_id FROM remote_secret_obligations WHERE pending=1 AND ack_json IS NULL`,
         ).toHaveLength(1);
+        if (route === "legacy") {
+          yield* source`CREATE TABLE fork_automation_retired_links AS
+            SELECT *, NULL AS paired_primary_origin FROM remote_secret_routes`;
+          yield* source`DELETE FROM remote_secret_routes`;
+        }
+        const retired =
+          route === "legacy"
+            ? yield* source`SELECT * FROM fork_automation_retired_links`
+            : undefined;
         const unavailableTransport = Layer.effect(
           HttpClient.HttpClient,
           Effect.map(HttpClient.HttpClient, (client) =>
@@ -743,23 +667,13 @@ it.live(
         if (setup.peers.remoteSecret === undefined)
           return yield* Effect.die("Missing negotiated secret owner");
         yield* setup.peers.remoteSecret(b.environmentId, nextLink.launchIdentity);
-        const sessions = yield* destination<{
-          session_id: string;
-        }>`SELECT session_id FROM peer_authority_sessions WHERE generation=${nextLink.launchIdentity}`;
-        const newGrant = (yield* b.authority.grants).find(
-          (grant) => grant.sessionId === sessions[0]?.session_id,
-        );
-        if (newGrant === undefined) return yield* Effect.die("Missing isolated successor grant");
-        yield* b.authority.setGrant({
-          ...newGrant,
-          resourceScope: "environment-resources",
-          onward: true,
-        });
         const current = yield* saveRequest({ ...setup, link: nextLink }, "new-generation");
         const restarted = yield* a.reconstructAutomation;
         if (restarted.peers.drainSecretRetirements === undefined)
           return yield* Effect.die("Missing restarted retirement owner");
         yield* restarted.peers.drainSecretRetirements;
+        if (retired)
+          expect(yield* source`SELECT * FROM fork_automation_retired_links`).toEqual(retired);
         expect(
           yield* source`SELECT request_id FROM remote_secret_obligations WHERE request_id=${old.handle.requestId} AND ack_json IS NOT NULL`,
         ).toHaveLength(1);
@@ -791,23 +705,21 @@ it.live("secret385 same create key has immutable intent and origin across concur
         label: "Fixture purpose",
         reason: "Identity proof",
       };
-      const prepare = (body: typeof input) =>
-        a.authority.prepare(
-          caller(a, parent),
-          b.environmentId,
-          link.launchIdentity,
-          "remote_secret",
-          body,
-          { runtimeMode: "full-access", interactionMode: "default" },
-          undefined,
-          false,
-          true,
-        );
-      const envelope = yield* prepare(input);
+      const origin = Effect.gen(function* () {
+        const runId = (yield* a.threads.getThreadShell(parent))?.activeRunId;
+        if (!runId) return yield* Effect.die("Missing source run");
+        return {
+          threadId: parent,
+          runId,
+          namespace: `thread:${a.environmentId}:${parent}`,
+          generation: `local:${link.launchIdentity}`,
+        };
+      });
+      const initial = yield* origin;
       const results = yield* Effect.all(
         Array.from({ length: 3 }, () =>
           peers.remoteSecret!(b.environmentId, link.launchIdentity, {
-            authority: envelope,
+            origin: initial,
             body: input,
           }),
         ),
@@ -815,12 +727,11 @@ it.live("secret385 same create key has immutable intent and origin across concur
       );
       expect(new Set(results.map((result) => result?.handle.requestId)).size).toBe(1);
       const sql = Context.get(b.database, SqlClient.SqlClient);
-      const before =
-        yield* sql`SELECT origin_json,source_record_id,input_digest FROM remote_secret_requests`;
+      const before = yield* sql`SELECT origin_json,input_digest FROM remote_secret_requests`;
       const changed = { ...input, reason: "Changed intent" };
       const refused = yield* peers
         .remoteSecret(b.environmentId, link.launchIdentity, {
-          authority: yield* prepare(changed),
+          origin: initial,
           body: changed,
         })
         .pipe(Effect.result);
@@ -840,14 +751,14 @@ it.live("secret385 same create key has immutable intent and origin across concur
       yield* activate(a, parent);
       const laterRun = yield* peers
         .remoteSecret(b.environmentId, link.launchIdentity, {
-          authority: yield* prepare(input),
+          origin: yield* origin,
           body: input,
         })
         .pipe(Effect.result);
       expect(laterRun._tag).toBe("Failure");
-      expect(
-        yield* sql`SELECT origin_json,source_record_id,input_digest FROM remote_secret_requests`,
-      ).toEqual(before);
+      expect(yield* sql`SELECT origin_json,input_digest FROM remote_secret_requests`).toEqual(
+        before,
+      );
       expect(yield* sql`SELECT request_id FROM remote_secret_requests`).toHaveLength(1);
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
@@ -887,22 +798,17 @@ it.live(
           answer: "save" as const,
           value: "fixture385-forged-answer",
         };
-        const envelope = yield* a.authority.prepare(
-          caller(a, parent),
-          b.environmentId,
-          link.launchIdentity,
-          "remote_secret",
-          remoteSecretIntent(body),
-          { runtimeMode: "full-access", interactionMode: "default" },
-          undefined,
-          false,
-          true,
-        );
+        const origin = {
+          threadId: parent,
+          runId: (yield* a.threads.getThreadShell(parent))!.activeRunId!,
+          namespace: `thread:${a.environmentId}:${parent}`,
+          generation: `local:${link.launchIdentity}`,
+        };
         if (peers.remoteSecret === undefined)
           return yield* Effect.die("Missing native private transport");
         expect(
           (yield* peers
-            .remoteSecret(b.environmentId, link.launchIdentity, { authority: envelope, body })
+            .remoteSecret(b.environmentId, link.launchIdentity, { origin, body })
             .pipe(Effect.result))._tag,
         ).toBe("Failure");
         const sql = Context.get(b.database, SqlClient.SqlClient);
@@ -955,7 +861,7 @@ it.live(
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live("secret385 narrowed grants and broader fields fail before any source card", () =>
+it.live("secret385 restricted links and broader fields fail before any source card", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { a, b, parent } = yield* pair("secret385-preprompt");
@@ -975,15 +881,12 @@ it.live("secret385 narrowed grants and broader fields fail before any source car
           ],
         })).isError,
       ).toBe(true);
-      const [grant] = yield* b.authority.grants;
-      if (grant === undefined) return yield* Effect.die("Missing native grant");
-      yield* b.authority.setGrant({ ...grant, resourceScope: "created-work" });
+      yield* linkTo(a.links, b, "auto");
       const narrowed = yield* nativeCall(a, parent, "request_secret", {
         ...input,
         clientRequestId: "narrowed",
       });
       expect(narrowed.isError).toBe(true);
-      expect(JSON.stringify(narrowed.content)).toContain("Access existing environment resources");
       for (const node of [a, b]) {
         const sql = Context.get(node.database, SqlClient.SqlClient);
         expect(yield* sql`SELECT request_id FROM remote_secret_requests`).toHaveLength(0);
@@ -995,96 +898,39 @@ it.live("secret385 narrowed grants and broader fields fail before any source car
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
+it.live("secret385 link expiry retirement uses the existing recovery owner", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const setup = yield* pair(`secret385-retire-link-expiry`);
+      const saved = yield* saveRequest(setup, "retire-source");
+      const destination = Context.get(setup.b.database, SqlClient.SqlClient);
+      const source = Context.get(setup.a.database, SqlClient.SqlClient);
+      yield* source`UPDATE peer_environment_links SET expires_at='2000-01-01T00:00:00.000Z'`;
+      if (setup.peers.drainSecretRetirements === undefined)
+        return yield* Effect.die("Missing native drain");
+      yield* setup.peers.drainSecretRetirements;
+      expect(
+        yield* source`SELECT request_id FROM remote_secret_obligations WHERE ack_json IS NOT NULL`,
+      ).toHaveLength(1);
+      expect(
+        yield* destination`SELECT request_id FROM remote_secret_requests WHERE request_id=${saved.handle.requestId} AND status='retired'`,
+      ).toHaveLength(1);
+      const fs = yield* FileSystem.FileSystem;
+      expect(
+        (yield* fs.readDirectory(setup.b.config.secretsDir)).filter((name) =>
+          name.startsWith("secret-remote-"),
+        ),
+      ).toHaveLength(0);
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
 it.live(
-  "secret385 an old generic peer request is rejected by the new destination before effects",
+  "secret385 revoking the link during protected publication prevents saving or consuming the answer",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { a, b, parent, link, peers } = yield* pair("secret385-old-generic");
-        const input = {
-          label: "Fixture",
-          reason: "Old generic request",
-          clientRequestId: "old-generic",
-        };
-        const limits = { runtimeMode: "full-access" as const, interactionMode: "default" as const };
-        const authority = yield* a.authority.prepare(
-          caller(a, parent),
-          b.environmentId,
-          link.launchIdentity,
-          "request_secret",
-          input,
-          limits,
-        );
-        const response = yield* peers
-          .call({
-            environmentId: b.environmentId,
-            tool: "request_secret",
-            arguments: input,
-            limits,
-            authority,
-            success: OrchestratorMcpRequestSecretResult,
-          })
-          .pipe(Effect.result);
-        expect(response._tag).toBe("Failure");
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        expect(yield* sql`SELECT request_id FROM remote_secret_requests`).toHaveLength(0);
-        expect(
-          yield* sql`SELECT turn_item_id FROM orchestration_v2_projection_turn_items WHERE type='secret_request'`,
-        ).toHaveLength(0);
-        const fs = yield* FileSystem.FileSystem;
-        expect(
-          (yield* fs.readDirectory(b.config.secretsDir)).filter(
-            (name) => name.startsWith("secret-request-") || name.startsWith("secret-remote-"),
-          ),
-        ).toHaveLength(1);
-      }),
-    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
-);
-
-it.live.each(["grant", "link-expiry"] as const)(
-  "secret385 %s retirement uses the existing recovery owner",
-  (mode) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const setup = yield* pair(`secret385-retire-${mode}`);
-        const saved = yield* saveRequest(setup, "retire-source");
-        const destination = Context.get(setup.b.database, SqlClient.SqlClient);
-        if (mode === "grant") {
-          const [grant] = yield* setup.b.authority.grants;
-          if (grant === undefined) return yield* Effect.die("Missing native grant");
-          yield* setup.b.authority.setGrant({ ...grant, resourceScope: "created-work" });
-          yield* Option.getOrThrow(
-            Context.getOption(setup.b.secretOwners, RemoteSecretRequests.RemoteSecretRequests),
-          ).reconcile;
-        } else {
-          const source = Context.get(setup.a.database, SqlClient.SqlClient);
-          yield* source`UPDATE peer_environment_links SET expires_at='2000-01-01T00:00:00.000Z'`;
-          if (setup.peers.drainSecretRetirements === undefined)
-            return yield* Effect.die("Missing native drain");
-          yield* setup.peers.drainSecretRetirements;
-          expect(
-            yield* source`SELECT request_id FROM remote_secret_obligations WHERE ack_json IS NOT NULL`,
-          ).toHaveLength(1);
-        }
-        expect(
-          yield* destination`SELECT request_id FROM remote_secret_requests WHERE request_id=${saved.handle.requestId} AND status='retired'`,
-        ).toHaveLength(1);
-        const fs = yield* FileSystem.FileSystem;
-        expect(
-          (yield* fs.readDirectory(setup.b.config.secretsDir)).filter((name) =>
-            name.startsWith("secret-remote-"),
-          ),
-        ).toHaveLength(0);
-      }),
-    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
-);
-
-it.live.each(["grant", "source-exit"] as const)(
-  "secret385 a %s racing protected publication cannot publish or consume a stale save",
-  (mode) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const setup = yield* pair(`secret385-save-race-${mode}`);
+        const setup = yield* pair(`secret385-save-race-revocation`);
         const opened = yield* openRequest(setup, "race-save");
         yield* Ref.set(setup.b.remoteSecretFault, "hold-save");
         const answer = yield* opened.answer(opened.input).pipe(Effect.forkScoped);
@@ -1104,11 +950,7 @@ it.live.each(["grant", "source-exit"] as const)(
             "race-consumer",
           ),
         ).pipe(Effect.forkScoped);
-        if (mode === "grant") {
-          const [grant] = yield* setup.b.authority.grants;
-          if (grant === undefined) return yield* Effect.die("Missing native grant");
-          yield* setup.b.authority.setGrant({ ...grant, resourceScope: "created-work" });
-        } else yield* endRun(setup.a, setup.parent, "secret385-race-ended");
+        yield* setup.b.auth.revokeSession((yield* setup.b.linkedSessions)[0]!.sessionId);
         yield* Deferred.succeed(setup.b.releaseSecretPublication, undefined);
         expect((yield* Fiber.join(answer)).exit?._tag).toBe("Failure");
         expect((yield* Fiber.join(consumer)).isError).toBe(true);
@@ -1135,16 +977,13 @@ it.live.each(["grant", "source-exit"] as const)(
 it.live("secret385 an older peer fails negotiation before a source card", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const a = yield* makeNode(
-        descriptorOf("secret385-new-source", "A", { peerAuthority: 1 }),
-        "disk",
-        { remoteSecrets: true, productionKernel: true },
-      );
-      const b = yield* makeNode(
-        descriptorOf("secret385-old-destination", "B", { peerAuthority: 1 }),
-        "disk",
-        { productionKernel: true },
-      );
+      const a = yield* makeNode(descriptorOf("secret385-new-source", "A"), "disk", {
+        remoteSecrets: true,
+        productionKernel: true,
+      });
+      const b = yield* makeNode(descriptorOf("secret385-old-destination", "B"), "disk", {
+        productionKernel: true,
+      });
       yield* linkTo(a.links, b, "full-access");
       const parent = ThreadId.make("secret385-old-peer-parent");
       yield* seedParent(a, parent);
@@ -1580,161 +1419,6 @@ it.live(
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live.each(["success", "timeout", "cancel", "startup", "budget"] as const)(
-  "secret385 r1 secret-origin frames are transient (%s)",
-  (variant) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const setup = yield* pair(`secret385-r1-frame-${variant}`);
-        const saved = yield* saveRequest(setup, `r1-frame-${variant}`);
-        const sql = Context.get(setup.b.database, SqlClient.SqlClient);
-        const [row] = yield* sql<{
-          source_record_id: string;
-        }>`SELECT source_record_id FROM remote_secret_requests WHERE request_id=${saved.handle.requestId}`;
-        if (row === undefined) return yield* Effect.die("Missing real source record");
-        const frames = sql<{
-          id: string;
-          session_id: string;
-          frame_json: string;
-        }>`SELECT id,session_id,frame_json FROM peer_control_frames WHERE json_extract(frame_json,'$.body.type')='secret-origin'`;
-        if (variant === "success") {
-          expect(yield* frames).toHaveLength(0);
-          return;
-        }
-        yield* setup.a.stopConnections;
-        const now = yield* Clock.currentTimeMillis;
-        yield* Effect.gen(function* () {
-          yield* TestClock.setTime(now);
-          const clock = yield* Clock.Clock;
-          const armed = yield* Queue.unbounded<void>();
-          const observed = {
-            ...clock,
-            // Arm only on the frame wait; the lazy SQLite reader worker also sleeps on this clock.
-            sleep: (duration: Duration.Duration) =>
-              (Duration.toMillis(duration) === 25_000
-                ? Queue.offer(armed, undefined)
-                : Effect.void
-              ).pipe(Effect.andThen(clock.sleep(duration))),
-          };
-          for (let index = 0; index < (variant === "budget" ? 33 : 1); index++) {
-            const waiting = yield* setup.b.authority
-              .secretOrigin(row.source_record_id)
-              .pipe(Effect.provideService(Clock.Clock, observed), Effect.result, Effect.forkScoped);
-            yield* Queue.take(armed);
-            const pending = (yield* frames).find(
-              (frame) =>
-                frame.id.startsWith(`secret-origin:${row.source_record_id}:`) &&
-                JSON.parse(frame.frame_json).id === frame.id,
-            );
-            if (pending === undefined)
-              return yield* Effect.die("Missing actual in-flight secret-origin frame");
-            if (variant === "timeout") {
-              yield* TestClock.adjust("25 seconds");
-              const result = yield* Fiber.join(waiting);
-              expect(result._tag).toBe("Failure");
-              if (result._tag === "Failure")
-                expect(result.failure.code).toBe("orchestration_error");
-            } else yield* Fiber.interrupt(waiting);
-            if (variant === "startup") {
-              yield* sql`INSERT INTO peer_control_frames (id,session_id,frame_json) VALUES (${pending.id},${pending.session_id},${pending.frame_json}) ON CONFLICT DO NOTHING`;
-              yield* setup.b.reconstructAutomation;
-            }
-            expect(yield* frames).toHaveLength(0);
-          }
-        }).pipe(Effect.provide(TestClock.layer()));
-      }),
-    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
-);
-
-it.live.each(["saved", "reserved"] as const)(
-  "secret385 r1 unavailable source validation preserves %s material and the original consumer",
-  (state) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const setup = yield* pair(`secret385-r1-transient-${state}`);
-        const { a, b, parent } = setup;
-        const saved = yield* saveRequest(setup, `r1-transient-${state}`);
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        const input = consumerInput(setup, saved.handle, `r1-transient-${state}-consume`);
-        if (state === "reserved") {
-          yield* sql`CREATE TRIGGER fixture385_transient_rollback BEFORE INSERT ON scheduled_mutation_receipts WHEN NEW.stage='confirmed' BEGIN SELECT RAISE(ABORT,'isolated outer receipt interruption'); END`;
-          expect((yield* nativeCall(a, parent, "schedule_task", input)).isError).toBe(true);
-          yield* sql`DROP TRIGGER fixture385_transient_rollback`;
-        }
-        const original = yield* sql<{
-          source_record_id: string;
-          attempt_id: string;
-          status: string;
-          consumer_json: string | null;
-        }>`SELECT source_record_id,attempt_id,status,consumer_json FROM remote_secret_requests WHERE request_id=${saved.handle.requestId}`;
-        expect(original[0]?.status).toBe(state);
-        const row = original[0]!;
-        const repeatAnswer = Effect.gen(function* () {
-          const body = {
-            type: "answer" as const,
-            requestId: saved.handle.requestId,
-            attemptId: row.attempt_id,
-            answer: "save" as const,
-            value: saved.value,
-          };
-          const envelope = yield* a.authority.prepareSecretAnswer(
-            saved.answer.sessionId,
-            b.environmentId,
-            setup.link.launchIdentity,
-            body,
-          );
-          if (setup.peers.remoteSecret === undefined)
-            return yield* Effect.die("Missing native secret control");
-          return yield* setup.peers.remoteSecret(b.environmentId, setup.link.launchIdentity, {
-            authority: envelope,
-            body,
-          });
-        });
-        const fs = yield* FileSystem.FileSystem;
-        const file = `${b.config.secretsDir}/secret-remote-${saved.handle.requestId}-${row.attempt_id}.bin`;
-        const digest = fs
-          .readFile(file)
-          .pipe(Effect.map((bytes) => NodeCrypto.createHash("sha256").update(bytes).digest("hex")));
-        const before = yield* digest;
-        const blocked = yield* Deferred.make<void>();
-        const release = yield* Deferred.make<void>();
-        yield* Ref.set(a.secretControlReplyGate, (ids) =>
-          ids.some((id) => id.startsWith(`validate:${row.source_record_id}:`))
-            ? Deferred.succeed(blocked, undefined).pipe(Effect.andThen(Deferred.await(release)))
-            : Effect.void,
-        );
-        const now = yield* Clock.currentTimeMillis;
-        yield* Effect.gen(function* () {
-          yield* TestClock.setTime(now);
-          yield* Ref.set(b.secretValidationClock, yield* Clock.Clock);
-          const attempted = yield* repeatAnswer.pipe(Effect.result, Effect.forkScoped);
-          yield* Deferred.await(blocked);
-          yield* TestClock.adjust("25 seconds");
-          expect((yield* Fiber.join(attempted))._tag).toBe("Failure");
-          const error = yield* Queue.take(b.secretValidationErrors);
-          expect(error).toEqual({ id: row.source_record_id, code: "orchestration_error" });
-          expect(
-            yield* sql`SELECT source_record_id,attempt_id,status,consumer_json FROM remote_secret_requests WHERE request_id=${saved.handle.requestId}`,
-          ).toEqual(original);
-          expect(yield* digest).toBe(before);
-        }).pipe(Effect.provide(TestClock.layer()));
-        yield* Ref.set(b.secretValidationClock, undefined);
-        yield* Ref.set(a.secretControlReplyGate, () => Effect.void);
-        yield* Deferred.succeed(release, undefined);
-        expect((yield* repeatAnswer)?.status).toBe(state);
-        const accepted = yield* nativeCall(a, parent, "schedule_task", input);
-        expect(accepted.isError).not.toBe(true);
-        expect((yield* nativeCall(a, parent, "schedule_task", input)).structuredContent).toEqual(
-          accepted.structuredContent,
-        );
-        expect(yield* sql`SELECT task_id FROM scheduled_tasks`).toHaveLength(1);
-        expect(
-          yield* sql`SELECT request_id FROM remote_secret_requests WHERE status='consumed'`,
-        ).toHaveLength(1);
-      }),
-    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
-);
-
 it.live.each(["timeout", "aborted"] as const)(
   "secret385 r1 a caller without a returned handle retires its exact request (%s)",
   (reason) =>
@@ -1849,7 +1533,7 @@ it.effect(
             Layer.succeed(SqlClient.SqlClient, (() =>
               Effect.succeed([])) as unknown as SqlClient.SqlClient),
             Layer.succeed(PeerLinkEvents.PeerLinkEvents, {
-              automationChanged: Queue.offer(seen, "reconciled").pipe(Effect.asVoid),
+              changed: Queue.offer(seen, "reconciled").pipe(Effect.asVoid),
             } as unknown as PeerLinkEvents.PeerLinkEvents["Service"]),
           ),
         ),

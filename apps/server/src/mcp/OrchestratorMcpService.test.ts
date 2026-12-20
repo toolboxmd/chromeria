@@ -1411,7 +1411,6 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
       const stoppedBelow = yield* Ref.make(false);
       const subagentReads = yield* Ref.make<ReadonlyArray<ProjectionRecordFilter | undefined>>([]);
       const callerReads: Array<ReadonlyArray<string>> = [];
-      const ceiling = child.callerScope?.authority?.ceiling ?? child.callerScope?.legacyPeerCeiling;
       let descendantReads = 0;
       const appOwnedTask = (
         id: string,
@@ -1439,9 +1438,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
           makeThreadProjection(parentThreadId, {
             thread: {
               runtimeMode:
-                ceiling === undefined && child.callerScope?.client === undefined
-                  ? "approval-required"
-                  : "full-access",
+                child.callerScope?.client === undefined ? "approval-required" : "full-access",
               interactionMode: "default",
             },
             subagents: [
@@ -1561,7 +1558,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                       ? liveThreadShell(threadId)
                       : liveThreadShell(threadId, {
                           runtimeMode: "approval-required",
-                          interactionMode: ceiling?.interactionMode ?? "default",
+                          interactionMode: "default",
                         }),
                   ),
                 dispatch: (command) =>
@@ -1624,51 +1621,6 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
       assert.deepInclude(outcome.dispatched[0], { type: "thread.stop", stopDelegatedTasks: false });
     }),
   );
-  // Fork: exercise the caller ceiling both before and during the locked stop.
-  it.effect.each([
-    { source: "legacy", mode: "runtime" },
-    { source: "legacy", mode: "interaction" },
-    { source: "peer authority", mode: "runtime" },
-    { source: "peer authority", mode: "interaction" },
-  ] as const)(
-    "retains the $source $mode ceiling through recursive cancellation and its locked guard",
-    ({ source, mode }) =>
-      Effect.gen(function* () {
-        const ceiling: NonNullable<McpInvocationScope["legacyPeerCeiling"]> = {
-          runtimeMode: mode === "runtime" ? "approval-required" : "full-access",
-          interactionMode: mode === "interaction" ? "plan" : "default",
-          resourceScope: "created-work",
-          onward: false,
-          capabilities: ["orchestration"],
-        };
-        const callerScope: Partial<McpInvocationScope> =
-          source === "legacy"
-            ? { legacyPeerCeiling: ceiling }
-            : {
-                authority: {
-                  kind: "automation-execution",
-                  id: "cancel-authority",
-                  certificateId: "certificate",
-                  actionId: "action",
-                  generation: "generation",
-                  projectId: ProjectId.make("project:cancel"),
-                  ceiling,
-                },
-              };
-        assert.deepEqual(yield* cancelOverRaisedGrandchild({ callerScope }), {
-          code: `${mode}_mode_escalation_denied`,
-          dispatched: [],
-          stoppedBelow: false,
-        });
-        const locked = yield* cancelOverRaisedGrandchild({
-          raisedDuringStop: true,
-          callerScope,
-        });
-        assert.equal(locked.code, `${mode}_mode_escalation_denied`);
-        assert.isFalse(locked.stoppedBelow);
-      }),
-  );
-
   it.effect.each([
     ["capability", { capabilities: new Set<"orchestration">() }, "capability_denied"],
     ["thread", { thread: undefined }, "thread_credential_required"],

@@ -13,16 +13,13 @@ import { callerLinkOrigin } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { loadCaller } from "../mcp/threadAccess.ts";
 import { BrowserLoginExportTool } from "../mcp/toolkits/loginImport/tools.ts";
-import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
-import { interactiveAuthority } from "../peer/PeerAuthorityRecord.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import { registrableDomain } from "./CredentialFill.ts";
 import { auditReason, recordLoginImport } from "./LoginImportAudit.ts";
 import { loginRefusal } from "./ServerLoginCookies.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
-import { BrowserLoginImport } from "./BrowserLoginImportService.ts";
+import { BrowserLoginImport, canExportBrowserLogin } from "./BrowserLoginImportService.ts";
 
 const denied = (message: string) =>
   new OrchestratorMcpFailure({ code: "capability_denied", message });
@@ -32,14 +29,10 @@ const unavailable = () =>
     message: "Browser login import is unavailable in this environment.",
   });
 
-/**
- * The thread that asked, as the calling link reports it, kept only when it names the
- * environment of the verified peer authority. It is the peer's own claim, not part of the digest.
- */
+/** The peer-reported thread is only for the audit log. */
 const initiatingThread = (scope: McpInvocationContext.McpInvocationScope) => {
   const sender = scope.client?.senderThread;
-  const peer =
-    scope.peer?.environmentId ?? interactiveAuthority(scope.authority)?.peer.environmentId;
+  const peer = scope.peer?.environmentId;
   return sender !== undefined && peer !== undefined && sender.environmentId === peer
     ? sender.threadId
     : null;
@@ -48,7 +41,6 @@ const initiatingThread = (scope: McpInvocationContext.McpInvocationScope) => {
 const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const browser = yield* Effect.serviceOption(ServerBrowser.ServerBrowser);
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const forwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
   const auditServices = yield* Effect.context<
     ServerConfig.ServerConfig | FileSystem.FileSystem | Path.Path
@@ -75,42 +67,27 @@ const make = Effect.gen(function* () {
   ) {
     if (input.sourceEnvironmentId === scope.environmentId) return null;
     if (input.sourceEnvironmentId !== undefined) return input.sourceEnvironmentId;
-    const hasLocalGrant =
-      Option.isSome(authority) && (yield* authority.value.grants).some((g) => g.browserExport);
-    const localProfileExists = hasLocalGrant
-      ? yield* login.check(sourceProfileId).pipe(
-          Effect.as(true),
-          Effect.catchIf(
-            (error) => error.message.startsWith("unknown_profile:"),
-            () => Effect.succeed(false),
-          ),
-        )
-      : false;
-    // Copying between two distinct profiles on a sharing host stays local without a network hop.
-    if (hasLocalGrant && localProfileExists && sourceProfileId !== input.profileId) return null;
-    if (Option.isNone(forwarding)) {
-      if (hasLocalGrant && localProfileExists) return null;
-      return yield* unavailable();
-    }
+    const localProfileExists =
+      sourceProfileId !== input.profileId
+        ? yield* login.check(sourceProfileId).pipe(
+            Effect.as(true),
+            Effect.catchIf(
+              (error) => error.message.startsWith("unknown_profile:"),
+              () => Effect.succeed(false),
+            ),
+          )
+        : false;
+    if (localProfileExists) return null;
+    if (Option.isNone(forwarding)) return yield* unavailable();
     const listed = yield* forwarding.value.links(scope);
-    const sharing = yield* Effect.filter(
-      listed.links.filter((link) => link.status !== "expired"),
-      (link) =>
-        forwarding.value
-          .call(scope, OrchestratorToolkit.tools.orchestrator_capabilities, link.environmentId, {})
-          .pipe(
-            Effect.map((capabilities) => capabilities.browserExport === true),
-            Effect.orElseSucceed(() => false),
-          ),
-      { concurrency: "unbounded" },
+    const sharing = listed.links.filter(
+      (link) => link.status === "reachable" && link.access === "full-access",
     );
     const [only, ...rest] = sharing;
-    if (only === undefined) {
-      if (hasLocalGrant && localProfileExists) return null;
+    if (only === undefined)
       return yield* denied(
-        "grant_off: No linked environment shares its browser logins with this one. Sign in here with preview_fill_credential, or ask the user to turn on Share browser logins for this link on the machine that holds them.",
+        "grant_off: No reachable full-access link can supply this browser login.",
       );
-    }
     if (rest.length > 0)
       return yield* new OrchestratorMcpFailure({
         code: "invalid_request",
@@ -130,8 +107,9 @@ const make = Effect.gen(function* () {
       Effect.provideService(ThreadManagement.ThreadManagementService, threads),
       local,
     );
-    // As for the credential vault: work a link started carries no consent to copy sessions.
-    if (callerLinkOrigin(caller) !== undefined)
+    // Work a link started carries no consent to copy sessions.
+    const origin = callerLinkOrigin(caller);
+    if (scope.client?.linked || (origin !== undefined && !origin.adopted))
       return yield* denied(
         "linked_caller: Work a linked environment started cannot copy browser logins. Report to your parent, which can run its own computer-use child where the logins are.",
       );
@@ -194,22 +172,18 @@ const make = Effect.gen(function* () {
   const exportLogin: BrowserLoginImport["Service"]["exportLogin"] = Effect.fn(
     "BrowserLoginImport.exportLogin",
   )(function* (scope, input) {
-    if (Option.isNone(authority)) return yield* unavailable();
     const entry = {
       side: "export" as const,
       environmentId: scope.environmentId,
-      peerEnvironmentId:
-        scope.peer?.environmentId ??
-        interactiveAuthority(scope.authority)?.peer.environmentId ??
-        null,
+      peerEnvironmentId: scope.peer?.environmentId ?? null,
       threadId: initiatingThread(scope),
       profileId: input.profileId,
       sourceProfileId: input.profileId,
       hosts: input.hosts,
     };
     return yield* Effect.gen(function* () {
-      // Before any cookie read: listing who shares logins grants nothing.
-      yield* authority.value.authorizeBrowserExport(scope);
+      if (!canExportBrowserLogin(scope))
+        return yield* denied("Exporting browser logins requires a direct full-access peer link.");
       const login = yield* loginCookies();
       return yield* login.export(input);
     }).pipe(

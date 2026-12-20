@@ -1,14 +1,12 @@
-import { peerRequestOwner } from "../../requestIdentity.ts";
 import {
   PreviewAutomationSelectResult,
   type PreviewEvaluateWorld,
 } from "@t3tools/contracts/previewAutomation";
-import * as PeerAuthority from "../../../peer/PeerAuthority.ts";
 import * as ServerBrowser from "../../../preview/ServerBrowser.ts";
 import { externalReplay, requestDigest } from "../../McpRequestReceipts.ts";
 import { CurrentRequest } from "../../McpRequestReceipts.ts";
 import { loadCaller } from "../../threadAccess.ts";
-import { assertSameLink, callerLinkOrigin } from "../../linkOrigin.ts";
+import { assertSameLink, callerLinkOrigin, fencingLinkOrigin } from "../../linkOrigin.ts";
 import * as Option from "effect/Option";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -135,7 +133,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   // A remote caller cannot use a destination-local path or private download URL.
   const result =
     scope.client?.linked === true &&
-    peerRequestOwner(scope) !== undefined &&
+    scope.requestOwner !== undefined &&
     typeof response === "object" &&
     response !== null &&
     "downloads" in response
@@ -199,24 +197,22 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   };
 });
 
-/** Labels of the links a fill acts for; empty for local work. The broker repeats the check before typing. */
 const authorizeVaultLogin = Effect.gen(function* () {
   const caller = yield* loadCaller();
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-  // Linked work, known from its durable authority, gets refusals naming its link's settings.
-  const links = Option.isSome(authority)
-    ? yield* authority.value.authorizeVault(
-        yield* McpInvocationContext.requireThreadScope(caller.scope, "preview_fill_credential"),
-      )
-    : [];
-  yield* McpInvocationContext.requireThreadMcpCapability("preview");
-  if (Option.isNone(authority) && callerLinkOrigin(caller) !== undefined)
+  const origin = callerLinkOrigin(caller);
+  const limits = McpInvocationContext.clientModeCeiling(caller.scope.client);
+  if (
+    fencingLinkOrigin(caller) !== undefined ||
+    (caller.scope.client?.linked &&
+      (caller.scope.peer === undefined ||
+        limits.runtimeMode !== "full-access" ||
+        limits.interactionMode !== "default"))
+  )
     return yield* new OrchestratorMcpFailure({
       code: "capability_denied",
-      message:
-        "Linked callers cannot use this environment's credential vault without a current link grant.",
+      message: "A linked caller needs full access to use this environment's credential vault.",
     });
-  return links;
+  return origin === undefined ? [] : [origin.label];
 });
 
 const invokeTargeted = <A extends object>(
@@ -819,13 +815,11 @@ const uploadPreviewFiles = Effect.fn("PreviewToolkit.upload")(function* (untrust
   }
   const resource = input.resource;
   const request = yield* CurrentRequest;
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const staging = yield* Effect.serviceOption(AttachmentStaging.AttachmentStaging);
   const browser = yield* Effect.serviceOption(ServerBrowser.ServerBrowser);
   if (
     resource === undefined ||
     request === undefined ||
-    Option.isNone(authority) ||
     Option.isNone(staging) ||
     Option.isNone(browser) ||
     browser.value.authorizeViewer === undefined ||
@@ -836,9 +830,10 @@ const uploadPreviewFiles = Effect.fn("PreviewToolkit.upload")(function* (untrust
     return yield* refused();
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   const actual = browser.value.authorizeViewer;
-  const current = authority.value
-    .recheckInvocation(scope, "preview", resource.threadId)
-    .pipe(Effect.andThen(actual(resource).pipe(Effect.mapError(refused))), Effect.asVoid);
+  const current = actual(resource).pipe(
+    Effect.mapError(refused),
+    Effect.andThen(McpToolAccess.checkPreviewAccess(scope, resource.threadId)),
+  );
   yield* current;
   const previous = yield* externalReplay<object>();
   if (Option.isSome(previous)) {
@@ -953,36 +948,12 @@ export const claimPreviewRecording = Effect.fn("PreviewToolkit.claimRecording")(
   if (Option.isSome(staging) && Option.isSome(scope)) {
     if (scope.value.thread?.threadId !== threadId)
       return yield* new PreviewAutomationRecordingTransferError({ threadId });
-    const original = yield* McpInvocationContext.requireThreadScope(scope.value, "Recording claim");
-    const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-    const authorize = Effect.gen(function* () {
-      if (Option.isSome(authority)) {
-        yield* authority.value.recheckInvocation(original, "preview", threadId);
-      } else if (original.authority !== undefined || original.client?.linked === true) {
-        return yield* new OrchestratorMcpFailure({
-          code: "capability_denied",
-          message: "Current original preview authority is unavailable.",
-        });
-      } else {
-        yield* McpInvocationContext.requireThreadMcpCapability("preview").pipe(
-          Effect.provideService(McpInvocationContext.McpInvocationContext, original),
-          Effect.mapError(
-            () =>
-              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
-              new OrchestratorMcpFailure({
-                code: "capability_denied",
-                message: "The original invocation no longer has preview access.",
-              }),
-          ),
-        );
-      }
-    });
     const resource = yield* staging.value.claimRecording(
       scope.value,
       pendingId,
       attachment,
       "preview",
-      authorize,
+      McpToolAccess.checkPreviewAccess(scope.value, threadId),
     );
     return { ...recording, id: finalId, path: finalPath, resource };
   }
@@ -1015,7 +986,10 @@ const authorizePreviewTarget = McpInvocationContext.requireThreadMcpCapability("
             message: "Snapshot access needs its authorized calling thread.",
           }),
         )
-      : assertSameLink(caller, caller.caller),
+      : assertSameLink(
+          caller.scope.client?.linked ? { scope: caller.scope, caller: undefined } : caller,
+          caller.caller,
+        ),
   ),
 );
 
@@ -1238,7 +1212,7 @@ const handlers = {
         yield* authorizePreviewTarget;
         const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
         const staging = yield* Effect.serviceOption(AttachmentStaging.AttachmentStaging);
-        const modern = scope.client?.linked === true && peerRequestOwner(scope) !== undefined;
+        const modern = scope.client?.linked === true && scope.requestOwner !== undefined;
         const request = yield* CurrentRequest;
         if ((modern || request !== undefined) && Option.isNone(staging))
           return yield* new OrchestratorMcpFailure({

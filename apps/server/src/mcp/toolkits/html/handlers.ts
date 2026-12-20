@@ -108,8 +108,6 @@ const handlers = {
               code: "invalid_request",
               message: "Pass html: a path is read only on the caller's own environment.",
             });
-          // Fork: a linked render names images this destination holds for the caller, such as
-          // attachments it staged here; peer grants, not this host's runtime mode, admit them.
           const preparedHtml = yield* htmlRender
             .prepare(input.html, true)
             .pipe(Effect.mapError(toFailure));

@@ -30,7 +30,6 @@ import { beforeEach, expect, vi } from "vite-plus/test";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Broker from "../mcp/PreviewAutomationBroker.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import * as CredentialVault from "./CredentialVault.ts";
 import * as DesktopChannel from "./DesktopBrowserChannel.ts";
 import * as Manager from "./Manager.ts";
@@ -789,18 +788,7 @@ it.live.each([
       expect(commands).toContain("Runtime.releaseObject");
       expect(commands).toContain("Runtime.removeBinding");
       expect(events.listenerCount("Runtime.bindingCalled")).toBe(0);
-    }).pipe(
-      Effect.provide(
-        layer.pipe(
-          Layer.provide(
-            Layer.mock(PeerAuthority.PeerAuthority)({
-              recheckInvocation: (invocation) => Effect.succeed(invocation),
-              acquirePreviewWatchAuthority: () => Effect.succeed(Effect.void),
-            }),
-          ),
-        ),
-      ),
-    ),
+    }).pipe(Effect.provide(layer)),
   ),
 );
 
@@ -2523,18 +2511,7 @@ it.live("a page watch keeps reading after its setup request's deadline", () =>
         Effect.void,
       );
       expect(read.events.map((event) => event.value)).toEqual([1, 2]);
-    }).pipe(
-      Effect.provide(
-        layer.pipe(
-          Layer.provide(
-            Layer.mock(PeerAuthority.PeerAuthority)({
-              recheckInvocation: (invocation) => Effect.succeed(invocation),
-              acquirePreviewWatchAuthority: () => Effect.succeed(Effect.void),
-            }),
-          ),
-        ),
-      ),
-    ),
+    }).pipe(Effect.provide(layer)),
   ),
 );
 
@@ -2810,18 +2787,7 @@ it.live(
           Effect.void,
         );
         expect(read.events.map((event) => event.value)).toEqual(["later"]);
-      }).pipe(
-        Effect.provide(
-          layer.pipe(
-            Layer.provide(
-              Layer.mock(PeerAuthority.PeerAuthority)({
-                recheckInvocation: (invocation) => Effect.succeed(invocation),
-                acquirePreviewWatchAuthority: () => Effect.succeed(Effect.void),
-              }),
-            ),
-          ),
-        ),
-      ),
+      }).pipe(Effect.provide(layer)),
     ),
 );
 

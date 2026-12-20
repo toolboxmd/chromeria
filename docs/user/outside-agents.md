@@ -46,19 +46,22 @@ Tools that act as a running T3 thread (`delegate_task`, `create_threads`, `reque
 
 ## Permissions between linked environments
 
-On the receiving environment, open **Settings → Connections** to choose a linked
-environment's access to existing resources, onward delegation, browsers, and
-devices. On mobile these permissions are in the environment's settings. Save
-only the permissions you want that environment's new work to use.
+Choose a link's access when you approve it on the receiving environment. To
+change it, revoke the link in **Settings → Sharing & access** and link again.
+Each request is limited by both the link's access and the calling agent's mode.
 
-Existing delegated work keeps the ceiling it started with, even after a restart
-or a permission increase. Removing permission also limits existing work. Update
-both environments before using remote return or onward delegation.
+Below Full access, agents can change only work started through the same link,
+including forks and subagents. They cannot change projects, settings or schedules.
+Only a local Full access caller can manage links. A moved thread counts as local
+once you choose **Make it a normal thread** on the receiving environment.
 
-A remote delegated child can queue a notice to its own parent without a reverse
-link. This does not let it interrupt the parent or use unrelated threads. A
-pending return receipt means the notice is stored for delivery; the parent has
-not acknowledged it yet.
+The receiving environment can finish accepted work while the source is offline.
+The parent's environment collects delegated results over its own link.
+
+For a remote child to message a locally started parent directly, both directions
+need **Full access**. Choose **Also link … back** when linking the environments.
+The child's mode must also allow it to message the parent. The parent queues
+these messages. They cannot interrupt or restart its turn.
 
 ## Use a linked browser or device
 

@@ -291,7 +291,6 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   cloudMintKeyManifests: Schema.optionalKey(Schema.Boolean),
   /** Max count-windowed stream chunks a single WebSocket Ack releases when `?ackWindow=<n>` is set. */
   wsAckWindow: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
-  peerAuthority: Schema.optionalKey(Schema.Literal(1)),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 
@@ -362,3 +361,17 @@ export const ScopedThreadRef = Schema.Struct({
   threadId: ThreadId,
 });
 export type ScopedThreadRef = typeof ScopedThreadRef.Type;
+
+/** Capabilities that cross environments. Older peers decode exactly this set, so local-only
+ * capabilities (such as `issues`) are filtered out before a list leaves the server. */
+export const PeerCapability = Schema.Literals([
+  "preview",
+  "orchestration",
+  "worktree",
+  "device",
+  "pull-requests",
+]);
+export type PeerCapability = typeof PeerCapability.Type;
+export const isPeerCapability = Schema.is(PeerCapability);
+export const peerCapabilities = (capabilities: Iterable<string>): Array<PeerCapability> =>
+  [...capabilities].filter(isPeerCapability);

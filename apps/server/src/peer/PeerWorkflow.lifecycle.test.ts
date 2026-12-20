@@ -1,19 +1,15 @@
 import * as AssetSigner from "../assets/AssetSigner.ts";
-import { layerFixtureHostServices } from "./PeerAuthority.workflow.fixture.ts";
+import { layerFixtureHostServices } from "./PeerWorkflow.fixture.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import type * as Adapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
-vi.mock("effect/Queue", { spy: true });
 
-import * as AuthSessions from "../persistence/AuthSessions.ts";
-import { AuthSessionId } from "@t3tools/contracts/baseSchemas";
 import * as AttachmentStaging from "../assets/AttachmentStaging.ts";
 import * as AttachmentClaims from "../orchestration-v2/AttachmentClaims.ts";
 import * as Invocation from "../mcp/McpInvocationContext.ts";
 import { PeerAttachmentUploadResult } from "@t3tools/contracts/peerAttachments";
 import * as Queue from "effect/Queue";
 import * as Function from "effect/Function";
-import * as ScheduleMutation from "../scheduledTasks/mutationReceipts.ts";
 import * as AttachmentUpload from "../assets/AttachmentUpload.ts";
 import { resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as Fiber from "effect/Fiber";
@@ -55,7 +51,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { isThreadRetired } from "../childThreads/retirement.ts";
-import * as PeerAuthority from "./PeerAuthority.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
 import { descriptorOf, linkTo } from "./PeerLinks.testkit.ts";
@@ -64,7 +59,6 @@ import * as Secrets from "../auth/ServerSecretStore.ts";
 import * as Runtime from "../../testkit/ProviderReplayHarness.ts";
 import * as Adapters from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
-import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import {
   activate,
   activeProvider,
@@ -77,7 +71,6 @@ import {
   attachedChild,
   caller,
   decodeAutomationScheduleReceipt,
-  captureV1Schedule,
   decodeDiscardUpload,
   decodeSavedPngReceipt,
   decodeTaskReceipt,
@@ -87,13 +80,12 @@ import {
   instanceId,
   json,
   makeNode,
-  narrowConsent,
   nativeCall,
   nativeInvalidParams,
   seedParent,
   selection,
   type Node,
-} from "./PeerAuthority.workflow.fixture.ts";
+} from "./PeerWorkflow.fixture.ts";
 
 const decodePeerTaskObservation = Schema.decodeUnknownEffect(PeerTaskObservation);
 
@@ -138,12 +130,8 @@ const quietJobs = Effect.fn("quietJobs")(function* (
   name: string,
   options: { readonly legacySettledWatch?: boolean } = {},
 ) {
-  const b = yield* makeNode(descriptorOf(`${name}-b`, "B", { peerAuthority: 1 }));
-  const a = yield* makeNode(
-    descriptorOf(`${name}-a`, "A", { peerAuthority: 1 }),
-    "memory",
-    options,
-  );
+  const b = yield* makeNode(descriptorOf(`${name}-b`, "B"));
+  const a = yield* makeNode(descriptorOf(`${name}-a`, "A"), "memory", options);
   yield* linkTo(a.links, b, "full-access");
   const parentId = ThreadId.make(`${name}-parent`);
   yield* seedParent(a, parentId);
@@ -207,8 +195,8 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const b = yield* makeNode(descriptorOf("lifecycle-b", "B", { peerAuthority: 1 }), "disk");
-        const a = yield* makeNode(descriptorOf("lifecycle-a", "A", { peerAuthority: 1 }), "disk");
+        const b = yield* makeNode(descriptorOf("lifecycle-b", "B"), "disk");
+        const a = yield* makeNode(descriptorOf("lifecycle-a", "A"), "disk");
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("lifecycle-parent");
         yield* seedParent(a, parentId);
@@ -531,8 +519,8 @@ it.live(
 it.live("lifecycle381: finished jobs watching there never hold back a live job's Stop", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const b = yield* makeNode(descriptorOf("quiet-b", "B", { peerAuthority: 1 }));
-      const a = yield* makeNode(descriptorOf("quiet-a", "A", { peerAuthority: 1 }));
+      const b = yield* makeNode(descriptorOf("quiet-b", "B"));
+      const a = yield* makeNode(descriptorOf("quiet-a", "A"));
       yield* linkTo(a.links, b, "full-access");
       const parentId = ThreadId.make("quiet-parent");
       yield* seedParent(a, parentId);
@@ -609,8 +597,8 @@ it.live("lifecycle381: finished jobs watching there never hold back a live job's
 it.live("lifecycle381: a stopped job with new work there is not held back by finished jobs", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const b = yield* makeNode(descriptorOf("restarted-b", "B", { peerAuthority: 1 }));
-      const a = yield* makeNode(descriptorOf("restarted-a", "A", { peerAuthority: 1 }));
+      const b = yield* makeNode(descriptorOf("restarted-b", "B"));
+      const a = yield* makeNode(descriptorOf("restarted-a", "A"));
       yield* linkTo(a.links, b, "full-access");
       const parentId = ThreadId.make("restarted-parent");
       yield* seedParent(a, parentId);
@@ -862,19 +850,12 @@ it.live(
               })),
             ),
         };
-        const b = yield* makeNode(
-          descriptorOf("first-observed-b", "B", { peerAuthority: 1 }),
-          "disk",
-          {
-            productionKernel: true,
-            ownerWorkspace: yield* automationWorkspace,
-            providerAdapter,
-          },
-        );
-        const a = yield* makeNode(
-          descriptorOf("first-observed-a", "A", { peerAuthority: 1 }),
-          "disk",
-        );
+        const b = yield* makeNode(descriptorOf("first-observed-b", "B"), "disk", {
+          productionKernel: true,
+          ownerWorkspace: yield* automationWorkspace,
+          providerAdapter,
+        });
+        const a = yield* makeNode(descriptorOf("first-observed-a", "A"), "disk");
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("first-observed-parent");
         yield* seedParent(a, parentId);
@@ -1066,8 +1047,8 @@ it.live(
 it.live("lifecycle381: a valid old-peer result has unknown follow-up purpose", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const b = yield* makeNode(descriptorOf("old-purpose-b", "B", { peerAuthority: 1 }));
-      const a = yield* makeNode(descriptorOf("old-purpose-a", "A", { peerAuthority: 1 }));
+      const b = yield* makeNode(descriptorOf("old-purpose-b", "B"));
+      const a = yield* makeNode(descriptorOf("old-purpose-a", "A"));
       yield* linkTo(a.links, b, "full-access");
       const parentId = ThreadId.make("old-purpose-parent");
       yield* seedParent(a, parentId);
@@ -1208,8 +1189,8 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const b = yield* makeNode(descriptorOf("stop381-b", "B", { peerAuthority: 1 }));
-        const a = yield* makeNode(descriptorOf("stop381-a", "A", { peerAuthority: 1 }));
+        const b = yield* makeNode(descriptorOf("stop381-b", "B"));
+        const a = yield* makeNode(descriptorOf("stop381-a", "A"));
         yield* linkTo(a.links, b, "full-access");
         const source = ThreadId.make("stop381-source");
         const target = ThreadId.make("stop381-existing-target");
@@ -1219,12 +1200,7 @@ it.live(
           threadId: target,
           view: "messages",
         });
-        const grant = (yield* b.authority.grants).find(
-          (grant) => grant.environmentId === a.environmentId,
-        )!;
-        yield* b.authority.setGrant({ ...grant, resourceScope: "environment-resources" });
         const checked = yield* a.links.get(b.environmentId).pipe(Effect.flatMap(Effect.fromOption));
-        const priorGrants = new Set((yield* b.authority.grants).map((grant) => grant.sessionId));
         // The local caller checked the old link. Replacement happens before forward resolves it.
         yield* a.links.unlink(b.environmentId);
         yield* linkTo(a.links, b, "full-access");
@@ -1236,10 +1212,6 @@ it.live(
           threadId: target,
           view: "messages",
         });
-        const nextGrant = (yield* b.authority.grants).find(
-          (grant) => !priorGrants.has(grant.sessionId),
-        )!;
-        yield* b.authority.setGrant({ ...nextGrant, resourceScope: "environment-resources" });
         const before = yield* b.threads.getThreadRecords(target, ["runs"]);
         const sql = Context.get(b.database, SqlClient.SqlClient);
         const beforeEffects = yield* sql<{
@@ -1313,14 +1285,8 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const b = yield* makeNode(
-          descriptorOf("lifecycle-state-b", "B", { peerAuthority: 1 }),
-          "disk",
-        );
-        const a = yield* makeNode(
-          descriptorOf("lifecycle-state-a", "A", { peerAuthority: 1 }),
-          "disk",
-        );
+        const b = yield* makeNode(descriptorOf("lifecycle-state-b", "B"), "disk");
+        const a = yield* makeNode(descriptorOf("lifecycle-state-a", "A"), "disk");
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("lifecycle-state-parent");
         yield* seedParent(a, parentId);
@@ -1459,12 +1425,8 @@ it.live(
         });
         if (pending.type !== "observation") return yield* Effect.die("Expected observation");
         expect(pending.observation.result).toBeUndefined();
-        const originalGrant = (yield* b.authority.grants)[0];
-        expect(originalGrant).toBeDefined();
-        const beforeSessions = yield* b.linkedSessions;
-        expect(
-          beforeSessions.some((session) => session.sessionId === originalGrant?.sessionId),
-        ).toBe(true);
+        const [originalSession] = yield* b.linkedSessions;
+        expect(originalSession).toBeDefined();
         // Reconstruct the destination reader on a separately opened connection to the same on-disk database.
         const reopened = yield* b.reopenDatabase;
         const restoredRuntime = yield* Runtime.layerWithRegistry(
@@ -1491,13 +1453,12 @@ it.live(
           Layer.build,
         );
         const session = (yield* b.linkedSessions).find(
-          (session) => session.sessionId === originalGrant?.sessionId,
+          (session) => session.sessionId === originalSession?.sessionId,
         );
         if (session === undefined)
           return yield* Effect.die(
             "Original authenticated peer session disappeared after reader reconstruction",
           );
-        expect(yield* b.authority.grants).toContainEqual(originalGrant);
         const persistedSession = yield* Context.get(reopened, SqlClient.SqlClient)<{
           expires_at: string;
           revoked_at: string | null;
@@ -1619,7 +1580,7 @@ it.live(
     Effect.scoped(
       Effect.gen(function* () {
         const spans: Array<Tracer.Span> = [];
-        const b = yield* makeNode(descriptorOf("lifecycle-stop-b", "B", { peerAuthority: 1 })).pipe(
+        const b = yield* makeNode(descriptorOf("lifecycle-stop-b", "B")).pipe(
           Effect.withTracer(
             Tracer.make({
               span: (options) => {
@@ -1630,7 +1591,7 @@ it.live(
             }),
           ),
         );
-        const a = yield* makeNode(descriptorOf("lifecycle-stop-a", "A", { peerAuthority: 1 }));
+        const a = yield* makeNode(descriptorOf("lifecycle-stop-a", "A"));
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("lifecycle-stop-parent");
         yield* seedParent(a, parentId);
@@ -1808,14 +1769,10 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const b = yield* makeNode(
-          descriptorOf("whole-stop-b", "B", { peerAuthority: 1 }),
-          "memory",
-          {
-            productionKernel: true,
-          },
-        );
-        const a = yield* makeNode(descriptorOf("whole-stop-a", "A", { peerAuthority: 1 }));
+        const b = yield* makeNode(descriptorOf("whole-stop-b", "B"), "memory", {
+          productionKernel: true,
+        });
+        const a = yield* makeNode(descriptorOf("whole-stop-a", "A"));
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("whole-stop-parent");
         yield* seedParent(a, parentId);
@@ -1862,14 +1819,10 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const b = yield* makeNode(
-          descriptorOf("raised-stop-b", "B", { peerAuthority: 1 }),
-          "memory",
-          {
-            productionKernel: true,
-          },
-        );
-        const a = yield* makeNode(descriptorOf("raised-stop-a", "A", { peerAuthority: 1 }));
+        const b = yield* makeNode(descriptorOf("raised-stop-b", "B"), "memory", {
+          productionKernel: true,
+        });
+        const a = yield* makeNode(descriptorOf("raised-stop-a", "A"));
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("raised-stop-parent");
         yield* seedParent(a, parentId);
@@ -1951,14 +1904,10 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const b = yield* makeNode(
-          descriptorOf("late-stop-b", "B", { peerAuthority: 1 }),
-          "memory",
-          {
-            productionKernel: true,
-          },
-        );
-        const a = yield* makeNode(descriptorOf("late-stop-a", "A", { peerAuthority: 1 }));
+        const b = yield* makeNode(descriptorOf("late-stop-b", "B"), "memory", {
+          productionKernel: true,
+        });
+        const a = yield* makeNode(descriptorOf("late-stop-a", "A"));
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("late-stop-parent");
         yield* seedParent(a, parentId);
@@ -2048,8 +1997,8 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const b = yield* makeNode(descriptorOf("lifecycle-long-b", "B", { peerAuthority: 1 }));
-        const a = yield* makeNode(descriptorOf("lifecycle-long-a", "A", { peerAuthority: 1 }));
+        const b = yield* makeNode(descriptorOf("lifecycle-long-b", "B"));
+        const a = yield* makeNode(descriptorOf("lifecycle-long-a", "A"));
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("lifecycle-long-parent");
         yield* seedParent(a, parentId);
@@ -2124,8 +2073,8 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const b = yield* makeNode(descriptorOf("lifecycle-page-stop-b", "B", { peerAuthority: 1 }));
-        const a = yield* makeNode(descriptorOf("lifecycle-page-stop-a", "A", { peerAuthority: 1 }));
+        const b = yield* makeNode(descriptorOf("lifecycle-page-stop-b", "B"));
+        const a = yield* makeNode(descriptorOf("lifecycle-page-stop-a", "A"));
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("lifecycle-page-stop-parent");
         yield* seedParent(a, parentId);
@@ -2225,7 +2174,6 @@ it.live(
                         : Effect.void,
                   }),
                 ),
-                Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
                 Layer.provide(Layer.succeedContext(b.runtime)),
               ),
             ),
@@ -2311,20 +2259,13 @@ it.live(
     ),
 );
 
-it.live.each([false, true])(
-  "lifecycle381: durable stopped-parent control denies forged intent and mode escalation and replays a lost Stop without stopping later work (legacy headers %s)",
-  (legacyPeerHeaders) =>
+it.live(
+  "lifecycle381: durable stopped-parent control denies forged intent and mode escalation and replays a lost Stop without stopping later work",
+  () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const b = yield* makeNode(
-          descriptorOf("stop-control-b", "B", { peerAuthority: 1 }),
-          "disk",
-        );
-        const a = yield* makeNode(
-          descriptorOf("stop-control-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { legacyPeerHeaders },
-        );
+        const b = yield* makeNode(descriptorOf("stop-control-b", "B"), "disk");
+        const a = yield* makeNode(descriptorOf("stop-control-a", "A"), "disk");
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("stop-control-parent");
         yield* seedParent(a, parentId);
@@ -2419,20 +2360,20 @@ it.live.each([false, true])(
             SqlClient.SqlClient,
           )`SELECT effect_id FROM orchestration_v2_effect_outbox ORDER BY effect_id`,
         ).toEqual(initialOutbox);
-        const currentGrant = (yield* b.authority.grants)[0]!;
+        const currentSession = (yield* b.linkedSessions)[0]!;
         const expiry = (yield* Context.get(b.database, SqlClient.SqlClient)<{
           expires_at: string;
-        }>`SELECT expires_at FROM auth_sessions WHERE session_id=${currentGrant.sessionId}`)[0]!
+        }>`SELECT expires_at FROM auth_sessions WHERE session_id=${currentSession.sessionId}`)[0]!
           .expires_at;
         yield* Context.get(
           b.database,
           SqlClient.SqlClient,
-        )`UPDATE auth_sessions SET expires_at='2020-01-01T00:00:00.000Z' WHERE session_id=${currentGrant.sessionId}`;
+        )`UPDATE auth_sessions SET expires_at='2020-01-01T00:00:00.000Z' WHERE session_id=${currentSession.sessionId}`;
         yield* denied({ pair, operation });
         yield* Context.get(
           b.database,
           SqlClient.SqlClient,
-        )`UPDATE auth_sessions SET expires_at=${expiry} WHERE session_id=${currentGrant.sessionId}`;
+        )`UPDATE auth_sessions SET expires_at=${expiry} WHERE session_id=${currentSession.sessionId}`;
         expect(yield* state()).toBe(before);
         yield* b.threads.dispatch({
           type: "thread.runtime-mode.set",
@@ -2614,8 +2555,8 @@ it.live.each([false, true])(
           stop: { requestId: "new-deliberate-stop381", state: "pending" },
         });
         const afterNewStopSequence = yield* state();
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.auth.revokeSession(grant.sessionId);
+        const session = (yield* b.linkedSessions)[0]!;
+        yield* b.auth.revokeSession(session.sessionId);
         yield* denied({ pair, operation: { type: "stop", requestId: "new-deliberate-stop381" } });
         expect(yield* state()).toBe(afterNewStopSequence);
         yield* linkTo(a.links, b, "full-access");
@@ -2639,9 +2580,9 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const c = yield* makeNode(descriptorOf("stop-chain-c", "C", { peerAuthority: 1 }), "disk");
-        const b = yield* makeNode(descriptorOf("stop-chain-b", "B", { peerAuthority: 1 }), "disk");
-        const a = yield* makeNode(descriptorOf("stop-chain-a", "A", { peerAuthority: 1 }), "disk");
+        const c = yield* makeNode(descriptorOf("stop-chain-c", "C"), "disk");
+        const b = yield* makeNode(descriptorOf("stop-chain-b", "B"), "disk");
+        const a = yield* makeNode(descriptorOf("stop-chain-a", "A"), "disk");
         yield* linkTo(a.links, b, "full-access");
         yield* linkTo(b.links, c, "full-access");
         const parentId = ThreadId.make("stop-chain-parent");
@@ -2652,8 +2593,6 @@ it.live(
           b.environmentId,
           {},
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, onward: true });
         const first = yield* delegate(a, b, parentId, "stop-chain-a-b");
         const bRun = yield* activate(b, first.childId);
         const second = yield* delegate(b, c, first.childId, "stop-chain-b-c");
@@ -2783,8 +2722,8 @@ it.live(
 it.live("lifecycle381: same public cancellation replays after an in-flight launch attaches", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const b = yield* makeNode(descriptorOf("review-attach-b", "B", { peerAuthority: 1 }), "disk");
-      const a = yield* makeNode(descriptorOf("review-attach-a", "A", { peerAuthority: 1 }), "disk");
+      const b = yield* makeNode(descriptorOf("review-attach-b", "B"), "disk");
+      const a = yield* makeNode(descriptorOf("review-attach-a", "A"), "disk");
       yield* linkTo(a.links, b, "full-access");
       const parentId = ThreadId.make("review-attach-parent");
       yield* seedParent(a, parentId);
@@ -2953,21 +2892,17 @@ it.live("lifecycle381: same public cancellation replays after an in-flight launc
   ),
 );
 
-it.live.each([false, true])(
-  "lifecycle381: production kernel exports the authenticated lifecycle transport and registered delegation (headerless unpaired Stop %s)",
-  (unpaired) =>
+it.live(
+  "lifecycle381: production kernel exports the authenticated lifecycle transport and registered delegation",
+  () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const b = yield* makeNode(
-          descriptorOf("native-route-b", "B", unpaired ? {} : { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true },
-        );
-        const a = yield* makeNode(
-          descriptorOf("native-route-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, legacyPeerHeaders: unpaired },
-        );
+        const b = yield* makeNode(descriptorOf("native-route-b", "B"), "disk", {
+          productionKernel: true,
+        });
+        const a = yield* makeNode(descriptorOf("native-route-a", "A"), "disk", {
+          productionKernel: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         const session = (yield* b.linkedSessions)[0];
         expect(session).toBeDefined();
@@ -3088,11 +3023,10 @@ it.live.each([false, true])(
 it.live("reviewer382: separate callers may reuse a local request key", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const node = yield* makeNode(
-        descriptorOf("reviewer382", "Review", { peerAuthority: 1 }),
-        "disk",
-        { productionKernel: true, attachmentRequests: true },
-      );
+      const node = yield* makeNode(descriptorOf("reviewer382", "Review"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+      });
       const one = ThreadId.make("reviewer382-one"),
         two = ThreadId.make("reviewer382-two");
       yield* seedParent(node, one);
@@ -3142,11 +3076,10 @@ it.live("reviewer382: separate callers may reuse a local request key", () =>
 it.live("reviewer382: legacy metadata replay preserves later title", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const node = yield* makeNode(
-        descriptorOf("reviewer382-import", "Import", { peerAuthority: 1 }),
-        "disk",
-        { productionKernel: true, attachmentRequests: true },
-      );
+      const node = yield* makeNode(descriptorOf("reviewer382-import", "Import"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+      });
       const parent = ThreadId.make("reviewer382-import-parent");
       yield* seedParent(node, parent);
       const oldCommand = CommandId.make(
@@ -3196,11 +3129,10 @@ it.live("reviewer382: legacy metadata replay preserves later title", () =>
 it.live("reviewer382: concurrent keyed field edits retain both intents", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const node = yield* makeNode(
-        descriptorOf("reviewer382-rivals", "Rivals", { peerAuthority: 1 }),
-        "disk",
-        { productionKernel: true, attachmentRequests: true },
-      );
+      const node = yield* makeNode(descriptorOf("reviewer382-rivals", "Rivals"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+      });
       const parent = ThreadId.make("reviewer382-rivals-parent");
       yield* seedParent(node, parent);
       const created = yield* nativeCall(node, parent, "schedule_task", {
@@ -3266,87 +3198,14 @@ it.live("reviewer382: concurrent keyed field edits retain both intents", () =>
   ),
 );
 
-it.live("runtime382-F1: remote scheduler validation leaves SQLite free for reverse control", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const a = yield* makeNode(descriptorOf("runtime382-a", "A", { peerAuthority: 1 }), "disk", {
-        productionKernel: true,
-        attachmentRequests: true,
-      });
-      const b = yield* makeNode(descriptorOf("runtime382-b", "B", { peerAuthority: 1 }), "disk", {
-        productionKernel: true,
-        attachmentRequests: true,
-      });
-      yield* linkTo(a.links, b, "full-access");
-      const parent = ThreadId.make("runtime382-parent");
-      yield* seedParent(a, parent);
-      const input = {
-        purposeIntent: { version: 1 as const, intent: { type: "unscoped" as const } },
-        environmentId: b.environmentId,
-        projectId: b.project.id,
-        title: "Original title",
-        prompt: "Disabled fixture",
-        enabled: false,
-        schedule: { type: "interval", everyMs: 3600000 },
-        clientRequestId: "runtime382-create",
-      };
-      const created = yield* nativeCall(a, parent, "schedule_task", input);
-      expect(created.isError, json(created)).not.toBe(true);
-      const receipt = yield* decodeAutomationScheduleReceipt(created.structuredContent);
-      const sql = Context.get(b.database, SqlClient.SqlClient);
-      let transactionalValidations = 0;
-      const actual = b.authority.checkTarget;
-      const observer = vi.spyOn(b.authority, "checkTarget").mockImplementation((...args) =>
-        Effect.gen(function* () {
-          if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
-            transactionalValidations++;
-          return yield* actual(...args);
-        }),
-      );
-      const update = yield* nativeCall(a, parent, "update_scheduled_task", {
-        purposeIntent: { version: 1 as const, intent: { type: "unscoped" as const } },
-        environmentId: b.environmentId,
-        scheduledTaskId: receipt.scheduledTaskId,
-        title: "Later independent title",
-        clientRequestId: "runtime382-update",
-      }).pipe(Effect.ensuring(Effect.sync(() => observer.mockRestore())));
-      expect.soft(transactionalValidations).toBe(0);
-      expect(update.isError, json(update)).not.toBe(true);
-      expect(
-        (yield* b.scheduled.list()).tasks.find((t) => t.id === receipt.scheduledTaskId),
-      ).toMatchObject({
-        title: "Later independent title",
-        enabled: false,
-        runCount: 0,
-        nextRunAt: null,
-      });
-      const replay = yield* nativeCall(a, parent, "schedule_task", input);
-      expect(replay.structuredContent).toEqual(created.structuredContent);
-      expect(
-        (yield* b.scheduled.list()).tasks.find((t) => t.id === receipt.scheduledTaskId)?.title,
-      ).toBe("Later independent title");
-    }),
-  ).pipe(
-    Effect.provide(
-      Layer.mergeAll(
-        Layer.merge(NodeServices.layer, layerFixtureHostServices),
-        FetchHttpClient.layer,
-        DocumentText.layer.pipe(
-          Layer.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices)),
-        ),
-      ),
-    ),
-  ),
-);
-
 it.live("toggle584: a retried keyed disable replays its receipt after a later enable", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const a = yield* makeNode(descriptorOf("toggle584-a", "A", { peerAuthority: 1 }), "disk", {
+      const a = yield* makeNode(descriptorOf("toggle584-a", "A"), "disk", {
         productionKernel: true,
         attachmentRequests: true,
       });
-      const b = yield* makeNode(descriptorOf("toggle584-b", "B", { peerAuthority: 1 }), "disk", {
+      const b = yield* makeNode(descriptorOf("toggle584-b", "B"), "disk", {
         productionKernel: true,
         attachmentRequests: true,
       });
@@ -3395,83 +3254,67 @@ it.live("toggle584: a retried keyed disable replays its receipt after a later en
   ),
 );
 
-it.live(
-  "runtime382-F1: remote keyed manual admission validates outside SQL and replays native acceptance",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("manual-runtime382-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("manual-runtime382-b", "B", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        yield* linkTo(a.links, b, "full-access");
-        const parent = ThreadId.make("manual-runtime382-source"),
-          target = ThreadId.make("manual-runtime382-target");
-        yield* seedParent(a, parent);
-        yield* seedParent(b, target);
-        const created = yield* nativeCall(b, target, "schedule_task", {
-          purposeIntent: { version: 1 as const, intent: { type: "unscoped" as const } },
-          title: "Manual target",
-          prompt: "One queued message",
-          bindToCurrentThread: true,
-          enabled: false,
-          schedule: { type: "interval", everyMs: 3600000 },
-          clientRequestId: "manual-runtime382-create",
-        });
-        expect(created.isError, json(created)).not.toBe(true);
-        const receipt = yield* decodeAutomationScheduleReceipt(created.structuredContent);
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        yield* b.scheduled.setEnabled({ id: receipt.scheduledTaskId, enabled: true });
-        let transactionalValidations = 0;
-        const actual = b.authority.checkTarget;
-        const observer = vi.spyOn(b.authority, "checkTarget").mockImplementation((...args) =>
-          Effect.gen(function* () {
-            if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
-              transactionalValidations++;
-            return yield* actual(...args);
-          }),
-        );
-        const input = {
-          environmentId: b.environmentId,
-          taskId: receipt.scheduledTaskId,
-          clientRequestId: "manual-runtime382-run",
-        };
-        const first = yield* nativeCall(a, parent, "run_scheduled_task_now", input);
-        const again = yield* nativeCall(a, parent, "run_scheduled_task_now", input).pipe(
-          Effect.ensuring(Effect.sync(() => observer.mockRestore())),
-        );
-        expect(first.isError, json(first)).not.toBe(true);
-        expect(again.structuredContent).toEqual(first.structuredContent);
-        expect(transactionalValidations).toBe(0);
-        expect(
-          (yield* b.scheduled.list()).tasks.find((t) => t.id === receipt.scheduledTaskId)?.runCount,
-        ).toBe(1);
-        expect(yield* sql`SELECT * FROM scheduled_manual_requests`).toHaveLength(1);
-        const removed = yield* nativeCall(a, parent, "delete_scheduled_task", {
-          environmentId: b.environmentId,
-          scheduledTaskId: receipt.scheduledTaskId,
-          clientRequestId: "manual-runtime382-delete",
-        });
-        expect(removed.isError, json(removed)).not.toBe(true);
-        expect((yield* b.scheduled.list()).tasks).toHaveLength(0);
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.merge(NodeServices.layer, layerFixtureHostServices),
-          FetchHttpClient.layer,
-          DocumentText.layer.pipe(
-            Layer.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices)),
-          ),
+it.live("runtime382-F1: remote keyed manual admission replays native acceptance", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* makeNode(descriptorOf("manual-runtime382-a", "A"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+      });
+      const b = yield* makeNode(descriptorOf("manual-runtime382-b", "B"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+      });
+      yield* linkTo(a.links, b, "full-access");
+      const parent = ThreadId.make("manual-runtime382-source"),
+        target = ThreadId.make("manual-runtime382-target");
+      yield* seedParent(a, parent);
+      yield* seedParent(b, target);
+      const created = yield* nativeCall(b, target, "schedule_task", {
+        purposeIntent: { version: 1 as const, intent: { type: "unscoped" as const } },
+        title: "Manual target",
+        prompt: "One queued message",
+        bindToCurrentThread: true,
+        enabled: false,
+        schedule: { type: "interval", everyMs: 3600000 },
+        clientRequestId: "manual-runtime382-create",
+      });
+      expect(created.isError, json(created)).not.toBe(true);
+      const receipt = yield* decodeAutomationScheduleReceipt(created.structuredContent);
+      const sql = Context.get(b.database, SqlClient.SqlClient);
+      yield* b.scheduled.setEnabled({ id: receipt.scheduledTaskId, enabled: true });
+      const input = {
+        environmentId: b.environmentId,
+        taskId: receipt.scheduledTaskId,
+        clientRequestId: "manual-runtime382-run",
+      };
+      const first = yield* nativeCall(a, parent, "run_scheduled_task_now", input);
+      const again = yield* nativeCall(a, parent, "run_scheduled_task_now", input);
+      expect(first.isError, json(first)).not.toBe(true);
+      expect(again.structuredContent).toEqual(first.structuredContent);
+      expect(
+        (yield* b.scheduled.list()).tasks.find((t) => t.id === receipt.scheduledTaskId)?.runCount,
+      ).toBe(1);
+      expect(yield* sql`SELECT * FROM scheduled_manual_requests`).toHaveLength(1);
+      const removed = yield* nativeCall(a, parent, "delete_scheduled_task", {
+        environmentId: b.environmentId,
+        scheduledTaskId: receipt.scheduledTaskId,
+        clientRequestId: "manual-runtime382-delete",
+      });
+      expect(removed.isError, json(removed)).not.toBe(true);
+      expect((yield* b.scheduled.list()).tasks).toHaveLength(0);
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.merge(NodeServices.layer, layerFixtureHostServices),
+        FetchHttpClient.layer,
+        DocumentText.layer.pipe(
+          Layer.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices)),
         ),
       ),
     ),
+  ),
 );
 
 it.live(
@@ -3479,11 +3322,10 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("migration382-metadata", "Metadata", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const node = yield* makeNode(descriptorOf("migration382-metadata", "Metadata"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const parent = ThreadId.make("migration382-metadata-parent"),
           other = ThreadId.make("migration382-metadata-other");
         yield* seedParent(node, parent);
@@ -3580,84 +3422,13 @@ it.live(
     ),
 );
 
-it.live(
-  "runtime382-F1: a local binding change during live authorization cannot cross the commit guard",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("fence382", "Fence", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const parent = ThreadId.make("fence382-parent");
-        yield* seedParent(node, parent);
-        const created = yield* nativeCall(node, parent, "schedule_task", {
-          purposeIntent: { version: 1 as const, intent: { type: "unscoped" as const } },
-          title: "Original title",
-          prompt: "Original prompt",
-          enabled: false,
-          schedule: { type: "interval", everyMs: 3600000 },
-          clientRequestId: "fence382-create",
-        });
-        expect(created.isError, json(created)).not.toBe(true);
-        const receipt = yield* decodeAutomationScheduleReceipt(created.structuredContent);
-        const entered = yield* Deferred.make<void>(),
-          release = yield* Deferred.make<void>();
-        const actual = node.authority.checkTarget;
-        const observer = vi.spyOn(node.authority, "checkTarget").mockImplementation((...args) =>
-          Effect.gen(function* () {
-            yield* actual(...args);
-            if ((yield* ScheduleMutation.CurrentMutation) !== undefined) {
-              yield* Deferred.succeed(entered, undefined);
-              yield* Deferred.await(release);
-            }
-          }),
-        );
-        const pending = yield* nativeCall(node, parent, "update_scheduled_task", {
-          purposeIntent: { version: 1 as const, intent: { type: "unscoped" as const } },
-          scheduledTaskId: receipt.scheduledTaskId,
-          title: "Must not overwrite",
-          clientRequestId: "fence382-update",
-        }).pipe(Effect.forkScoped);
-        yield* Deferred.await(entered);
-        const current = (yield* node.scheduled.list()).tasks.find(
-          (t) => t.id === receipt.scheduledTaskId,
-        )!;
-        yield* node.scheduled.upsert({ ...current, runtimeMode: "approval-required" });
-        yield* Deferred.succeed(release, undefined);
-        const refused = yield* Fiber.join(pending).pipe(
-          Effect.ensuring(Effect.sync(() => observer.mockRestore())),
-        );
-        expect(refused.isError, json(refused)).toBe(true);
-        expect(json(refused)).toContain("binding changed");
-        expect(
-          (yield* node.scheduled.list()).tasks.find((t) => t.id === receipt.scheduledTaskId),
-        ).toMatchObject({ title: "Original title", runtimeMode: "approval-required" });
-        const sql = Context.get(node.database, SqlClient.SqlClient);
-        expect(yield* sql`SELECT * FROM scheduled_mutation_receipts`).toHaveLength(1);
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.merge(NodeServices.layer, layerFixtureHostServices),
-          FetchHttpClient.layer,
-          DocumentText.layer.pipe(
-            Layer.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices)),
-          ),
-        ),
-      ),
-    ),
-);
-
 it.live("Grok382-G1: owner-proved preview nondelivery leaves the same key retryable", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const node = yield* makeNode(
-        descriptorOf("nondelivery382", "Nondelivery", { peerAuthority: 1 }),
-        "disk",
-        { productionKernel: true, attachmentRequests: true },
-      );
+      const node = yield* makeNode(descriptorOf("nondelivery382", "Nondelivery"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+      });
       const parent = ThreadId.make("nondelivery382-parent");
       yield* seedParent(node, parent);
       let clicks = 0;
@@ -3765,7 +3536,7 @@ it.live.each(["reserve", "discard"] as const)(
     Effect.scoped(
       Effect.gen(function* () {
         const node = yield* makeNode(
-          descriptorOf(`discard-race382-${winner}`, "Discard race", { peerAuthority: 1 }),
+          descriptorOf(`discard-race382-${winner}`, "Discard race"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -3974,7 +3745,7 @@ it.live(
           deviceOwner: true,
         };
         const node = yield* makeNode(
-          descriptorOf("device-preflight382", "Preflight", { peerAuthority: 1 }),
+          descriptorOf("device-preflight382", "Preflight"),
           "disk",
           options,
         );
@@ -4008,7 +3779,7 @@ it.live(
         expect(yield* Ref.get(node.deviceHostStarts)).toBe(count);
         expect(yield* Ref.get(node.deviceAgentStarts)).toBe(1);
         const other = yield* makeNode(
-          descriptorOf("device-selection382", "Selection", { peerAuthority: 1 }),
+          descriptorOf("device-selection382", "Selection"),
           "disk",
           options,
         );
@@ -4052,16 +3823,8 @@ it.live(
     Effect.scoped(
       Effect.gen(function* () {
         const options = { productionKernel: true, attachmentRequests: true };
-        const a = yield* makeNode(
-          descriptorOf("history-access382-a", "A", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
-        const b = yield* makeNode(
-          descriptorOf("history-access382-b", "B", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
+        const a = yield* makeNode(descriptorOf("history-access382-a", "A"), "disk", options);
+        const b = yield* makeNode(descriptorOf("history-access382-b", "B"), "disk", options);
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("history-access382-parent"),
           other = ThreadId.make("history-access382-other");
@@ -4119,17 +3882,7 @@ it.live(
           runtimeMode: "full-access",
         });
         expect((yield* replay()).structuredContent).toEqual(first.structuredContent);
-        // Native credentials always include orchestration. Exercise a genuinely
-        // narrowed server-side forwarding scope rather than an ignored issue option.
-        const deniedCapability = yield* Effect.result(
-          a.forwarding.call(
-            { ...caller(a, parent), capabilities: new Set(["preview"]) },
-            OrchestratorToolkit.tools.schedule_task,
-            b.environmentId,
-            create,
-          ),
-        );
-        expect(deniedCapability._tag).toBe("Failure");
+
         const sql = Context.get(b.database, SqlClient.SqlClient);
         const evidence = yield* sql<{
           request_id: string;
@@ -4148,8 +3901,8 @@ it.live(
         expect((yield* replay()).isError).toBe(true);
         yield* sql`UPDATE scheduled_mutation_receipts SET resource_json=${original.resource_json} WHERE request_id=${original.request_id}`;
         expect((yield* replay()).structuredContent).toEqual(first.structuredContent);
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.auth.revokeSession(grant.sessionId);
+        const session = (yield* b.linkedSessions)[0]!;
+        yield* b.auth.revokeSession(session.sessionId);
         expect((yield* replay()).isError).toBe(true);
         yield* a.links.unlink(b.environmentId);
         yield* linkTo(a.links, b, "full-access");
@@ -4170,163 +3923,13 @@ it.live(
     ),
 );
 
-it.live.each(["single", "bulk", "replacement"] as const)(
-  "Grok382-G3: deleted local receipt survives upstream, %s revocation",
-  (revocation) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const options = { productionKernel: true, attachmentRequests: true };
-        const a = yield* makeNode(
-          descriptorOf("history-chain382-a", "A", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
-        const b = yield* makeNode(
-          descriptorOf("history-chain382-b", "B", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
-        const c = yield* makeNode(
-          descriptorOf("history-chain382-c", "C", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
-        yield* linkTo(a.links, b, "full-access");
-        yield* linkTo(b.links, c, "full-access");
-        const parent = ThreadId.make("history-chain382-parent");
-        yield* seedParent(a, parent);
-        yield* a.forwarding.call(
-          caller(a, parent),
-          ProjectToolkit.tools.t3_project_list,
-          b.environmentId,
-          {},
-        );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({
-          ...grant,
-          onward: true,
-          resourceScope: "environment-resources",
-        });
-        const first = yield* delegate(a, b, parent, "history-chain382-a-b");
-        yield* activate(b, first.childId);
-        yield* b.forwarding.call(
-          caller(b, first.childId),
-          ProjectToolkit.tools.t3_project_list,
-          c.environmentId,
-          {},
-        );
-        const onwardGrant = (yield* c.authority.grants)[0]!;
-        yield* c.authority.setGrant({ ...onwardGrant, resourceScope: "environment-resources" });
-        const second = yield* delegate(b, c, first.childId, "history-chain382-b-c");
-        yield* activate(c, second.childId);
-        const create = {
-          purposeIntent: { version: 1 as const, intent: { type: "unscoped" as const } },
-          title: "Original downstream acceptance",
-          prompt: "Isolated chain fixture",
-          enabled: false,
-          schedule: { type: "interval", everyMs: 3600000 },
-          clientRequestId: "history-chain382-create",
-        };
-        const accepted = yield* nativeCall(c, second.childId, "schedule_task", create);
-        expect(accepted.isError, json(accepted)).not.toBe(true);
-        yield* captureV1Schedule(c, accepted.structuredContent);
-        const receipt = yield* decodeAutomationScheduleReceipt(accepted.structuredContent);
-        const removed = yield* nativeCall(c, second.childId, "delete_scheduled_task", {
-          scheduledTaskId: receipt.scheduledTaskId,
-          clientRequestId: "history-chain382-delete",
-        });
-        expect(removed.isError, json(removed)).not.toBe(true);
-        expect(
-          (yield* nativeCall(c, second.childId, "schedule_task", create)).structuredContent,
-        ).toEqual(accepted.structuredContent);
-        const sql = Context.get(c.database, SqlClient.SqlClient);
-        const rows = yield* sql<{
-          resource_json: string;
-        }>`SELECT resource_json FROM scheduled_mutation_receipts`;
-        expect(rows).toHaveLength(2);
-        expect(rows.every((row) => row.resource_json.includes("authorityRecordId"))).toBe(true);
-        const sourceSql = Context.get(b.database, SqlClient.SqlClient);
-        yield* sourceSql`CREATE TABLE fixture_revoke_order_observed (session_id TEXT NOT NULL)`;
-        yield* sourceSql`CREATE TRIGGER fixture_disable_before_revoke BEFORE UPDATE OF revoked_at ON auth_sessions
-          WHEN OLD.revoked_at IS NULL AND NEW.revoked_at IS NOT NULL AND EXISTS (SELECT 1 FROM fork_automation_dependency_grants WHERE session_id=OLD.session_id)
-          BEGIN
-            SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM fork_automation_dependency_grants g JOIN fork_automation_obligations o ON o.dependency_id=g.dependency_id WHERE g.session_id=OLD.session_id AND o.pending=1 AND o.ack_json IS NULL)
-              THEN RAISE(ABORT,'Disable obligation must precede credential retirement') END;
-            INSERT INTO fixture_revoke_order_observed VALUES (OLD.session_id);
-          END`;
-        const repository = yield* AuthSessions.AuthSessionRepository.pipe(
-          Effect.provide(AuthSessions.layer.pipe(Layer.provide(Layer.succeedContext(b.database)))),
-        );
-        const now = yield* DateTime.now;
-        if (revocation === "single") yield* b.auth.revokeSession(grant.sessionId);
-        else if (revocation === "bulk") {
-          const keep = AuthSessionId.make("automation384-bulk-keeper");
-          yield* repository.create({
-            sessionId: keep,
-            subject: "isolated-bulk-owner",
-            method: "browser-session-cookie",
-            scopes: ["orchestration:read", "orchestration:operate"],
-            client: {
-              label: "Isolated bulk owner",
-              ipAddress: null,
-              userAgent: null,
-              deviceType: "unknown",
-              os: null,
-              browser: null,
-            },
-            issuedAt: now,
-            expiresAt: DateTime.add(now, { hours: 1 }),
-          });
-          expect(
-            yield* repository.revokeAllExcept({ currentSessionId: keep, revokedAt: now }),
-          ).toContain(grant.sessionId);
-        } else {
-          const prior = Option.getOrThrow(
-            yield* repository.getById({ sessionId: grant.sessionId }),
-          );
-          expect(
-            yield* repository.createReplacingActive({
-              session: {
-                ...prior,
-                sessionId: AuthSessionId.make("automation384-replacement"),
-                issuedAt: now,
-                expiresAt: DateTime.add(now, { hours: 1 }),
-              },
-              replaceSessionId: grant.sessionId,
-              revokedAt: now,
-            }),
-          ).toContain(grant.sessionId);
-        }
-        expect(
-          yield* sourceSql`SELECT * FROM fixture_revoke_order_observed WHERE session_id=${grant.sessionId}`,
-        ).toHaveLength(1);
-        expect(
-          (yield* nativeCall(c, second.childId, "schedule_task", create)).structuredContent,
-        ).toEqual(accepted.structuredContent);
-        expect((yield* c.scheduled.list()).tasks).toHaveLength(0);
-        expect(yield* sql`SELECT request_id FROM scheduled_mutation_receipts`).toHaveLength(2);
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.merge(NodeServices.layer, layerFixtureHostServices),
-          FetchHttpClient.layer,
-          DocumentText.layer.pipe(
-            Layer.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices)),
-          ),
-        ),
-      ),
-    ),
-);
-
 it.live("reviewer382-r2: saved PNG replays through registered transport without its renderer", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const node = yield* makeNode(
-        descriptorOf("reviewer382-r2-png", "PNG", { peerAuthority: 1 }),
-        "disk",
-        { productionKernel: true, attachmentRequests: true },
-      );
+      const node = yield* makeNode(descriptorOf("reviewer382-r2-png", "PNG"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+      });
       const parent = ThreadId.make("reviewer382-r2-png-parent");
       yield* seedParent(node, parent);
       const input = { save: true, includeImage: true, clientRequestId: "reviewer382-r2-save" };
@@ -4446,420 +4049,18 @@ it.live("reviewer382-r2: saved PNG replays through registered transport without 
   ),
 );
 
-it.live("reviewer382-r2: manual admission rechecks a replacement schedule target", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const options = { productionKernel: true, attachmentRequests: true };
-      const a = yield* makeNode(
-        descriptorOf("reviewer382-r2-ma", "A", { peerAuthority: 1 }),
-        "disk",
-        options,
-      );
-      const b = yield* makeNode(
-        descriptorOf("reviewer382-r2-mb", "B", { peerAuthority: 1 }),
-        "disk",
-        options,
-      );
-      const c = yield* makeNode(
-        descriptorOf("reviewer382-r2-mc", "C", { peerAuthority: 1 }),
-        "disk",
-        options,
-      );
-      yield* linkTo(a.links, b, "full-access");
-      yield* linkTo(c.links, b, "full-access");
-      const parent = ThreadId.make("reviewer382-r2-ma-parent"),
-        other = ThreadId.make("reviewer382-r2-mc-parent"),
-        local = ThreadId.make("reviewer382-r2-mb-parent");
-      yield* seedParent(a, parent);
-      yield* seedParent(c, other);
-      yield* seedParent(b, local);
-      yield* narrowConsent(a, parent, b);
-      yield* narrowConsent(c, other, b);
-      const fields = {
-        purposeIntent: { version: 1 as const, intent: { type: "unscoped" as const } },
-        title: "Original",
-        prompt: "Do nothing",
-        enabled: false,
-        schedule: { type: "interval", everyMs: 3600000 },
-      };
-      const created = yield* nativeCall(b, local, "schedule_task", {
-        ...fields,
-        bindToCurrentThread: false,
-        clientRequestId: "reviewer382-r2-local-create",
-      });
-      expect(created.isError, json(created)).not.toBe(true);
-      const receipt = yield* decodeAutomationScheduleReceipt(created.structuredContent);
-      const foreign = yield* nativeCall(c, other, "schedule_task", {
-        ...fields,
-        environmentId: b.environmentId,
-        projectId: b.project.id,
-        clientRequestId: "reviewer382-r2-foreign-create",
-      });
-      expect(foreign.isError, json(foreign)).not.toBe(true);
-      const foreignReceipt = yield* decodeAutomationScheduleReceipt(foreign.structuredContent);
-      const replacement = (yield* b.scheduled.list()).tasks.find(
-        (t) => t.id === foreignReceipt.scheduledTaskId,
-      )!;
-      expect(replacement.linkOrigin).toBeDefined();
-      const sql = Context.get(b.database, SqlClient.SqlClient);
-      const acceptedBefore =
-        yield* sql`SELECT command_id FROM orchestration_command_receipts ORDER BY command_id`;
-      const entered = yield* Deferred.make<void>(),
-        release = yield* Deferred.make<void>();
-      const actual = b.scheduled.runNow;
-      const observer = vi
-        .spyOn(b.scheduled, "runNow")
-        .mockImplementation((...args: Parameters<typeof actual>) =>
-          Effect.gen(function* () {
-            yield* Deferred.succeed(entered, undefined);
-            yield* Deferred.await(release);
-            return yield* actual(...args);
-          }),
-        );
-      const pending = yield* nativeCall(a, parent, "run_scheduled_task_now", {
-        environmentId: b.environmentId,
-        taskId: receipt.scheduledTaskId,
-        clientRequestId: "reviewer382-r2-manual",
-      }).pipe(Effect.forkScoped);
-      yield* Deferred.await(entered);
-      yield* b.scheduled.delete({ id: receipt.scheduledTaskId });
-      yield* b.scheduled.upsert({ ...replacement, id: receipt.scheduledTaskId });
-      yield* Deferred.succeed(release, undefined);
-      const result = yield* Fiber.join(pending).pipe(
-        Effect.ensuring(Effect.sync(() => observer.mockRestore())),
-      );
-      expect(result.isError, json(result)).toBe(true);
-      expect(
-        (yield* b.scheduled.list()).tasks.find((t) => t.id === receipt.scheduledTaskId)?.runCount,
-      ).toBe(0);
-      expect(
-        yield* sql`SELECT command_id FROM orchestration_command_receipts ORDER BY command_id`,
-      ).toEqual(acceptedBefore);
-      expect(yield* sql`SELECT request_id FROM scheduled_manual_requests`).toHaveLength(0);
-      const fresh = yield* nativeCall(a, parent, "run_scheduled_task_now", {
-        environmentId: b.environmentId,
-        taskId: receipt.scheduledTaskId,
-        clientRequestId: "reviewer382-r2-fresh-manual",
-      });
-      expect(fresh.isError).toBe(true);
-      expect(json(fresh)).toContain("resource scope");
-      expect(yield* sql`SELECT request_id FROM scheduled_manual_requests`).toHaveLength(0);
-    }),
-  ).pipe(
-    Effect.provide(
-      Layer.mergeAll(
-        Layer.merge(NodeServices.layer, layerFixtureHostServices),
-        FetchHttpClient.layer,
-        DocumentText.layer.pipe(
-          Layer.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices)),
-        ),
-      ),
-    ),
-  ),
-);
-
-it.live(
-  "manual382-S4: replacement after live target validation cannot cross the native fence",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const options = { productionKernel: true, attachmentRequests: true };
-        const a = yield* makeNode(
-          descriptorOf("reviewer382-r2-ma", "A", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
-        const b = yield* makeNode(
-          descriptorOf("reviewer382-r2-mb", "B", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
-        const c = yield* makeNode(
-          descriptorOf("reviewer382-r2-mc", "C", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
-        yield* linkTo(a.links, b, "full-access");
-        yield* linkTo(c.links, b, "full-access");
-        const parent = ThreadId.make("reviewer382-r2-ma-parent"),
-          other = ThreadId.make("reviewer382-r2-mc-parent"),
-          local = ThreadId.make("reviewer382-r2-mb-parent");
-        yield* seedParent(a, parent);
-        yield* seedParent(c, other);
-        yield* seedParent(b, local);
-        yield* narrowConsent(a, parent, b);
-        yield* narrowConsent(c, other, b);
-        const fields = {
-          purposeIntent: { version: 1 as const, intent: { type: "unscoped" as const } },
-          title: "Original",
-          prompt: "Do nothing",
-          enabled: false,
-          schedule: { type: "interval", everyMs: 3600000 },
-        };
-        const created = yield* nativeCall(b, local, "schedule_task", {
-          ...fields,
-          bindToCurrentThread: false,
-          clientRequestId: "reviewer382-r2-local-create",
-        });
-        expect(created.isError, json(created)).not.toBe(true);
-        const receipt = yield* decodeAutomationScheduleReceipt(created.structuredContent);
-        const foreign = yield* nativeCall(c, other, "schedule_task", {
-          ...fields,
-          environmentId: b.environmentId,
-          projectId: b.project.id,
-          clientRequestId: "reviewer382-r2-foreign-create",
-        });
-        expect(foreign.isError, json(foreign)).not.toBe(true);
-        const foreignReceipt = yield* decodeAutomationScheduleReceipt(foreign.structuredContent);
-        const replacement = (yield* b.scheduled.list()).tasks.find(
-          (t) => t.id === foreignReceipt.scheduledTaskId,
-        )!;
-        expect(replacement.linkOrigin).toBeDefined();
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        const acceptedBefore =
-          yield* sql`SELECT command_id FROM orchestration_command_receipts ORDER BY command_id`;
-        const entered = yield* Deferred.make<void>(),
-          release = yield* Deferred.make<void>();
-        const actual = b.authority.checkTarget;
-        let targetChecks = 0;
-        const observer = vi
-          .spyOn(b.authority, "checkTarget")
-          .mockImplementation((...args: Parameters<typeof actual>) =>
-            Effect.gen(function* () {
-              yield* actual(...args);
-              if (
-                args[1].type === "schedule" &&
-                args[1].taskId === receipt.scheduledTaskId &&
-                ++targetChecks === 2
-              ) {
-                yield* Deferred.succeed(entered, undefined);
-                yield* Deferred.await(release);
-              }
-            }),
-          );
-        const pending = yield* nativeCall(a, parent, "run_scheduled_task_now", {
-          environmentId: b.environmentId,
-          taskId: receipt.scheduledTaskId,
-          clientRequestId: "reviewer382-r2-manual",
-        }).pipe(Effect.forkScoped);
-        yield* Deferred.await(entered);
-        yield* b.scheduled.delete({ id: receipt.scheduledTaskId });
-        yield* b.scheduled.upsert({ ...replacement, id: receipt.scheduledTaskId });
-        yield* Deferred.succeed(release, undefined);
-        const result = yield* Fiber.join(pending).pipe(
-          Effect.ensuring(Effect.sync(() => observer.mockRestore())),
-        );
-        expect(result.isError, json(result)).toBe(true);
-        expect(json(result)).toContain("binding changed");
-        expect(
-          (yield* b.scheduled.list()).tasks.find((t) => t.id === receipt.scheduledTaskId)?.runCount,
-        ).toBe(0);
-        expect(
-          yield* sql`SELECT command_id FROM orchestration_command_receipts ORDER BY command_id`,
-        ).toEqual(acceptedBefore);
-        expect(yield* sql`SELECT request_id FROM scheduled_manual_requests`).toHaveLength(0);
-        const fresh = yield* nativeCall(a, parent, "run_scheduled_task_now", {
-          environmentId: b.environmentId,
-          taskId: receipt.scheduledTaskId,
-          clientRequestId: "reviewer382-r2-fresh-manual",
-        });
-        expect(fresh.isError).toBe(true);
-        expect(json(fresh)).toContain("resource scope");
-        expect(yield* sql`SELECT request_id FROM scheduled_manual_requests`).toHaveLength(0);
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.merge(NodeServices.layer, layerFixtureHostServices),
-          FetchHttpClient.layer,
-          DocumentText.layer.pipe(
-            Layer.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices)),
-          ),
-        ),
-      ),
-    ),
-);
-
-it.live(
-  "png382-authority: renderer-free remote replay retains its original source contributor",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const options = { productionKernel: true, attachmentRequests: true };
-        const c = yield* makeNode(
-          descriptorOf("png-chain382-c", "C", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
-        const a = yield* makeNode(
-          descriptorOf("png-chain382-a", "A", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
-        const b = yield* makeNode(
-          descriptorOf("png-chain382-b", "B", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
-        yield* linkTo(c.links, a, "full-access");
-        yield* linkTo(a.links, b, "full-access");
-        const root = ThreadId.make("png-chain382-root");
-        yield* seedParent(c, root);
-        yield* c.forwarding.call(
-          caller(c, root),
-          ProjectToolkit.tools.t3_project_list,
-          a.environmentId,
-          {},
-        );
-        const sourceGrant = (yield* a.authority.grants)[0]!;
-        yield* a.authority.setGrant({
-          ...sourceGrant,
-          preview: true,
-          onward: true,
-          resourceScope: "environment-resources",
-        });
-        const first = yield* nativeCall(c, root, "delegate_task", {
-          task: "Isolated PNG source",
-          target: {
-            environmentId: a.environmentId,
-            projectId: a.project.id,
-            providerInstanceId: instanceId,
-            model: "gpt-5.4",
-          },
-          mode: "async",
-          clientRequestId: "png-chain382-first",
-        });
-        expect(first.isError, json(first)).not.toBe(true);
-        const parent = yield* attachedChild(
-          c,
-          root,
-          (yield* decodeTaskReceipt(first.structuredContent)).taskId,
-        );
-        yield* activate(a, parent);
-        yield* a.forwarding.call(
-          caller(a, parent),
-          ProjectToolkit.tools.t3_project_list,
-          b.environmentId,
-          {},
-        );
-        const destinationGrant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({
-          ...destinationGrant,
-          preview: true,
-          resourceScope: "environment-resources",
-        });
-        const second = yield* nativeCall(a, parent, "delegate_task", {
-          task: "Isolated PNG context",
-          target: {
-            environmentId: b.environmentId,
-            projectId: b.project.id,
-            providerInstanceId: instanceId,
-            model: "gpt-5.4",
-          },
-          mode: "async",
-          clientRequestId: "png-chain382-second",
-        });
-        expect(second.isError, json(second)).not.toBe(true);
-        const context = yield* attachedChild(
-          a,
-          parent,
-          (yield* decodeTaskReceipt(second.structuredContent)).taskId,
-        );
-        yield* activate(b, context);
-        const input = {
-          environmentId: b.environmentId,
-          contextThreadId: context,
-          save: true,
-          includeImage: true,
-          clientRequestId: "png-chain382-save",
-        };
-        let snapshots = 0;
-        const saved = yield* Effect.scoped(
-          Effect.gen(function* () {
-            const connected = yield* Deferred.make<void>();
-            yield* Stream.runForEach(
-              yield* b.browser.connect({
-                clientId: "png-chain382-renderer",
-                environmentId: b.environmentId,
-              }),
-              (event) =>
-                event.type === "connected"
-                  ? Deferred.succeed(connected, undefined)
-                  : Effect.gen(function* () {
-                      snapshots++;
-                      yield* b.browser.respond({
-                        clientId: "png-chain382-renderer",
-                        connectionId: event.connectionId,
-                        requestId: event.request.requestId,
-                        ok: true,
-                        result: {
-                          url: "https://isolated-chain.example.test/",
-                          title: "Fixture",
-                          loading: false,
-                          visibleText: "Isolated fixture",
-                          interactiveElements: [],
-                          accessibilityTree: {},
-                          consoleEntries: [],
-                          networkEntries: [],
-                          actionTimeline: [],
-                          screenshot: {
-                            mimeType: "image/png",
-                            data: Buffer.from([112, 110, 103]).toString("base64"),
-                            width: 1,
-                            height: 1,
-                          },
-                        },
-                      });
-                    }),
-            ).pipe(Effect.forkScoped);
-            yield* Deferred.await(connected);
-            return yield* nativeCall(a, parent, "preview_snapshot", input);
-          }),
-        );
-        expect(saved.isError, json(saved)).not.toBe(true);
-        const receipt = yield* decodeSavedPngReceipt(saved.structuredContent);
-        expect((yield* nativeCall(a, parent, "preview_snapshot", input)).structuredContent).toEqual(
-          receipt,
-        );
-        yield* a.auth.revokeSession(sourceGrant.sessionId);
-        const denied = yield* nativeCall(a, parent, "preview_snapshot", input);
-        expect(denied.isError).toBe(true);
-        expect(denied.content.some((item) => item.type === "image")).toBe(false);
-        expect(snapshots).toBe(1);
-        const fs = yield* FileSystem.FileSystem;
-        expect(Array.from(yield* fs.readFile(receipt.artifact.screenshotPath))).toEqual([
-          112, 110, 103,
-        ]);
-        expect(yield* fs.readDirectory(a.config.browserArtifactsDir)).toHaveLength(1);
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.merge(NodeServices.layer, layerFixtureHostServices),
-          FetchHttpClient.layer,
-          DocumentText.layer.pipe(
-            Layer.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices)),
-          ),
-        ),
-      ),
-    ),
-);
-
 it.live(
   "png382-authority: absent destination registration and unauthenticated contexts fail before rendering",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("png-minimal382-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("png-minimal382-b", "B", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true },
-        );
+        const a = yield* makeNode(descriptorOf("png-minimal382-a", "A"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
+        const b = yield* makeNode(descriptorOf("png-minimal382-b", "B"), "disk", {
+          productionKernel: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("png-minimal382-parent"),
           context = ThreadId.make("png-minimal382-context");
@@ -4904,18 +4105,6 @@ it.live(
           message:
             "Saved-preview authorization needs its authenticated original destination generation.",
         });
-        const malformedEnvelope = yield* http.execute(
-          HttpClientRequest.post(`${a.url}/mcp/peer-control/saved-preview`).pipe(
-            HttpClientRequest.setHeader("authorization", credential.config.authorizationHeader),
-            HttpClientRequest.setHeader(PeerAuthority.AUTHORITY_HEADER, "{"),
-            HttpClientRequest.setBody(HttpBody.text(json(body), "application/json")),
-          ),
-        );
-        expect(malformedEnvelope.status).toBe(403);
-        expect(yield* malformedEnvelope.json).toEqual({
-          code: "invalid_request",
-          message: "Invalid peer authority envelope.",
-        });
         const malformedInput = yield* http.execute(
           HttpClientRequest.post(`${a.url}/mcp/peer-control/saved-preview`).pipe(
             HttpClientRequest.setHeader("authorization", credential.config.authorizationHeader),
@@ -4948,16 +4137,8 @@ it.live(
     Effect.scoped(
       Effect.gen(function* () {
         const options = { productionKernel: true, attachmentRequests: true };
-        const a = yield* makeNode(
-          descriptorOf("discard-s6-a", "A", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
-        const b = yield* makeNode(
-          descriptorOf("discard-s6-b", "B", { peerAuthority: 1 }),
-          "disk",
-          options,
-        );
+        const a = yield* makeNode(descriptorOf("discard-s6-a", "A"), "disk", options);
+        const b = yield* makeNode(descriptorOf("discard-s6-b", "B"), "disk", options);
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("discard-s6-parent");
         yield* seedParent(a, parent);
@@ -5029,8 +4210,8 @@ it.live(
           true,
         );
         expect(Array.from(yield* fs.readFile(path))).toEqual([9, 8, 7, 6]);
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.auth.revokeSession(grant.sessionId);
+        const session = (yield* b.linkedSessions)[0]!;
+        yield* b.auth.revokeSession(session.sessionId);
         expect((yield* nativeCall(a, parent, "t3_attachment_discard", input)).isError).toBe(true);
         yield* a.links.unlink(b.environmentId);
         yield* linkTo(a.links, rebuilt, "full-access");
@@ -5062,11 +4243,10 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("recording382-local", "Local", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const node = yield* makeNode(descriptorOf("recording382-local", "Local"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const parent = ThreadId.make("recording382-local-parent");
         yield* seedParent(node, parent);
         const bytes = new Uint8Array([26, 69, 223, 163, 129, 1, 66, 134, 129, 1]);
@@ -5166,8 +4346,8 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const b = yield* makeNode(descriptorOf("typed750-b", "B", { peerAuthority: 1 }), "disk");
-        const a = yield* makeNode(descriptorOf("typed750-a", "A", { peerAuthority: 1 }), "disk");
+        const b = yield* makeNode(descriptorOf("typed750-b", "B"), "disk");
+        const a = yield* makeNode(descriptorOf("typed750-a", "A"), "disk");
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("typed750-parent");
         yield* seedParent(a, parentId);

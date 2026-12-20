@@ -137,8 +137,6 @@ import * as ProviderHostPathWatcher from "./provider/ProviderHostPathWatcher.ts"
 import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrideSweep.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
-import * as PeerAuthority from "./peer/PeerAuthority.ts";
-import * as PeerNoticeDelivery from "./peer/PeerNoticeDelivery.ts";
 import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerClientPairingHttp from "./peer/http.ts";
@@ -676,13 +674,8 @@ const layerServerEnvironment = ServerEnvironment.layer.pipe(
   Layer.provide(layerServerSettings),
 );
 
-// Shared below runtime and MCP credential construction, so dispatch and recovery
-// enforce the same durable ceilings as authenticated transport intake.
-const layerPeerAuthority = PeerAuthority.layer.pipe(
-  Layer.provide(layerServerSettings),
-  Layer.provideMerge(PeerLinks.layer),
+const layerPeerLinks = PeerLinks.layer.pipe(
   Layer.provideMerge(PeerLinkEvents.layer),
-  Layer.provide(ProjectionStoreV2.layer),
   Layer.provide(layerServerEnvironment),
   Layer.provide(ServerSecretStore.layer),
   Layer.provide(layerPersistence),
@@ -1630,7 +1623,9 @@ export const layerApplication = Layer.unwrap(
         ),
       ),
       Layer.provide(
-        McpRequestRuntime.layerForwarding.pipe(Layer.provideMerge(PeerNoticeDelivery.layer)),
+        McpRequestRuntime.layerForwarding.pipe(
+          Layer.provide(AuthSessions.layer.pipe(Layer.provide(layerPersistence))),
+        ),
       ),
       Layer.provide(RemoteSecretRelay.layer.pipe(Layer.provide(layerPersistence))),
       Layer.provideMerge(PeerMcpClient.layerOver(layerRuntimeServices)),
@@ -1654,7 +1649,7 @@ export const layerApplication = Layer.unwrap(
     );
     return layerServerWithRemote.pipe(
       Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
-      Layer.provideMerge(layerPeerAuthority),
+      Layer.provideMerge(layerPeerLinks),
       Layer.provide(layerActivation),
       Layer.provideMerge(
         RelayTracing.layerServerRelayBroker.pipe(

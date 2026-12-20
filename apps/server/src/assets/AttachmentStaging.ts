@@ -1,3 +1,5 @@
+import { assertSameLink } from "../mcp/linkOrigin.ts";
+import * as Clock from "effect/Clock";
 import * as CommandReceipts from "../orchestration-v2/CommandReceiptStore.ts";
 import type {
   AttachmentCreateUploadUrlInput,
@@ -44,7 +46,6 @@ import * as Invocation from "../mcp/McpInvocationContext.ts";
 import { requestGeneration, requestNamespace } from "../mcp/requestIdentity.ts";
 import { CurrentRequest, requestDigest, type RequestIdentity } from "../mcp/McpRequestReceipts.ts";
 import * as Config from "../config.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import * as Option from "effect/Option";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 
@@ -220,7 +221,19 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const fs = yield* FileSystem.FileSystem;
   const config = yield* Config.ServerConfig;
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
+  const checkLink = Effect.fn("AttachmentStaging.checkLink")(function* (
+    scope: Invocation.McpInvocationScope,
+  ) {
+    if (scope.client?.linked !== true) return;
+    const threads = yield* Effect.serviceOption(Threads.ThreadManagementService);
+    if (Option.isNone(threads) || scope.thread === undefined) return yield* denied();
+    const target = yield* threads.value
+      .getThreadShell(scope.thread.threadId)
+      .pipe(Effect.mapError(unavailable));
+    if (target === null || target.deletedAt !== null || target.archivedAt !== null)
+      return yield* denied();
+    yield* assertSameLink({ scope, caller: undefined }, target);
+  });
   const receipts = yield* Effect.serviceOption(CommandReceipts.CommandReceiptStoreV2);
   const recordingClaims = yield* Semaphore.make(1);
   yield* sql`CREATE TABLE IF NOT EXISTS attachment_staging (
@@ -266,9 +279,6 @@ const make = Effect.gen(function* () {
     yield* sql`ALTER TABLE attachment_staging ADD COLUMN publication_capability TEXT`.pipe(
       Effect.orDie,
     );
-  yield* sql`CREATE TABLE IF NOT EXISTS attachment_staging_authority (attachment_id TEXT PRIMARY KEY, record_id TEXT NOT NULL)`.pipe(
-    Effect.orDie,
-  );
   yield* sql`CREATE TABLE IF NOT EXISTS attachment_consumptions (
     command_id TEXT PRIMARY KEY, manifest TEXT NOT NULL)`.pipe(Effect.orDie);
   yield* sql`CREATE TABLE IF NOT EXISTS attachment_transfers (consumer TEXT NOT NULL, attachment_id TEXT NOT NULL, binding TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(consumer,attachment_id))`.pipe(
@@ -475,15 +485,7 @@ const make = Effect.gen(function* () {
     recordingClaims.withPermit(
       Effect.gen(function* () {
         yield* authorize;
-        // Current authority is checked outside SQL, even for accepted references.
-        if (scope.authority !== undefined || scope.peer !== undefined) {
-          if (Option.isNone(authority) || scope.thread === undefined)
-            return yield* unavailable(undefined);
-          yield* authority.value.checkTarget(scope, {
-            type: "thread",
-            threadId: scope.thread.threadId,
-          });
-        }
+        yield* checkLink(scope);
         const threadId = scope.thread?.threadId;
         const segment = threadId === undefined ? null : toSafeThreadAttachmentSegment(threadId);
         const uuid = parseAttachmentUuid(pendingId);
@@ -614,12 +616,6 @@ const make = Effect.gen(function* () {
         row!.expected_digest !== (digest ?? null)
       )
         return yield* denied();
-      if (scope.authority !== undefined) {
-        if (Option.isNone(authority)) return yield* unavailable(undefined);
-        yield* authority.value.checkRecord(scope.authority.id);
-        yield* sql`INSERT INTO attachment_staging_authority (attachment_id,record_id) VALUES (${row!.id},${scope.authority.id})
-          ON CONFLICT(attachment_id) DO UPDATE SET record_id=excluded.record_id`;
-      }
       return { attachmentId: row!.id, owner: row!.owner };
     },
     Effect.mapError((e) => (e._tag === "OrchestratorMcpFailure" ? e : unavailable(e))),
@@ -840,14 +836,7 @@ const make = Effect.gen(function* () {
     prepare,
     publishReference: Effect.fn("AttachmentStaging.publishReference")(
       function* (scope, attachment, producer) {
-        if (scope.authority !== undefined || scope.peer !== undefined) {
-          if (Option.isNone(authority) || scope.thread === undefined)
-            return yield* unavailable(undefined);
-          yield* authority.value.checkTarget(scope, {
-            type: "thread",
-            threadId: scope.thread.threadId,
-          });
-        }
+        yield* checkLink(scope);
         const segment =
           scope.thread === undefined ? null : toSafeThreadAttachmentSegment(scope.thread.threadId);
         if (segment === null || !attachment.id.startsWith(`${segment}-`)) return yield* denied();
@@ -917,17 +906,11 @@ const make = Effect.gen(function* () {
       if (row === undefined || row.owner !== expectedOwner || row.consumer === "discarded")
         return yield* denied();
       if (row.link_session_id !== null) {
-        if (Option.isNone(authority)) return yield* denied();
-        yield* authority.value.linkGrant(row.link_session_id);
-      }
-      const owners = yield* sql<{
-        record_id: string;
-      }>`SELECT record_id FROM attachment_staging_authority WHERE attachment_id=${id}`.pipe(
-        Effect.mapError(unavailable),
-      );
-      if (owners[0] !== undefined) {
-        if (Option.isNone(authority)) return yield* unavailable(undefined);
-        yield* authority.value.checkRecord(owners[0].record_id);
+        const active =
+          yield* sql`SELECT 1 FROM auth_sessions WHERE session_id=${row.link_session_id} AND revoked_at IS NULL AND round(unixepoch(expires_at,'subsec')*1000) > ${yield* Clock.currentTimeMillis}`.pipe(
+            Effect.mapError(unavailable),
+          );
+        if (active.length !== 1) return yield* denied();
       }
     }),
     transferDigest: Effect.fn("AttachmentStaging.transferDigest")(

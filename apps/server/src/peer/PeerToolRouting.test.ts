@@ -378,6 +378,7 @@ const makeFixture = (realHtml = false) =>
           getSettings: Effect.succeed({
             ...DEFAULT_SERVER_SETTINGS,
             linkedEnvironmentsEnabled: true,
+            enableAgentDeviceAccess: true,
           }),
           updateSettings: (input) => record("preferences-update", DEFAULT_SERVER_SETTINGS, input),
         }),
@@ -876,11 +877,8 @@ it.effect(
     ).pipe(Effect.provide(Layer.merge(layerLoopbackServerTest, McpProviderSessions.layer))),
 );
 
-// Lawful linked close/reopen is exercised with the actual authority owner in
-// PeerAuthority.workflow.test.ts: "modern opener survives authenticated reads...".
-// This older routing fixture intentionally has no verified original PeerAuthority.
 it.effect(
-  "legacy preview close stays local but linked close requires current original authority",
+  "preview close requires preview capability and a link that permits the target modes",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -895,12 +893,12 @@ it.effect(
         );
         yield* Ref.set(f.seen, []);
         yield* f.link("full-access");
-        const unverified = yield* f.call("t3_preview_close", { tabId: "tab" }, true);
-        expect(unverified.isError, JSON.stringify(unverified)).toBe(true);
-        expect(JSON.stringify(unverified)).toContain(
-          "Current original preview authority is unavailable",
+        const linked = yield* f.call("t3_preview_close", { tabId: "tab" }, true);
+        expect(linked.isError, JSON.stringify(linked)).toBe(false);
+        expect(yield* Ref.get(f.seen)).toContainEqual(
+          expect.objectContaining({ operation: "preview-close", environmentId: box.environmentId }),
         );
-        expect(yield* Ref.get(f.seen)).toEqual([]);
+        yield* Ref.set(f.seen, []);
         yield* f.link("auto");
         const narrowed = yield* f.call("t3_preview_close", { tabId: "tab" }, true);
         expect(narrowed.isError, JSON.stringify(narrowed)).toBe(true);

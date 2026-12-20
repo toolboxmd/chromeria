@@ -256,9 +256,9 @@ const make = Effect.gen(function* () {
       ].filter((key): key is string => key !== undefined),
     );
 
-    const parentMode = McpInvocationContext.intersectModes(
+    const parentMode = McpInvocationContext.applyRuntimeModeCeiling(
       parent.thread,
-      scope.authority?.ceiling,
+      scope.runtimeModeCeiling,
     ).runtimeMode;
     // The same per-machine weights the composer's Auto balance uses; 0 is Manual only.
     const { weights } = current.autoBalance;

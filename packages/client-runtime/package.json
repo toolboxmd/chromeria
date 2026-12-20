@@ -291,7 +291,6 @@
     "./state/server-config-projection": "./src/state/serverConfigProjection.ts",
     "./state/redeemed-reset": "./src/state/redeemedReset.ts",
     "./state/remote-tasks": "./src/state/remoteTasks.ts",
-    "./state/peer-grants": "./src/state/peerGrants.ts"
   },
   "dependencies": {
     "@pierre/diffs": "catalog:",

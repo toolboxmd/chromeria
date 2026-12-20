@@ -86,9 +86,8 @@ const ResourceEvidence = Schema.Struct({
   incarnation: Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/)),
   runModes: Schema.Array(RunMode).check(Schema.isMinLength(1), Schema.isMaxLength(2)),
   linkSessionId: Schema.optional(Schema.String),
-  authorityRecordId: Schema.optional(Schema.String),
 });
-export type ResourceEvidence = typeof ResourceEvidence.Type;
+type ResourceEvidence = typeof ResourceEvidence.Type;
 const evidenceJson = Schema.fromJsonString(ResourceEvidence);
 const encodeEvidence = Schema.encodeEffect(evidenceJson);
 const decodeEvidence = Schema.decodeUnknownEffect(evidenceJson);
@@ -138,7 +137,6 @@ const captureEvidence = Effect.fn("mutationReceipts.captureEvidence")(function* 
             Effect.mapError(unavailable),
           )).sessionId,
         }),
-    ...(scope.value.authority === undefined ? {} : { authorityRecordId: scope.value.authority.id }),
   }).pipe(Effect.mapError(unavailable));
 });
 const read = Effect.fn("mutationReceipts.read")(function* (request: RequestIdentity) {

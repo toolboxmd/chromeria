@@ -1,9 +1,3 @@
-import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import * as Invocation from "../mcp/McpInvocationContext.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
-import { assertLiveCaller, loadCaller, unavailable } from "../mcp/threadAccess.ts";
-import { confirmNotDispatched, externalDispatch } from "../mcp/McpRequestReceipts.ts";
-import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -36,12 +30,14 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-
 import { openMediaFile } from "../assets/MediaFile.ts";
-import { resolveAttachmentRelativePath } from "../attachmentPaths.ts";
-import { createAttachmentId, createDeterministicAttachmentId } from "../attachmentStore.ts";
+import { extractedTextPath, resolveAttachmentRelativePath } from "../attachmentPaths.ts";
+import {
+  createAttachmentId,
+  removeAttachmentFiles,
+  createDeterministicAttachmentId,
+} from "../attachmentStore.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
-import { CurrentRequest } from "../mcp/McpRequestReceipts.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
 import { decodeHtmlAttribute } from "../project/ProjectFaviconResolver.ts";
@@ -49,6 +45,16 @@ import * as HeadlessChrome from "./headlessChrome.ts";
 import * as ThreadViewers from "../orchestration-v2/ThreadViewers.ts";
 import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
+import { assertSameLink } from "../mcp/linkOrigin.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as Invocation from "../mcp/McpInvocationContext.ts";
+import { assertLiveCaller, loadCaller, unavailable } from "../mcp/threadAccess.ts";
+import {
+  confirmNotDispatched,
+  externalDispatch,
+  CurrentRequest,
+} from "../mcp/McpRequestReceipts.ts";
+import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 
 const MIB = 1024 * 1024;
 const MAX_IMAGE_BYTES = 10 * MIB;
@@ -784,20 +790,18 @@ const make = Effect.gen(function* () {
           const invocation = yield* Effect.serviceOption(Invocation.McpInvocationContext);
           if (Option.isSome(invocation)) {
             const scope = yield* Invocation.requireThreadScope(invocation.value, "html_render");
-            const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-            if (Option.isSome(authority))
-              yield* authority.value.recheckInvocation(scope, "thread-resource", input.threadId);
-            else {
-              if (scope.authority !== undefined || scope.legacyPeerCeiling !== undefined)
-                return yield* unavailable();
-              const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
-              if (Option.isNone(threads)) return yield* unavailable();
-              yield* loadCaller().pipe(
-                Effect.provideService(Invocation.McpInvocationContext, scope),
-                Effect.provideService(ThreadManagement.ThreadManagementService, threads.value),
-                Effect.tap(assertLiveCaller),
-              );
-            }
+            if (scope.thread.threadId !== input.threadId) return yield* unavailable();
+            const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+            if (Option.isNone(threads)) return yield* unavailable();
+            yield* loadCaller().pipe(
+              Effect.provideService(Invocation.McpInvocationContext, scope),
+              Effect.provideService(ThreadManagement.ThreadManagementService, threads.value),
+              Effect.tap((caller) =>
+                scope.client?.linked === true && caller.caller !== undefined
+                  ? assertSameLink({ scope, caller: undefined }, caller.caller)
+                  : assertLiveCaller(caller),
+              ),
+            );
           }
         }).pipe(Effect.tapError(() => confirmNotDispatched));
         const baseReference: HtmlRenderReference = {
@@ -811,10 +815,22 @@ const make = Effect.gen(function* () {
             Effect.mapError((cause) => new HtmlRenderStoreError({ cause })),
             Effect.uninterruptible,
             Effect.andThen(measure(html)),
-            Effect.andThen((heights) => {
+            Effect.tap((measured) =>
+              measured?.text
+                ? fileSystem.writeFileString(extractedTextPath(filePath), measured.text).pipe(
+                    Effect.catch((cause) =>
+                      Effect.logWarning("Could not save HTML render text for Find.", {
+                        attachmentId,
+                        cause,
+                      }),
+                    ),
+                  )
+                : Effect.void,
+            ),
+            Effect.andThen((measured) => {
               const reference: HtmlRenderReference = {
                 ...baseReference,
-                ...(heights === undefined ? {} : { heights }),
+                ...(measured === undefined ? {} : { heights: measured.heights }),
               };
               return mcpSessions
                 .recordHtmlRender(input.threadId, source, reference)
@@ -827,7 +843,7 @@ const make = Effect.gen(function* () {
                 ? Effect.void
                 : Effect.all(
                     [
-                      fileSystem.remove(filePath, { force: true }).pipe(Effect.ignore),
+                      removeAttachmentFiles(fileSystem, filePath).pipe(Effect.ignore),
                       mcpSessions
                         .takeHtmlRender(input.threadId, source, baseReference)
                         .pipe(Effect.ignore),

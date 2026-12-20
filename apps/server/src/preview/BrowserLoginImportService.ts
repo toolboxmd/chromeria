@@ -9,7 +9,18 @@ import type {
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 
-import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+
+export const canExportBrowserLogin = (scope: McpInvocationContext.McpInvocationScope) => {
+  const limits = McpInvocationContext.clientModeCeiling(scope.client);
+  return (
+    scope.client?.linked === true &&
+    scope.peer !== undefined &&
+    scope.thread === undefined &&
+    limits.runtimeMode === "full-access" &&
+    limits.interactionMode === "default"
+  );
+};
 
 // The tag lives apart from its layer: the MCP tools need the tag, and the layer needs the tools.
 /**

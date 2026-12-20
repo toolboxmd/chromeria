@@ -428,9 +428,9 @@ const make = Effect.gen(function* () {
         code: "parent_not_active",
         message: "Delegated tasks require an active run owned by this MCP provider session.",
       });
-    const parentModes = McpInvocationContext.intersectModes(
+    const parentModes = McpInvocationContext.applyRuntimeModeCeiling(
       parent.thread,
-      scope.authority?.ceiling,
+      scope.runtimeModeCeiling,
     );
     const { target } = input;
     const interactionMode =
@@ -623,9 +623,9 @@ const make = Effect.gen(function* () {
         });
       }
       const parentNodeId = parentRun.rootNodeId;
-      const parentModes = McpInvocationContext.intersectModes(
+      const parentModes = McpInvocationContext.applyRuntimeModeCeiling(
         parent.thread,
-        scope.authority?.ceiling,
+        scope.runtimeModeCeiling,
       );
       const { target } = input;
       const modelSelection =
@@ -1118,7 +1118,7 @@ const make = Effect.gen(function* () {
           },
           {
             expectedLinkIdentity: launch.linkIdentity,
-            pair: { parentThreadId, taskId },
+            taskId,
             onDispatch: (stage) => {
               if (stage === "sent") sentLaunches.add(taskId);
               dispatch.stage = stage;

@@ -1,18 +1,15 @@
-import {
-  registerToolEffect,
-  classifyToolEffect,
-  type McpToolEffectClassification,
-} from "./McpToolEffects.ts";
 import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2LinkOrigin } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as McpRouting from "./McpRouting.ts";
 import { checkOutsideGrant } from "./outsideGrant.ts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 import * as Struct from "effect/Struct";
@@ -21,14 +18,13 @@ import type * as Scope from "effect/Scope";
 import * as McpSchema from "effect/ai/McpSchema";
 import type * as Tool from "effect/ai/Tool";
 import type * as Toolkit from "effect/ai/Toolkit";
-
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ToolFailures from "./ToolFailures.ts";
 import {
-  allowsDirectInboundSend,
   assertFullAccessNamingLink,
   assertNotLinked,
   assertSameLink,
@@ -45,6 +41,11 @@ import {
   readCaller,
   unavailable,
 } from "./threadAccess.ts";
+import {
+  registerToolEffect,
+  classifyToolEffect,
+  type McpToolEffectClassification,
+} from "./McpToolEffects.ts";
 
 /** Private constructors only enforce types; the token also blocks runtime construction. */
 const builtHere: unique symbol = Symbol("t3/mcp/McpToolAccess/builtHere");
@@ -228,19 +229,38 @@ export const actsAsCaller = <P, A, E, R>(
     true,
   );
 
-/** Resource context need not run a provider when verified incoming authority owns the action. */
+export const checkPreviewAccess = Effect.fn("McpToolAccess.checkPreviewAccess")(function* (
+  scope: McpInvocationContext.McpInvocationScope,
+  threadId: ThreadId,
+) {
+  const denied = () =>
+    new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "The original invocation no longer has preview access.",
+    });
+  const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const threads = yield* Effect.serviceOption(Threads.ThreadManagementService);
+  if (!scope.capabilities.has("preview") || Option.isNone(settings) || Option.isNone(threads))
+    return yield* denied();
+  const thread = yield* threads.value.getThreadShell(threadId).pipe(Effect.mapError(denied));
+  if (thread === null || thread.archivedAt !== null || thread.deletedAt !== null)
+    return yield* denied();
+  const current = yield* settings.value.getSettings.pipe(Effect.mapError(denied));
+  if (!resolveProjectSettings(current, thread.projectId).settings.enableAgentBrowserAccess)
+    return yield* denied();
+});
+
+/** A destination context selected at ingress need not be running a provider. */
 export const recheckResource = Effect.fn("McpToolAccess.recheckResource")(function* (
-  intent: Parameters<PeerAuthority.PeerAuthority["Service"]["recheckInvocation"]>[1],
+  intent: "device" | "preview" | "thread-resource",
 ) {
   const scope = yield* requireThreadCaller;
   yield* refuseReadOnlyClient;
-  if (
-    scope.client?.linked === true &&
-    (scope.authority !== undefined || scope.peer !== undefined)
-  ) {
-    const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-    if (Option.isNone(authority)) return yield* unavailable();
-    return yield* authority.value.recheckInvocation(scope, intent, scope.thread.threadId);
+  if (scope.client?.linked === true && scope.peer !== undefined) {
+    if (intent !== "thread-resource" && !scope.capabilities.has(intent))
+      return yield* unavailable();
+    yield* recheckResourceContext;
+    return scope;
   }
   yield* writingCaller;
   return scope;
@@ -257,33 +277,19 @@ export const actsOnResource = <P, A, E, R>(
     true,
   );
 
-/** Rechecks staged bytes without treating a verified destination context as a provider run. */
-export const recheckAttachmentStaging = Effect.gen(function* () {
+/** Remote resources can belong to an idle destination thread. */
+export const recheckResourceContext = Effect.gen(function* () {
   const caller = yield* loadCaller();
   const { scope } = caller;
-  if (
-    scope.client?.linked === true &&
-    (scope.authority !== undefined || scope.peer !== undefined) &&
-    scope.thread !== undefined
-  ) {
+  if (scope.client?.linked === true && scope.peer !== undefined && scope.thread !== undefined) {
     if (caller.caller?.archivedAt !== null)
       return yield* new OrchestratorMcpFailure({
         code: "capability_denied",
-        message: "The attachment resource context is no longer available.",
+        message: "The resource context is no longer available.",
       });
-    const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-    if (Option.isNone(authority)) return yield* unavailable();
-    yield* authority.value.checkTarget(scope, { type: "thread", threadId: scope.thread.threadId });
+    yield* assertSameLink({ scope, caller: undefined }, caller.caller);
   } else {
     yield* assertLiveCaller(caller);
-    if (scope.authority !== undefined && scope.thread !== undefined) {
-      const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-      if (Option.isNone(authority)) return yield* unavailable();
-      yield* authority.value.checkTarget(scope, {
-        type: "thread",
-        threadId: scope.thread.threadId,
-      });
-    }
   }
 });
 
@@ -292,7 +298,7 @@ export const stagesAttachments = <P, A, E, R>(handle: (params: P) => Effect.Effe
   declare((params: P) =>
     refuseReadOnlyClient.pipe(
       Effect.andThen(readCaller()),
-      Effect.andThen(recheckAttachmentStaging),
+      Effect.andThen(recheckResourceContext),
       Effect.andThen(McpRouting.invoke(params, handle)),
     ),
   );
@@ -371,7 +377,6 @@ export const writesThreads = <P, A, E, R>(
   declare((params: P) =>
     Effect.gen(function* () {
       const caller = yield* writingCaller;
-      const tool = yield* McpRouting.CurrentTool;
       for (const threadId of McpRouting.isRemote(params, caller.scope)
         ? []
         : threads(params, caller.scope)) {
@@ -381,9 +386,7 @@ export const writesThreads = <P, A, E, R>(
           .pipe(Effect.mapError(unavailable));
         if (target !== null && target.deletedAt === null) {
           yield* assertTargetWithinLimits(caller.limits, target, caller.scope.client);
-          if (!allowsDirectInboundSend(tool?.name, params, caller, target)) {
-            yield* assertSameLink(caller, target);
-          }
+          yield* assertSameLink(caller, target);
         }
       }
       // Modes can rise after this check; the orchestrator rechecks under lock and records refusal before handlers wrap errors.
@@ -455,32 +458,27 @@ export const writesEnvironment = <P, A, E, R>(
   ) => Effect.Effect<A, E, R>,
   effect: "owned" | "external-unknown" = "owned",
 ) => {
-  const check = orchestratingCaller.pipe(
-    Effect.tap((caller) =>
-      McpRouting.CurrentTool.pipe(
-        Effect.flatMap((tool) => {
-          const origin = callerLinkOrigin(caller);
-          return (tool?.name === "t3_environment_link" || tool?.name === "t3_environment_unlink") &&
-            origin !== undefined
-            ? Effect.fail(
-                new OrchestratorMcpFailure({
-                  code: "capability_denied",
-                  message: `The caller's current authority (${origin.label}) cannot change this environment's links.`,
-                }),
-              )
-            : Effect.void;
-        }),
-      ),
-    ),
-    // A link below full access is refused by name first, as upstream does; then the peer-authority target check.
-    Effect.tap((caller) =>
-      assertFullAccessNamingLink(caller, fullAccessRequired, changesEnvironment),
-    ),
-    Effect.tap((caller) => assertNotLinked(caller, changesEnvironment)),
-  );
+  const allow = Effect.fn("McpToolAccess.allowEnvironmentWrite")(function* (caller: Caller) {
+    const tool = yield* McpRouting.CurrentTool;
+    if (tool?.name === "t3_environment_link" || tool?.name === "t3_environment_unlink") {
+      const origin = callerLinkOrigin(caller);
+      if (origin !== undefined && (origin.adopted !== true || caller.scope.client?.linked === true))
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: `This work came from ${origin.label}. Only a local caller can change this environment's links.`,
+        });
+    }
+    yield* assertFullAccessNamingLink(caller, fullAccessRequired, changesEnvironment);
+    yield* assertNotLinked(caller, changesEnvironment);
+  });
+  // Handlers check again under a thread lock, where nothing may wait for a wake's run.
+  const recheck = readCaller().pipe(Effect.tap(assertLiveCaller), Effect.tap(allow));
   return declare(
     (params: P) =>
-      check.pipe(Effect.flatMap(() => McpRouting.invoke(params, (local) => handle(local, check)))),
+      orchestratingCaller.pipe(
+        Effect.tap(allow),
+        Effect.flatMap(() => McpRouting.invoke(params, (local) => handle(local, recheck))),
+      ),
     effect,
   );
 };

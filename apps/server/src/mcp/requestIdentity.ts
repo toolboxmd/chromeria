@@ -1,8 +1,6 @@
-import { interactiveAuthority } from "../peer/PeerAuthorityRecord.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 
-export const peerRequestOwner = (scope: McpInvocationScope) =>
-  interactiveAuthority(scope.authority)?.envelope.requestOwner ?? scope.requestOwner;
+export const peerRequestOwner = (scope: McpInvocationScope) => scope.requestOwner;
 
 export const threadRequestNamespace = (environmentId: string, threadId: string): string =>
   `thread:${environmentId}:${threadId}`;
@@ -20,8 +18,5 @@ export const requestNamespace = (scope: McpInvocationScope): string => {
 export const requestGeneration = (scope: McpInvocationScope): string =>
   scope.requestGeneration ??
   peerRequestOwner(scope)?.generation ??
-  interactiveAuthority(scope.authority)?.peer.generation ??
-  (scope.authority !== undefined && "generation" in scope.authority
-    ? scope.authority.generation
-    : undefined) ??
+  scope.peer?.generation ??
   (scope.client?.linked === true ? `legacy:${scope.client.sessionId}` : "local");

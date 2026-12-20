@@ -30,10 +30,6 @@ import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as WatchHandlers from "../mcp/toolkits/preview/watchHandlers.ts";
 import { PreviewWatchToolkit } from "../mcp/toolkits/preview/tools.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
-import * as Projections from "../orchestration-v2/ProjectionStore.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
-import * as PeerLinks from "../peer/PeerLinks.ts";
-import * as ServerSecrets from "../auth/ServerSecretStore.ts";
 import * as Database from "../persistence/Sqlite.ts";
 import * as ServerConfig from "../config.ts";
 import * as Environment from "../environment/ServerEnvironment.ts";
@@ -100,7 +96,6 @@ const fixture = () =>
     });
     const deps = Layer.mergeAll(
       Layer.mock(Threads.ThreadManagementService)(shells),
-      Layer.mock(Projections.ProjectionStoreV2)(shells),
       settings,
       environment,
       settlementLayer,
@@ -122,15 +117,10 @@ const fixture = () =>
       Layer.mock(Vault.CredentialVault)({ uris: () => Effect.succeed([]) }),
       Layer.mock(SecretRequests.SecretRequests)({}),
     ).pipe(Layer.provideMerge(Database.layerMemory));
-    const authority = PeerAuthority.layer.pipe(
-      Layer.provideMerge(PeerLinks.layer),
-      Layer.provideMerge(ServerSecrets.layer),
-      Layer.provideMerge(deps),
-    );
     const native = ServerBrowser.layer.pipe(
       Layer.provideMerge(PreviewAgentActivity.layer),
       Layer.provideMerge(Broker.layer),
-      Layer.provideMerge(authority),
+      Layer.provideMerge(deps),
       Layer.provideMerge(
         ServerConfig.layerTest(process.cwd(), { prefix: "page-watch-synthetic-" }),
       ),
@@ -246,10 +236,6 @@ integration(
         yield* settleThread(threadId);
         const browser = f.browser;
         const readMethod = browser.readWatch!;
-        const authority = Context.get(f.context, PeerAuthority.PeerAuthority);
-        expect(
-          (yield* Effect.result(authority.recheckInvocation(scope, "preview", threadId)))._tag,
-        ).toBe("Failure");
         const pages = testPages.filter((p) => !p.isClosed());
         const counterPage = yield* Effect.promise(async () => {
           for (const page of pages)

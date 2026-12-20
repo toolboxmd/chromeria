@@ -1,7 +1,3 @@
-import * as PeerLinkEvents from "../peer/PeerLinkEvents.ts";
-import * as RemoteSecretPersistence from "../secrets/remoteSecretPersistence.ts";
-import * as SqlClient from "effect/sql/SqlClient";
-import * as Option from "effect/Option";
 import {
   CommandId,
   MessageId,
@@ -18,12 +14,14 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
-
 import { forkParked } from "../serverActivation.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as PeerLinkEvents from "../peer/PeerLinkEvents.ts";
+import * as RemoteSecretPersistence from "../secrets/remoteSecretPersistence.ts";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Option from "effect/Option";
 
 export class DelegatedTaskQuestionReactor extends Context.Service<
   DelegatedTaskQuestionReactor,
@@ -97,7 +95,7 @@ const make = Effect.gen(function* () {
             Effect.logWarning("Remote secret retirement reconciliation remains pending", { cause }),
           ),
         );
-        if (Option.isSome(links)) yield* links.value.automationChanged;
+        if (Option.isSome(links)) yield* links.value.changed;
       }
       if (event.type === "run.updated") {
         if (!["completed", "failed", "waiting"].includes(event.payload.status)) return;

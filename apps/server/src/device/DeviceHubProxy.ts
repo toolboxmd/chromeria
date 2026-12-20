@@ -4,7 +4,7 @@ import * as Deferred from "effect/Deferred";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
+import { viewerAccess } from "../assets/LinkedResourceAccess.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import type * as Invocation from "../mcp/McpInvocationContext.ts";
@@ -150,7 +150,7 @@ type DeviceViewerBinding =
       readonly origin: string;
       access: DeviceViewerAccess;
       readonly input: DeviceViewerOpenInput;
-      readonly envelope: import("@t3tools/contracts/peerAuthority").PeerAuthorityEnvelope;
+      readonly generation: string;
     };
 export class DeviceViewers extends Context.Service<
   DeviceViewers,
@@ -198,7 +198,7 @@ export const layerViewers = Layer.effect(
     const devices = yield* DeviceService.DeviceService;
     const sessions = yield* SessionStore.SessionStore;
     const environment = yield* ServerEnvironment.ServerEnvironment;
-    const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
+    const access = yield* viewerAccess;
     const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
     const peers = yield* Effect.serviceOption(PeerMcpClient.PeerMcpClient);
     const lifetime = yield* Scope.Scope;
@@ -220,7 +220,7 @@ export const layerViewers = Layer.effect(
           ? peers.value
               .closeDeviceViewer({
                 environmentId: binding.input.resource.environmentId,
-                generation: binding.envelope.generation,
+                generation: binding.generation,
                 viewerId: binding.access.viewerId,
               })
               .pipe(
@@ -302,23 +302,22 @@ export const layerViewers = Layer.effect(
         (scope !== undefined &&
           (binding.type !== "incoming" ||
             scope.peer?.generation !== binding.scope.peer?.generation ||
-            scope.authority?.id !== binding.scope.authority?.id))
+            scope.peer?.environmentId !== binding.scope.peer?.environmentId))
       )
         return yield* new OrchestratorMcpFailure({
           code: "capability_denied",
           message: "The exact original device viewer cannot be renewed.",
         });
       const check = Effect.gen(function* () {
-        if (bindings.get(input.viewerId!) !== entry || entry.retiring || Option.isNone(authority))
+        if (bindings.get(input.viewerId!) !== entry || entry.retiring)
           return yield* new OrchestratorMcpFailure({
             code: "capability_denied",
             message: "The device viewer was retired.",
           });
         if (binding.type === "incoming") {
-          yield* authority.value.recheckDeviceViewer(binding.scope, binding.input);
+          yield* access.incoming(binding.scope, binding.input);
           yield* devices.authorizeViewer(binding.input.resource);
-          yield* authority.value.recheckDeviceViewer(binding.scope, binding.input);
-        } else yield* authority.value.checkRecord(binding.envelope.recordId);
+        } else yield* access.outgoing(binding.input, binding.generation);
       });
       yield* check;
       if (binding.type === "outgoing") {
@@ -329,7 +328,7 @@ export const layerViewers = Layer.effect(
           });
         const remote = yield* peers.value.openDeviceViewer({
           request: { ...binding.input, viewerId: binding.access.viewerId },
-          authority: binding.envelope,
+          generation: binding.generation,
         });
         yield* check;
         if (remote.access.viewerId !== binding.access.viewerId || remote.origin !== binding.origin)
@@ -344,8 +343,7 @@ export const layerViewers = Layer.effect(
           sessionId,
           ...binding.input,
           viewerId: input.viewerId!,
-          generation:
-            binding.type === "incoming" ? binding.generation : binding.envelope.generation,
+          generation: binding.generation,
         })
         .pipe(
           Effect.mapError(
@@ -384,7 +382,6 @@ export const layerViewers = Layer.effect(
             message: "This native client cannot perform that device viewer operation.",
           });
         if (
-          Option.isNone(authority) ||
           Option.isNone(links) ||
           Option.isNone(peers) ||
           peers.value.openDeviceViewer === undefined
@@ -408,19 +405,14 @@ export const layerViewers = Layer.effect(
             hostId: input.resource.hostId,
             reason: "The device viewer environment is not linked.",
           });
-        const envelope = yield* authority.value.prepareDeviceViewer(
-          session.sessionId,
-          input.resource.environmentId,
-          link.value.launchIdentity,
-          input,
-        );
+        const generation = link.value.launchIdentity;
         const remote = yield* peers.value.openDeviceViewer({
           request: input,
-          authority: envelope,
+          generation,
         });
-        const binding: DeviceViewerBinding = { type: "outgoing", ...remote, input, envelope };
-        return yield* authority.value.checkRecord(envelope.recordId).pipe(
-          Effect.andThen(issue(session.sessionId, input, envelope.generation, binding)),
+        const binding: DeviceViewerBinding = { type: "outgoing", ...remote, input, generation };
+        return yield* access.outgoing(input, generation).pipe(
+          Effect.andThen(issue(session.sessionId, input, generation, binding)),
           Effect.onError(() => closeRemote(binding).pipe(Effect.asVoid)),
         );
       }),
@@ -429,16 +421,19 @@ export const layerViewers = Layer.effect(
         return yield* retire(viewerId);
       }),
       accept: Effect.fn("DeviceHubProxy.accept")(function* (scope, input) {
-        if (Option.isNone(authority) || scope.client?.linked !== true || scope.peer === undefined)
+        if (
+          scope.client?.linked !== true ||
+          scope.peer === undefined ||
+          input.resource.environmentId !== here
+        )
           return yield* new OrchestratorMcpFailure({
             code: "capability_denied",
-            message: "The device viewer needs its original authenticated peer authority.",
+            message: "The device viewer needs an authenticated peer link.",
           });
         if (input.viewerId !== undefined)
           return yield* renew(AuthSessionId.make(scope.client.sessionId), input, scope);
-        yield* authority.value.recheckDeviceViewer(scope, input);
+        yield* access.incoming(scope, input);
         yield* devices.authorizeViewer(input.resource);
-        yield* authority.value.recheckDeviceViewer(scope, input);
         const generation = scope.peer.generation;
         return yield* issue(AuthSessionId.make(scope.client.sessionId), input, generation, {
           type: "incoming",
@@ -457,28 +452,18 @@ export const layerViewers = Layer.effect(
             });
           return { origin: (yield* devices.authorizeViewer(input.resource)).hub.origin };
         }
-        if (Option.isNone(authority))
-          return yield* new OrchestratorMcpFailure({
-            code: "capability_denied",
-            message: "Current device viewer authority is unavailable.",
-          });
-        if (binding.type === "incoming") {
-          if (generation !== binding.generation)
-            return yield* new OrchestratorMcpFailure({
-              code: "capability_denied",
-              message: "The device viewer generation changed.",
-            });
-          yield* authority.value.recheckDeviceViewer(binding.scope, binding.input);
-          const ready = yield* devices.authorizeViewer(binding.input.resource);
-          yield* authority.value.recheckDeviceViewer(binding.scope, binding.input);
-          return { origin: ready.hub.origin };
-        }
-        if (generation !== binding.envelope.generation)
+        if (generation !== binding.generation)
           return yield* new OrchestratorMcpFailure({
             code: "capability_denied",
             message: "The device viewer generation changed.",
           });
-        yield* authority.value.checkRecord(binding.envelope.recordId);
+        if (binding.type === "incoming") {
+          yield* access.incoming(binding.scope, binding.input);
+          const ready = yield* devices.authorizeViewer(binding.input.resource);
+          yield* access.incoming(binding.scope, binding.input);
+          return { origin: ready.hub.origin };
+        }
+        yield* access.outgoing(binding.input, binding.generation);
         return {
           origin: `${binding.origin}${DeviceService.DEVICE_HUB_ROUTE_PREFIX}`,
           ticket: binding.access.ticket,

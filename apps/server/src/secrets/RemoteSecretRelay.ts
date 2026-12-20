@@ -5,12 +5,11 @@ import { requestGeneration, requestNamespace } from "../mcp/requestIdentity.ts";
 import { requestInputDigest } from "../mcp/McpRequestReceipts.ts";
 import { AuthSessionId, type EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
-import {
-  remoteSecretIntent,
-  type RemoteSecretCreate,
-  type RemoteSecretDestination,
-  type RemoteSecretControl,
-  type RemoteSecretHandle,
+import type {
+  RemoteSecretCreate,
+  RemoteSecretDestination,
+  RemoteSecretControl,
+  RemoteSecretHandle,
 } from "@t3tools/contracts/remoteSecret";
 import type { SecretRequestAnswerInput } from "@t3tools/contracts/secretRequest";
 import * as Clock from "effect/Clock";
@@ -23,7 +22,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import { canonicalRequest } from "../mcp/McpRequestReceipts.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
+import { rejectMcpClientAudience } from "../auth/EnvironmentAuth.ts";
+import * as DateTime from "effect/DateTime";
+import * as PeerLinkEvents from "../peer/PeerLinkEvents.ts";
 import * as Links from "../peer/PeerLinks.ts";
 import * as Peers from "../peer/PeerMcpClient.ts";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -52,7 +54,6 @@ interface Obligation {
   turn_item_id: string;
   origin_json: string;
   create_json: string;
-  authority_json: string;
   attempt_id: string;
   pending: number;
   ack_json: string | null;
@@ -86,7 +87,9 @@ export class RemoteSecretRelay extends Context.Service<
   }
 >()("t3/secrets/RemoteSecretRelay") {}
 const make = Effect.gen(function* () {
-  const authority = yield* PeerAuthority.PeerAuthority;
+  const events = yield* Effect.serviceOption(PeerLinkEvents.PeerLinkEvents);
+  const notify = Option.isSome(events) ? events.value.changed : Effect.void;
+  const sessions = yield* AuthSessions.AuthSessionRepository;
   const links = yield* Links.PeerLinks;
   const peers = yield* Peers.PeerMcpClient;
   const sql = yield* SqlClient.SqlClient;
@@ -96,7 +99,6 @@ const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
     generation: string,
     input?: {
-      authority?: import("@t3tools/contracts/peerAuthority").PeerAuthorityEnvelope;
       origin?: import("@t3tools/contracts/remoteSecret").RemoteSecretOrigin;
       body: RemoteSecretControl;
     },
@@ -144,46 +146,26 @@ const make = Effect.gen(function* () {
         const link = yield* links.get(destination).pipe(Effect.mapError(unavailable));
         if (Option.isNone(link) || scope.thread === undefined) return yield* denied();
         yield* control(destination, link.value.launchIdentity);
-        const legacy =
-          (yield* links.resolve(destination).pipe(Effect.mapError(unavailable))).capabilities
-            .peerAuthority === 1;
-        const envelope = legacy
-          ? yield* authority.prepare(
-              scope,
-              destination,
-              link.value.launchIdentity,
-              "remote_secret",
-              remoteSecretIntent(input),
-              limits,
-              undefined,
-              false,
-              true,
-            )
-          : undefined;
-        let origin: import("@t3tools/contracts/remoteSecret").RemoteSecretOrigin;
-        if (envelope !== undefined) origin = yield* authority.secretOrigin(envelope.recordId);
-        else {
-          const [current] = yield* sql<{
-            run_id: import("@t3tools/contracts/baseSchemas").RunId;
-          }>`SELECT r.run_id FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
+        const [current] = yield* sql<{
+          run_id: import("@t3tools/contracts/baseSchemas").RunId;
+        }>`SELECT r.run_id FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
             WHERE r.thread_id=${scope.thread.threadId} AND r.status IN ('preparing','starting','running') AND t.deleted_at IS NULL AND t.archived_at IS NULL ORDER BY r.ordinal DESC LIMIT 1`.pipe(
-            Effect.mapError(unavailable),
-          );
-          if (
-            current === undefined ||
-            limits.runtimeMode !== "full-access" ||
-            limits.interactionMode !== "default"
-          )
-            return yield* denied();
-          origin = {
-            threadId: scope.thread.threadId,
-            runId: current.run_id,
-            namespace: requestNamespace(scope),
-            generation: `${requestGeneration(scope)}:${link.value.launchIdentity}`,
-          };
-        }
+          Effect.mapError(unavailable),
+        );
+        if (
+          current === undefined ||
+          limits.runtimeMode !== "full-access" ||
+          limits.interactionMode !== "default"
+        )
+          return yield* denied();
+        const origin = {
+          threadId: scope.thread.threadId,
+          runId: current.run_id,
+          namespace: requestNamespace(scope),
+          generation: `${requestGeneration(scope)}:${link.value.launchIdentity}`,
+        };
         const reply = yield* control(destination, link.value.launchIdentity, {
-          ...(envelope === undefined ? { origin } : { authority: envelope }),
+          origin,
           body: input,
         });
         if (reply === undefined || reply.handle.environmentId !== destination)
@@ -201,11 +183,11 @@ const make = Effect.gen(function* () {
           const attemptId = Hex.encode(
             yield* crypto.randomBytes(16).pipe(Effect.mapError(unavailable)),
           );
-          yield* sql`INSERT INTO remote_secret_obligations (request_id,environment_id,generation,thread_id,run_id,turn_item_id,origin_json,create_json,authority_json,attempt_id,expires_at) VALUES (${reply.handle.requestId},${destination},${link.value.launchIdentity},${scope.thread.threadId},${origin.runId},${turnItemId},${canonicalRequest(origin)},${canonicalRequest(input)},${canonicalRequest(envelope ?? null)},${attemptId},${(yield* Clock.currentTimeMillis) + 24 * 60 * 60 * 1000})`.pipe(
+          yield* sql`INSERT INTO remote_secret_obligations (request_id,environment_id,generation,thread_id,run_id,turn_item_id,origin_json,create_json,authority_json,attempt_id,expires_at) VALUES (${reply.handle.requestId},${destination},${link.value.launchIdentity},${scope.thread.threadId},${origin.runId},${turnItemId},${canonicalRequest(origin)},${canonicalRequest(input)},'null',${attemptId},${(yield* Clock.currentTimeMillis) + 24 * 60 * 60 * 1000})`.pipe(
             Effect.mapError(unavailable),
           );
         }
-        yield* authority.notifyAutomationChanges;
+        yield* notify;
         return { ...reply.handle, environmentLabel: link.value.label, projectId: input.projectId };
       },
     ),
@@ -228,19 +210,16 @@ const make = Effect.gen(function* () {
         answer: input.answer.type,
         ...(values[0] === undefined ? {} : { value: values[0] }),
       };
-      const envelope = yield* authority.prepareSecretAnswer(
-        sessionId,
-        row.environment_id,
-        row.generation,
-        body,
-      );
-      const reply = yield* control(row.environment_id, row.generation, {
-        ...((yield* links.resolve(row.environment_id).pipe(Effect.mapError(unavailable)))
-          .capabilities.peerAuthority === 1
-          ? { authority: envelope }
-          : {}),
-        body,
-      });
+      const session = yield* sessions.getById({ sessionId }).pipe(Effect.mapError(unavailable));
+      if (
+        Option.isNone(session) ||
+        session.value.revokedAt !== null ||
+        DateTime.isLessThanOrEqualTo(session.value.expiresAt, yield* DateTime.now) ||
+        !session.value.scopes.includes("orchestration:operate")
+      )
+        return yield* denied();
+      yield* rejectMcpClientAudience(session.value).pipe(Effect.mapError(denied));
+      const reply = yield* control(row.environment_id, row.generation, { body });
       if (
         reply === undefined ||
         !["saved", "reserved", "consumed", "declined"].includes(reply.status)
@@ -252,7 +231,7 @@ const make = Effect.gen(function* () {
       yield* sql`UPDATE remote_secret_obligations SET pending=1 WHERE thread_id=${threadId} AND turn_item_id=${turnItemId} AND ack_json IS NULL`.pipe(
         Effect.mapError(unavailable),
       );
-      yield* authority.notifyAutomationChanges;
+      yield* notify;
     }),
     handle: Effect.fn("RemoteSecretRelay.handle")(function* (threadId, turnItemId) {
       const row = yield* owned(threadId, turnItemId);
@@ -261,4 +240,4 @@ const make = Effect.gen(function* () {
     }),
   });
 });
-export const layer = Layer.effect(RemoteSecretRelay, make);
+export const layer = Layer.effect(RemoteSecretRelay, make).pipe(Layer.provide(AuthSessions.layer));

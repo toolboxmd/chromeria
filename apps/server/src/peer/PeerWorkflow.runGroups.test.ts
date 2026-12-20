@@ -1,7 +1,5 @@
-import { layerFixtureHostServices } from "./PeerAuthority.workflow.fixture.ts";
-vi.mock("effect/Queue", { spy: true });
+import { layerFixtureHostServices } from "./PeerWorkflow.fixture.ts";
 
-import { vi } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { CommandId, NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -39,7 +37,7 @@ import {
   seedParent,
   seedPending369,
   type Node,
-} from "./PeerAuthority.workflow.fixture.ts";
+} from "./PeerWorkflow.fixture.ts";
 
 const decodeGroup = Schema.decodeUnknownEffect(OrchestratorMcpRunGroupResult);
 
@@ -53,8 +51,8 @@ const pair = Effect.fn("runGroups.pair")(function* (
   name: string,
   options?: Parameters<typeof makeNode>[2],
 ) {
-  const b = yield* makeNode(descriptorOf(`${name}-b`, "B", { peerAuthority: 1 }), "disk", options);
-  const a = yield* makeNode(descriptorOf(`${name}-a`, "A", { peerAuthority: 1 }), "disk", options);
+  const b = yield* makeNode(descriptorOf(`${name}-b`, "B"), "disk", options);
+  const a = yield* makeNode(descriptorOf(`${name}-a`, "A"), "disk", options);
   yield* linkTo(a.links, b, "full-access");
   yield* a.fixtureSettings.updateSettings({
     prismRoles: { reviewer: { run: 2 } },
@@ -1079,15 +1077,26 @@ it.live(
     Effect.scoped(
       Effect.gen(function* () {
         const { a, b, parentId } = yield* pair("rg-read");
-        const plain = yield* a.forwarding.call(
-          caller(a, parentId),
-          OrchestratorToolkit.tools.orchestrator_capabilities,
-          b.environmentId,
-          {},
-        );
+        const discover = () =>
+          a.forwarding.call(
+            caller(a, parentId),
+            OrchestratorToolkit.tools.orchestrator_capabilities,
+            b.environmentId,
+            {},
+          );
+        const plain = yield* discover();
         expect(plain.runGroupColors).toBe(1);
         expect(plain.prismColors).toBeUndefined();
         expect(plain.providers.length).toBeGreaterThan(0);
+        // PR 2 importers look for this flag when the caller omits sourceEnvironmentId.
+        expect(plain.browserExport).toBe(true);
+        yield* a.threads.dispatch({
+          type: "thread.runtime-mode.set",
+          threadId: parentId,
+          commandId: CommandId.make("rg-read-lower"),
+          runtimeMode: "auto",
+        });
+        expect((yield* discover()).browserExport).not.toBe(true);
       }),
     ).pipe(Effect.provide(services)),
 );

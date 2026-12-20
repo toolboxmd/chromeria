@@ -1,8 +1,7 @@
 import * as AssetSigner from "../assets/AssetSigner.ts";
 import * as Redacted from "effect/Redacted";
-import { layerFixtureHostServices } from "./PeerAuthority.workflow.fixture.ts";
-import { nativeRpcCall, sendResult, native383RpcGroups } from "./PeerAuthority.workflow.fixture.ts";
-import { PeerDispatchAuthority } from "./peerEffectAuthority.ts";
+import { layerFixtureHostServices } from "./PeerWorkflow.fixture.ts";
+import { nativeRpcCall, sendResult, native383RpcGroups } from "./PeerWorkflow.fixture.ts";
 import {
   instanceId,
   selection,
@@ -19,7 +18,6 @@ import {
   caller,
   json,
   decodeLaunchReceipt,
-  narrowConsent,
   nativeCall,
   decodePendingWsReply,
   decodeDeviceViewerAccess,
@@ -44,7 +42,7 @@ import {
   decodeTyped383Example,
   decodeTyped383Target,
   nativeInvalidParams,
-} from "./PeerAuthority.workflow.fixture.ts";
+} from "./PeerWorkflow.fixture.ts";
 import { WsRpcGroup } from "@t3tools/contracts/rpc";
 import * as Tracer from "effect/Tracer";
 import { HtmlRenderToolkit } from "../mcp/toolkits/html/tools.ts";
@@ -71,7 +69,6 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PeerAttachmentReference } from "@t3tools/contracts/peerAttachmentReference";
-import { uniformPeerGrant } from "@t3tools/contracts/peerAuthority";
 import {
   PreviewViewerResource,
   PreviewViewerAccess,
@@ -393,7 +390,7 @@ it.live(
 );
 
 it.live.each(["device_open", "device_execute"] as const)(
-  "typed383-preflight: %s rechecks the original grant after host inspection before replay or fresh effects",
+  "typed383-preflight: %s rechecks destination settings after host inspection before replay or fresh effects",
   (operation) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -415,15 +412,16 @@ it.live.each(["device_open", "device_execute"] as const)(
         const key = operation === "device_open" ? "preflight-opening" : "preflight-snapshot";
         const completed = yield* invoke(key);
         expect(completed.isError, json(completed)).not.toBe(true);
-        const grant = (yield* b.authority.grants)[0]!;
         const armed = yield* Ref.make(false);
         yield* Ref.set(
           b.deviceSummaryHook,
           Effect.gen(function* () {
             if ((yield* RequestReceipts.CurrentOperation)?.tool !== operation) return;
             if (!(yield* Ref.getAndSet(armed, false))) return;
-            // External host inspection completes only after the real grant changes.
-            yield* b.authority.setGrant({ ...grant, device: false }).pipe(Effect.orDie);
+            // Disable device access during the host inspection.
+            yield* b.fixtureSettings
+              .updateSettings({ enableAgentDeviceAccess: false })
+              .pipe(Effect.orDie);
           }),
         );
         for (const nextKey of [key, `${key}-fresh`]) {
@@ -433,7 +431,7 @@ it.live.each(["device_open", "device_execute"] as const)(
           expect(denied.isError, json(denied)).toBe(true);
           expect(yield* Ref.get(armed)).toBe(false);
           expect(yield* footprint()).toEqual(before);
-          yield* b.authority.setGrant({ ...grant, device: true });
+          yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: true });
           expect((yield* invoke(key)).structuredContent).toEqual(completed.structuredContent);
           expect(yield* footprint()).toEqual(before);
         }
@@ -553,8 +551,8 @@ it.live(
           threadId: parent,
           runtimeMode: "full-access",
         });
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.auth.revokeSession(grant.sessionId);
+        const linkSession = (yield* b.linkedSessions)[0]!;
+        yield* b.auth.revokeSession(linkSession.sessionId);
         for (const key of [input.clientRequestId, "typed383-revoked-fresh"])
           expect(
             (yield* nativeCall(a, parent, "device_execute", { ...input, clientRequestId: key }))
@@ -573,7 +571,7 @@ it.live(
 );
 
 it.live(
-  "typed383-wait: original source mode changes while the native command lock is held deny queued effects",
+  "typed383-wait: the destination rechecks device access after waiting for the native command lock",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -618,25 +616,24 @@ it.live(
           // No semaphore, service, authority or policy method is mocked or injected.
           yield* Deferred.await(queued);
           const before = yield* footprint();
-          yield* a.threads.dispatch({
-            type: "thread.runtime-mode.set",
-            commandId: CommandId.make("lock-source-plan"),
-            threadId: parent,
-            runtimeMode: "auto",
-          });
+          yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: false });
           yield* Deferred.succeed(release, undefined);
           expect((yield* Fiber.join(first)).isError).not.toBe(true);
           const denied = yield* Fiber.join(second);
           expect(denied.isError, json(denied)).toBe(true);
           expect(yield* footprint()).toEqual(before);
           expect(b.deviceProcessCalls.filter((call) => call.args[1] === "fill")).toHaveLength(0);
-          yield* a.threads.dispatch({
-            type: "thread.runtime-mode.set",
-            commandId: CommandId.make("lock-source-restore"),
-            threadId: parent,
-            runtimeMode: "full-access",
-          });
-          expect((yield* nativeCall(a, parent, "device_execute", input)).isError).not.toBe(true);
+          yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: true });
+          const restored = yield* decodeTyped383Open(
+            (yield* open("restored-open")).structuredContent,
+          );
+          expect(
+            (yield* nativeCall(a, parent, "device_execute", {
+              ...input,
+              target: restored.target,
+              clientRequestId: "lock-restored",
+            })).isError,
+          ).not.toBe(true);
           expect(b.deviceProcessCalls.filter((call) => call.args[1] === "fill")).toHaveLength(1);
         }).pipe(Effect.withTracer(tracer), Effect.withTracerEnabled(true));
       }),
@@ -974,7 +971,7 @@ it.live(
 );
 
 it.live(
-  "typed383-effects: native grant retirement after click prevents fill and uncertain replay never repeats work",
+  "typed383-effects: native access retirement after click prevents fill and uncertain replay never repeats work",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -982,10 +979,11 @@ it.live(
         const opened = yield* open("retire-open");
         expect(opened.isError, json(opened)).not.toBe(true);
         const { target } = yield* decodeTyped383Target(opened.structuredContent);
-        const grant = (yield* b.authority.grants)[0]!;
         yield* Ref.set(b.deviceProcessHook, (call) =>
           call.args[1] === "click"
-            ? b.authority.setGrant({ ...grant, device: false }).pipe(Effect.asVoid, Effect.orDie)
+            ? b.fixtureSettings
+                .updateSettings({ enableAgentDeviceAccess: false })
+                .pipe(Effect.asVoid, Effect.orDie)
             : Effect.void,
         );
         const input = {
@@ -1005,7 +1003,7 @@ it.live(
         expect(json(failed)).toContain("outcome_unknown");
         expect(b.deviceProcessCalls.filter((call) => call.args[1] === "click")).toHaveLength(1);
         expect(b.deviceProcessCalls.filter((call) => call.args[1] === "fill")).toHaveLength(0);
-        yield* b.authority.setGrant({ ...grant, device: true });
+        yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: true });
         yield* Ref.set(b.deviceProcessHook, () => Effect.void);
         const before = b.deviceProcessCalls.length;
         const replay = yield* nativeCall(a, parent, "device_execute", input);
@@ -1023,70 +1021,68 @@ it.live(
     ),
 );
 
-it.live(
-  "typed383-source-policy: actual originating project policy retirement prevents the next batch effect",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { a, b, parent, route, open } = yield* typed383Pair(
-          "typed383-source-policy",
-          false,
-          true,
-        );
-        const opened = yield* open("source-policy-open");
-        expect(opened.isError, json(opened)).not.toBe(true);
-        const { target } = yield* decodeTyped383Open(opened.structuredContent);
-        const original = yield* a.fixtureSettings.getSettings;
-        yield* Ref.set(b.deviceProcessHook, (call) =>
-          call.args[1] === "click"
-            ? a.fixtureSettings
-                .updateSettings({
-                  projectSettingsOverrides: {
-                    ...original.projectSettingsOverrides,
-                    [a.project.id]: { enableAgentDeviceAccess: false },
-                  },
-                })
-                .pipe(Effect.asVoid, Effect.orDie)
-            : Effect.void,
-        );
-        const input = {
-          ...route,
-          target,
-          clientRequestId: "source-policy-batch",
-          command: {
-            type: "batch",
-            steps: [
-              { type: "click", ref: "@e1" },
-              { type: "fill", ref: "@e1", text: "must not dispatch" },
-            ],
-          },
-        };
-        const denied = yield* nativeCall(a, parent, "device_execute", input);
-        expect(denied.isError, json(denied)).toBe(true);
-        expect(json(denied)).toContain("outcome_unknown");
-        expect(b.deviceProcessCalls.filter((call) => call.args[1] === "click")).toHaveLength(1);
-        expect(b.deviceProcessCalls.filter((call) => call.args[1] === "fill")).toHaveLength(0);
-        expect(
-          (yield* a.fixtureSettings.getSettings).projectSettingsOverrides[a.project.id],
-        ).toMatchObject({ enableAgentDeviceAccess: false });
-        yield* a.fixtureSettings.updateSettings({
-          projectSettingsOverrides: original.projectSettingsOverrides,
-        });
-        yield* Ref.set(b.deviceProcessHook, () => Effect.void);
-        const before = b.deviceProcessCalls.length;
-        const replay = yield* nativeCall(a, parent, "device_execute", input);
-        expect(replay.isError, json(replay)).toBe(true);
-        expect(json(replay)).toContain("outcome_unknown");
-        expect(b.deviceProcessCalls).toHaveLength(before);
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.merge(NodeServices.layer, layerFixtureHostServices),
-          FetchHttpClient.layer,
-        ),
+it.live("typed383: destination project policy retirement prevents the next batch effect", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, b, parent, route, open } = yield* typed383Pair(
+        "typed383-source-policy",
+        false,
+        true,
+      );
+      const opened = yield* open("source-policy-open");
+      expect(opened.isError, json(opened)).not.toBe(true);
+      const { target } = yield* decodeTyped383Open(opened.structuredContent);
+      const original = yield* b.fixtureSettings.getSettings;
+      yield* Ref.set(b.deviceProcessHook, (call) =>
+        call.args[1] === "click"
+          ? b.fixtureSettings
+              .updateSettings({
+                projectSettingsOverrides: {
+                  ...original.projectSettingsOverrides,
+                  [b.project.id]: { enableAgentDeviceAccess: false },
+                },
+              })
+              .pipe(Effect.asVoid, Effect.orDie)
+          : Effect.void,
+      );
+      const input = {
+        ...route,
+        target,
+        clientRequestId: "source-policy-batch",
+        command: {
+          type: "batch",
+          steps: [
+            { type: "click", ref: "@e1" },
+            { type: "fill", ref: "@e1", text: "must not dispatch" },
+          ],
+        },
+      };
+      const denied = yield* nativeCall(a, parent, "device_execute", input);
+      expect(denied.isError, json(denied)).toBe(true);
+      expect(json(denied)).toContain("outcome_unknown");
+      expect(b.deviceProcessCalls.filter((call) => call.args[1] === "click")).toHaveLength(1);
+      expect(b.deviceProcessCalls.filter((call) => call.args[1] === "fill")).toHaveLength(0);
+      expect(
+        (yield* b.fixtureSettings.getSettings).projectSettingsOverrides[b.project.id],
+      ).toMatchObject({ enableAgentDeviceAccess: false });
+      yield* b.fixtureSettings.updateSettings({
+        projectSettingsOverrides: original.projectSettingsOverrides,
+      });
+      yield* Ref.set(b.deviceProcessHook, () => Effect.void);
+      const before = b.deviceProcessCalls.length;
+      const replay = yield* nativeCall(a, parent, "device_execute", input);
+      expect(replay.isError, json(replay)).toBe(true);
+      expect(json(replay)).toContain("outcome_unknown");
+      expect(b.deviceProcessCalls).toHaveLength(before);
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.merge(NodeServices.layer, layerFixtureHostServices),
+        FetchHttpClient.layer,
       ),
     ),
+  ),
 );
 
 it.live("typed383-core: wrong installed runtime or missing pin refuses without preparation", () =>
@@ -1214,22 +1210,18 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("typed383-old-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true, deviceOwner: true },
-        );
+        const a = yield* makeNode(descriptorOf("typed383-old-a", "A"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+          deviceOwner: true,
+        });
         yield* Effect.addFinalizer(() => assertTyped383SourceIdle(a));
-        const b = yield* makeNode(
-          descriptorOf("typed383-old-b", "B", { peerAuthority: 1 }),
-          "disk",
-          {
-            productionKernel: true,
-            attachmentRequests: true,
-            preferencesOwner: true,
-            deviceOwner: true,
-          },
-        );
+        const b = yield* makeNode(descriptorOf("typed383-old-b", "B"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+          preferencesOwner: true,
+          deviceOwner: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("typed383-old-parent");
         yield* seedParent(a, parent);
@@ -1243,8 +1235,6 @@ it.live(
         expect(launch.isError, json(launch)).not.toBe(true);
         const child = (yield* decodeLaunchReceipt(launch.structuredContent)).threadId;
         yield* activate(b, child);
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, device: true });
         const sessions = yield* b.fixtureDevice!.sessionsForThread(child);
         // Launch and pair were accepted by the modern owner. Reconstruct the actual
         // same-database transport without request/staging owners before the device call.
@@ -1300,7 +1290,6 @@ it.live(
         };
         expect((yield* nativeCall(a, parent, "device_execute", original)).isError).not.toBe(true);
         const oldLink = yield* a.links.resolve(b.environmentId);
-        const oldGrant = (yield* b.authority.grants)[0]!;
         const before = yield* footprint();
         yield* a.links.unlink(b.environmentId);
         yield* linkTo(a.links, b, "full-access");
@@ -1310,12 +1299,6 @@ it.live(
           environmentId: b.environmentId,
         });
         expect(enrolled.isError, json(enrolled)).not.toBe(true);
-        const replacementGrant = (yield* b.authority.grants).find(
-          (grant) => grant.sessionId !== oldGrant.sessionId,
-        );
-        if (replacementGrant === undefined)
-          return yield* Effect.die("Expected a real newly paired grant");
-        yield* b.authority.setGrant({ ...replacementGrant, device: true });
         // The old exact context and old completed action must fail under current link authority.
         for (const key of [original.clientRequestId, "typed383-generation-old-fresh"])
           expect(
@@ -1380,16 +1363,12 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("device382", "Isolated devices", { peerAuthority: 1 }),
-          "disk",
-          {
-            productionKernel: true,
-            attachmentRequests: true,
-            preferencesOwner: true,
-            deviceOwner: true,
-          },
-        );
+        const node = yield* makeNode(descriptorOf("device382", "Isolated devices"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+          preferencesOwner: true,
+          deviceOwner: true,
+        });
         const parent = ThreadId.make("device382-parent");
         yield* seedParent(node, parent);
         const devices = node.fixtureDevice;
@@ -1478,20 +1457,17 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("png382-source", "PNG source", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("png382-destination", "PNG destination", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const a = yield* makeNode(descriptorOf("png382-source", "PNG source"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
+        const b = yield* makeNode(descriptorOf("png382-destination", "PNG destination"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("png382-parent");
         yield* seedParent(a, parent);
-        yield* narrowConsent(a, parent, b);
         const launch = yield* nativeCall(a, parent, "t3_thread_launch", {
           environmentId: b.environmentId,
           projectId: b.project.id,
@@ -1503,8 +1479,7 @@ it.live(
         expect(launch.isError, json(launch)).not.toBe(true);
         const child = (yield* decodeLaunchReceipt(launch.structuredContent)).threadId;
         yield* activate(b, child);
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
+        const linkSession = (yield* b.linkedSessions)[0]!;
         const connected = yield* Deferred.make<void>();
         const png = Buffer.from(
           "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
@@ -1588,8 +1563,7 @@ it.live(
         expect((yield* nativeCall(a, parent, "preview_snapshot", input)).structuredContent).toEqual(
           receipt,
         );
-        const revokedPreview = { ...grant, preview: false };
-        yield* b.authority.setGrant(revokedPreview);
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: false });
         const previewDenied = yield* nativeCall(a, parent, "preview_snapshot", input);
         expect(previewDenied.isError).toBe(true);
         expect(previewDenied.structuredContent).toMatchObject({
@@ -1608,7 +1582,7 @@ it.live(
         expect(Array.from(yield* fs.readFile(receipt.artifact.screenshotPath))).toEqual(
           Array.from(png),
         );
-        yield* b.authority.setGrant({ ...grant, preview: true });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: true });
         expect((yield* nativeCall(a, parent, "preview_snapshot", input)).structuredContent).toEqual(
           receipt,
         );
@@ -1625,15 +1599,7 @@ it.live(
           threadId: parent,
           runtimeMode: "full-access",
         });
-        const unrelated = ThreadId.make("png382-unrelated-context");
-        yield* seedParent(b, unrelated);
-        const outside = yield* nativeCall(a, parent, "preview_snapshot", {
-          ...input,
-          contextThreadId: unrelated,
-          clientRequestId: "png382-outside-context",
-        });
-        expect(outside.isError).toBe(true);
-        expect(json(outside)).toContain("resource scope");
+
         yield* b.setSavedPreviewTransport("unsupported");
         const older = yield* nativeCall(a, parent, "preview_snapshot", input);
         expect(older.isError).toBe(true);
@@ -1707,7 +1673,7 @@ it.live(
         expect(inspect.isError, json(inspect)).not.toBe(true);
         expect(inspect.structuredContent).not.toHaveProperty("type");
         yield* b.setSavedPreviewTransport("supported");
-        yield* b.auth.revokeSession(grant.sessionId);
+        yield* b.auth.revokeSession(linkSession.sessionId);
         const revoked = yield* nativeCall(a, parent, "preview_snapshot", input);
         expect(revoked.isError).toBe(true);
         expect(revoked.content.some((item) => item.type === "image")).toBe(false);
@@ -1720,14 +1686,6 @@ it.live(
           b.environmentId,
           {},
         );
-        const replacementGrant = (yield* b.authority.grants).find(
-          (item) => item.sessionId !== grant.sessionId,
-        )!;
-        yield* b.authority.setGrant({
-          ...replacementGrant,
-          preview: true,
-          resourceScope: "environment-resources",
-        });
         const replaced = yield* nativeCall(a, parent, "preview_snapshot", input);
         expect(replaced.isError).toBe(true);
         expect(json(replaced)).toContain("original destination grant generation");
@@ -1750,20 +1708,17 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("recording382-source", "Source", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("recording382-destination", "Destination", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const a = yield* makeNode(descriptorOf("recording382-source", "Source"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
+        const b = yield* makeNode(descriptorOf("recording382-destination", "Destination"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("recording382-parent");
         yield* seedParent(a, parent);
-        yield* narrowConsent(a, parent, b);
         const launched = yield* nativeCall(a, parent, "t3_thread_launch", {
           environmentId: b.environmentId,
           projectId: b.project.id,
@@ -1775,8 +1730,6 @@ it.live(
         expect(launched.isError, json(launched)).not.toBe(true);
         const child = (yield* decodeLaunchReceipt(launched.structuredContent)).threadId;
         yield* activate(b, child);
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const bytes = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x81, 1, 0x42, 0x86, 0x81, 1]);
         const uploaded = yield* AttachmentUpload.issueAttachmentUploadUrl({
           type: "file",
@@ -1977,23 +1930,13 @@ it.live(
         expect(
           yield* nativeDb`SELECT id,owner,generation,manifest,digest,expected_digest FROM attachment_staging WHERE id=${resource.attachmentId}`,
         ).toEqual(originalNative);
-        const unrelated = ThreadId.make("recording382-outside-grant");
-        yield* seedParent(b, unrelated);
-        expect(
-          (yield* nativeCall(a, parent, "preview_recording_stop", {
-            ...input,
-            contextThreadId: unrelated,
-            clientRequestId: "recording382-outside",
-          })).isError,
-        ).toBe(true);
-        expect(stops).toBe(2);
-        yield* b.authority.setGrant({ ...grant, preview: false });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: false });
         expect((yield* nativeCall(a, parent, "preview_recording_stop", input)).isError).toBe(true);
-        yield* b.authority.setGrant({ ...grant, preview: true });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: true });
         expect((yield* nativeCall(a, parent, "preview_recording_stop", input)).isError).not.toBe(
           true,
         );
-        expect(stops, "grant denial / restore must not stop renderer").toBe(2);
+        expect(stops, "access denial / restore must not stop renderer").toBe(2);
         yield* a.links.unlink(b.environmentId);
         expect((yield* nativeCall(a, parent, "preview_recording_stop", input)).isError).toBe(true);
         expect(stops, "unlink denial must not stop renderer").toBe(2);
@@ -2002,10 +1945,6 @@ it.live(
           (yield* nativeCall(a, parent, "t3_project_list", { environmentId: b.environmentId }))
             .isError,
         ).not.toBe(true);
-        const replacement = (yield* b.authority.grants).find(
-          (g) => g.sessionId !== grant.sessionId,
-        )!;
-        yield* b.authority.setGrant({ ...replacement, preview: true });
         expect((yield* nativeCall(a, parent, "preview_recording_stop", input)).isError).toBe(true);
         expect(stops).toBe(2);
         expect(rendererCalls).toBe(2);
@@ -2029,11 +1968,10 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("spectrum382", "Spectrum", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const node = yield* makeNode(descriptorOf("spectrum382", "Spectrum"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const parent = ThreadId.make("spectrum382-parent");
         yield* seedParent(node, parent);
         const input = {
@@ -2110,20 +2048,15 @@ const typedText = (effects: ReadonlyArray<string>) =>
 
 const idleHtml382 = (id: string, htmlImageReadGate?: Effect.Effect<void>) =>
   Effect.gen(function* () {
-    const a = yield* makeNode(
-      descriptorOf(`${id}-source`, "Source", { peerAuthority: 1 }),
-      "disk",
-      { productionKernel: true, attachmentRequests: true },
-    );
-    const b = yield* makeNode(
-      descriptorOf(`${id}-destination`, "Destination", { peerAuthority: 1 }),
-      "disk",
-      {
-        productionKernel: true,
-        attachmentRequests: true,
-        ...(htmlImageReadGate === undefined ? {} : { htmlImageReadGate }),
-      },
-    );
+    const a = yield* makeNode(descriptorOf(`${id}-source`, "Source"), "disk", {
+      productionKernel: true,
+      attachmentRequests: true,
+    });
+    const b = yield* makeNode(descriptorOf(`${id}-destination`, "Destination"), "disk", {
+      productionKernel: true,
+      attachmentRequests: true,
+      ...(htmlImageReadGate === undefined ? {} : { htmlImageReadGate }),
+    });
     yield* linkTo(a.links, b, "full-access");
     const parent = ThreadId.make(`${id}-parent`);
     yield* seedParent(a, parent);
@@ -2162,8 +2095,7 @@ const idleHtml382 = (id: string, htmlImageReadGate?: Effect.Effect<void>) =>
       credential,
     );
     expect(enrolled.isError, json(enrolled)).not.toBe(true);
-    const grant = (yield* b.authority.grants)[0]!;
-    yield* b.authority.setGrant({ ...grant, resourceScope: "environment-resources" });
+    const linkSession = (yield* b.linkedSessions)[0]!;
     const fs = yield* FileSystem.FileSystem;
     const image = `${b.config.attachmentsDir}/B-owned.svg`;
     const svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>B resource 382</text></svg>';
@@ -2182,7 +2114,7 @@ const idleHtml382 = (id: string, htmlImageReadGate?: Effect.Effect<void>) =>
         capabilities,
         token,
       );
-    return { a, b, parent, child, capabilities, credential, grant, fs, image, svg, call };
+    return { a, b, parent, child, capabilities, credential, linkSession, fs, image, svg, call };
   });
 
 it.live(
@@ -2248,11 +2180,10 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("html382-local", "Local", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const node = yield* makeNode(descriptorOf("html382-local", "Local"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const parent = ThreadId.make("html382-local-parent");
         yield* seedParent(node, parent);
         const credential = yield* node.registry.issue({
@@ -2302,7 +2233,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { a, b, parent, child, capabilities, grant, fs, call } =
+        const { a, b, parent, child, capabilities, fs, call } =
           yield* idleHtml382("html382-denials");
         const input = { html: "<p>Authorized HTML</p>", title: "HTML", height: 300 };
         let sequence = 0;
@@ -2318,9 +2249,6 @@ it.live(
           capabilities,
         });
         expect(json(yield* render(wrong))).toContain("parent_not_active");
-        yield* b.authority.setGrant({ ...grant, resourceScope: "created-work" });
-        expect(json(yield* render())).toContain("capability_denied");
-        yield* b.authority.setGrant({ ...grant, resourceScope: "environment-resources" });
         yield* b.threads.dispatch({
           type: "thread.archive",
           commandId: CommandId.make("html382-archive"),
@@ -2392,7 +2320,7 @@ it.live(
         expect(yield* fs.readDirectory(a.config.attachmentsDir)).toEqual(before);
         // Revoke with a valid existing context so a missing target cannot mask session refusal.
         const revoked = yield* idleHtml382("html382-revoked");
-        yield* revoked.b.auth.revokeSession(revoked.grant.sessionId);
+        yield* revoked.b.auth.revokeSession(revoked.linkSession.sessionId);
         expect(
           (yield* revoked.call({ ...input, clientRequestId: "html382-revoked" })).isError,
         ).toBe(true);
@@ -2409,8 +2337,8 @@ it.live(
     ),
 );
 
-it.live.each(["source-ended", "grant-narrowed", "grant-revoked"] as const)(
-  "html382: %s while real destination preparation waits refuses prepared data and publication",
+it.live.each(["source-ended", "link-revoked"] as const)(
+  "html382: %s lets an accepted preparation finish but prevents another request",
   (change) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2421,7 +2349,7 @@ it.live.each(["source-ended", "grant-narrowed", "grant-revoked"] as const)(
           `html382-held-${change}`,
           Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
         );
-        const { a, b, parent, child, credential, grant, image } = pair;
+        const { a, b, parent, child, credential, linkSession, image } = pair;
         const original = (yield* a.registry.resolve(
           credential.config.authorizationHeader.slice(7),
         ))!;
@@ -2433,8 +2361,7 @@ it.live.each(["source-ended", "grant-narrowed", "grant-revoked"] as const)(
           height: 300,
           clientRequestId: "html382-held",
         };
-        // Forward through the actual public destination registration. Observing this
-        // result independently distinguishes B's recheck from A's publication check.
+        // This call prepares bytes on B. Only A can publish them as its artifact.
         const preparing = yield* a.forwarding
           .call(original, HtmlRenderToolkit.tools.html_render, b.environmentId, input)
           .pipe(Effect.exit, Effect.forkScoped);
@@ -2448,11 +2375,18 @@ it.live.each(["source-ended", "grant-narrowed", "grant-revoked"] as const)(
             commandId: CommandId.make("html382-held-stop"),
             threadId: parent,
           });
-        else if (change === "grant-narrowed")
-          yield* b.authority.setGrant({ ...grant, resourceScope: "created-work" });
-        else yield* b.auth.revokeSession(grant.sessionId);
+        else yield* b.auth.revokeSession(linkSession.sessionId);
         yield* Deferred.succeed(release, undefined);
-        expect(Exit.isFailure(yield* Fiber.join(preparing))).toBe(true);
+        expect(Exit.isSuccess(yield* Fiber.join(preparing))).toBe(true);
+        const retry = yield* nativeCall(
+          a,
+          parent,
+          "html_render",
+          { ...input, clientRequestId: "html382-held-again" },
+          original.capabilities,
+          credential,
+        );
+        expect(retry.isError, json(retry)).toBe(true);
         expect(yield* fs.readDirectory(a.config.attachmentsDir)).toEqual([]);
         expect(yield* fs.readDirectory(b.config.attachmentsDir)).toEqual(["B-owned.svg"]);
         expect((yield* b.threads.getThreadShell(child))?.activeRunId).toBeNull();
@@ -2522,7 +2456,7 @@ it.live("html382: source ending after a successful remote preparation cannot pub
         yield* Deferred.succeed(release, undefined);
         const refused = yield* Fiber.join(rendering);
         expect(refused.isError, json(refused)).toBe(true);
-        expect(json(refused)).toContain("capability_denied");
+        expect(json(refused)).toContain("parent_not_active");
         expect(yield* fs.readDirectory(a.config.attachmentsDir)).toEqual([]);
         expect(yield* fs.readDirectory(b.config.attachmentsDir)).toEqual(["B-owned.svg"]);
         expect((yield* b.threads.getThreadShell(child))?.activeRunId).toBeNull();
@@ -2544,11 +2478,11 @@ it.live("html382: source ending after a successful remote preparation cannot pub
 it.live("named382: registered title-only project creation replays its exact native owner", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const node = yield* makeNode(
-        descriptorOf("named382-registered", "Named", { peerAuthority: 1 }),
-        "disk",
-        { productionKernel: true, attachmentRequests: true, nativeOwners: true },
-      );
+      const node = yield* makeNode(descriptorOf("named382-registered", "Named"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+        nativeOwners: true,
+      });
       const parent = ThreadId.make("named382-parent");
       yield* seedParent(node, parent);
       const input = { title: "Isolated named request", clientRequestId: "named382-original" };
@@ -2594,11 +2528,10 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("manual382", "Manual", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const node = yield* makeNode(descriptorOf("manual382", "Manual"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const parent = ThreadId.make("manual382-parent");
         yield* seedParent(node, parent);
         const { task } = yield* node.scheduled.upsert({
@@ -2752,11 +2685,10 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("manual584", "Manual refusal", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const node = yield* makeNode(descriptorOf("manual584", "Manual refusal"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const parent = ThreadId.make("manual584-parent");
         yield* seedParent(node, parent);
         const { task } = yield* node.scheduled.upsert({
@@ -2824,11 +2756,10 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("manual584r3", "Manual recheck", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const node = yield* makeNode(descriptorOf("manual584r3", "Manual recheck"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const parent = ThreadId.make("manual584r3-parent");
         yield* seedParent(node, parent);
         const sql = Context.get(node.database, SqlClient.SqlClient);
@@ -2922,11 +2853,10 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("manual584r4", "Manual overlap", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const node = yield* makeNode(descriptorOf("manual584r4", "Manual overlap"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const parent = ThreadId.make("manual584r4-parent");
         yield* seedParent(node, parent);
         const sql = Context.get(node.database, SqlClient.SqlClient);
@@ -3031,11 +2961,10 @@ it.live.each([false, true])(
   (interruptOwner) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("manual594", "Manual overlap", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const node = yield* makeNode(descriptorOf("manual594", "Manual overlap"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const parent = ThreadId.make("manual594-parent");
         yield* seedParent(node, parent);
         const sql = Context.get(node.database, SqlClient.SqlClient);
@@ -3182,13 +3111,13 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("preferences382-source", "Source", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true, preferencesOwner: true },
-        );
+        const a = yield* makeNode(descriptorOf("preferences382-source", "Source"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+          preferencesOwner: true,
+        });
         const b = yield* makeNode(
-          descriptorOf("preferences382-destination", "Destination", { peerAuthority: 1 }),
+          descriptorOf("preferences382-destination", "Destination"),
           "disk",
           { productionKernel: true, attachmentRequests: true, preferencesOwner: true },
         );
@@ -3232,12 +3161,9 @@ it.live(
         expect(reordered.structuredContent).toEqual(decoded);
         expect(yield* Ref.get(b.settingsWrites)).toBe(writes);
         const sql = Context.get(b.database, SqlClient.SqlClient);
-        for (const rows of [
-          yield* sql`SELECT * FROM mcp_request_receipts`,
-          yield* sql`SELECT * FROM peer_authority_records`,
-          yield* sql`SELECT * FROM peer_control_frames`,
-        ])
-          expect(json(rows)).not.toContain(input.sourceControlWritingStyle.customInstructions);
+        expect(json(yield* sql`SELECT * FROM mcp_request_receipts`)).not.toContain(
+          input.sourceControlWritingStyle.customInstructions,
+        );
         yield* a.threads.dispatch({
           type: "thread.runtime-mode.set",
           commandId: CommandId.make("preferences382-narrow"),
@@ -3277,11 +3203,11 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("preferences382", "Preferences", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true, preferencesOwner: true },
-        );
+        const node = yield* makeNode(descriptorOf("preferences382", "Preferences"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+          preferencesOwner: true,
+        });
         const parent = ThreadId.make("preferences382-parent");
         yield* seedParent(node, parent);
         const firstPrivate = "ISOLATED_PRIVATE_INSTRUCTIONS_382_ALPHA_DO_NOT_PERSIST_IN_RECEIPTS";
@@ -3422,16 +3348,14 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("destination382-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("destination382-b", "B", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const a = yield* makeNode(descriptorOf("destination382-a", "A"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
+        const b = yield* makeNode(descriptorOf("destination382-b", "B"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("destination382-parent");
         yield* seedParent(a, parent);
@@ -3550,11 +3474,11 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(descriptorOf("media382-a", "A", { peerAuthority: 1 }), "disk", {
+        const a = yield* makeNode(descriptorOf("media382-a", "A"), "disk", {
           productionKernel: true,
           attachmentRequests: true,
         });
-        const b = yield* makeNode(descriptorOf("media382-b", "B", { peerAuthority: 1 }), "disk", {
+        const b = yield* makeNode(descriptorOf("media382-b", "B"), "disk", {
           productionKernel: true,
           attachmentRequests: true,
         });
@@ -3692,19 +3616,17 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(descriptorOf("import382-a", "A", { peerAuthority: 1 }), "disk", {
+        const a = yield* makeNode(descriptorOf("import382-a", "A"), "disk", {
           productionKernel: true,
           attachmentRequests: true,
         });
-        const b = yield* makeNode(descriptorOf("import382-b", "B", { peerAuthority: 1 }), "disk", {
+        const b = yield* makeNode(descriptorOf("import382-b", "B"), "disk", {
           productionKernel: true,
           attachmentRequests: true,
         });
-        const old = yield* makeNode(
-          descriptorOf("import382-old", "Old", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true },
-        );
+        const old = yield* makeNode(descriptorOf("import382-old", "Old"), "disk", {
+          productionKernel: true,
+        });
         const parent = ThreadId.make("import382-parent");
         yield* seedParent(a, parent);
         yield* linkTo(a.links, b, "full-access");
@@ -3784,11 +3706,11 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(descriptorOf("external-a", "A", { peerAuthority: 1 }), "disk", {
+        const a = yield* makeNode(descriptorOf("external-a", "A"), "disk", {
           productionKernel: true,
           attachmentRequests: true,
         });
-        const b = yield* makeNode(descriptorOf("external-b", "B", { peerAuthority: 1 }), "disk", {
+        const b = yield* makeNode(descriptorOf("external-b", "B"), "disk", {
           productionKernel: true,
           attachmentRequests: true,
         });
@@ -3805,8 +3727,6 @@ it.live(
         });
         expect(launched.isError, json(launched.content)).not.toBe(true);
         const child = (yield* decodeLaunchReceipt(launched.structuredContent)).threadId;
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         yield* activate(b, child);
         const connected = yield* Deferred.make<void>();
         let actions = 0;
@@ -3898,11 +3818,11 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(descriptorOf("attachment-a", "A", { peerAuthority: 1 }), "disk", {
+        const a = yield* makeNode(descriptorOf("attachment-a", "A"), "disk", {
           productionKernel: true,
           attachmentRequests: true,
         });
-        const b = yield* makeNode(descriptorOf("attachment-b", "B", { peerAuthority: 1 }), "disk", {
+        const b = yield* makeNode(descriptorOf("attachment-b", "B"), "disk", {
           productionKernel: true,
           attachmentRequests: true,
         });
@@ -4032,16 +3952,12 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const n = yield* makeNode(
-          descriptorOf("native383-viewer-local", "Source", { peerAuthority: 1 }),
-          "disk",
-          {
-            productionKernel: true,
-            attachmentRequests: true,
-            deviceOwner: true,
-            viewerOwner: true,
-          },
-        );
+        const n = yield* makeNode(descriptorOf("native383-viewer-local", "Source"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+          deviceOwner: true,
+          viewerOwner: true,
+        });
         const parent = ThreadId.make("native383-viewer-parent");
         yield* seedParent(n, parent);
         yield* Ref.set(n.deviceHubPlatform, "ios");
@@ -4213,17 +4129,13 @@ it.live.each([
   ({ platform, reason }) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const n = yield* makeNode(
-          descriptorOf("native383-viewer-socket", "Source", { peerAuthority: 1 }),
-          "disk",
-          {
-            productionKernel: true,
-            attachmentRequests: true,
-            deviceOwner: true,
-            viewerOwner: true,
-            viewerSocketOwner: true,
-          },
-        );
+        const n = yield* makeNode(descriptorOf("native383-viewer-socket", "Source"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+          deviceOwner: true,
+          viewerOwner: true,
+          viewerSocketOwner: true,
+        });
         const parent = ThreadId.make("native383-viewer-socket-parent");
         yield* Ref.set(n.deviceHubPlatform, platform);
         yield* seedParent(n, parent);
@@ -4394,32 +4306,31 @@ it.live(
         ).toBe(403);
         expect((yield* mediaAt(b.url, viewer.ticket)).status).toBe(401);
         expect(b.deviceViewerRequests.length).toBe(before);
-        const grant = (yield* b.authority.grants)[0]!;
         const checks = yield* Ref.make(0);
         yield* Ref.set(
           b.deviceViewerCurrentHook,
           Ref.updateAndGet(checks, (n) => n + 1).pipe(
             Effect.flatMap((n) =>
               n === 2
-                ? b.authority
-                    .setGrant({ ...grant, device: false })
+                ? b.fixtureSettings
+                    .updateSettings({ enableAgentDeviceAccess: false })
                     .pipe(Effect.asVoid, Effect.orDie)
                 : Effect.void,
             ),
           ),
         );
         yield* Effect.result(mediaAt(a.url, viewer.ticket));
-        expect((yield* b.authority.grants)[0]!.device).toBe(false);
+        expect((yield* b.fixtureSettings.getSettings).enableAgentDeviceAccess).toBe(false);
         expect(
           b.deviceViewerRequests.length,
-          "no hub dispatch after readiness retired the real grant",
+          "no hub dispatch after readiness retired destination settings",
         ).toBe(before);
         yield* Ref.set(b.deviceViewerCurrentHook, Effect.void);
-        yield* b.authority.setGrant({ ...grant, device: true });
-        yield* b.authority.setGrant({ ...grant, device: false });
+        yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: true });
+        yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: false });
         expect((yield* mediaAt(a.url, viewer.ticket)).status).toBe(403);
         expect(b.deviceViewerRequests.length).toBe(before);
-        yield* b.authority.setGrant({ ...grant, device: true });
+        yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: true });
         const resumed = yield* mediaAt(a.url, viewer.ticket);
         expect(resumed.status).toBe(200);
         expect(new Uint8Array(yield* resumed.arrayBuffer)).toEqual(b.deviceViewerFrame);
@@ -4432,11 +4343,6 @@ it.live(
           environmentId: b.environmentId,
         });
         expect(enrolled.isError, json(enrolled)).not.toBe(true);
-        const replacement = (yield* b.authority.grants).find(
-          (current) => current.sessionId !== grant.sessionId,
-        )!;
-        expect(replacement).toBeDefined();
-        yield* b.authority.setGrant({ ...replacement, ...uniformPeerGrant(false), device: true });
         const reopenViewer = () =>
           http.execute(
             HttpClientRequest.post(`${a.url}/api/device-hub/viewer/open`).pipe(
@@ -4458,14 +4364,6 @@ it.live(
               ),
             ),
           );
-        // The replacement created-work grant does not own the old session's context.
-        expect((yield* reopenViewer()).status).toBe(403);
-        expect(b.deviceViewerRequests.length).toBe(afterResume);
-        yield* b.authority.setGrant({
-          ...replacement,
-          device: true,
-          resourceScope: "environment-resources",
-        });
         const freshResponse = yield* reopenViewer();
         expect(freshResponse.status).toBe(200);
         const fresh = yield* decodeDeviceViewerAccess(yield* freshResponse.json);
@@ -4747,8 +4645,8 @@ it.live(
 );
 
 it.live.each([
-  { platform: "ios", retirement: "grant" },
-  { platform: "android", retirement: "grant" },
+  { platform: "ios", retirement: "device-disabled" },
+  { platform: "android", retirement: "device-disabled" },
   { platform: "ios", retirement: "session" },
   { platform: "android", retirement: "session" },
 ] as const)(
@@ -4911,13 +4809,13 @@ it.live.each([
         );
         expect(yield* Ref.get(b.deviceScreenshotCalls)).toBe(screenshotsBefore + 1);
         outcome = Promise.withResolvers<"closed" | "forwarded">();
-        const grant = (yield* b.authority.grants)[0]!;
-        if (retirement === "grant") yield* b.authority.setGrant({ ...grant, device: false });
+        if (retirement === "device-disabled")
+          yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: false });
         else yield* a.auth.revokeSession(owner.sessionId);
-        expect((yield* renew()).status).toBe(retirement === "grant" ? 403 : 401);
+        expect((yield* renew()).status).toBe(retirement === "device-disabled" ? 403 : 401);
         expect(
           (yield* http.execute(HttpClientRequest.post(screenshotUrl(renewed.ticket)))).status,
-        ).toBe(retirement === "grant" ? 403 : 401);
+        ).toBe(retirement === "device-disabled" ? 403 : 401);
         expect(yield* Ref.get(b.deviceScreenshotCalls)).toBe(screenshotsBefore + 1);
         socket.send(platform === "ios" ? new TextEncoder().encode(next) : next);
         expect(yield* Effect.promise(() => outcome.promise)).toBe("closed");
@@ -4936,7 +4834,7 @@ it.live.each([
 );
 
 it.live(
-  "native383-browser: original grant retirement during element geometry prevents the later click",
+  "native383-browser: original access retirement during element geometry prevents the later click",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -4951,8 +4849,6 @@ it.live(
             destinationBrowser: true,
           },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const capabilities = new Set(["orchestration", "preview", "device"] as const);
         const credential = yield* a.registry.issue({
           threadId: parent,
@@ -4994,7 +4890,11 @@ it.live(
         expect(lawful.isError, json(lawful)).not.toBe(true);
         expect(external.effects.filter((effect) => effect === "click")).toHaveLength(1);
         external.controls.beforeBounds = async () => {
-          await nativePromise(b.authority.setGrant({ ...grant, preview: false }));
+          await nativePromise(
+            b.fixtureSettings
+              .updateSettings({ enableAgentBrowserAccess: false })
+              .pipe(Effect.asVoid, Effect.orDie),
+          );
         };
         const retired = yield* click("browser-page-wait-retired");
         expect(
@@ -5002,14 +4902,14 @@ it.live(
           json({
             retired,
             effects: external.effects,
-            preview: (yield* b.authority.grants)[0]?.preview,
+            preview: (yield* b.fixtureSettings.getSettings).enableAgentBrowserAccess,
           }),
         ).toBe(true);
-        expect((yield* b.authority.grants)[0]?.preview).toBe(false);
+        expect((yield* b.fixtureSettings.getSettings).enableAgentBrowserAccess).toBe(false);
         expect(external.effects.filter((effect) => effect === "click")).toHaveLength(1);
         expect(json(retired)).toContain("outcome_unknown");
         external.controls.beforeBounds = async () => {};
-        yield* b.authority.setGrant({ ...grant, preview: true });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: true });
         const replay = yield* click("browser-page-wait-retired");
         expect(replay.isError, json(replay)).toBe(true);
         expect(json(replay)).toContain("outcome_unknown");
@@ -5040,8 +4940,6 @@ it.live(
             destinationBrowser: true,
           },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const capabilities = new Set(["orchestration", "preview", "device"] as const);
         let credential = yield* a.registry.issue({
           threadId: parent,
@@ -5122,14 +5020,14 @@ it.live(
             })).isError,
           ).toBe(true);
         expect(external.effects.filter((effect) => effect === "click")).toHaveLength(3);
-        yield* b.authority.setGrant({ ...grant, preview: false });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: false });
         for (const key of [intent.clientRequestId, "browser-identity-revoked-fresh"])
           expect((yield* call("preview_click", { ...intent, clientRequestId: key })).isError).toBe(
             true,
           );
         expect((yield* call("preview_status", { tabId: status.tabId })).isError).toBe(true);
         expect(external.effects.filter((effect) => effect === "click")).toHaveLength(3);
-        yield* b.authority.setGrant({ ...grant, preview: true });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: true });
         const old = { ...b, ...(yield* b.restartWithoutRequestsTransport) };
         yield* sourceDb`UPDATE peer_environment_links SET urls_json=${json([old.url])} WHERE environment_id=${b.environmentId}`;
         const beforeOld = [...external.effects];
@@ -5186,12 +5084,6 @@ it.live(
           (yield* nativeCall(a, parent, "t3_project_list", { environmentId: b.environmentId }))
             .isError,
         ).not.toBe(true);
-        const replacement = (yield* b.authority.grants).find(
-          (value) => value.sessionId !== grant.sessionId,
-        );
-        if (replacement === undefined)
-          return yield* Effect.die("Expected actual replacement grant");
-        yield* b.authority.setGrant({ ...replacement, preview: true });
         expect(
           (yield* call("preview_click", {
             ...intent,
@@ -5246,7 +5138,7 @@ it.live(
 );
 
 it.live.each(["snapshot preparation", "clear"] as const)(
-  "native383-browser: actual grant retirement during %s prevents later capture or input dispatch",
+  "native383-browser: actual access retirement during %s prevents later capture or input dispatch",
   (boundary) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -5261,8 +5153,6 @@ it.live.each(["snapshot preparation", "clear"] as const)(
             destinationBrowser: true,
           },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -5316,7 +5206,11 @@ it.live.each(["snapshot preparation", "clear"] as const)(
         }
         const before = [...external.effects];
         const retire = async () => {
-          await nativePromise(b.authority.setGrant({ ...grant, preview: false }));
+          await nativePromise(
+            b.fixtureSettings
+              .updateSettings({ enableAgentBrowserAccess: false })
+              .pipe(Effect.asVoid, Effect.orDie),
+          );
         };
         const send = external.cdp.send;
         if (boundary === "snapshot preparation")
@@ -5332,13 +5226,13 @@ it.live.each(["snapshot preparation", "clear"] as const)(
             : { ...input, clientRequestId: "browser-clear-retired" };
         const denied = yield* nativeCall(a, parent, tool, retiredInput);
         expect(denied.isError, json(denied)).toBe(true);
-        expect((yield* b.authority.grants)[0]?.preview).toBe(false);
+        expect((yield* b.fixtureSettings.getSettings).enableAgentBrowserAccess).toBe(false);
         expect(external.effects).toEqual(
           boundary === "snapshot preparation" ? before : [...before, "key:ControlOrMeta+A"],
         );
         external.cdp.send = send;
         external.controls.afterKey = async () => {};
-        yield* b.authority.setGrant({ ...grant, preview: true });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: true });
         if (boundary === "clear") {
           const replay = yield* nativeCall(a, parent, tool, retiredInput);
           expect(replay.isError, json(replay)).toBe(true);
@@ -5362,7 +5256,7 @@ it.live.each(["snapshot preparation", "clear"] as const)(
 );
 
 it.live(
-  "native383-browser: original grant retirement during context preparation prevents page creation",
+  "native383-browser: original access retirement during context preparation prevents page creation",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -5382,8 +5276,6 @@ it.live(
             browserExternalBoundary.beforeContextReturn = async () => {};
           }),
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const open = (key: string) =>
           nativeCall(a, parent, "preview_open", {
             ...route,
@@ -5396,15 +5288,19 @@ it.live(
         expect(lawful.isError, json(lawful)).not.toBe(true);
         expect(browserExternalContexts.at(-1)!.effects).toContain("navigate");
         browserExternalBoundary.beforeContextReturn = async () => {
-          await nativePromise(b.authority.setGrant({ ...grant, preview: false }));
+          await nativePromise(
+            b.fixtureSettings
+              .updateSettings({ enableAgentBrowserAccess: false })
+              .pipe(Effect.asVoid, Effect.orDie),
+          );
         };
         const denied = yield* open("browser-context-retired");
-        expect((yield* b.authority.grants)[0]?.preview).toBe(false);
+        expect((yield* b.fixtureSettings.getSettings).enableAgentBrowserAccess).toBe(false);
         expect(browserExternalContexts.at(-1)!.effects, json(denied)).not.toContain("new-page");
         expect(denied.isError, json(denied)).toBe(true);
         expect(json(denied)).toContain("outcome_unknown");
         browserExternalBoundary.beforeContextReturn = async () => {};
-        yield* b.authority.setGrant({ ...grant, preview: true });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: true });
         const replay = yield* open("browser-context-retired");
         expect(replay.isError, json(replay)).toBe(true);
         expect(json(replay)).toContain("outcome_unknown");
@@ -5436,8 +5332,6 @@ it.live(
             destinationBrowser: true,
           },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -5510,7 +5404,7 @@ it.live(
 );
 
 it.live(
-  "native383-browser-viewer: A-only native session streams B JPEG controls exact viewer lifecycle and stops input after grant retirement",
+  "native383-browser-viewer: A-only native session streams B JPEG controls exact viewer lifecycle and stops input after access retirement",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -5527,8 +5421,6 @@ it.live(
           },
         );
         yield* Ref.set(b.descriptor, descriptorOf(b.environmentId, "B"));
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           url: "https://example.test/",
@@ -5592,18 +5484,12 @@ it.live(
           ),
         );
         const readRpc = yield* connectRpc(readNative);
-        const sourceDb = Context.get(a.database, SqlClient.SqlClient);
-        const beforeRefusal =
-          yield* sourceDb`SELECT id,record_json FROM peer_authority_records ORDER BY id`;
         const forbiddenControl = yield* readRpc(WS_METHODS.previewViewerOpen, {
           resource,
           operation: "control",
         });
         expect(forbiddenControl.exit?._tag).toBe("Failure");
         expect(json(forbiddenControl)).toContain("preview:operate");
-        expect(
-          yield* sourceDb`SELECT id,record_json FROM peer_authority_records ORDER BY id`,
-        ).toEqual(beforeRefusal);
         const permittedView = yield* readRpc(WS_METHODS.previewViewerOpen, {
           resource,
           operation: "view",
@@ -5914,7 +5800,7 @@ it.live(
             ?.value,
         ).toBe(false);
         expect((yield* renewViewer()).exit?._tag).toBe("Success");
-        yield* b.authority.setGrant({ ...grant, preview: false });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: false });
         expect((yield* renewViewer()).exit?._tag).toBe("Failure");
         expect((yield* pickerHttp.get(downloadUrl(downloadAccess.ticket))).status).toBe(403);
         socket.send(json({ type: "text", text: "must not arrive" }));
@@ -5922,7 +5808,7 @@ it.live(
         expect(external.inputs.filter((input) => input.method === "Input.insertText")).toHaveLength(
           2,
         );
-        yield* b.authority.setGrant({ ...grant, preview: true });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: true });
         expect(
           (yield* rivalRpc(WS_METHODS.previewViewerOpen, {
             resource,
@@ -5990,14 +5876,12 @@ it.live.each(["messages", "bytes", "progress"] as const)(
     const finish = Promise.withResolvers<void>();
     return Effect.scoped(
       Effect.gen(function* () {
-        const { a, b, parent, child, route } = yield* typed383Pair(
+        const { a, parent, child, route } = yield* typed383Pair(
           "native383-input-backlog",
           false,
           false,
           { source: false, destination: false, destinationBrowser: true },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -6240,8 +6124,6 @@ it.live.each([5, 20])(
           false,
           { source: false, destination: false, destinationBrowser: true },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -6518,22 +6400,21 @@ it.live(
         expect((yield* fetchAsset("GET")).status).toBe(403);
         yield* fs.writeFile(stored!, body);
         expect((yield* fetchAsset("GET")).status).toBe(200);
-        const grant = (yield* b.authority.grants)[0]!;
         yield* Ref.set(
           b.artifactResponseHook,
-          b.authority
-            .setGrant({ ...grant, device: false })
-            .pipe(Effect.andThen(Ref.set(b.artifactResponseHook, Effect.void))),
+          b.fixtureSettings
+            .updateSettings({ enableAgentDeviceAccess: false })
+            .pipe(Effect.orDie, Effect.andThen(Ref.set(b.artifactResponseHook, Effect.void))),
         );
         expect(
           (yield* fetchAsset("GET")).status,
           "retirement after B read and before A publication must prevent the public response",
         ).toBe(403);
-        yield* b.authority.setGrant(grant);
+        yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: true });
         expect((yield* fetchAsset("GET")).status).toBe(200);
-        yield* b.authority.setGrant({ ...grant, device: false });
+        yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: false });
         expect((yield* fetchAsset("GET")).status).toBe(403);
-        yield* b.authority.setGrant(grant);
+        yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: true });
         expect((yield* fetchAsset("GET")).status).toBe(200);
         expect(yield* Ref.get(b.deviceScreenshotCalls)).toBe(capturesBefore);
         expect(
@@ -6555,7 +6436,7 @@ it.live(
 );
 
 it.live(
-  "native383-browser: human popup uses its native current session after the agent grant retires",
+  "native383-browser: human popup uses its native current session after agent access is disabled",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -6566,8 +6447,6 @@ it.live(
           false,
           { source: false, destination: false, destinationBrowser: true },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -6628,7 +6507,7 @@ it.live(
         popup.controls.afterClose = async () => {
           await nativePromise(Deferred.succeed(closed, { state: "closed" as const }));
         };
-        yield* b.authority.setGrant({ ...grant, preview: false });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: false });
         opener.emit("popup", popup.page);
         const outcome = yield* observeOpening.pipe(Effect.raceFirst(Deferred.await(closed)));
         expect(outcome.state, json(outcome)).toBe("opened");
@@ -6791,6 +6670,18 @@ it.live(
         expect(screenshot.isError, json(screenshot)).not.toBe(true);
         const { artifact } = yield* decodeTyped383Artifact(screenshot.structuredContent);
         const resource = { _tag: "peer-attachment" as const, threadId: child, reference: artifact };
+        yield* Ref.set(
+          b.artifactResponseHook,
+          a.fixtureSettings
+            .updateSettings({ enableAgentDeviceAccess: false })
+            .pipe(Effect.orDie, Effect.andThen(Ref.set(b.artifactResponseHook, Effect.void))),
+        );
+        const denied = yield* nativeCall(a, parent, "t3_attachment_acquire", {
+          resource,
+          clientRequestId: "access-disabled-during-read",
+        });
+        expect(denied.isError, json(denied)).toBe(true);
+        yield* a.fixtureSettings.updateSettings({ enableAgentDeviceAccess: true });
         const input = { resource, clientRequestId: "public-acquire-copy" };
         const raw = yield* nativeRpcCall(a, parent, "t3_attachment_acquire", input);
         expect(raw, raw).not.toContain('"error"');
@@ -6855,8 +6746,7 @@ it.live(
             resource: { ...resource, reference: { ...artifact, name: "changed.png" } },
           })).isError,
         ).toBe(true);
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, device: false });
+        yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: false });
         expect((yield* nativeCall(activeA, parent, "t3_attachment_acquire", input)).isError).toBe(
           true,
         );
@@ -6884,8 +6774,6 @@ it.live.each(["agent", "human"] as const)(
           false,
           { source: false, destination: false, destinationBrowser: true },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -6937,13 +6825,13 @@ it.live.each(["agent", "human"] as const)(
             modifiers: 0,
           });
           // Human ownership does not borrow the retired opening agent's grant.
-          yield* b.authority.setGrant({ ...grant, preview: false });
+          yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: false });
           retire = Context.get(repository, AuthSessions.AuthSessionRepository)
             .revoke({ sessionId: issued.sessionId, revokedAt: yield* DateTime.now })
             .pipe(Effect.asVoid, Effect.orDie);
         } else
-          retire = b.authority
-            .setGrant({ ...grant, preview: false })
+          retire = b.fixtureSettings
+            .updateSettings({ enableAgentBrowserAccess: false })
             .pipe(Effect.asVoid, Effect.orDie);
         const lawful = makeExternalBrowserDownload((path) =>
           nativePromise(fs.writeFile(path, bytes)),
@@ -6984,8 +6872,6 @@ it.live(
           false,
           { source: false, destination: false, destinationBrowser: true },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -7035,8 +6921,6 @@ it.live(
           false,
           { source: false, destination: false, destinationBrowser: true },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -7113,7 +6997,7 @@ it.live(
           b.artifactResponseHook,
           Effect.gen(function* () {
             retiredBlocks += 1;
-            yield* b.authority.setGrant({ ...grant, preview: false });
+            yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: false });
             yield* Deferred.succeed(retirementObserved, undefined);
             yield* Ref.set(b.artifactResponseHook, Effect.void);
           }).pipe(Effect.orDie),
@@ -7131,7 +7015,7 @@ it.live(
           yield* Context.get(a.database, SqlClient.SqlClient)`SELECT * FROM attachment_staging`,
         ).toEqual(beforeRetirement);
         yield* Ref.set(b.artifactRequestHook, () => Effect.void);
-        yield* b.authority.setGrant({ ...grant, preview: true });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: true });
         const rival = yield* a.auth.issueSession({ scopes: ["orchestration:read"] });
         expect(
           (yield* client.execute(
@@ -7140,6 +7024,18 @@ it.live(
             ),
           )).status,
         ).toBe(403);
+        yield* Ref.set(
+          b.artifactResponseHook,
+          a.fixtureSettings
+            .updateSettings({ enableAgentBrowserAccess: false })
+            .pipe(Effect.orDie, Effect.andThen(Ref.set(b.artifactResponseHook, Effect.void))),
+        );
+        const denied = yield* nativeCall(a, parent, "t3_attachment_acquire", {
+          resource,
+          clientRequestId: "access-disabled-during-read",
+        });
+        expect(denied.isError, json(denied)).toBe(true);
+        yield* a.fixtureSettings.updateSettings({ enableAgentBrowserAccess: true });
         const acquired = yield* nativeCall(a, parent, "t3_attachment_acquire", {
           resource,
           clientRequestId: "download-acquire",
@@ -7165,7 +7061,7 @@ it.live(
             clientRequestId: "download-corrupt",
           })).isError,
         ).toBe(true);
-        yield* b.authority.setGrant({ ...grant, preview: false });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: false });
         expect((yield* fetchAsset("GET")).status).toBe(403);
         expect(yield* typed383Digest(yield* fs.readFile(acquiredValue.path))).toBe(resource.digest);
         expect(resource.resource.threadId).toBe(child);
@@ -7192,8 +7088,6 @@ it.live(
           false,
           { source: false, destination: false, destinationBrowser: true },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -7388,8 +7282,6 @@ it.live(
           false,
           { source: false, destination: false, destinationBrowser: true },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -7585,12 +7477,12 @@ it.live(
           tabId: resource.tabId,
         });
         expect((yield* decodeFileChooser(afterCancel.structuredContent)).fileChooser).toBeNull();
-        yield* b.authority.setGrant({ ...grant, preview: false });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: false });
         expect((yield* nativeCall(activeA, parent, "preview_upload", lostInput)).isError).toBe(
           true,
         );
         expect(observed).toHaveLength(2);
-        yield* b.authority.setGrant({ ...grant, preview: true });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: true });
         const oldLink = yield* a.links.resolve(b.environmentId);
         yield* a.links.unlink(b.environmentId);
         yield* linkTo(a.links, activeB, "full-access");
@@ -7602,12 +7494,6 @@ it.live(
             environmentId: b.environmentId,
           })).isError,
         ).not.toBe(true);
-        const replacement = (yield* b.authority.grants).find(
-          (value) => value.sessionId !== grant.sessionId,
-        );
-        if (replacement === undefined)
-          return yield* Effect.die("Expected actual replacement input grant");
-        yield* b.authority.setGrant({ ...replacement, preview: true });
         for (const key of [lostInput.clientRequestId, "browser-input-new-generation"])
           expect(
             (yield* nativeCall(activeA, parent, "preview_upload", {
@@ -7667,8 +7553,6 @@ it.live("native383-input: whole mixed browser batch is verified before new sourc
         destination: false,
         destinationBrowser: true,
       });
-      const grant = (yield* b.authority.grants)[0]!;
-      yield* b.authority.setGrant({ ...grant, preview: true });
       const opened = yield* nativeCall(a, parent, "preview_open", {
         ...route,
         show: false,
@@ -7797,7 +7681,6 @@ it.live(
           false,
           { source: false, destination: false, destinationBrowser: true },
         );
-        yield* b.authority.setGrant({ ...(yield* b.authority.grants)[0]!, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -7999,16 +7882,12 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const n = yield* makeNode(
-          descriptorOf("native383-http-body", "Local", { peerAuthority: 1 }),
-          "disk",
-          {
-            productionKernel: true,
-            attachmentRequests: true,
-            deviceOwner: true,
-            viewerOwner: true,
-          },
-        );
+        const n = yield* makeNode(descriptorOf("native383-http-body", "Local"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+          deviceOwner: true,
+          viewerOwner: true,
+        });
         const parent = ThreadId.make("native383-http-body-parent");
         yield* seedParent(n, parent);
         const opened = yield* nativeCall(n, parent, "device_open", {
@@ -8343,11 +8222,10 @@ it.live.each([false, true])(
   (retireOnPublication) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("recording382-source", "Source", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const a = yield* makeNode(descriptorOf("recording382-source", "Source"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const realFs = yield* FileSystem.FileSystem;
         let retireOnRead = false;
         let retire: Effect.Effect<unknown, OrchestratorMcpFailure> = Effect.void;
@@ -8366,11 +8244,10 @@ it.live.each([false, true])(
               ),
             ),
         });
-        const b = yield* makeNode(
-          descriptorOf("recording382-destination", "Destination", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        ).pipe(Effect.provideService(FileSystem.FileSystem, recordingFs));
+        const b = yield* makeNode(descriptorOf("recording382-destination", "Destination"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        }).pipe(Effect.provideService(FileSystem.FileSystem, recordingFs));
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("recording382-parent");
         yield* seedParent(a, parent);
@@ -8385,8 +8262,6 @@ it.live.each([false, true])(
         expect(launched.isError, json(launched)).not.toBe(true);
         const child = (yield* decodeLaunchReceipt(launched.structuredContent)).threadId;
         yield* activate(b, child);
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const bytes = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x81, 1, 0x42, 0x86, 0x81, 1]);
         const uploaded = yield* AttachmentUpload.issueAttachmentUploadUrl({
           type: "file",
@@ -8464,7 +8339,9 @@ it.live.each([false, true])(
           contextThreadId: child,
           clientRequestId: "recording382-stop",
         };
-        retire = b.authority.setGrant({ ...grant, preview: false });
+        retire = b.fixtureSettings
+          .updateSettings({ enableAgentBrowserAccess: false })
+          .pipe(Effect.asVoid, Effect.orDie);
         retireOnRead = retireOnPublication;
         const stopped = yield* nativeCall(a, parent, "preview_recording_stop", input);
         expect(intercepted).toBe(retireOnPublication ? 1 : 0);
@@ -8472,7 +8349,7 @@ it.live.each([false, true])(
         const published =
           yield* sql`SELECT id,digest,publication_capability FROM attachment_staging WHERE publication_capability='preview'`;
         if (retireOnPublication) {
-          expect((yield* b.authority.grants)[0]?.preview).toBe(false);
+          expect((yield* b.fixtureSettings.getSettings).enableAgentBrowserAccess).toBe(false);
           expect(stopped.isError, json(stopped)).toBe(true);
           expect(json(stopped)).toContain("capability_denied");
           expect(published).toHaveLength(0);
@@ -8553,8 +8430,9 @@ it.live.each([false, true])(
               clientRequestId: `recording-${action}`,
             });
           expect((yield* drive("start")).isError).not.toBe(true);
-          const grant = (yield* b.authority.grants)[0]!;
-          retire = b.authority.setGrant({ ...grant, device: false });
+          retire = b.fixtureSettings
+            .updateSettings({ enableAgentDeviceAccess: false })
+            .pipe(Effect.asVoid, Effect.orDie);
           armed = retireOnPublication;
           const stopped = yield* drive("stop");
           expect(intercepted).toBe(retireOnPublication ? 1 : 0);
@@ -8563,7 +8441,7 @@ it.live.each([false, true])(
             yield* sql`SELECT id,digest FROM attachment_staging WHERE publication_capability='device'`;
           const calls = b.deviceProcessCalls.length;
           if (retireOnPublication) {
-            expect((yield* b.authority.grants)[0]?.device).toBe(false);
+            expect((yield* b.fixtureSettings.getSettings).enableAgentDeviceAccess).toBe(false);
             expect(stopped.isError, json(stopped)).toBe(true);
             expect(json(stopped)).toContain("outcome_unknown");
             expect(published).toHaveLength(0);
@@ -8573,7 +8451,7 @@ it.live.each([false, true])(
               ),
             ).toEqual([]);
             expect((yield* drive("stop")).isError).toBe(true);
-            yield* b.authority.setGrant({ ...grant, device: true });
+            yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: true });
             expect(json(yield* drive("stop"))).toContain("outcome_unknown");
           } else {
             expect(stopped.isError, json(stopped)).not.toBe(true);
@@ -8609,7 +8487,7 @@ it.live.each([false, true])(
 );
 
 it.live.each(["preview_upload", "preview_navigate"] as const)(
-  "review534-r2: original preview grant survives %s receipt wait",
+  "review534-r2: browser settings are rechecked after %s receipt wait",
   (tool) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -8625,8 +8503,6 @@ it.live.each(["preview_upload", "preview_navigate"] as const)(
           destination: false,
           destinationBrowser: true,
         });
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -8719,7 +8595,9 @@ it.live.each(["preview_upload", "preview_navigate"] as const)(
               Effect.gen(function* () {
                 if (Option.isNone(value) || retired !== 0) return;
                 retired++;
-                yield* b.authority.setGrant({ ...grant, preview: false });
+                yield* b.fixtureSettings
+                  .updateSettings({ enableAgentBrowserAccess: false })
+                  .pipe(Effect.orDie);
               }),
             ),
           ),
@@ -8727,11 +8605,11 @@ it.live.each(["preview_upload", "preview_navigate"] as const)(
         const replayed = yield* nativeCall(a, parent, tool, replayInput).pipe(
           Effect.ensuring(Effect.sync(() => observation.mockRestore())),
         );
-        expect((yield* b.authority.grants)[0]?.preview).toBe(false);
+        expect((yield* b.fixtureSettings.getSettings).enableAgentBrowserAccess).toBe(false);
         expect(external.effects).toEqual(effects);
         expect(retired).toBe(1);
         expect(observed).toHaveLength(1);
-        expect(replayed.isError, "receipt wait retired the real preview grant").toBe(true);
+        expect(replayed.isError, "browser access was disabled during the receipt wait").toBe(true);
       }),
     ).pipe(
       Effect.provide(
@@ -8835,8 +8713,6 @@ it.live.each([
           providerInstanceId: instanceId,
           capabilities: new Set(["orchestration", "preview", "device"]),
         });
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(
           a,
           parent,
@@ -9086,8 +8962,6 @@ it.live(
           providerInstanceId: instanceId,
           capabilities: new Set(["orchestration", "preview", "device"]),
         });
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(
           a,
           parent,
@@ -9214,7 +9088,7 @@ it.live.each([10_000, 10_001, 20_000])(
   (length) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { a, b, parent, child, route } = yield* typed383Pair(
+        const { a, parent, child, route } = yield* typed383Pair(
           "r9-qualified-paste",
           false,
           false,
@@ -9225,8 +9099,6 @@ it.live.each([10_000, 10_001, 20_000])(
           providerInstanceId: instanceId,
           capabilities: new Set(["orchestration", "preview", "device"]),
         });
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(
           a,
           parent,
@@ -9383,7 +9255,7 @@ it.live.each([
             `${setup}\n${constants}\n${readProducer("countClick")}\nreturn time => ${call};`,
           )(),
         );
-        const { a, b, parent, child, route } = yield* typed383Pair(
+        const { a, parent, child, route } = yield* typed383Pair(
           "r10-qualified-click",
           false,
           false,
@@ -9394,8 +9266,6 @@ it.live.each([
           providerInstanceId: instanceId,
           capabilities: new Set(["orchestration", "preview", "device"]),
         });
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(
           a,
           parent,
@@ -9634,8 +9504,6 @@ it.live.each([
         providerInstanceId: instanceId,
         capabilities: new Set(["orchestration", "preview", "device"]),
       });
-      const grant = (yield* b.authority.grants)[0]!;
-      yield* b.authority.setGrant({ ...grant, preview: true });
       const opened = yield* nativeCall(
         a,
         parent,
@@ -9860,8 +9728,6 @@ it.live.each(
         false,
         { source: false, destination: false, destinationBrowser: true },
       );
-      const grant = (yield* b.authority.grants)[0]!;
-      yield* b.authority.setGrant({ ...grant, preview: true });
       const opened = yield* nativeCall(a, parent, "preview_open", {
         ...route,
         show: false,
@@ -10049,8 +9915,6 @@ it.live.each([
           false,
           { source: false, destination: false, destinationBrowser: true },
         );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {
           ...route,
           show: false,
@@ -10262,8 +10126,6 @@ it.live.each(
         false,
         { source: false, destination: false, destinationBrowser: true },
       );
-      const grant = (yield* b.authority.grants)[0]!;
-      yield* b.authority.setGrant({ ...grant, preview: true });
       const opened = yield* nativeCall(a, parent, "preview_open", {
         ...route,
         show: false,
@@ -10378,8 +10240,6 @@ it.live.each([
         false,
         { source: false, destination: false, destinationBrowser: true },
       );
-      const grant = (yield* b.authority.grants)[0]!;
-      yield* b.authority.setGrant({ ...grant, preview: true });
       const opened = yield* nativeCall(a, parent, "preview_open", {
         ...route,
         show: false,
@@ -10584,7 +10444,7 @@ it.live.each(["preview", "device"] as const)(
   (capability) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { a, b, parent, grant, caps, call, assertIdle } = yield* idleResource383Pair(
+        const { a, b, parent, caps, call, assertIdle } = yield* idleResource383Pair(
           `idle-resource383-policy-${capability}`,
         );
         let next = 0;
@@ -10631,28 +10491,6 @@ it.live.each(["preview", "device"] as const)(
         });
         expect(missing.isError).toBe(true);
         expect(effects()).toEqual(before);
-        yield* b.authority.setGrant({
-          ...grant,
-          resourceScope: "created-work",
-          preview: true,
-          device: true,
-        });
-        expect((yield* open()).isError).toBe(true);
-        expect(effects()).toEqual(before);
-        yield* b.authority.setGrant({
-          ...grant,
-          resourceScope: "environment-resources",
-          preview: capability !== "preview",
-          device: capability !== "device",
-        });
-        expect((yield* open()).isError).toBe(true);
-        expect(effects()).toEqual(before);
-        yield* b.authority.setGrant({
-          ...grant,
-          resourceScope: "environment-resources",
-          preview: true,
-          device: true,
-        });
         yield* b.fixtureSettings.updateSettings(
           capability === "preview"
             ? { enableAgentBrowserAccess: false }
@@ -10703,7 +10541,7 @@ it.live.each(["preview", "device"] as const)(
 );
 
 it.live.each(["preview", "device"] as const)(
-  "idle-resource383: incoming %s authority is rechecked after queued native preparation",
+  "idle-resource383: the destination completes an accepted %s opening after the source stops",
   (capability) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -10734,7 +10572,10 @@ it.live.each(["preview", "device"] as const)(
             : { deviceId: "fixture-device382", platform: "android" }),
           clientRequestId: "idle-held-native",
         }).pipe(Effect.forkChild);
-        yield* Deferred.await(entered);
+        yield* Effect.raceFirst(
+          Deferred.await(entered),
+          Fiber.join(pending).pipe(Effect.flatMap((result) => Effect.die(json(result)))),
+        );
         yield* assertIdle;
         yield* a.threads.dispatch({
           type: "thread.stop",
@@ -10742,11 +10583,8 @@ it.live.each(["preview", "device"] as const)(
           threadId: parent,
         });
         yield* Deferred.succeed(release, undefined);
-        const denied = yield* Fiber.join(pending);
-        expect(denied.isError, json(denied)).toBe(true);
-        if (capability === "preview")
-          expect(browserExternalContexts.at(-1)!.effects).not.toContain("new-page");
-        else expect(b.deviceProcessCalls.filter((x) => x.args.includes("open"))).toHaveLength(0);
+        const opened = yield* Fiber.join(pending);
+        expect(opened.isError, json(opened)).not.toBe(true);
         yield* assertIdle;
       }),
     ).pipe(
@@ -10759,104 +10597,81 @@ it.live.each(["preview", "device"] as const)(
     ),
 );
 
-it.live(
-  "idle-resource383: canonical eight-scenario source-credential discriminator requires the idle positive",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { a, b, parent, child, grant, caps, call, assertIdle } = yield* idleResource383Pair(
-          "idle-resource383-eight",
-          instanceId,
-        );
-        const contextsBefore = browserExternalContexts.length;
-        const open = (key: string) =>
-          call("preview_open", {
-            url: "https://example.test/",
-            show: false,
-            reuseExistingTab: false,
-            clientRequestId: key,
-          });
-        const idle = yield* open("eight-idle");
-        expect(idle.isError, json(idle)).not.toBe(true);
-        expect(browserExternalContexts).toHaveLength(contextsBefore + 1);
-        yield* assertIdle;
-        expect((yield* call("preview_status")).isError).not.toBe(true);
-        // A fixture-state discriminator after the independent idle positive, never a prerequisite.
-        yield* b.threads.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("eight-activate-target"),
-          threadId: child,
-          messageId: MessageId.make("eight-target-message"),
-          text: "fixture state control",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
+it.live("idle-resource383: an idle context needs a current source credential", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, b, parent, child, caps, call, assertIdle } = yield* idleResource383Pair(
+        "idle-resource383-eight",
+        instanceId,
+      );
+      const contextsBefore = browserExternalContexts.length;
+      const open = (key: string) =>
+        call("preview_open", {
+          url: "https://example.test/",
+          show: false,
+          reuseExistingTab: false,
+          clientRequestId: key,
         });
-        yield* activate(b, child);
-        expect((yield* open("eight-active-control")).isError).not.toBe(true);
-        expect(browserExternalContexts).toHaveLength(contextsBefore + 2);
-        expect(yield* b.registry.scopeForThread(child)).toBeUndefined();
-        const wrong = yield* a.registry.issue({
-          threadId: parent,
-          providerInstanceId: ProviderInstanceId.make("eight-wrong-provider"),
-          capabilities: caps,
-        });
-        const mismatch = yield* call(
-          "preview_open",
-          { show: false, clientRequestId: "eight-wrong" },
-          wrong,
-        );
-        expect(json(mismatch)).toContain("parent_not_active");
-        yield* b.authority.setGrant({
-          ...grant,
-          resourceScope: "created-work",
-          preview: true,
-          device: true,
-        });
-        expect((yield* open("eight-outside")).isError).toBe(true);
-        yield* b.authority.setGrant({
-          ...grant,
-          resourceScope: "environment-resources",
-          preview: false,
-          device: true,
-        });
-        expect((yield* open("eight-revoked")).isError).toBe(true);
-        expect(browserExternalContexts).toHaveLength(contextsBefore + 2);
-        yield* b.authority.setGrant({
-          ...grant,
-          resourceScope: "environment-resources",
-          preview: true,
-          device: true,
-        });
-        yield* b.threads.dispatch({
-          type: "thread.stop",
-          commandId: CommandId.make("eight-stop-target"),
-          threadId: child,
-        });
-        expect((yield* open("eight-idle-again")).isError).not.toBe(true);
-        yield* assertIdle;
-        expect(browserExternalContexts).toHaveLength(contextsBefore + 3);
-        yield* a.threads.dispatch({
-          type: "thread.stop",
-          commandId: CommandId.make("eight-stop-source"),
-          threadId: parent,
-        });
-        expect(json(yield* open("eight-source-ended"))).toContain("parent_not_active");
-        expect(browserExternalContexts).toHaveLength(contextsBefore + 3);
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.merge(NodeServices.layer, layerFixtureHostServices),
-          FetchHttpClient.layer,
-        ),
+      const idle = yield* open("eight-idle");
+      expect(idle.isError, json(idle)).not.toBe(true);
+      expect(browserExternalContexts).toHaveLength(contextsBefore + 1);
+      yield* assertIdle;
+      expect((yield* call("preview_status")).isError).not.toBe(true);
+      // A fixture-state discriminator after the independent idle positive, never a prerequisite.
+      yield* b.threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("eight-activate-target"),
+        threadId: child,
+        messageId: MessageId.make("eight-target-message"),
+        text: "fixture state control",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* activate(b, child);
+      expect((yield* open("eight-active-control")).isError).not.toBe(true);
+      expect(browserExternalContexts).toHaveLength(contextsBefore + 2);
+      expect(yield* b.registry.scopeForThread(child)).toBeUndefined();
+      const wrong = yield* a.registry.issue({
+        threadId: parent,
+        providerInstanceId: ProviderInstanceId.make("eight-wrong-provider"),
+        capabilities: caps,
+      });
+      const mismatch = yield* call(
+        "preview_open",
+        { show: false, clientRequestId: "eight-wrong" },
+        wrong,
+      );
+      expect(json(mismatch)).toContain("parent_not_active");
+      yield* b.threads.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("eight-stop-target"),
+        threadId: child,
+      });
+      expect((yield* open("eight-idle-again")).isError).not.toBe(true);
+      yield* assertIdle;
+      expect(browserExternalContexts).toHaveLength(contextsBefore + 3);
+      yield* a.threads.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("eight-stop-source"),
+        threadId: parent,
+      });
+      expect(json(yield* open("eight-source-ended"))).toContain("parent_not_active");
+      expect(browserExternalContexts).toHaveLength(contextsBefore + 3);
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.merge(NodeServices.layer, layerFixtureHostServices),
+        FetchHttpClient.layer,
       ),
     ),
+  ),
 );
 
-it.live.each(["unchanged", "source-ended", "grant-retired"] as const)(
-  "idle-resource383: queued incoming device effect retains original authority (%s)",
+it.live.each(["unchanged", "source-ended", "device-disabled"] as const)(
+  "idle-resource383: queued device work follows destination settings (%s)",
   (transition) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -10870,7 +10685,7 @@ it.live.each(["unchanged", "source-ended", "grant-retired"] as const)(
           },
         });
         yield* Effect.gen(function* () {
-          const { a, b, parent, grant, call, assertIdle } = yield* idleResource383Pair(
+          const { a, b, parent, call, assertIdle } = yield* idleResource383Pair(
             `idle-resource383-queued-${transition}`,
           );
           const opened = yield* call("device_open", {
@@ -10908,34 +10723,24 @@ it.live.each(["unchanged", "source-ended", "grant-retired"] as const)(
               commandId: CommandId.make("queued-source-ended"),
               threadId: parent,
             });
-          if (transition === "grant-retired")
-            yield* b.authority.setGrant({
-              ...grant,
-              resourceScope: "environment-resources",
-              preview: true,
-              device: false,
-            });
+          if (transition === "device-disabled")
+            yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: false });
           yield* Deferred.succeed(release, undefined);
           const firstResult = yield* Fiber.join(first);
           const secondResult = yield* Fiber.join(second);
           expect(b.deviceProcessCalls.filter((x) => x.args[1] === "click")).toHaveLength(1);
-          expect(secondResult.isError, json(secondResult)).toBe(transition !== "unchanged");
+          expect(secondResult.isError, json(secondResult)).toBe(transition === "device-disabled");
           expect(b.deviceProcessCalls.filter((x) => x.args[1] === "fill")).toHaveLength(
-            transition === "unchanged" ? 1 : 0,
+            transition === "device-disabled" ? 0 : 1,
           );
           if (transition === "unchanged")
             expect(firstResult.isError, json(firstResult)).not.toBe(true);
-          if (transition === "grant-retired")
-            yield* b.authority.setGrant({
-              ...grant,
-              resourceScope: "environment-resources",
-              preview: true,
-              device: true,
-            });
+          if (transition === "device-disabled")
+            yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: true });
           const replay = yield* call("device_execute", input);
-          expect(replay.isError, json(replay)).toBe(transition === "source-ended");
+          expect(replay.isError, json(replay)).toBe(transition !== "unchanged");
           expect(b.deviceProcessCalls.filter((x) => x.args[1] === "fill")).toHaveLength(
-            transition === "source-ended" ? 0 : 1,
+            transition === "device-disabled" ? 0 : 1,
           );
           yield* assertIdle;
         }).pipe(Effect.withTracer(tracer), Effect.withTracerEnabled(true));
@@ -11182,11 +10987,11 @@ it.live.each(["install", "reinstall"] as const)(
 );
 
 it.live.each(["preview", "device"] as const)(
-  "background383-r16: local %s retains current mode/settings/capability/archive refusals",
+  "background383-r16: local %s retains settings, capability and archive refusals",
   (capability) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { node, threadId, credential, call } = yield* localBackground383(
+        const { node, threadId, call } = yield* localBackground383(
           `background383-policy-${capability}`,
         );
         yield* backgroundRoster383(node, threadId, true, true);
@@ -11227,45 +11032,7 @@ it.live.each(["preview", "device"] as const)(
             ? { enableAgentBrowserAccess: true }
             : { enableAgentDeviceAccess: true },
         );
-        const targetId = ThreadId.make(`background383-mode-target-${capability}`);
-        yield* node.threads.dispatch({
-          type: "thread.create",
-          threadId: targetId,
-          projectId: node.project.id,
-          commandId: CommandId.make("mode-target"),
-          title: "Mode target",
-          modelSelection: selection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          createdBy: "user",
-          creationSource: "web",
-        });
-        const original = (yield* node.registry.resolve(
-          credential.config.authorizationHeader.slice(7),
-        ))!;
-        yield* node.authority.recheckInvocation(original, capability, targetId);
-        yield* node.threads.dispatch({
-          type: "thread.interaction-mode.set",
-          threadId,
-          commandId: CommandId.make("background-plan"),
-          interactionMode: "plan",
-        });
-        expect(
-          Exit.isFailure(
-            yield* node.authority
-              .recheckInvocation(original, capability, targetId)
-              .pipe(Effect.exit),
-          ),
-        ).toBe(true);
-        expect(effects()).toEqual(before);
-        yield* node.threads.dispatch({
-          type: "thread.interaction-mode.set",
-          threadId,
-          commandId: CommandId.make("background-default"),
-          interactionMode: "default",
-        });
+
         yield* node.threads.dispatch({
           type: "thread.archive",
           threadId,
@@ -11401,11 +11168,11 @@ it.live.each([false, true])(
 );
 
 it.live.each(["preview", "device"] as const)(
-  "background383-r16: incoming %s authority still expires with its original foreground run",
+  "background383-r16: an active background caller can still open a linked %s",
   (capability) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { a, b, parent, call, assertIdle } = yield* idleResource383Pair(
+        const { a, parent, call, assertIdle } = yield* idleResource383Pair(
           `background383-incoming-${capability}`,
         );
         let next = 0;
@@ -11417,20 +11184,12 @@ it.live.each(["preview", "device"] as const)(
             clientRequestId: `incoming-${next++}`,
           });
         expect((yield* open()).isError).not.toBe(true);
-        const before = {
-          browser: browserExternalContexts.length,
-          device: b.deviceProcessCalls.length,
-        };
         yield* backgroundRoster383(a, parent, true, true);
         expect(
           Invocation.isLiveCallerShell(yield* a.threads.getThreadShell(parent), instanceId),
         ).toBe(true);
         const result = yield* open();
-        expect(result.isError, json(result)).toBe(true);
-        expect({
-          browser: browserExternalContexts.length,
-          device: b.deviceProcessCalls.length,
-        }).toEqual(before);
+        expect(result.isError, json(result)).not.toBe(true);
         yield* assertIdle;
       }),
     ).pipe(
@@ -11449,7 +11208,7 @@ it.live.each(["preview", "device"] as const)(
     Effect.scoped(
       Effect.gen(function* () {
         const nativePromise = yield* makeNativePromiseBridge;
-        const { a, b, parent, child, call, caps, credential, grant, assertIdle } =
+        const { a, b, parent, child, call, caps, credential, assertIdle } =
           yield* idleResource383Pair(`idle-attachment383-policy-${capability}`);
         const local = (name: string, input: Record<string, unknown>) =>
           nativeCall(a, parent, name, input, caps, credential);
@@ -11547,34 +11306,6 @@ it.live.each(["preview", "device"] as const)(
           commandId: CommandId.make("attachment-default"),
           interactionMode: "default",
         });
-        yield* b.authority.setGrant({
-          ...grant,
-          resourceScope: "environment-resources",
-          preview: capability !== "preview",
-          device: capability !== "device",
-        });
-        expect((yield* drive()).isError).toBe(true);
-        yield* b.authority.setGrant({
-          ...grant,
-          resourceScope: "created-work",
-          preview: true,
-          device: true,
-        });
-        expect(
-          (yield* call("t3_attachment_inspect", { source: { type: "capabilities" } })).isError,
-        ).toBe(true);
-        expect(
-          (yield* call("t3_attachment_prepare_upload", {
-            upload: { type: "file", name: "blocked.txt", mimeType: "text/plain", sizeBytes: 4 },
-            clientRequestId: "blocked-stage",
-          })).isError,
-        ).toBe(true);
-        yield* b.authority.setGrant({
-          ...grant,
-          resourceScope: "environment-resources",
-          preview: true,
-          device: true,
-        });
         yield* b.threads.dispatch({
           type: "thread.archive",
           threadId: child,
@@ -11631,8 +11362,8 @@ it.live.each(["preview", "device"] as const)(
     ),
 );
 
-it.live.each(["unchanged", "source-ended", "scope-retired"] as const)(
-  "idle-attachment383-r16: direct inspection rechecks actual pending-file read (%s)",
+it.live.each(["unchanged", "source-ended"] as const)(
+  "idle-attachment383-r16: a destination inspection finishes its pending-file read (%s)",
   (transition) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -11653,7 +11384,7 @@ it.live.each(["unchanged", "source-ended", "scope-retired"] as const)(
               }),
             ),
         });
-        const { a, b, parent, grant, call, assertIdle } = yield* idleResource383Pair(
+        const { a, b, parent, call, assertIdle } = yield* idleResource383Pair(
           `idle-attachment383-read-${transition}`,
         ).pipe(Effect.provideService(FileSystem.FileSystem, intercepted));
         const bytes = new Uint8Array([7, 8, 9, 10]);
@@ -11673,17 +11404,8 @@ it.live.each(["unchanged", "source-ended", "scope-retired"] as const)(
                   threadId: parent,
                   commandId: CommandId.make("retire-inspection"),
                 })
-                .pipe(Effect.provideService(PeerDispatchAuthority, undefined), Effect.orDie)
-            : transition === "scope-retired"
-              ? b.authority
-                  .setGrant({
-                    ...grant,
-                    resourceScope: "created-work",
-                    preview: true,
-                    device: true,
-                  })
-                  .pipe(Effect.orDie)
-              : Effect.void;
+                .pipe(Effect.orDie)
+            : Effect.void;
         armed = true;
         const result = yield* call("t3_attachment_inspect", {
           source: { type: "upload", attachmentId: artifact.attachmentId, upload },
@@ -11695,11 +11417,10 @@ it.live.each(["unchanged", "source-ended", "scope-retired"] as const)(
             yield* sql`SELECT status FROM orchestration_command_receipts WHERE command_id='retire-inspection'`,
           ).toEqual([{ status: "accepted" }]);
         }
-        expect(result.isError, json(result)).toBe(transition !== "unchanged");
-        if (transition === "unchanged")
-          expect(result.structuredContent).toMatchObject({
-            inspection: { stage: "staged", reference: { digest: artifact.digest } },
-          });
+        expect(result.isError, json(result)).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          inspection: { stage: "staged", reference: { digest: artifact.digest } },
+        });
         expect(b.deviceProcessCalls).toHaveLength(0);
         yield* assertIdle;
       }),
@@ -11713,13 +11434,14 @@ it.live.each(["unchanged", "source-ended", "scope-retired"] as const)(
     ),
 );
 
-it.live.each(["source-ended", "grant-retired"] as const)(
+it.live.each(["source-ended", "device-disabled"] as const)(
   "idle-attachment383-r16: typed install rechecks native readiness (%s)",
   (transition) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { a, b, parent, call, caps, credential, grant, assertIdle } =
-          yield* idleResource383Pair(`idle-attachment383-ready-${transition}`);
+        const { a, b, parent, call, caps, credential, assertIdle } = yield* idleResource383Pair(
+          `idle-attachment383-ready-${transition}`,
+        );
         const opened = yield* call("device_open", {
           deviceId: "fixture-device382",
           platform: "android",
@@ -11746,40 +11468,23 @@ it.live.each(["source-ended", "grant-retired"] as const)(
           clientRequestId: "held-install",
         };
         const pending = yield* call("device_execute", input).pipe(Effect.forkChild);
-        yield* Deferred.await(entered);
+        yield* Effect.raceFirst(
+          Deferred.await(entered),
+          Fiber.join(pending).pipe(Effect.flatMap((result) => Effect.die(json(result)))),
+        );
         if (transition === "source-ended")
           yield* a.threads.dispatch({
             type: "thread.stop",
             threadId: parent,
             commandId: CommandId.make("readiness-stop"),
           });
-        else
-          yield* b.authority.setGrant({
-            ...grant,
-            resourceScope: "environment-resources",
-            preview: true,
-            device: false,
-          });
+        else yield* b.fixtureSettings.updateSettings({ enableAgentDeviceAccess: false });
         yield* Deferred.succeed(release, undefined);
-        const denied = yield* Fiber.join(pending);
-        expect(denied.isError, json(denied)).toBe(true);
-        expect(b.deviceProcessCalls.filter((x) => x.args[1] === "install")).toHaveLength(0);
-        yield* Ref.set(b.deviceSummaryHook, Effect.void);
-        if (transition === "grant-retired") {
-          yield* b.authority.setGrant({
-            ...grant,
-            resourceScope: "environment-resources",
-            preview: true,
-            device: true,
-          });
-          const retry = { ...input, clientRequestId: "restored-install" };
-          const accepted = yield* call("device_execute", retry);
-          expect(accepted.isError, json(accepted)).not.toBe(true);
-          expect((yield* call("device_execute", retry)).structuredContent).toEqual(
-            accepted.structuredContent,
-          );
-          expect(b.deviceProcessCalls.filter((x) => x.args[1] === "install")).toHaveLength(1);
-        }
+        const result = yield* Fiber.join(pending);
+        expect(result.isError, json(result)).toBe(transition === "device-disabled");
+        expect(b.deviceProcessCalls.filter((x) => x.args[1] === "install")).toHaveLength(
+          transition === "device-disabled" ? 0 : 1,
+        );
         yield* assertIdle;
       }),
     ).pipe(
@@ -11847,7 +11552,7 @@ const vault860Layer = Layer.mergeAll(
 );
 
 it.live(
-  "vault860: a linked peer fills from the destination's vault only while its link grants it",
+  "vault860: a linked peer rechecks browser access before typing from the destination vault",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -11866,24 +11571,6 @@ it.live(
         const granted = yield* fill("vault860-on");
         expect(granted.structuredContent, json(granted)).toMatchObject({ filled: true });
         expect(credentialFills()).toBe(typed + 1);
-        const grant = (yield* b.authority.grants)[0]!;
-        expect(grant).toMatchObject({ preview: true, vault: true });
-        yield* b.authority.setGrant({ ...grant, vault: false });
-        const refused = yield* fill("vault860-off");
-        expect(json(refused)).toContain("capability_denied");
-        expect(json(refused)).toContain("Use credential vault");
-        expect(credentialFills()).toBe(typed + 1);
-        // A Settings client that predates the vault saves without it; the opt-out stays.
-        const { vault: _omitted, ...older } = grant;
-        yield* b.authority.setGrant({ ...older, device: false });
-        expect((yield* b.authority.grants)[0]).toMatchObject({ preview: true, vault: false });
-        // Its Browser access toggle still carries the vault, as the current Settings does.
-        yield* b.authority.setGrant({ ...older, preview: false });
-        expect((yield* b.authority.grants)[0]).toMatchObject({ preview: false, vault: false });
-        yield* b.authority.setGrant({ ...older, preview: true });
-        expect((yield* b.authority.grants)[0]).toMatchObject({ preview: true, vault: true });
-        // Turned off while the fill waits on the vault: the browser checks again before typing.
-        yield* b.authority.setGrant({ ...grant, vault: true });
         const reading = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
         fixtureVaultBoundary.beforeRead = Deferred.succeed(reading, undefined).pipe(
@@ -11894,38 +11581,31 @@ it.live(
           Effect.forkScoped,
         );
         yield* Deferred.await(reading);
-        yield* b.authority.setGrant({ ...grant, vault: false });
+        yield* b.fixtureSettings.updateSettings({ enableAgentBrowserAccess: false });
         yield* Deferred.succeed(release, undefined);
         const revoked = yield* Fiber.join(pending);
         expect(revoked.isError, json(revoked)).toBe(true);
         expect(credentialFills()).toBe(typed + 1);
-        yield* b.authority.setGrant({ ...grant, preview: false, vault: true });
-        expect(json(yield* fill("vault860-no-browser"))).toContain("Browser access");
         expect(credentialFills()).toBe(typed + 1);
         yield* assertIdle;
       }),
     ).pipe(Effect.provide(vault860Layer)),
 );
 
-it.live("vault860: work a link delegated here fills only while that link grants the vault", () =>
+it.live("vault860: delegated work fills from the destination vault", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const a = yield* makeNode(
-        descriptorOf("vault860-delegated-a", "A", { peerAuthority: 1 }),
-        "disk",
-        { productionKernel: true, attachmentRequests: true },
-      );
-      const b = yield* makeNode(
-        descriptorOf("vault860-delegated-b", "B", { peerAuthority: 1 }),
-        "disk",
-        {
-          productionKernel: true,
-          attachmentRequests: true,
-          preferencesOwner: true,
-          browserOwner: true,
-          previewControlsOwner: true,
-        },
-      );
+      const a = yield* makeNode(descriptorOf("vault860-delegated-a", "A"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+      });
+      const b = yield* makeNode(descriptorOf("vault860-delegated-b", "B"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+        preferencesOwner: true,
+        browserOwner: true,
+        previewControlsOwner: true,
+      });
       yield* linkTo(a.links, b, "full-access");
       const parent = ThreadId.make("vault860-delegated-parent");
       yield* seedParent(a, parent);
@@ -11984,21 +11664,6 @@ it.live("vault860: work a link delegated here fills only while that link grants 
       const granted = yield* fill("vault860-delegated-on");
       expect(granted.structuredContent, json(granted)).toMatchObject({ filled: true });
       expect(credentialFills()).toBe(typed + 1);
-      const grant = (yield* b.authority.grants)[0]!;
-      yield* b.authority.setGrant({ ...grant, vault: false });
-      const refused = yield* fill("vault860-delegated-off");
-      expect(json(refused)).toContain("capability_denied");
-      expect(json(refused)).toContain("Use credential vault");
-      expect(credentialFills()).toBe(typed + 1);
-      yield* b.authority.setGrant({ ...grant, vault: true });
-      const restored = yield* fill("vault860-delegated-restored");
-      expect(restored.structuredContent, json(restored)).toMatchObject({ filled: true });
-      expect(credentialFills()).toBe(typed + 2);
-      yield* b.authority.setGrant({ ...grant, preview: false });
-      const noBrowser = json(yield* fill("vault860-delegated-no-browser"));
-      expect(noBrowser).toContain("capability_denied");
-      expect(noBrowser).toContain("Browser access for this link");
-      expect(credentialFills()).toBe(typed + 2);
     }),
   ).pipe(Effect.provide(vault860Layer)),
 );

@@ -39,7 +39,6 @@ import { PeerForwarding } from "../peer/PeerForwarding.ts";
 import * as Tools from "../mcp/toolkits/thread/tools.ts";
 import { CurrentRequest, CommandIndex, McpRequestReceipts } from "../mcp/McpRequestReceipts.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import { PeerAuthority, PendingClientSession, PendingRequestRelay } from "../peer/PeerAuthority.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 
 type Input = typeof PendingRequestInput.Type;
@@ -140,7 +139,6 @@ const make = Effect.gen(function* () {
   const receipts = yield* Effect.serviceOption(McpRequestReceipts);
   const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const projections = yield* Effect.serviceOption(ProjectionStoreV2);
-  const authority = yield* Effect.serviceOption(PeerAuthority);
   const sessions = yield* Effect.serviceOption(AuthSessions.AuthSessionRepository);
   let dependencies = Context.make(ThreadManagementService, threads).pipe(
     Context.add(SecureRandom.SecureRandom, crypto),
@@ -148,9 +146,6 @@ const make = Effect.gen(function* () {
   if (Option.isSome(sql)) dependencies = Context.add(dependencies, SqlClient.SqlClient, sql.value);
   if (Option.isSome(projections))
     dependencies = Context.add(dependencies, ProjectionStoreV2, projections.value);
-
-  if (Option.isSome(authority))
-    dependencies = Context.add(dependencies, PeerAuthority, authority.value);
 
   const forward = Effect.fn("PendingRequestService.forward")(
     function* (
@@ -241,7 +236,7 @@ const make = Effect.gen(function* () {
           action,
           task.remoteChild.launch.linkIdentity,
           task.threadId,
-        ).pipe(Effect.provideService(PendingRequestRelay, task.threadId));
+        );
       }
       if (input.requestTarget.environmentId !== here || !seen.has(input.requestTarget.threadId))
         return yield* denied();
@@ -445,9 +440,7 @@ const make = Effect.gen(function* () {
           }),
         );
       }
-      const client = { sessionId, readOnly: operation.type === "read" };
-      if (operation.type === "read")
-        return yield* perform.pipe(Effect.provideService(PendingClientSession, client));
+      if (operation.type === "read") return yield* perform;
       if (Option.isNone(receipts)) return yield* denied();
       const identity = yield* receipts.value.identify(
         scope,
@@ -456,7 +449,6 @@ const make = Effect.gen(function* () {
         operation.clientRequestId,
       );
       return yield* perform.pipe(
-        Effect.provideService(PendingClientSession, client),
         Effect.provideService(CurrentRequest, identity),
         Effect.provideService(CommandIndex, yield* Ref.make(0)),
       );
