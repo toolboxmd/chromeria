@@ -476,21 +476,15 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("pending369-grand-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("pending369-grand-b", "B", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true },
-        );
-        const c = yield* makeNode(
-          descriptorOf("pending369-grand-c", "C", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true },
-        );
+        const a = yield* makeNode(descriptorOf("pending369-grand-a", "A"), "disk", {
+          attachmentRequests: true,
+        });
+        const b = yield* makeNode(descriptorOf("pending369-grand-b", "B"), "disk", {
+          attachmentRequests: true,
+        });
+        const c = yield* makeNode(descriptorOf("pending369-grand-c", "C"), "disk", {
+          attachmentRequests: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         yield* linkTo(b.links, c, "full-access");
         const parent = ThreadId.make("pending369-grandparent");
@@ -700,19 +694,22 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("pending369-approve-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("pending369-approve-b", "B", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true, productionKernel: true },
-        );
+        const a = yield* makeNode(descriptorOf("pending369-approve-a", "A"), "disk", {
+          attachmentRequests: true,
+        });
+        const b = yield* makeNode(descriptorOf("pending369-approve-b", "B"), "disk", {
+          attachmentRequests: true,
+          productionKernel: true,
+        });
         yield* linkTo(a.links, b, "full-access");
-        const parent = ThreadId.make("pending369-approve-parent");
-        yield* seedParent(a, parent);
+        const grand = yield* makeNode(descriptorOf("pending369-approve-root", "Root"), "disk", {
+          attachmentRequests: true,
+        });
+        yield* linkTo(grand.links, a, "full-access");
+        const root = ThreadId.make("pending369-approve-root");
+        yield* seedParent(grand, root);
+        const { childId: parent } = yield* delegate(grand, a, root, "pending369-approve-parent");
+        yield* activate(a, parent);
         const child = yield* delegate(a, b, parent, "pending369-approve-child");
         yield* activate(b, child.childId);
         const projection = yield* b.orchestrator.getThreadProjection(child.childId);
@@ -841,12 +838,18 @@ it.live(
           hasPendingApproval: true,
           childThreadId: null,
         });
-        const args = { environmentId: b.environmentId, threadId: child.childId, requestId };
-        const read = yield* nativeCall(a, parent, "t3_pending_request_read", args);
+        const requestTarget = { environmentId: b.environmentId, threadId: child.childId };
+        const args = {
+          threadId: root,
+          requestId,
+          requestTarget,
+          requestRoute: [{ environmentId: a.environmentId, threadId: parent }, requestTarget],
+        };
+        const read = yield* nativeCall(grand, root, "t3_pending_request_read", args);
         expect(read.isError, json(read.content)).not.toBe(true);
         const content = yield* decodePending369Content(read.structuredContent);
         expect(content.kind).toBe("approval");
-        const malformed = yield* nativeCall(a, parent, "t3_pending_request_respond", {
+        const malformed = yield* nativeCall(grand, root, "t3_pending_request_respond", {
           ...args,
           expectedRevision: content.revision,
           decision: "cancel",
@@ -860,12 +863,12 @@ it.live(
           clientRequestId: "native-approval",
         };
         yield* Ref.set(a.dropCommittedToolReply, "t3_pending_request_respond");
-        const lost = yield* nativeCall(a, parent, "t3_pending_request_respond", answer);
+        const lost = yield* nativeCall(grand, root, "t3_pending_request_respond", answer);
         expect(lost.isError).toBe(true);
-        const accepted = yield* nativeCall(a, parent, "t3_pending_request_respond", answer);
+        const accepted = yield* nativeCall(grand, root, "t3_pending_request_respond", answer);
         expect(accepted.isError, json(accepted.content)).not.toBe(true);
         expect(
-          (yield* nativeCall(a, parent, "t3_pending_request_respond", answer)).structuredContent,
+          (yield* nativeCall(grand, root, "t3_pending_request_respond", answer)).structuredContent,
         ).toEqual(accepted.structuredContent);
         const callbacks: Array<Adapter.ProviderAdapterRuntimeRequestResponseInput> = [];
         const sessions = Context.get(b.runtime, ProviderSessionManager.ProviderSessionManagerV2);
@@ -934,6 +937,12 @@ it.live(
         yield* drain;
         yield* drain;
         expect(callbacks).toEqual([{ requestId, decision: "accept" }]);
+        for (const node of [a, b]) {
+          const db = Context.get(node.database, SqlClient.SqlClient);
+          expect(
+            yield* db`SELECT id FROM peer_control_frames WHERE json_extract(frame_json,'$.body.type') IN ('request-ancestry','request-actor')`,
+          ).toEqual([]);
+        }
         // Strict MCP arguments refuse the spoofed actor before the handler runs.
         const self = yield* nativeInvalidParams(b, child.childId, "t3_pending_request_respond", {
           threadId: child.childId,
@@ -1009,7 +1018,11 @@ it.live(
             },
           ],
         });
-        const stopArgs = { ...args, requestId: stoppingRequest };
+        const stopArgs = {
+          environmentId: b.environmentId,
+          threadId: child.childId,
+          requestId: stoppingRequest,
+        };
         const stopRead = yield* decodePending369Content(
           (yield* nativeCall(a, parent, "t3_pending_request_read", stopArgs)).structuredContent,
         );

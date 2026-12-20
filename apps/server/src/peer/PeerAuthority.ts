@@ -268,6 +268,7 @@ const unavailable = () =>
 export class PeerAuthority extends Context.Service<
   PeerAuthority,
   {
+    readonly linkGrant: (sessionId: string) => Effect.Effect<PeerGrant, OrchestratorMcpFailure>;
     readonly secretOrigin: (
       recordId: string,
     ) => Effect.Effect<RemoteSecretOrigin, OrchestratorMcpFailure>;
@@ -2990,9 +2991,48 @@ const make = Effect.gen(function* () {
     yield* withFreshVerificationCache(validate(record));
     return envelope;
   });
+  const linkedResource = Effect.fn("PeerAuthority.linkedResource")(function* (
+    scope: Invocation.McpInvocationScope,
+    threadId: ThreadId,
+    capability: "device" | "preview" | "thread-resource",
+    writing = true,
+  ) {
+    if (scope.client?.linked !== true || (writing && scope.client.access === "read-only"))
+      return yield* denied("An authenticated peer is required.");
+    const current = yield* grant(scope.client.sessionId);
+    const target = yield* loadResource({ type: "thread", threadId });
+    if (target.type !== "thread" || target.thread.archivedAt !== null)
+      return yield* denied("The destination context is no longer available.");
+    if (
+      (scope.client.access !== "full-access" || current.resourceScope === "created-work") &&
+      target.thread.linkOrigin?.sessionId !== scope.client.sessionId
+    )
+      return yield* denied("The destination is outside this link's resource scope.");
+    if (
+      writing &&
+      exceededDispatchModeLimit(Invocation.clientModeCeiling(scope.client), target.thread) !==
+        undefined
+    )
+      return yield* denied("The resource action exceeds the destination mode.");
+    if (
+      capability !== "thread-resource" &&
+      (!current[capability] ||
+        !(yield* currentCapabilities([capability], target.thread.projectId)).includes(capability))
+    )
+      return yield* denied("The link no longer permits this resource.");
+  });
   const recheckAttachmentRead: PeerAuthority["Service"]["recheckAttachmentRead"] = Effect.fn(
     "PeerAuthority.recheckAttachmentRead",
   )(function* (scope, resource, capability) {
+    const source = resource._tag === "peer-attachment" ? resource : resource.resource;
+    if (
+      scope.authority === undefined &&
+      scope.peer !== undefined &&
+      (resource._tag === "peer-attachment"
+        ? resource.reference.environmentId
+        : resource.resource.environmentId) === here
+    )
+      return yield* linkedResource(scope, source.threadId, capability);
     if (
       scope.client?.linked !== true ||
       scope.authority === undefined ||
@@ -3080,6 +3120,17 @@ const make = Effect.gen(function* () {
     input: DeviceViewerOpenInput | PreviewViewerOpenInput,
   ) {
     const capability = input.resource.type;
+    if (
+      scope.authority === undefined &&
+      scope.peer !== undefined &&
+      input.resource.environmentId === here
+    )
+      return yield* linkedResource(
+        scope,
+        input.resource.threadId,
+        capability,
+        input.operation === "control",
+      );
     if (
       scope.client?.linked !== true ||
       scope.authority === undefined ||
@@ -3204,6 +3255,20 @@ const make = Effect.gen(function* () {
   const authorizeBrowserExport: PeerAuthority["Service"]["authorizeBrowserExport"] = Effect.fn(
     "PeerAuthority.authorizeBrowserExport",
   )(function* (scope) {
+    if (
+      scope.client?.linked === true &&
+      scope.peer !== undefined &&
+      scope.authority === undefined
+    ) {
+      if (
+        scope.client.access !== "full-access" ||
+        !(yield* grant(scope.client.sessionId)).browserExport
+      )
+        return yield* denied(
+          "grant_off: This environment does not share browser logins with this link.",
+        );
+      return;
+    }
     if (scope.client?.linked !== true || scope.authority === undefined)
       return yield* denied("Exporting browser logins needs an accepted peer action.");
     const record = yield* readInteractive(scope.authority.id);
@@ -5044,6 +5109,12 @@ const make = Effect.gen(function* () {
           ? scope.legacyPeerCeiling
           : Invocation.clientModeCeiling(scope.client);
       const binding = yield* bindingEffect;
+      if (scope.peer !== undefined && scope.client?.linked === true && record === undefined) {
+        const current = yield* grant(scope.client.sessionId);
+        if (scope.client.access !== "full-access" || current.resourceScope === "created-work")
+          yield* checkCreated(scope.client.sessionId, binding);
+        return Invocation.clientModeCeiling(scope.client);
+      }
       if (scope.client === undefined && scope.thread !== undefined) {
         if (migrated !== undefined) yield* checkCreated(migrated.sessionId, binding);
         return record === undefined
@@ -5094,6 +5165,16 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     lifetime: { type: "run" } | { type: "watch"; ceiling: Invocation.ClientModes },
   ) {
+    if (
+      scope.client?.linked === true &&
+      scope.peer !== undefined &&
+      scope.authority === undefined
+    ) {
+      if (intent !== "thread-resource" && !scope.capabilities.has(intent))
+        return yield* denied("The caller lacks the requested capability.");
+      yield* linkedResource(scope, threadId, intent);
+      return scope;
+    }
     // The incoming action remains the owner even when its selected destination
     // thread has a different creation/run authority.
     const record =
@@ -5412,6 +5493,7 @@ const make = Effect.gen(function* () {
     prepare,
     accept,
     checkPayload,
+    linkGrant: grant,
     secretOrigin: Effect.fn("PeerAuthority.secretOrigin")(function* (recordId) {
       const record = yield* readInteractive(recordId);
       if (record.sessionId !== null)

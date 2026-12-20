@@ -12,7 +12,6 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
-import { PeerAuthority } from "../peer/PeerAuthority.ts";
 
 import { clientModeCeiling, intersectModes } from "../mcp/McpInvocationContext.ts";
 import { readThread, unavailable, type Caller } from "../mcp/threadAccess.ts";
@@ -22,26 +21,47 @@ export const isCallerAncestor = Effect.fn("childThreads.isCallerAncestor")(funct
   context: Caller,
   targetId: ThreadId,
 ) {
-  const authority = yield* Effect.serviceOption(PeerAuthority);
-  if (Option.isSome(authority))
-    return (yield* authority.value.pendingActor(context.scope, targetId)) !== undefined;
-  if (context.caller === undefined || context.caller.id === targetId) return false;
+  const sender =
+    context.scope.client?.linked === true ? context.scope.client.senderThread : undefined;
+  if (sender === undefined && (context.caller === undefined || context.caller.id === targetId))
+    return false;
   const seen = new Set<ThreadId>();
   let id = targetId;
-  while (!seen.has(id)) {
+  while (!seen.has(id) && seen.size < 256) {
     seen.add(id);
-    const shell = yield* context.threads.getThreadShell(id).pipe(Effect.mapError(unavailable));
+    const shell = yield* context.threads.getThreadShell(id);
+    if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) return false;
+    if (sender === undefined && context.caller?.id === id) return true;
     if (
-      shell === null ||
-      shell.lineage.relationshipToParent !== "subagent" ||
-      shell.lineage.parentThreadId === null
-    )
-      return false;
-    if (shell.lineage.parentThreadId === context.caller.id) return true;
-    id = shell.lineage.parentThreadId;
+      shell.lineage.relationshipToParent === "subagent" &&
+      shell.lineage.parentThreadId !== null
+    ) {
+      id = shell.lineage.parentThreadId;
+      continue;
+    }
+    const parent = shell.delegatedFrom;
+    if (parent === undefined) return false;
+    if (sender !== undefined)
+      return (
+        shell.linkOrigin?.sessionId === context.scope.client?.sessionId &&
+        parent.environmentId === sender.environmentId &&
+        parent.threadId === sender.threadId
+      );
+    if (context.caller === undefined) return false;
+    // A subagent can delegate back to its parent's environment.
+    const { subagents } = yield* context.threads.getThreadRecords(
+      context.caller.id,
+      ["subagents"],
+      { delegationEdgesOnly: true },
+    );
+    return subagents.some(
+      (t) =>
+        t.remoteChild?.environmentId === parent.environmentId &&
+        t.remoteChild.threadId === parent.threadId,
+    );
   }
   return false;
-});
+}, Effect.mapError(unavailable));
 
 /**
  * An ancestor with running work, or with any activity this recently, keeps
@@ -194,4 +214,42 @@ export const readPendingRequest = Effect.fn("childThreads.readPendingRequest")(f
     answerer,
     ...("revision" in snapshot ? { revision: snapshot.revision } : {}),
   };
+});
+
+// Resolve only real native subagent edges below this root. No foreign local shell.
+export const pendingSubtree = Effect.fn("PendingRequestService.subtree")(function* (
+  threads: Caller["threads"],
+  root: ThreadId,
+) {
+  const queue = [root];
+  const seen = new Set<ThreadId>();
+  const tasks: Array<import("@t3tools/contracts").OrchestrationV2Subagent> = [];
+  for (const id of queue) {
+    if (seen.has(id)) continue;
+    if (seen.size >= 256) return yield* unavailable();
+    seen.add(id);
+    const records = yield* threads
+      .getThreadRecords(id, ["subagents"], { delegationEdgesOnly: true })
+      .pipe(Effect.mapError(unavailable));
+    if (records.thread.deletedAt !== null || records.thread.archivedAt !== null) continue;
+    for (const task of records.subagents) {
+      if (
+        task.origin !== "app_owned" ||
+        task.completionDelivery?.state === "disposed" ||
+        ["cancelled", "interrupted"].includes(task.status)
+      )
+        continue;
+      if (task.childThreadId !== null) {
+        const child = yield* threads
+          .getThreadShell(task.childThreadId)
+          .pipe(Effect.mapError(unavailable));
+        if (
+          child?.lineage.relationshipToParent === "subagent" &&
+          child.lineage.parentThreadId === id
+        )
+          queue.push(task.childThreadId);
+      } else if (task.remoteChild?.threadId !== undefined) tasks.push(task);
+    }
+  }
+  return { seen, tasks };
 });

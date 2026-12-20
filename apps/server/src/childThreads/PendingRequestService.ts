@@ -1,5 +1,6 @@
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import {
+  AuthSessionId,
   OrchestratorMcpFailure,
   ThreadId,
   PendingRequestInput,
@@ -10,7 +11,8 @@ import {
   type EnvironmentId,
 } from "@t3tools/contracts";
 import * as SqlClient from "effect/sql/SqlClient";
-import { PeerAuthority } from "../peer/PeerAuthority.ts";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
+import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -27,14 +29,12 @@ import {
   unavailable,
 } from "../mcp/threadAccess.ts";
 import { assertSameLink } from "../mcp/linkOrigin.ts";
-import { isCallerAncestor, readPendingRequest } from "./pendingRequests.ts";
+import { isCallerAncestor, readPendingRequest, pendingSubtree } from "./pendingRequests.ts";
 import { PeerForwarding } from "../peer/PeerForwarding.ts";
 import * as Tools from "../mcp/toolkits/thread/tools.ts";
 import { CurrentRequest, CommandIndex, McpRequestReceipts } from "../mcp/McpRequestReceipts.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { PendingClientSession, PendingRequestRelay } from "../peer/PeerAuthority.ts";
-import { PeerDispatchAuthority } from "../peer/peerEffectAuthority.ts";
-import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 
 type Input = typeof PendingRequestInput.Type;
@@ -135,49 +135,14 @@ const make = Effect.gen(function* () {
   const receipts = yield* Effect.serviceOption(McpRequestReceipts);
   const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const projections = yield* Effect.serviceOption(ProjectionStoreV2);
-  const authority = yield* Effect.serviceOption(PeerAuthority);
+  const sessions = yield* Effect.serviceOption(AuthSessions.AuthSessionRepository);
   let dependencies = Context.make(ThreadManagementService, threads).pipe(
     Context.add(SecureRandom.SecureRandom, crypto),
   );
   if (Option.isSome(sql)) dependencies = Context.add(dependencies, SqlClient.SqlClient, sql.value);
   if (Option.isSome(projections))
     dependencies = Context.add(dependencies, ProjectionStoreV2, projections.value);
-  if (Option.isSome(authority))
-    dependencies = Context.add(dependencies, PeerAuthority, authority.value);
-  // Resolve only real native subagent edges below this root. No foreign local shell.
-  const subtree = Effect.fn("PendingRequestService.subtree")(function* (root: ThreadId) {
-    const queue = [root];
-    const seen = new Set<ThreadId>();
-    const tasks: Array<import("@t3tools/contracts").OrchestrationV2Subagent> = [];
-    for (const id of queue) {
-      if (seen.has(id)) continue;
-      if (seen.size >= 256) return yield* denied();
-      seen.add(id);
-      const records = yield* threads
-        .getThreadRecords(id, ["subagents"], { delegationEdgesOnly: true })
-        .pipe(Effect.mapError(unavailable));
-      if (records.thread.deletedAt !== null || records.thread.archivedAt !== null) continue;
-      for (const task of records.subagents) {
-        if (
-          task.origin !== "app_owned" ||
-          task.completionDelivery?.state === "disposed" ||
-          ["cancelled", "interrupted"].includes(task.status)
-        )
-          continue;
-        if (task.childThreadId !== null) {
-          const child = yield* threads
-            .getThreadShell(task.childThreadId)
-            .pipe(Effect.mapError(unavailable));
-          if (
-            child?.lineage.relationshipToParent === "subagent" &&
-            child.lineage.parentThreadId === id
-          )
-            queue.push(task.childThreadId);
-        } else if (task.remoteChild?.threadId !== undefined) tasks.push(task);
-      }
-    }
-    return { seen, tasks };
-  });
+
   const forward = Effect.fn("PendingRequestService.forward")(
     function* (
       scope: Invocation.McpInvocationScope,
@@ -185,8 +150,17 @@ const make = Effect.gen(function* () {
       input: Input,
       action: Action,
       generation: string,
+      parentId: ThreadId,
     ) {
       if (Option.isNone(forwarding)) return yield* denied();
+      const parent = yield* threads.getThreadShell(parentId).pipe(Effect.mapError(unavailable));
+      if (parent === null || parent.archivedAt !== null || parent.deletedAt !== null)
+        return yield* denied();
+      const sender = {
+        environmentId: scope.environmentId,
+        threadId: parentId,
+        title: parent.title,
+      };
       const common = {
         ...input,
         environmentId: destination,
@@ -205,7 +179,7 @@ const make = Effect.gen(function* () {
           Tools.PendingRequestReadTool,
           destination,
           parameters,
-          { expectedLinkIdentity: generation },
+          { expectedLinkIdentity: generation, sender },
         );
       if (action.type === "dismiss")
         return yield* forwarding.value.call(
@@ -213,14 +187,14 @@ const make = Effect.gen(function* () {
           Tools.PendingRequestDismissTool,
           destination,
           parameters,
-          { expectedLinkIdentity: generation },
+          { expectedLinkIdentity: generation, sender },
         );
       return yield* forwarding.value.call(
         scope,
         Tools.PendingRequestRespondTool,
         destination,
         parameters,
-        { expectedLinkIdentity: generation },
+        { expectedLinkIdentity: generation, sender },
       );
     },
     Effect.mapError((error) => (error._tag === "OrchestratorMcpFailure" ? error : unavailable())),
@@ -240,7 +214,7 @@ const make = Effect.gen(function* () {
         !(yield* isCallerAncestor(caller, root))
       )
         return yield* denied();
-      const { seen, tasks } = yield* subtree(root);
+      const { seen, tasks } = yield* pendingSubtree(threads, root);
       const here = caller.scope.environmentId;
       if (input.requestTarget.environmentId !== here) {
         const hop = input.requestRoute?.[0] ?? input.requestTarget;
@@ -256,17 +230,10 @@ const make = Effect.gen(function* () {
           { ...input, threadId: hop.threadId, requestRoute: input.requestRoute?.slice(1) },
           action,
           task.remoteChild.launch.linkIdentity,
+          task.threadId,
         ).pipe(Effect.provideService(PendingRequestRelay, true));
       }
-      if (
-        !seen.has(input.requestTarget.threadId) &&
-        (Option.isNone(authority) ||
-          !(yield* authority.value.pendingWithinTask(
-            { environmentId: here, threadId: root },
-            input.requestTarget.threadId,
-          )))
-      )
-        return yield* denied();
+      if (!seen.has(input.requestTarget.threadId)) return yield* denied();
     }
     const target = input.requestTarget?.threadId ?? root;
     const context = yield* readPendingRequest(
@@ -274,14 +241,7 @@ const make = Effect.gen(function* () {
       action.type !== "read",
     );
     if (context.projection.thread.archivedAt !== null) return yield* denied();
-    if (Option.isSome(authority)) {
-      // Request contents and responses use the actual destination, including
-      // every current contributor, rather than only the selected route root.
-      yield* authority.value.checkThread(target);
-      yield* authority.value.checkTarget(context.scope, { type: "thread", threadId: target });
-    } else if (context.answerer?.kind !== "promachos") {
-      yield* assertSameLink(context, context.projection.thread);
-    }
+    yield* assertSameLink(context, context.projection.thread);
     yield* assertTargetWithinLimits(context.limits, context.projection.thread);
     // A thread's own question, or an ordinary local client, keeps local read and
     // answer (readPendingRequest refuses own approvals). A linked client or a child
@@ -415,6 +375,21 @@ const make = Effect.gen(function* () {
         operation.type === "respond"
           ? { type: "respond", answers: operation.answers, decision: operation.decision }
           : { type: operation.type };
+      if (Option.isNone(sessions)) return yield* denied();
+      {
+        const valid = yield* sessions.value
+          .getById({ sessionId: AuthSessionId.make(sessionId) })
+          .pipe(Effect.mapError(unavailable));
+        if (
+          Option.isNone(valid) ||
+          valid.value.revokedAt !== null ||
+          DateTime.isLessThanOrEqualTo(valid.value.expiresAt, yield* DateTime.now) ||
+          !valid.value.scopes.includes(
+            operation.type === "read" ? "orchestration:read" : "orchestration:operate",
+          )
+        )
+          return yield* denied();
+      }
       let perform = forward(
         scope,
         task.remoteChild.environmentId,
@@ -427,26 +402,17 @@ const make = Effect.gen(function* () {
         },
         action,
         task.remoteChild.launch.linkIdentity,
+        input.parentThreadId,
       );
-      // A later descendant can return to this environment. Resolve it locally
-      // after proving the selected task's actual pair ancestry, rather than
-      // routing A -> B -> A through a generic transport loop.
       if (input.requestTarget.environmentId === here) {
-        if (
-          Option.isNone(authority) ||
-          !(yield* authority.value.pendingWithinTask(
-            { environmentId: task.remoteChild.environmentId, threadId: task.remoteChild.threadId },
-            input.requestTarget.threadId,
-          ))
-        )
-          return yield* denied();
-        const owner = yield* authority.value.checkThread(input.requestTarget.threadId);
-        if (owner === undefined) return yield* denied();
         const target = yield* threads
           .getThreadShell(input.requestTarget.threadId)
           .pipe(Effect.mapError(unavailable));
-        if (target === null) return yield* denied();
-        yield* assertTargetWithinLimits(owner.ceiling, target);
+        if (
+          target?.delegatedFrom?.environmentId !== task.remoteChild.environmentId ||
+          target.delegatedFrom.threadId !== task.remoteChild.threadId
+        )
+          return yield* denied();
         perform = execute(
           {
             threadId: target.id,
@@ -455,9 +421,14 @@ const make = Effect.gen(function* () {
           },
           action,
         ).pipe(
-          Effect.provideService(Invocation.McpInvocationContext, scope),
-          Effect.provideService(PeerDispatchAuthority, owner.id),
-          Effect.provideService(DispatchModeLimit, owner.ceiling),
+          Effect.provideService(Invocation.McpInvocationContext, {
+            ...scope,
+            thread: {
+              threadId: parent.thread.id,
+              providerInstanceId: parent.thread.providerInstanceId,
+              providerSessionId: sessionId,
+            },
+          }),
         );
       }
       const client = { sessionId, readOnly: operation.type === "read" };

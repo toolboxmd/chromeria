@@ -1,3 +1,4 @@
+import { peerRequestOwner } from "./requestIdentity.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -7,7 +8,6 @@ import * as RemoteSecretRelay from "../secrets/RemoteSecretRelay.ts";
 import * as ThreadMcpConfig from "../orchestration-v2/ThreadMcpConfig.ts";
 import { toolPolicyRejection, toolAllowlistsEqual } from "@t3tools/provider-core/server/toolPolicy";
 
-import { interactiveAuthority } from "../peer/PeerAuthorityRecord.ts";
 import {
   executionPurposeOf,
   executionPurposesEqual,
@@ -3565,8 +3565,7 @@ const make = Effect.gen(function* () {
     const identity = yield* RequestReceipts.CurrentRequest;
     if (
       identity === undefined ||
-      (scope.client?.linked === true &&
-        interactiveAuthority(scope.authority)?.envelope.requestOwner === undefined)
+      (scope.client?.linked === true && peerRequestOwner(scope) === undefined)
     )
       return undefined;
     if (scheduledTasks.mutationReceipt === undefined)
@@ -5836,8 +5835,36 @@ const make = Effect.gen(function* () {
         parent?.thread.id,
       );
       if (transcript !== null) return transcript;
+      const sender =
+        parent === undefined && scope.client?.linked === true
+          ? scope.client.senderThread
+          : undefined;
+      const task =
+        sender === undefined
+          ? undefined
+          : (yield* threadManagement
+              .getThreadRecords(target.thread.id, ["subagents"])
+              .pipe(Effect.mapError(threadManagementFailure))).subagents.find(
+              (task) =>
+                task.origin === "app_owned" &&
+                task.remoteChild?.environmentId === sender.environmentId &&
+                (task.remoteChild.threadId === sender.threadId ||
+                  (task.remoteChild.threadId === undefined &&
+                    task.remoteChild.launchStarted === true &&
+                    task.remoteChild.stoppedThere !== true &&
+                    task.id === scope.taskId)),
+            );
       const result = yield* threadManagement
         .sendToThread({
+          ...(task === undefined || sender === undefined
+            ? {}
+            : {
+                remoteDescendant: {
+                  taskId: task.id,
+                  environmentId: sender.environmentId,
+                  threadId: sender.threadId,
+                },
+              }),
           purposeIntent: input.purposeIntent,
           purposeSource,
           projectId: target.thread.projectId,

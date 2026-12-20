@@ -1,3 +1,4 @@
+import { peerRequestOwner } from "./requestIdentity.ts";
 import * as RemoteSecretRelay from "../secrets/RemoteSecretRelay.ts";
 import { interactiveAuthority } from "../peer/PeerAuthorityRecord.ts";
 import { PeerDispatchAuthority } from "../peer/peerEffectAuthority.ts";
@@ -129,6 +130,12 @@ export const withContext: <A, E, R>(
         const scope = invocation.value;
         const threadId = invocation.value.thread.threadId;
         const current = yield* owner.value.forThread(threadId);
+        const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+        const generation =
+          current === undefined && Option.isSome(threads)
+            ? (yield* threads.value.getThreadShell(threadId).pipe(Effect.mapError(unavailable)))
+                ?.linkOrigin?.requestGeneration
+            : undefined;
         if (
           current !== undefined &&
           capabilityFor(currentTool.name) === "device" &&
@@ -151,6 +158,7 @@ export const withContext: <A, E, R>(
         const ceiling = current?.ceiling ?? legacy;
         invocation = Option.some({
           ...credential,
+          ...(generation === undefined ? {} : { requestGeneration: generation }),
           ...(current === undefined ? {} : { authority: current }),
           ...(legacy === undefined ? {} : { legacyPeerCeiling: legacy }),
           capabilities:
@@ -219,9 +227,22 @@ export const withContext: <A, E, R>(
       ),
       shell,
     );
-    if (scope.authority !== undefined) {
-      // Negotiated peers use durable authority, never another run's token.
-      const capabilities = new Set(scope.authority.ceiling.capabilities);
+    if (scope.authority !== undefined || scope.peer !== undefined) {
+      const capabilities = new Set(
+        scope.authority?.ceiling.capabilities ?? decoded.value.contextCapabilities ?? [],
+      );
+      if (scope.authority === undefined) {
+        const owner = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
+        if (Option.isNone(owner)) return yield* unavailable();
+        const grant = yield* owner.value.linkGrant(scope.client.sessionId);
+        if (!grant.preview) capabilities.delete("preview");
+        if (!grant.device) capabilities.delete("device");
+        if (
+          grant.resourceScope === "created-work" &&
+          shell.linkOrigin?.sessionId !== scope.client.sessionId
+        )
+          return yield* denied("The destination is outside this link's resource scope.");
+      }
       const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       if (Option.isSome(settings)) {
         const current = yield* settings.value.getSettings.pipe(
@@ -235,21 +256,16 @@ export const withContext: <A, E, R>(
         ...scope,
         thread: {
           threadId: shell.id,
-          providerSessionId: `peer:${scope.authority.id}`,
+          providerSessionId: `peer:${scope.authority?.id ?? scope.client.sessionId}`,
           providerInstanceId: shell.providerInstanceId,
         },
         capabilities,
       };
       return yield* here.pipe(
-        Effect.provideService(PeerDispatchAuthority, scope.authority.id),
+        Effect.provideService(PeerDispatchAuthority, scope.authority?.id),
         Effect.provideService(Invocation.McpInvocationContext, bound),
       );
     }
-    const modern = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-    if (Option.isSome(modern))
-      return yield* denied(
-        "The peer must negotiate authority v1 and explicit capability consent before selecting a destination context.",
-      );
     if (Option.isNone(registry)) return yield* unavailable();
     const credential = yield* registry.value.scopeForThread(shell.id);
     if (credential === undefined)
@@ -431,15 +447,14 @@ export const invoke: <P, A, E, R>(
       tool !== undefined &&
         effect === "external-unknown" &&
         (Option.isSome(receipts) ||
-          (Option.isSome(scope) &&
-            interactiveAuthority(scope.value.authority)?.envelope.requestOwner !== undefined)) &&
+          (Option.isSome(scope) && peerRequestOwner(scope.value) !== undefined)) &&
         typeof params === "object" &&
         params !== null &&
         "clientRequestId" in params &&
         typeof params.clientRequestId === "string" &&
         (Option.isNone(scope) ||
           scope.value.client?.linked !== true ||
-          interactiveAuthority(scope.value.authority)?.envelope.requestOwner !== undefined)
+          peerRequestOwner(scope.value) !== undefined)
         ? { tool: tool.name, input: params }
         : undefined,
     ),
@@ -453,7 +468,7 @@ export const invoke: <P, A, E, R>(
     params !== null &&
     "clientRequestId" in params &&
     typeof params.clientRequestId === "string" &&
-    interactiveAuthority(scope.value.authority)?.envelope.requestOwner !== undefined
+    peerRequestOwner(scope.value) !== undefined
   )
     return yield* new OrchestratorMcpFailure({
       code: "capability_denied",

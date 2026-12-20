@@ -2374,6 +2374,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         Layer.build,
       );
       const pendingRequests = yield* PendingRequests.layer.pipe(
+        Layer.provide(AuthSessions.layer.pipe(Layer.provide(db))),
         Layer.provide(
           Layer.succeedContext(
             Context.mergeAll(

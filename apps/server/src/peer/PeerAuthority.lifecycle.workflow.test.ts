@@ -1722,7 +1722,7 @@ it.live(
         );
         // The snapshot covers every thread there, so reading it per descendant outlives the request.
         const authorizations = spans.filter(
-          ({ name }) => name === "PeerAuthority.authorizeTaskStop",
+          ({ name }) => name === "PeerTaskLifecycle.authorizeStop",
         );
         const snapshotReads = spans.filter((span) => {
           let parent =
@@ -1734,7 +1734,7 @@ it.live(
           return false;
         });
         expect(authorizations).toHaveLength(1);
-        expect(snapshotReads).toHaveLength(1);
+        expect(snapshotReads).toHaveLength(0);
         yield* drainStops(b);
         expect(
           (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.find(
@@ -1902,18 +1902,16 @@ it.live(
         yield* setMode(a, parentId, "auto");
         for (const threadId of [childId, withinId, raisedId]) yield* setMode(b, threadId, "auto");
 
-        const authorize = b.authority.authorizeTaskStop;
+        const dispatch = b.threads.dispatch;
         let lateId: ThreadId | undefined;
-        const spy = vi.spyOn(b.authority, "authorizeTaskStop").mockImplementation((scope, input) =>
-          authorize(scope, input).pipe(
-            Effect.tap(
-              Effect.gen(function* () {
+        const spy = vi.spyOn(b.threads, "dispatch").mockImplementation((command) =>
+          command.type !== "thread.stop" || command.threadId !== childId
+            ? dispatch(command)
+            : Effect.gen(function* () {
                 lateId = yield* startNested("late");
                 yield* setMode(b, lateId, "full-access");
                 yield* setMode(b, raisedId, "full-access");
-              }).pipe(Effect.orDie),
-            ),
-          ),
+              }).pipe(Effect.orDie, Effect.andThen(dispatch(command))),
         );
         yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
         yield* a.remote.requestStop(parentId, taskId, "raised-stop");
@@ -2684,11 +2682,11 @@ it.live(
               Stream.runHead,
               Effect.flatMap(Effect.fromOption),
             );
-        // A native caller on a raised B shell still retains A's live ceiling.
-        yield* a.threads.dispatch({
+        // B is the acting parent of C. Its own modes bound this new Stop.
+        yield* b.threads.dispatch({
           type: "thread.runtime-mode.set",
-          threadId: parentId,
-          commandId: CommandId.make("stop-chain-narrow-origin"),
+          threadId: first.childId,
+          commandId: CommandId.make("stop-chain-lower-b"),
           runtimeMode: "auto",
         });
         const cBeforeNative = yield* c.threads.getThreadEventSequence(second.childId);
@@ -2706,18 +2704,6 @@ it.live(
           ),
         ).toMatchObject({ result: null, remoteChild: { stop: { refusal: "runtime_mode" } } });
         expect(yield* c.threads.getThreadEventSequence(second.childId)).toBe(cBeforeNative);
-        yield* a.threads.dispatch({
-          type: "thread.runtime-mode.set",
-          threadId: parentId,
-          commandId: CommandId.make("stop-chain-restore-origin"),
-          runtimeMode: "full-access",
-        });
-        yield* b.threads.dispatch({
-          type: "thread.runtime-mode.set",
-          threadId: first.childId,
-          commandId: CommandId.make("stop-chain-lower-b"),
-          runtimeMode: "auto",
-        });
         yield* a.threads.dispatch({
           type: "thread.stop",
           threadId: parentId,
@@ -2754,10 +2740,6 @@ it.live(
           (run) => run.id === cRun,
         )!;
         expect(cRunning.status).toBe("running");
-        const inherited = yield* Context.get(b.database, SqlClient.SqlClient)<{
-          record_id: string;
-        }>`SELECT record_id FROM peer_task_stop_authority WHERE task_id=${second.taskId} AND request_id=${obligation.requestId}`;
-        expect(inherited).toHaveLength(1);
         // C ends by itself: a refused Stop is not outstanding, so B settles and A confirms its own.
         yield* finishLifecycleRun(
           c,

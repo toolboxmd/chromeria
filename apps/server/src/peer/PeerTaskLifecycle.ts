@@ -25,7 +25,10 @@ import {
 } from "@t3tools/contracts";
 import { sha256 } from "@noble/hashes/sha2";
 import * as Hex from "effect/encoding/Hex";
-import { PeerDispatchAuthority } from "./peerEffectAuthority.ts";
+import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
+import { readStopDescendantIds } from "../childThreads/stopDescendants.ts";
+import { clientModeCeiling, type McpInvocationScope } from "../mcp/McpInvocationContext.ts";
+import { assertTargetWithinLimits } from "../mcp/threadAccess.ts";
 import * as Schema from "effect/Schema";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -39,7 +42,7 @@ import {
   subagentResultForRun,
 } from "@t3tools/provider-core/server/subagentProjection";
 import { restartCutView } from "@t3tools/shared/restartCut";
-import * as PeerAuthority from "./PeerAuthority.ts";
+
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Events from "../orchestration-v2/EventStore.ts";
 import { RecoveryWaitState } from "./recoveryWait.ts";
@@ -52,20 +55,20 @@ export class PeerTaskLifecycle extends Context.Service<
      * instead of failing, after the pair and its generation are authenticated.
      */
     readonly execute: (
-      scope: Parameters<PeerAuthority.PeerAuthority["Service"]["verifyTask"]>[0],
+      scope: McpInvocationScope,
       input: PeerTaskLifecycleRequest,
       typedOutcomes?: boolean,
     ) => Effect.Effect<PeerTaskLifecycleResult, OrchestratorMcpFailure>;
     /** Waits on many quiet jobs at once and names those with lifecycle activity since their snapshot. */
     readonly settled: (
-      scope: Parameters<PeerAuthority.PeerAuthority["Service"]["verifyTask"]>[0],
+      scope: McpInvocationScope,
       input: PeerSettledTasksRequest,
     ) => Effect.Effect<PeerSettledTasksResult, OrchestratorMcpFailure>;
   }
 >()("t3/peer/PeerTaskLifecycle") {}
 
 const json = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-/** A Stop refused while the thread keeps running, as `PeerAuthority.authorizeTaskStop` reports it. */
+/** A Stop can be refused while the thread keeps running. */
 const stopRefusal = (error: OrchestratorMcpFailure): PeerTaskStopRefusal | undefined =>
   error.code === "runtime_mode_escalation_denied"
     ? "runtime_mode"
@@ -130,7 +133,6 @@ const requestDetail = (requestId: string, items: ReadonlyArray<OrchestrationV2Tu
 };
 
 const make = Effect.gen(function* () {
-  const authority = yield* PeerAuthority.PeerAuthority;
   const threads = yield* Threads.ThreadManagementService;
   const events = yield* Events.EventStoreV2;
   const sql = yield* SqlClient.SqlClient;
@@ -271,29 +273,75 @@ const make = Effect.gen(function* () {
       run,
     ).text;
   });
-  const execute: PeerTaskLifecycle["Service"]["execute"] = (scope, input, typedOutcomes = false) =>
-    executeOperation(scope, input, typedOutcomes).pipe(
-      Effect.catchIf(
-        (error) => typedOutcomes && error.code === "capability_denied",
-        (error) =>
-          authority.taskRetirement(scope, input).pipe(
-            Effect.orElseSucceed(() => undefined),
-            Effect.flatMap((reason) =>
-              reason === undefined
-                ? Effect.fail(error)
-                : Effect.succeed({ type: "pair_gone", reason } as const),
-            ),
-          ),
-      ),
-    );
-  const executeOperation = (
-    scope: Parameters<PeerTaskLifecycle["Service"]["execute"]>[0],
+  const denied = () =>
+    new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "This link does not own the delegated thread.",
+    });
+  const owned = Effect.fn("PeerTaskLifecycle.owned")(function* (
+    scope: McpInvocationScope,
+    input: Pick<PeerTaskLifecycleRequest, "environmentId" | "generation" | "pair">,
+  ) {
+    const { pair } = input;
+    if (
+      scope.client?.linked !== true ||
+      scope.client.access === "read-only" ||
+      !scope.capabilities.has("orchestration") ||
+      input.environmentId !== pair.parentEnvironmentId ||
+      scope.environmentId !== pair.childEnvironmentId ||
+      pair.childRunId !== null
+    )
+      return yield* denied();
+    const { thread } = yield* threads
+      .getThreadRecords(pair.childThreadId, [])
+      .pipe(Effect.mapError(denied));
+    const origin = thread.linkOrigin;
+    if (
+      origin?.sessionId !== scope.client.sessionId ||
+      origin.taskId !== pair.taskId ||
+      (origin.requestGeneration !== input.generation &&
+        !origin.requestGeneration?.endsWith(`:${input.generation}`)) ||
+      thread.delegatedFrom?.environmentId !== input.environmentId ||
+      thread.delegatedFrom.threadId !== pair.parentThreadId
+    )
+      return yield* denied();
+    return thread;
+  });
+  const authorizeStop = Effect.fn("PeerTaskLifecycle.authorizeStop")(function* (
+    scope: McpInvocationScope,
     input: PeerTaskLifecycleRequest,
-    typedOutcomes: boolean,
+  ) {
+    const child = yield* owned(scope, input);
+    const modes = clientModeCeiling(scope.client);
+    yield* assertTargetWithinLimits(modes, child);
+    for (const id of yield* readStopDescendantIds(child.id).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.mapError(unavailable),
+    )) {
+      const { thread } = yield* threads.getThreadRecords(id, []).pipe(Effect.mapError(unavailable));
+      yield* assertTargetWithinLimits(modes, thread);
+    }
+    return modes;
+  });
+  const execute: PeerTaskLifecycle["Service"]["execute"] = (
+    scope,
+    input,
+    typedOutcomes = false,
   ): Effect.Effect<PeerTaskLifecycleResult, OrchestratorMcpFailure> =>
     Effect.scoped(
       Effect.gen(function* () {
         const { pair, operation } = input;
+        const thread = yield* owned(scope, input);
+        const retired =
+          thread.deletedAt !== null
+            ? ("deleted" as const)
+            : thread.archivedAt !== null
+              ? ("archived" as const)
+              : undefined;
+        if (retired !== undefined && operation.type !== "stop")
+          return typedOutcomes
+            ? ({ type: "pair_gone", reason: retired } as const)
+            : yield* denied();
         if (operation.type === "stop") {
           // The command identity excludes semantic inputs, so a conflicting replay
           // cannot obtain another stop on a new run under the old request key.
@@ -302,7 +350,7 @@ const make = Effect.gen(function* () {
           );
           const commandId = CommandId.make(`peer-task-stop:${key}`);
           const semantic = json(input);
-          yield* authority.verifyTaskReceipt(scope, input);
+
           const prior = yield* sql<{
             semantic_json: string;
           }>`SELECT semantic_json FROM peer_task_stop_receipts WHERE command_id=${commandId}`;
@@ -321,16 +369,16 @@ const make = Effect.gen(function* () {
               return yield* unavailable();
             return { type: "stop", commandId } as const;
           }
-          const authorized = yield* authority
-            .authorizeTaskStop(scope, { ...input, operation })
-            .pipe(Effect.result);
+          if (retired !== undefined)
+            return typedOutcomes
+              ? ({ type: "pair_gone", reason: retired } as const)
+              : yield* denied();
+          const authorized = yield* authorizeStop(scope, input).pipe(Effect.result);
           if (authorized._tag === "Failure") {
             const refusal = typedOutcomes ? stopRefusal(authorized.failure) : undefined;
             if (refusal !== undefined) return { type: "stop_refused", reason: refusal } as const;
             return yield* authorized.failure;
           }
-          const owner = authorized.success;
-          yield* sql`INSERT INTO peer_task_stop_authority (task_id, request_id, record_id) VALUES (${pair.taskId},${operation.requestId},${owner.id}) ON CONFLICT DO NOTHING`;
           yield* sql`INSERT INTO peer_task_stop_receipts (command_id,semantic_json) VALUES (${commandId},${semantic}) ON CONFLICT DO NOTHING`;
           const stored = yield* sql<{
             semantic_json: string;
@@ -347,11 +395,10 @@ const make = Effect.gen(function* () {
               commandId,
               ...(operation.reason === undefined ? {} : { reason: operation.reason }),
             })
-            .pipe(Effect.provideService(PeerDispatchAuthority, owner.id));
+            .pipe(Effect.provideService(DispatchModeLimit, authorized.success));
           // The committed native outbox owns descendant stops and recovery.
           return { type: "stop", commandId } as const;
         }
-        yield* authority.verifyTask(scope, input);
         if (operation.type === "acknowledge") {
           const latest = yield* events.latestSequence();
           if (operation.through > latest)
@@ -898,7 +945,14 @@ const make = Effect.gen(function* () {
               ),
               Effect.timeoutOption("20 seconds"),
             );
-          yield* authority.verifyTask(scope, input);
+          const current = yield* owned(scope, input);
+          if (current.archivedAt !== null || current.deletedAt !== null)
+            return typedOutcomes
+              ? ({
+                  type: "pair_gone",
+                  reason: current.deletedAt !== null ? "deleted" : "archived",
+                } as const)
+              : yield* denied();
           result = yield* read();
         }
         return result;
@@ -925,35 +979,28 @@ const make = Effect.gen(function* () {
         const active = new Set<NodeId>();
         const watched: Array<{ readonly taskId: NodeId; readonly threads: ReadonlySet<string> }> =
           [];
-        yield* (authority.withVerificationCache ?? ((effect) => effect))(
-          Effect.gen(function* () {
-            for (const { pair, after, afterSnapshot } of input.tasks) {
-              const quietThreads = yield* Effect.gen(function* () {
-                yield* authority.verifyTask(scope, {
-                  environmentId: input.environmentId,
-                  generation: input.generation,
-                  pair,
-                  operation: { type: "observe", after: 0, wait: true },
-                });
-                const threadsOfJob = yield* resolveJobThreads(pair.childThreadId);
-                if (through <= afterSnapshot && through <= after) return threadsOfJob;
-                // As `observe` would answer at once: a later root revision moves its cursor,
-                // and a later revision anywhere in the job moves its snapshot.
-                const later = yield* sql<{
-                  sequence: number;
-                }>`SELECT sequence FROM ${threadEvents} AND stream_id IN ${sql.in([...threadsOfJob])} AND (sequence>${afterSnapshot} OR (stream_id=${pair.childThreadId} AND sequence>${after})) AND event_type IN ${sql.in(lifecycleTypes)} AND (event_type!='turn-item.updated' OR json_extract(payload_json,'$.type') IN ${sql.in(requestItemTypes)}) LIMIT 1`.pipe(
-                  NodeSqliteClient.readOnly,
-                );
-                return later.length > 0 ? undefined : threadsOfJob;
-              }).pipe(
-                // A job that cannot be watched is named, so its own follower meets the refusal.
-                Effect.orElseSucceed(() => undefined),
-              );
-              if (quietThreads === undefined) active.add(pair.taskId);
-              else watched.push({ taskId: pair.taskId, threads: quietThreads });
-            }
-          }),
-        );
+
+        for (const { pair, after, afterSnapshot } of input.tasks) {
+          const quietThreads = yield* Effect.gen(function* () {
+            const child = yield* owned(scope, { ...input, pair });
+            if (child.deletedAt !== null || child.archivedAt !== null) return undefined;
+            const threadsOfJob = yield* resolveJobThreads(pair.childThreadId);
+            if (through <= afterSnapshot && through <= after) return threadsOfJob;
+            // As `observe` would answer at once: a later root revision moves its cursor,
+            // and a later revision anywhere in the job moves its snapshot.
+            const later = yield* sql<{
+              sequence: number;
+            }>`SELECT sequence FROM ${threadEvents} AND stream_id IN ${sql.in([...threadsOfJob])} AND (sequence>${afterSnapshot} OR (stream_id=${pair.childThreadId} AND sequence>${after})) AND event_type IN ${sql.in(lifecycleTypes)} AND (event_type!='turn-item.updated' OR json_extract(payload_json,'$.type') IN ${sql.in(requestItemTypes)}) LIMIT 1`.pipe(
+              NodeSqliteClient.readOnly,
+            );
+            return later.length > 0 ? undefined : threadsOfJob;
+          }).pipe(
+            // A job that cannot be watched is named, so its own follower meets the refusal.
+            Effect.orElseSucceed(() => undefined),
+          );
+          if (quietThreads === undefined) active.add(pair.taskId);
+          else watched.push({ taskId: pair.taskId, threads: quietThreads });
+        }
         if (active.size > 0 || watched.length === 0) return { active: [...active] };
         const ownersByThread = new Map<string, Array<NodeId>>();
         for (const job of watched) {

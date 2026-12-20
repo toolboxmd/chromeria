@@ -1,7 +1,11 @@
+import { migrateLinkOrigins } from "./migrateLinkOrigins.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
 import { layerFixtureHostServices } from "./PeerAuthority.workflow.fixture.ts";
 import { PeerDispatchAuthority } from "./peerEffectAuthority.ts";
 import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as Clock from "effect/Clock";
+import * as Fiber from "effect/Fiber";
 import * as Deferred from "effect/Deferred";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpBody from "effect/http/HttpBody";
@@ -72,6 +76,243 @@ const decodeIssuedUpload = Schema.decodeUnknownEffect(
 );
 
 it.live(
+  "#1440: historical link evidence and failed launches survive rebuilding all projections",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const a = yield* makeNode(descriptorOf("migration-a", "A"), "disk");
+        const b = yield* makeNode(descriptorOf("migration-b", "B"), "disk");
+        const sql = Context.get(a.database, SqlClient.SqlClient);
+        yield* sql`DROP TABLE IF EXISTS fork_link_origins_migrated`;
+        const origin = { sessionId: "historical", label: "Original" };
+        for (const kind of ["full", "restricted", "missing", "replaced"]) {
+          const id = ThreadId.make(kind);
+          yield* seedParent(a, id, origin);
+          const { task: schedule } = yield* a.scheduled.upsert({
+            purposeIntent: { version: 1, intent: { type: "unscoped" } },
+            title: kind,
+            prompt: "Unscheduled",
+            enabled: false,
+            schedule: { type: "interval", everyMs: 60000 },
+            projectId: a.project.id,
+            threadId: null,
+            workspaceStrategy: { type: "root" },
+            modelSelection: selection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdBy: "user",
+            creationSource: "web",
+            linkOrigin: origin,
+          });
+          if (kind === "missing") continue;
+          const record = {
+            id,
+            sessionId: origin.sessionId,
+            ceiling: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              onward: kind !== "restricted",
+              resourceScope: kind === "restricted" ? "created-work" : "environment-resources",
+            },
+          };
+          const [current] = yield* sql<{
+            incarnation: string;
+          }>`SELECT incarnation FROM scheduled_task_request_incarnations WHERE task_id=${schedule.id}`;
+          if (current === undefined) return yield* Effect.die("Missing schedule incarnation");
+          const certificate = {
+            id,
+            audience: a.environmentId,
+            binding: {
+              kind: "schedule",
+              resourceId: schedule.id,
+              projectId: a.project.id,
+              incarnation: kind === "replaced" ? "obsolete" : current.incarnation,
+            },
+            graph: { records: [{ environmentId: a.environmentId, record }] },
+            ceiling: record.ceiling,
+          };
+          yield* sql`UPDATE scheduled_tasks SET schedule_json=json_set(schedule_json,'$.certificateId',${id}) WHERE task_id=${schedule.id}`;
+          yield* sql`INSERT INTO fork_automation_certificates(id,certificate_json) VALUES(${id},${json(certificate)})`;
+          yield* sql`INSERT INTO fork_automation_bindings(kind,resource_id,certificate_id) VALUES('schedule',${schedule.id},${id})`;
+          yield* sql`INSERT INTO peer_authority_records(id,record_json) VALUES(${id},${json(record)})`;
+          yield* sql`INSERT INTO peer_thread_authority(thread_id,record_id) VALUES(${id},${id})`;
+        }
+        const parent = ThreadId.make("migration-parent");
+        yield* seedParent(a, parent);
+        yield* linkTo(a.links, b, "full-access");
+        const { taskId } = yield* delegate(a, b, parent, "migration-task");
+        yield* a.stopConnections;
+        const task = (yield* a.threads.getThreadRecords(parent, ["subagents"])).subagents[0]!;
+        const { threadId: _child, ...remote } = task.remoteChild!;
+        yield* a.sink.write({
+          events: [
+            {
+              type: "subagent.updated",
+              id: EventId.make("failed-launch"),
+              nodeId: taskId,
+              threadId: parent,
+              occurredAt: yield* DateTime.now,
+              payload: {
+                ...task,
+                status: "failed",
+                result: "Launch refused",
+                remoteChild: {
+                  ...remote,
+                  stoppedThere: true,
+                  launchError: "refused",
+                  stop: { requestId: "orphan", state: "pending" },
+                },
+              },
+            },
+          ],
+        });
+        yield* sql`INSERT INTO peer_return_pairs(task_id,record_id,pair_json) VALUES(${taskId},'full',${json({ taskId, childThreadId: "never-created" })})`;
+        const store = yield* EventStore.layer.pipe(
+          Layer.provide(Layer.succeedContext(a.database)),
+          Layer.build,
+          Effect.map(Context.get(EventStore.EventStoreV2)),
+        );
+        const migrate = migrateLinkOrigins.pipe(
+          Effect.provideService(ProjectionStore.ProjectionStoreV2, a.projections),
+          Effect.provideService(EventStore.EventStoreV2, store),
+          Effect.provideService(SqlClient.SqlClient, sql),
+        );
+        yield* migrate;
+        const schedules = (yield* a.scheduled.list()).tasks;
+        expect(
+          schedules.filter((s) => s.linkOrigin?.access === "full-access").map((s) => s.title),
+        ).toEqual(["full"]);
+        expect(
+          yield* store.read({ threadId: ThreadId.make("never-created") }).pipe(Stream.runCollect),
+        ).toEqual([]);
+        const sequence = yield* store.latestSequence();
+        yield* migrate;
+        expect(yield* store.latestSequence()).toBe(sequence);
+        const rebuilt = Context.get(
+          yield* ProjectionStore.layerMemory.pipe(Layer.build),
+          ProjectionStore.ProjectionStoreV2,
+        );
+        yield* rebuilt.applyStoredEvents(yield* store.read().pipe(Stream.runCollect));
+        for (const view of [a.projections, rebuilt]) {
+          expect((yield* view.getThreadShell(ThreadId.make("full")))?.linkOrigin?.access).toBe(
+            "full-access",
+          );
+          for (const id of ["restricted", "missing"])
+            expect((yield* view.getThreadShell(ThreadId.make(id)))?.linkOrigin).toEqual(origin);
+          const failed = (yield* view.getThreadRecords(parent, ["subagents"])).subagents[0]!;
+          expect(failed.remoteChild?.threadId).toBeUndefined();
+          expect(failed.remoteChild?.stop).toEqual({ requestId: "orphan", state: "not_started" });
+        }
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live("#1440: a delegated v1 launch replays with plain headers and the same input digest", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* makeNode(descriptorOf("retry-a", "A"), "disk", { attachmentRequests: true });
+      const b = yield* makeNode(descriptorOf("retry-b", "B", { peerAuthority: 1 }), "disk", {
+        attachmentRequests: true,
+      });
+      yield* linkTo(a.links, b, "full-access");
+      const parent = ThreadId.make("retry-parent");
+      yield* seedParent(a, parent);
+      const { taskId, childId } = yield* delegate(a, b, parent, "retry-delegation");
+      const task = (yield* a.threads.getThreadRecords(parent, ["subagents"])).subagents[0]!;
+      const launch = task.remoteChild!.launch!;
+      const db = Context.get(b.database, SqlClient.SqlClient);
+      const before = yield* db`SELECT id,generation,input_digest FROM mcp_request_receipts`;
+      expect(before).toHaveLength(1);
+      expect(yield* db`SELECT 1 FROM peer_return_pairs WHERE task_id=${taskId}`).toHaveLength(1);
+      yield* Ref.set(b.descriptor, descriptorOf(b.environmentId, "B"));
+      const retry = yield* a.forwarding.call(
+        caller(a, parent),
+        ProjectToolkit.tools.t3_thread_launch,
+        b.environmentId,
+        {
+          projectId: launch.projectId,
+          title: launch.title,
+          modelSelection: launch.modelSelection,
+          prismRole: launch.prismRole,
+          runtimeMode: launch.runtimeMode,
+          interactionMode: launch.interactionMode,
+          delegatedFrom: launch.delegatedFrom,
+          purposeIntent: { version: 1, intent: { type: "inherit" } },
+          message: task.prompt,
+          clientRequestId: launch.clientRequestId,
+        },
+        { expectedLinkIdentity: launch.linkIdentity, pair: { parentThreadId: parent, taskId } },
+      );
+      expect(retry.threadId).toBe(childId);
+      expect(yield* db`SELECT id,generation,input_digest FROM mcp_request_receipts`).toEqual(
+        before,
+      );
+      expect((yield* b.threads.getThreadRecords(childId, ["runs"])).runs).toHaveLength(1);
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live.each([true, false])("#1440: reciprocal notices before attachment %s", (early) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* makeNode(descriptorOf("direct-a", "A"), "disk", {
+        attachmentRequests: true,
+      });
+      const b = yield* makeNode(descriptorOf("direct-b", "B"), "disk", {
+        attachmentRequests: true,
+      });
+      yield* linkTo(a.links, b, "full-access");
+      yield* linkTo(b.links, a, "full-access");
+      const parent = ThreadId.make("direct-parent");
+      yield* seedParent(a, parent);
+      yield* Ref.set(a.holdLaunchReply, early);
+      const launch = yield* a.remote
+        .delegate(caller(a, parent), {
+          task: "Report progress",
+          target: {
+            environmentId: b.environmentId,
+            projectId: b.project.id,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: "direct-launch",
+        })
+        .pipe(Effect.forkScoped);
+      yield* Effect.addFinalizer(() => Deferred.succeed(a.releaseLaunchReply, undefined));
+      if (early) yield* Deferred.await(a.launchReplyHeld);
+      else yield* Fiber.join(launch);
+      const taskId = (yield* a.threads.getThreadRecords(parent, ["subagents"])).subagents[0]!.id;
+      const child = early
+        ? (yield* b.threads.getShellSnapshot()).threads.find(
+            (t) => t.delegatedFrom?.threadId === parent,
+          )?.id
+        : yield* attachedChild(a, parent, taskId);
+      if (child === undefined) return yield* Effect.die("Missing delegated thread");
+      yield* activate(b, child);
+      const db = Context.get(b.database, SqlClient.SqlClient);
+      expect(yield* db`SELECT 1 FROM peer_return_pairs WHERE task_id=${taskId}`).toHaveLength(0);
+      yield* sendNotice(b, child, a.environmentId, parent, "Still working", "direct-notice");
+      const records = yield* a.threads.getThreadRecords(parent, ["messages", "runs"]);
+      const notice = records.messages.find((m) => m.notification?.detail === "Still working");
+      expect(notice?.notification?.source).toEqual({ kind: "delegated_task", taskIds: [taskId] });
+      expect(records.runs.find((r) => r.userMessageId === notice?.id)?.status).toBe("queued");
+      for (const mode of ["steer", "restart"]) {
+        const result = yield* nativeCall(b, child, "t3_thread_send", {
+          environmentId: a.environmentId,
+          threadId: parent,
+          mode,
+          message: "Interrupt",
+        });
+        expect(result.isError).toBe(true);
+      }
+      yield* Deferred.succeed(a.releaseLaunchReply, undefined);
+      expect(yield* attachedChild(a, parent, taskId)).toBe(child);
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live(
   "a real delegated child returns a deduplicated queued notice with a parent-local task identity",
   () =>
     Effect.scoped(
@@ -126,6 +367,9 @@ it.live(
         );
         expect(["queued", "pending"]).toContain(sent.delivery);
         yield* awaitNotice(a, parentId, "Evidence from B");
+        expect(yield* b.links.list).toEqual([]);
+        // A v1 parent can attribute a retry only through its original return pair.
+        yield* linkTo(b.links, a, "full-access");
         yield* sendNotice(
           b,
           childId,
@@ -152,7 +396,6 @@ it.live(
         expect(records.runs.find((run) => run.userMessageId === notices[0]?.id)?.status).toBe(
           "queued",
         );
-        expect(yield* b.links.list).toEqual([]);
         for (const mode of ["steer", "restart"]) {
           const refused = yield* nativeCall(b, childId, "t3_thread_send", {
             environmentId: a.environmentId,
@@ -6019,11 +6262,10 @@ it.live.each(["queue", "spectrum", "schedule", "binding", "retry"] as const)(
           expect(yield* attempts).toEqual([]);
           return;
         }
-        const c = yield* makeNode(
-          descriptorOf("ownership-leaf", "C", { peerAuthority: 1 }),
-          "memory",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const c = yield* makeNode(descriptorOf("ownership-leaf", "C"), "memory", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         yield* linkTo(b.links, c, "full-access");
         const next = yield* nativeCall(b, mid, "t3_thread_launch", {
           ...launch,
