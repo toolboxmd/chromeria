@@ -1,7 +1,8 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
-import { RemoteSecretReceiptQuery, isPeerCapability } from "@t3tools/contracts";
+import { NodeId, RemoteSecretReceiptQuery, isPeerCapability } from "@t3tools/contracts";
 import {
   RemoteSecretControl,
+  RemoteSecretOrigin,
   RemoteSecretRetirement,
   RemoteSecretSupport,
 } from "@t3tools/contracts";
@@ -416,6 +417,16 @@ export const withPromachosThread = (
 const decodePeerSession = Schema.decodeUnknownEffect(
   Schema.fromJsonString(PeerAuthority.PeerSession),
 );
+const decodeSecretOrigin = Schema.decodeUnknownEffect(Schema.fromJsonString(RemoteSecretOrigin));
+const decodeOwner = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      namespace: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2048)),
+      generation: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2048)),
+    }),
+  ),
+);
+const decodeTaskId = Schema.decodeUnknownEffect(NodeId);
 const decodePeerEnvelope = Schema.decodeUnknownEffect(Schema.fromJsonString(PeerAuthorityEnvelope));
 const decodeTaskLifecycle = Schema.decodeUnknownEffect(PeerTaskLifecycleRequest);
 const decodeSettledTasks = Schema.decodeUnknownEffect(PeerSettledTasksRequest);
@@ -647,20 +658,46 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
           { status: 409 },
         );
       const verified = yield* Effect.gen(function* () {
-        if (peerHeader !== undefined) {
-          const peer = yield* decodePeerSession(peerHeader);
-          yield* authority.value.enroll(
-            limited,
-            peer,
-            Hex.encode(sha256(new TextEncoder().encode(token))),
-          );
+        const credentialIdentity = Hex.encode(sha256(new TextEncoder().encode(token)));
+        const peer = peerHeader === undefined ? undefined : yield* decodePeerSession(peerHeader);
+        if (peer !== undefined) yield* authority.value.enroll(limited, peer, credentialIdentity);
+        if (envelopeHeader === undefined) {
+          if (peer === undefined || limited.client?.linked !== true) return limited;
+          const secret = request.headers[McpInvocationContext.SECRET_ORIGIN_HEADER];
+          const ownerHeader = request.headers[McpInvocationContext.REQUEST_OWNER_HEADER];
+          const taskHeader = request.headers[McpInvocationContext.TASK_ID_HEADER];
+          const owner = ownerHeader === undefined ? undefined : yield* decodeOwner(ownerHeader);
+          const sender = limited.client.senderThread;
+          if (
+            (sender !== undefined && sender.environmentId !== peer.environmentId) ||
+            (owner !== undefined && !owner.generation.endsWith(`:${peer.generation}`))
+          )
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: "Peer metadata does not match the authenticated link.",
+            });
+          const grant = yield* authority.value.linkGrant(limited.client.sessionId);
+          return {
+            ...limited,
+            peer: {
+              ...peer,
+              credentialIdentity,
+              restricted: grant.resourceScope === "created-work" || !grant.onward,
+            },
+            ...(secret === undefined ? {} : { secretOrigin: yield* decodeSecretOrigin(secret) }),
+            ...(owner === undefined
+              ? {}
+              : { requestOwner: owner, requestNamespace: owner.namespace }),
+            ...(taskHeader === undefined ? {} : { taskId: yield* decodeTaskId(taskHeader) }),
+          };
         }
-        if (envelopeHeader === undefined) return limited;
         const envelope = yield* decodePeerEnvelope(envelopeHeader);
         const record = yield* authority.value.accept(limited, envelope);
         return {
           ...limited,
           authority: record,
+          peer: { ...record.peer, credentialIdentity },
+          ...(record.envelope.pair === undefined ? {} : { taskId: record.envelope.pair.taskId }),
           requestNamespace: record.envelope.requestOwner?.namespace ?? limited.requestNamespace,
           capabilities: new Set(record.ceiling.capabilities),
         };
@@ -2247,17 +2284,19 @@ const layerSavedPreviewAuthorization = Layer.unwrap(
           );
           if (
             scope.client?.linked !== true ||
-            scope.authority === undefined ||
-            !("envelope" in scope.authority) ||
+            scope.peer === undefined ||
             input.environmentId !== scope.environmentId ||
-            input.generation !== scope.authority.peer.generation
+            input.generation !== scope.peer.generation
           )
             return yield* new OrchestratorMcpFailure({
               code: "capability_denied",
               message:
                 "Saved-preview authorization needs its authenticated original destination generation.",
             });
-          yield* McpRouting.withContext(input, PreviewHandlers.authorizeSnapshot).pipe(
+          yield* McpRouting.withContext(
+            scope.authority === undefined ? { ...input, contextCapabilities: ["preview"] } : input,
+            PreviewHandlers.authorizeSnapshot,
+          ).pipe(
             Effect.catchTags({
               PreviewAutomationUnavailableError: (error) =>
                 Effect.fail(
@@ -2687,7 +2726,14 @@ const layerPeerControl = Layer.unwrap(
             // Negotiated outside the body, which a Stop's replay compares whole.
             const typedOutcomes = request.headers[PEER_TASK_LIFECYCLE_OUTCOMES_HEADER] === "1";
             return HttpServerResponse.jsonUnsafe(
-              yield* lifecycle.value.execute(scope, input, typedOutcomes),
+              yield* lifecycle.value.execute(
+                scope,
+                input,
+                typedOutcomes,
+                request.headers[McpInvocationContext.MODE_LIMIT_HEADER] === undefined
+                  ? "v1"
+                  : "header",
+              ),
             );
           }).pipe(Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 403 })));
         }),

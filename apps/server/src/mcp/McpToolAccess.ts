@@ -217,7 +217,10 @@ export const recheckResource = Effect.fn("McpToolAccess.recheckResource")(functi
 ) {
   const scope = yield* requireThreadCaller;
   yield* refuseReadOnlyClient;
-  if (scope.client?.linked === true && scope.authority !== undefined) {
+  if (
+    scope.client?.linked === true &&
+    (scope.authority !== undefined || scope.peer !== undefined)
+  ) {
     const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
     if (Option.isNone(authority)) return yield* unavailable();
     return yield* authority.value.recheckInvocation(scope, intent, scope.thread.threadId);
@@ -243,7 +246,7 @@ export const recheckAttachmentStaging = Effect.gen(function* () {
   const { scope } = caller;
   if (
     scope.client?.linked === true &&
-    scope.authority !== undefined &&
+    (scope.authority !== undefined || scope.peer !== undefined) &&
     scope.thread !== undefined
   ) {
     if (caller.caller?.archivedAt !== null)
