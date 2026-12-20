@@ -3,6 +3,7 @@ import {
   CheckpointRef,
   NodeId,
   ProviderTurnId,
+  ProviderThreadId,
   RunAttemptId,
   TurnItemId,
   RuntimeRequestId,
@@ -1412,6 +1413,102 @@ describe("deriveMessagesTimelineRows", () => {
 });
 
 describe("v2 run and attempt history", () => {
+  it("keeps a pruned command grouped with the command that owns an approval", () => {
+    const {
+      threadId,
+      historyRunId: runId,
+      visibleTurnItems,
+      base,
+      time,
+    } = makeStreamingTimelineFixture();
+    const rootNodeId = NodeId.make("root");
+    const providerThreadId = ProviderThreadId.make("provider");
+    const node = (id: string, parentNodeId = rootNodeId) => ({
+      id: NodeId.make(id),
+      threadId,
+      runId,
+      rootNodeId,
+      parentNodeId,
+      kind: "tool_call" as const,
+      status: "completed" as const,
+      countsForRun: false,
+      providerThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      runtimeRequestId: null,
+      checkpointScopeId: null,
+      startedAt: DateTime.makeUnsafe(time(1)),
+      completedAt: DateTime.makeUnsafe(time(3)),
+    });
+    const first = node("first");
+    const approval = { ...node("approval", first.id), kind: "approval_request" as const };
+    const second = node("second");
+    const items: OrchestrationV2TurnItem[] = [
+      visibleTurnItems[0]!.item,
+      {
+        ...base("pwd", runId, 1),
+        nodeId: first.id,
+        type: "command_execution",
+        input: "pwd",
+        output: "/repo",
+      },
+      {
+        ...base("approval", runId, 2),
+        nodeId: approval.id,
+        type: "approval_request",
+        requestId: RuntimeRequestId.make("request"),
+        requestKind: "command",
+        prompt: "Allow pwd?",
+      },
+      {
+        ...base("ls", runId, 3),
+        nodeId: second.id,
+        type: "command_execution",
+        input: "ls",
+        output: "file",
+      },
+      { ...visibleTurnItems[2]!.item, ordinal: 4 },
+    ];
+    const expanded = (nodes: ReadonlyArray<typeof first | typeof approval>) =>
+      deriveMessagesTimelineRows({
+        timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
+          visibleTurnItems: items.map((item, position) => ({
+            ...visibleTurnItems[0]!,
+            item,
+            position,
+            sourceItemId: item.id,
+          })),
+          optimisticMessages: [],
+          nodes,
+          attempts: [
+            {
+              id: RunAttemptId.make("attempt"),
+              runId,
+              attemptOrdinal: 1,
+              rootNodeId,
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              providerThreadId,
+              providerTurnId: null,
+              reason: "initial",
+              status: "completed",
+              startedAt: first.startedAt,
+              completedAt: second.completedAt,
+            },
+          ],
+        }),
+        expandedRunIds: new Set([runId]),
+        expandedWorkGroupIds: new Set(["work-group:pwd"]),
+        isWorking: false,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+      })
+        .filter((row) => row.kind === "work")
+        .map((row) => row.groupedEntries.map((entry) => entry.id));
+    const before = expanded([first, approval, second]);
+    expect(before).toEqual([["pwd", "approval", "ls"]]);
+    expect(expanded([first, approval])).toEqual(before);
+  });
+
   it("folds settled-turn commentary and work behind a Worked-for row", () => {
     const timelineEntries = [
       {

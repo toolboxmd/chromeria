@@ -50,6 +50,7 @@ import {
   type WorkLogPresentationEntry,
   type WorkLogToolLifecycleStatus,
   workEntryHiddenByToolCallVisibility,
+  createTurnItemAttemptResolver,
 } from "./presentation.ts";
 import type { ToolCallVisibility } from "@t3tools/contracts/settings";
 import {
@@ -3548,44 +3549,7 @@ export function buildThreadFeed(
   ) {
     return previous.feed;
   }
-  const hasAttempts = (options?.attempts?.length ?? 0) > 0;
-  let attemptByRootNodeId:
-    | Map<OrchestrationV2ExecutionNode["id"], OrchestrationV2RunAttempt>
-    | undefined;
-  let nodeById: Map<OrchestrationV2ExecutionNode["id"], OrchestrationV2ExecutionNode> | undefined;
-  const resolveAttemptId = (item: OrchestrationV2TurnItem): RunAttemptId | null => {
-    if (!hasAttempts || item.nodeId === null || item.runId === null) return null;
-    if (attemptByRootNodeId === undefined) {
-      attemptByRootNodeId = new Map();
-      for (const attempt of options?.attempts ?? []) {
-        attemptByRootNodeId.set(attempt.rootNodeId, attempt);
-      }
-      nodeById = new Map();
-      for (const node of options?.nodes ?? []) {
-        nodeById.set(node.id, node);
-      }
-    }
-    const firstAttempt = attemptByRootNodeId.get(item.nodeId);
-    if (firstAttempt?.runId === item.runId) return firstAttempt.id;
-    let node = nodeById!.get(item.nodeId);
-    if (node === undefined) return null;
-    const firstRootAttempt = attemptByRootNodeId.get(node.rootNodeId);
-    if (firstRootAttempt?.runId === item.runId) return firstRootAttempt.id;
-    let nodeId = node.parentNodeId;
-    if (nodeId === null) return null;
-    const visited = new Set<OrchestrationV2ExecutionNode["id"]>([item.nodeId]);
-    while (nodeId !== null && !visited.has(nodeId)) {
-      visited.add(nodeId);
-      const directAttempt = attemptByRootNodeId.get(nodeId);
-      if (directAttempt?.runId === item.runId) return directAttempt.id;
-      node = nodeById!.get(nodeId);
-      if (node === undefined) return null;
-      const rootAttempt = attemptByRootNodeId.get(node.rootNodeId);
-      if (rootAttempt?.runId === item.runId) return rootAttempt.id;
-      nodeId = node.parentNodeId;
-    }
-    return null;
-  };
+  const resolveAttempt = createTurnItemAttemptResolver(options?.attempts, options?.nodes);
   // Thread-wide facts that change rows anywhere in the feed. A cached prefix
   // is reused only while these match the build that produced it.
   // An answer that started a later run stays a normal message at that run's position.
@@ -3667,7 +3631,7 @@ export function buildThreadFeed(
     ) {
       continue;
     }
-    const attemptId = resolveAttemptId(item);
+    const attemptId = resolveAttempt(item)?.id ?? null;
     const cached = projectedEntriesCache.get(row);
     if (cached?.attemptId === attemptId && cached.locale === locale) {
       for (const entry of cached.entries) {

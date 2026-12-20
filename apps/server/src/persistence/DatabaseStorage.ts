@@ -13,7 +13,6 @@ import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SqlClient from "effect/sql/SqlClient";
-
 import { resolveHostCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
@@ -204,6 +203,7 @@ const make = Effect.gen(function* () {
       result.deletedEventCount > 0 ||
       result.deletedReceiptCount > 0 ||
       result.purgedRowCount > 0 ||
+      result.prunedNodeCount > 0 ||
       result.deletedStepCount > 0 ||
       result.expiredOutputCount > 0 ||
       result.deletedNodeCount > 0

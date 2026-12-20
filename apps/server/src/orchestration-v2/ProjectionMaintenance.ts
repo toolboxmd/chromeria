@@ -15,6 +15,7 @@ import {
 } from "../persistence/OrchestrationEventStore.ts";
 import {
   compactSettledToolOutputs,
+  pruneSettledLeafNodes,
   runBoundedIncrementalVacuum,
 } from "./forkProjectionCompaction.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -41,6 +42,7 @@ export interface ProjectionMaintenanceV2Shape {
       readonly deletedEventCount: number;
       readonly deletedReceiptCount: number;
       readonly purgedRowCount: number;
+      readonly prunedNodeCount: number;
       readonly reclaimableBytes: number;
     },
     ProjectionMaintenanceError
@@ -889,11 +891,13 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           offline,
           drain: true,
         });
+        const prunedNodeCount = yield* pruneSettledLeafNodes(sql, now, betweenPages, offline);
         if (
           deletedEventCount > 0 ||
           legacy.deletedReceiptCount > 0 ||
           purgedRowCount > 0 ||
-          compactedItemCount > 0
+          compactedItemCount > 0 ||
+          prunedNodeCount > 0
         ) {
           yield* runBoundedIncrementalVacuum(sql);
         }
@@ -907,6 +911,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           deletedEventCount,
           deletedReceiptCount: legacy.deletedReceiptCount,
           purgedRowCount,
+          prunedNodeCount,
           reclaimableBytes,
         };
       },

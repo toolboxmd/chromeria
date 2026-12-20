@@ -5117,6 +5117,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       const deferWorkMode = normalizeDeferredWorkMode(window.deferWork);
       const deferWorkEnabled = deferWorkMode !== undefined;
       const deferTurnEnabled = deferWorkMode === "turn";
+      // A pruned leaf still belongs to the run's only terminal attempt. Mixed root/leaf
+      // groups must keep their attempt key across compaction (including history jumps below).
+      const itemRoot = sql`COALESCE(node.root_node_id, CASE WHEN item.node_id IS NOT NULL THEN (
+        SELECT MIN(root_node_id) FROM orchestration_v2_projection_run_attempts
+        WHERE run_id = item.run_id
+        HAVING COUNT(*) = 1 AND status IN ('completed','failed','interrupted','cancelled')
+      ) END, item.node_id)`;
       const runCanFold = (runId: Statement.Fragment) => sql`(
         EXISTS (
           SELECT 1 FROM orchestration_v2_projection_runs
@@ -5142,7 +5149,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   LEFT JOIN orchestration_v2_projection_nodes AS node
                     ON ${deferWorkEnabled ? 1 : 0} = 1 AND node.node_id = item.node_id
                   LEFT JOIN orchestration_v2_projection_run_attempts AS attempt
-                    ON ${deferWorkEnabled ? 1 : 0} = 1 AND attempt.attempt_id = (${itemAttemptId})
+                    ON ${deferWorkEnabled ? 1 : 0} = 1 AND attempt.attempt_id = (
+                      SELECT attempt_id FROM orchestration_v2_projection_run_attempts
+                      WHERE run_id = item.run_id AND root_node_id = ${itemRoot}
+                      ORDER BY attempt_ordinal DESC LIMIT 1
+                    )
                   WHERE item.thread_id = ${threadId}
                     AND ${indexPredicate}
                     AND item.ordinal <= COALESCE(
@@ -5589,8 +5600,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   -- Through the primary key, each item would read its node's row for one column.
                   INDEXED BY orchestration_v2_projection_nodes_root_idx
                   ON node.node_id = item.node_id AND node.root_node_id IS NOT NULL
-                LEFT JOIN orchestration_v2_projection_run_attempts AS attempt
-                  ON attempt.attempt_id = (${itemAttemptId})
+                LEFT JOIN orchestration_v2_projection_run_attempts AS attempt ON attempt.attempt_id = (
+                  SELECT attempt_id FROM orchestration_v2_projection_run_attempts
+                  WHERE run_id = item.run_id AND root_node_id = ${itemRoot}
+                  ORDER BY attempt_ordinal DESC LIMIT 1
+                )
                 WHERE NOT (
                   item.type = 'run_interrupt_result'
                   AND attempt.status = 'superseded'
@@ -11233,9 +11247,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         options.preloadedRunStatuses ??
         new Map(runStatusRows.map((row) => [row.run_id, row.status]));
 
-      type Attempt = { readonly id: string; readonly status: string; readonly ordinal: number };
-      const latestAttemptByRunRoot = new Map<string, Map<string, Attempt>>();
-      const latestAttemptByRun = new Map<string, Attempt>();
+      const latestAttemptByRunRoot = new Map<
+        string,
+        Map<string, { readonly id: string; readonly status: string; readonly ordinal: number }>
+      >();
+      const soleTerminalRoot = new Map<string, string | null>();
       const recordAttempt = (
         runId: string,
         rootNodeId: string,
@@ -11248,10 +11264,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           byRoot = new Map();
           latestAttemptByRunRoot.set(runId, byRoot);
         }
-        const attempt = { id, status, ordinal };
-        if (ordinal > (byRoot.get(rootNodeId)?.ordinal ?? -1)) byRoot.set(rootNodeId, attempt);
-        if (ordinal > (latestAttemptByRun.get(runId)?.ordinal ?? -1))
-          latestAttemptByRun.set(runId, attempt);
+        soleTerminalRoot.set(
+          runId,
+          !soleTerminalRoot.has(runId) &&
+            ["completed", "failed", "interrupted", "cancelled"].includes(status)
+            ? rootNodeId
+            : null,
+        );
+        const current = byRoot.get(rootNodeId);
+        if (current === undefined || ordinal > current.ordinal) {
+          byRoot.set(rootNodeId, { id, status, ordinal });
+        }
       };
       if (options.includePersistentOutput) {
         if (options.preloadedAttempts !== undefined) {
@@ -11315,11 +11338,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           options.includePersistentOutput && row.run_id !== null && row.node_id !== null
             ? (latestAttemptByRunRoot
                 .get(row.run_id)
-                ?.get(nodeRootByNodeId.get(row.node_id) ?? row.node_id) ??
-              // A finished step whose node is gone (see StepRetention).
-              (nodeRootByNodeId.has(row.node_id) || !isStepNodeItem(row)
-                ? undefined
-                : latestAttemptByRun.get(row.run_id)))
+                ?.get(
+                  nodeRootByNodeId.get(row.node_id) ??
+                    soleTerminalRoot.get(row.run_id) ??
+                    row.node_id,
+                )
             : undefined;
         return {
           id: TurnItemId.make(row.turn_item_id),

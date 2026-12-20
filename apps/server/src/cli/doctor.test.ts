@@ -19,6 +19,7 @@ import * as TestConsole from "effect/testing/TestConsole";
 import * as BootService from "../cloud/bootService.ts";
 import { doctorCommand, runDoctor } from "./doctor.ts";
 import { DatabaseMaintenance } from "../persistence/DatabaseMaintenance.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServerOwnership } from "../serverOwnership.ts";
 import { makePersistedServerRuntimeState } from "../serverRuntimeState.ts";
@@ -228,6 +229,7 @@ it.effect(
                     reclaimableBytes: 1000,
                     file,
                     autoVacuum: 0,
+                    hasNodePruningWork: false,
                     legacyDatabaseBytes: 4000,
                     legacyOnlyRecords: { projects: 0, threads: 0 },
                   }),
@@ -239,6 +241,7 @@ it.effect(
                         beforeBytes: 2000,
                         afterBytes: 1000,
                         deletedEventCount: 1,
+                        prunedNodeCount: 0,
                         deletedReceiptCount: 0,
                       };
                     }),
@@ -308,6 +311,7 @@ it.effect(
                   reclaimableBytes: 0,
                   file,
                   autoVacuum: 0,
+                  hasNodePruningWork: false,
                   legacyDatabaseBytes: null,
                   legacyOnlyRecords: null,
                 }),
@@ -318,6 +322,7 @@ it.effect(
                     beforeBytes: hugeLiveBytes,
                     afterBytes: hugeLiveBytes,
                     deletedEventCount: 0,
+                    prunedNodeCount: 0,
                     deletedReceiptCount: 0,
                   };
                 }),
@@ -331,4 +336,33 @@ it.effect(
       assert.include(refused.message, "of free disk space in ");
       assert.deepEqual(calls, []);
     }).pipe(Effect.provide(layerHost)),
+);
+
+it.effect("doctor --fix prunes old leaves even when the database has no space to reclaim yet", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-doctor-leaves-" });
+    const stateDir = path.join(baseDir, "userdata");
+    yield* fs.makeDirectory(stateDir);
+    const db = Sqlite.layerFromPath(path.join(stateDir, "chromeria-v2.sqlite"));
+    yield* TestClock.setTime(60 * 86400_000);
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES ('old','p','title','codex','full-access','default','1970-01-01','1970-01-01',
+          '{"settledAt":"1970-01-01T00:00:00.000Z"}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_nodes
+        (node_id,thread_id,run_id,root_node_id,kind,status,payload_json)
+        VALUES ('leaf','old','run','root','tool_call','completed','{}')`;
+      yield* sql`VACUUM`;
+      assert.deepEqual(yield* sql`PRAGMA freelist_count`, [{ freelist_count: 0 }]);
+    }).pipe(Effect.provide(db));
+    yield* Command.runWith(doctorCommand, { version: "0.0.0" })(["--base-dir", baseDir, "--fix"]);
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      assert.isEmpty(yield* sql`SELECT node_id FROM orchestration_v2_projection_nodes`);
+    }).pipe(Effect.provide(db));
+  }).pipe(Effect.provide(Layer.mergeAll(layerHost, NetService.layer))),
 );
