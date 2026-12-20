@@ -15034,6 +15034,46 @@
   ],
   "3419832a5c4a7173": "El mapa solo está disponible para un proyecto de GitHub en un servidor que pueda leerlo.",
   "5602d61816870977": "Sin respuesta",
+  "d5b14dce4da94d53": "Fácil",
+  "1385dbf1d12edecf": "Media",
+  "d64e5b49472ca8b1": "Difícil",
+  "46d3a85bb2d94ae0": "IU",
+  "4b18ae8c3e97d843": "Planificador",
+  "a1aa0b61d8602452": "Investigador",
+  "5862fe33b9c69fec": "Auditor",
+  "12f1369dc48dfd0c": "Diseñador",
+  "4561b63a09a33832": "Ejecutor",
+  "f7a3549e4cee0e5a": "Redactor",
+  "5bf087f4b4b88b08": "Uso del ordenador",
+  "2333207c07960d16": "Crítico",
+  "cf06c96c7cb99efb": "Revisor",
+  "fa1508cc31f229d6": "Juez",
+  "5ef98c7efcbb39c1": "Promachos",
+  "056b5ce06386d98b": [
+    "Prism · ",
+    [
+      "role"
+    ]
+  ],
+  "7ec0be74c1f37187": [
+    "Prism · ",
+    [
+      "role"
+    ],
+    " (",
+    [
+      "lane"
+    ],
+    ")"
+  ],
+  "41baeca79074c7f9": "Elección de modelo",
+  "e5ea45c06a4f367d": "Rol de Prism",
+  "36295887495040a7": "Carril del Worker",
+  "5fb2d5d33f45dcc0": "Prism elige el modelo de cada ejecución del kit de este rol, o el modelo predeterminado del entorno mientras el kit esté vacío.",
+  "dd1d62eb926c93bc": "Prism elige el modelo de cada ejecución del kit de este rol. Las ejecuciones fallan mientras el kit esté vacío.",
+  "8415c1dc0b258a4c": "Modelo fijo",
+  "6a0657b7b597bb93": "Rol de Prism no guardado",
+  "5f70414139e892f2": "Este entorno ejecuta una versión anterior de Chromeria, así que la tarea usa un modelo fijo. Actualízalo para ejecutar tareas a través de Prism.",
   "66d9d64f86af6d49": "Usa letras, números y guiones bajos en el nombre, y no lo empieces con un número.",
   "39c008a0b477ef12": "Este proveedor ya tiene una variable con ese nombre.",
   "9f9e7a9a88cb93e1": "Esta variable tiene su propio campo en Configuración. Defínela ahí.",

@@ -13,7 +13,10 @@ import {
   type ScheduledTaskSendMode,
   type ScheduledTaskUpsertSchedule,
 } from "@t3tools/contracts/scheduledTask";
-import { isForkScheduledTaskSchedule } from "@t3tools/contracts/scheduledTaskChecks";
+import {
+  isForkScheduledTaskSchedule,
+  type ScheduledTaskPrismRole,
+} from "@t3tools/contracts/scheduledTaskChecks";
 import { forkScheduleLabel } from "@t3tools/client-runtime/scheduled-task-fork";
 import {
   purposeScopeOfSavedIntent,
@@ -175,6 +178,8 @@ export interface DraftState extends WebhookDedupeDraft {
   readonly preservedSchedule: ScheduledTaskUpsertSchedule | null;
   /** Chromeria (toolboxmd fork): fixed_time's zone, extra times, month days and spreading. */
   readonly fixedTimeFork: ScheduledTaskForkLogic.FixedTimeForkDraft;
+  /** Chromeria (toolboxmd fork): the Prism role a fresh thread runs with; null pins the model. */
+  readonly prismRole: ScheduledTaskPrismRole | null;
 }
 
 export const WEBHOOK_SIGNATURE_DEFAULTS = {
@@ -387,6 +392,7 @@ export function taskToDraft(task: ScheduledTask): DraftState {
     sendMode: task.sendMode,
     ...workspaceDraft(task.workspaceStrategy),
     modelSelection: task.modelSelection,
+    prismRole: task.prismRole ?? null,
     runtimeMode: task.runtimeMode,
     interactionMode: task.interactionMode,
     gateScript: task.gateScript ?? "",

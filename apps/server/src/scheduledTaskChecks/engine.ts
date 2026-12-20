@@ -12,6 +12,7 @@ import {
   type ScheduledTaskId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { DEFAULT_PRISM_LANE } from "@t3tools/contracts/prism";
 import type { ScheduledTask, ScheduledTaskSchedule } from "@t3tools/contracts/scheduledTask";
 import type { ScheduledTaskOutcomeCheckUpdate } from "@t3tools/contracts/scheduledTaskChecks";
 import * as Clock from "effect/Clock";
@@ -27,6 +28,7 @@ import {
   ScheduledTaskDispatchFailed,
   ScheduledTaskDispatchRefused,
   type ScheduledTaskDispatchDecision,
+  type ScheduledTaskDispatchPolicyShape,
 } from "./DispatchPolicy.ts";
 import type { ReportFence } from "./handoff.ts";
 import {
@@ -139,11 +141,11 @@ export interface CheckedRunDeps {
     readonly projectId: ScheduledTask["projectId"];
     readonly threadId: ThreadId | null;
   }) => Effect.Effect<string, ScheduledTaskCheckError>;
-  /**
-   * The Prism pick for a task with a role, null without one. A null thread ID asks
-   * for a model for a new thread. It fails when a
-   * role cannot be honored; a role never falls back to the task's model.
-   */
+  readonly recoverAcceptedWebhook?: (
+    task: ScheduledTask,
+    deliveryId: string,
+  ) => Effect.Effect<ScheduledTaskDispatchDecision | undefined, ScheduledTaskCheckError>;
+  /** A null thread ID asks Prism for a model for a new thread. */
   readonly role: (
     state: CheckState,
     task: ScheduledTask,
@@ -171,6 +173,35 @@ const upstreamDecision: ScheduledTaskDispatchDecision = { _tag: "upstream" };
 const skipDecision: ScheduledTaskDispatchDecision = { _tag: "skip" };
 const refuse = (message: string) => new ScheduledTaskDispatchRefused({ message });
 const fail = (message: string) => new ScheduledTaskCheckError({ message });
+
+export function effectiveRole(
+  fields: Pick<ScheduledTaskOutcomeCheckUpdate, "role" | "lane">,
+  state: CheckState | null | undefined,
+): Pick<CheckState, "role" | "lane"> | { error: string } {
+  const { role, lane } = fields;
+  if (role === null) {
+    return lane === undefined
+      ? { role: null, lane: null }
+      : { error: "lane only applies to the worker role; omit lane when setting role to null." };
+  }
+  if (role === "worker") {
+    return {
+      role,
+      lane: lane ?? (state?.role === "worker" ? state.lane : null) ?? DEFAULT_PRISM_LANE,
+    };
+  }
+  if (role !== undefined) {
+    return lane === undefined
+      ? { role, lane: null }
+      : { error: "lane only applies to the worker role." };
+  }
+  if (lane !== undefined) {
+    return state?.role != null && state.role !== "worker"
+      ? { error: "lane only applies to the worker role; pass role: 'worker' to switch roles." }
+      : { role: "worker", lane };
+  }
+  return { role: state?.role ?? null, lane: state?.lane ?? null };
+}
 
 const sendIdentity = (run: CheckedRun, index: number) => ({
   commandId: CommandId.make(`scheduled-task-check:${run.id}:${index}`),
@@ -570,160 +601,155 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     check: null,
   });
 
-  const decide = (input: {
-    readonly task: ScheduledTask;
-    readonly trigger: "scheduled" | "manual" | "webhook";
-    readonly startedAt: DateTime.DateTime;
-    readonly manualRequestId?: string;
-  }): Effect.Effect<
+  const decide = (
+    input: Parameters<ScheduledTaskDispatchPolicyShape["decide"]>[0],
+  ): Effect.Effect<
     ScheduledTaskDispatchDecision,
     ScheduledTaskDispatchRefused,
     SqlClient.SqlClient
   > =>
-    input.trigger === "webhook"
-      ? Effect.succeed(upstreamDecision)
-      : locked(
-          input.task.id,
-          Effect.gen(function* () {
-            const { task, trigger } = input;
-            const sql = yield* SqlClient.SqlClient;
-            // The dispatch runs later, after upstream marks the task running.
-            const fork = (
-              dispatch: Effect.Effect<void, { readonly message: string }, SqlClient.SqlClient>,
-              run?: CheckedRun,
-            ): ScheduledTaskDispatchDecision => ({
-              ...(input.manualRequestId === undefined || run === undefined
-                ? {}
-                : {
-                    manualReceipt: { runId: run.id, requestId: input.manualRequestId },
-                  }),
-              _tag: "fork",
-              dispatch: dispatch.pipe(
-                Effect.provideService(SqlClient.SqlClient, sql),
-                Effect.mapError(
-                  (error) => new ScheduledTaskDispatchFailed({ message: error.message }),
-                ),
+    locked(
+      input.task.id,
+      Effect.gen(function* () {
+        const { task, trigger } = input;
+        const sql = yield* SqlClient.SqlClient;
+        // The dispatch runs later, after upstream marks the task running.
+        const fork = (
+          dispatch: Effect.Effect<void, { readonly message: string }, SqlClient.SqlClient>,
+          run?: CheckedRun,
+        ): ScheduledTaskDispatchDecision => ({
+          ...(input.manualRequestId === undefined || run === undefined
+            ? {}
+            : {
+                manualReceipt: { runId: run.id, requestId: input.manualRequestId },
+              }),
+          _tag: "fork",
+          dispatch: dispatch.pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.mapError((error) => new ScheduledTaskDispatchFailed({ message: error.message })),
+          ),
+        });
+        const state = yield* readCheckState(task.id);
+        if (state === null) return upstreamDecision;
+        // Nothing judges a role task without a check, so it runs as a plain task in its role.
+        if (state.kind === "agent" && activeCheck(state) === undefined) {
+          if (
+            trigger === "webhook" &&
+            input.webhookDeliveryId !== undefined &&
+            deps.recoverAcceptedWebhook !== undefined
+          ) {
+            const recovered = yield* deps.recoverAcceptedWebhook(task, input.webhookDeliveryId);
+            if (recovered !== undefined) return recovered;
+          }
+          const role = yield* deps
+            .role(state, task, task.threadId)
+            .pipe(
+              Effect.tapError((error) =>
+                trigger === "scheduled"
+                  ? postponeRefusedFire(
+                      task,
+                      error.message,
+                      iso(DateTime.toEpochMillis(input.startedAt) + REFUSED_FIRE_RETRY_MS),
+                    ).pipe(Effect.andThen(deps.changed))
+                  : Effect.void,
               ),
-            });
-            const state = yield* readCheckState(task.id);
-            if (state === null) return upstreamDecision;
-            // Nothing judges a role task without a check, so it runs as a plain task in its role.
-            if (state.kind === "agent" && activeCheck(state) === undefined) {
-              const role = yield* deps
-                .role(state, task, task.threadId)
-                .pipe(
-                  Effect.tapError((error) =>
-                    trigger === "scheduled"
-                      ? postponeRefusedFire(
-                          task,
-                          error.message,
-                          iso(DateTime.toEpochMillis(input.startedAt) + REFUSED_FIRE_RETRY_MS),
-                        ).pipe(Effect.andThen(deps.changed))
-                      : Effect.void,
-                  ),
-                );
-              return { _tag: "upstream" as const, role: role ?? undefined };
-            }
-            // A retry observes its original admitted job. It never resumes a
-            // different needs-you run or starts another command/provider action.
-            if (input.manualRequestId !== undefined) {
-              const original = state.runs.find(
-                (run) => run.manualRequestId === input.manualRequestId,
+            );
+          return { _tag: "upstream" as const, role: role ?? undefined };
+        }
+        if (trigger === "webhook") return upstreamDecision;
+        // A retry observes its original admitted job. It never resumes a
+        // different needs-you run or starts another command/provider action.
+        if (input.manualRequestId !== undefined) {
+          const original = state.runs.find((run) => run.manualRequestId === input.manualRequestId);
+          if (original !== undefined) return fork(Effect.void, original);
+        }
+        // An edit committed since upstream read this task: act on the stored definition
+        // instead. A scheduled fire is not consumed, so the next poll fires it fresh.
+        if (!(yield* isCurrentTask(task))) {
+          if (trigger === "scheduled") return skipDecision;
+          return yield* refuse("The task changed while it was starting; try again.");
+        }
+        const now = DateTime.toEpochMillis(input.startedAt);
+        const current = unfinishedRun(state);
+        if (current !== undefined) {
+          if (trigger === "scheduled") {
+            yield* consumeSlot(task, input.startedAt);
+            yield* deps.changed;
+            return skipDecision;
+          }
+          if (state.kind === "command") return yield* refuse("This command is still running.");
+          if (current.stage !== "needs-you")
+            return yield* refuse("This task already has unfinished work.");
+          // A bound report that needs you is resolved first; nothing is sent over it.
+          const fence = yield* deps.reportsFence(current.id);
+          if (fence.kind === "needs-you")
+            return yield* refuse(`The Spectrum report still needs you: ${fence.reason}`);
+          // Its next check waits on its reports: resuming reads them again and
+          // never messages the agent.
+          if (current.awaitingReports === true) {
+            yield* store(state, replaceRun(state, { ...current, stage: "running", error: null }));
+            return skipDecision;
+          }
+          const observation = yield* deps.observe(task, current);
+          if (observation.unavailable)
+            return yield* refuse(
+              "Recover the retired or missing thread explicitly before resuming its pinned run.",
+            );
+          // Resuming must not queue a second turn behind work or a pending question.
+          if (observation.busy || observation.blocked || observation.usageLimit !== null)
+            return yield* refuse(
+              "The run's thread is busy or waiting on you; finish that before resuming.",
+            );
+          const resumed = yield* startSend(
+            task,
+            state,
+            { ...current, attempt: 0, hasWork: current.hasWork || observation.started },
+            now,
+            observation.threadMissing,
+          );
+          return resumed._tag === "refused"
+            ? fork(Effect.fail(resumed.error), current)
+            : fork(
+                deliverAdmitted(task.id, resumed.run.id, resumed.send, admit(resumed.run.id)),
+                resumed.run,
               );
-              if (original !== undefined) return fork(Effect.void, original);
-            }
-            // An edit committed since upstream read this task: act on the stored definition
-            // instead. A scheduled fire is not consumed, so the next poll fires it fresh.
-            if (!(yield* isCurrentTask(task))) {
-              if (trigger === "scheduled") return skipDecision;
-              return yield* refuse("The task changed while it was starting; try again.");
-            }
-            const now = DateTime.toEpochMillis(input.startedAt);
-            const current = unfinishedRun(state);
-            if (current !== undefined) {
-              if (trigger === "scheduled") {
-                yield* consumeSlot(task, input.startedAt);
-                yield* deps.changed;
-                return skipDecision;
-              }
-              if (state.kind === "command") return yield* refuse("This command is still running.");
-              if (current.stage !== "needs-you")
-                return yield* refuse("This task already has unfinished work.");
-              // A bound report that needs you is resolved first; nothing is sent over it.
-              const fence = yield* deps.reportsFence(current.id);
-              if (fence.kind === "needs-you")
-                return yield* refuse(`The Spectrum report still needs you: ${fence.reason}`);
-              // Its next check waits on its reports: resuming reads them again and
-              // never messages the agent.
-              if (current.awaitingReports === true) {
-                yield* store(
-                  state,
-                  replaceRun(state, { ...current, stage: "running", error: null }),
-                );
-                return skipDecision;
-              }
-              const observation = yield* deps.observe(task, current);
-              if (observation.unavailable)
-                return yield* refuse(
-                  "Recover the retired or missing thread explicitly before resuming its pinned run.",
-                );
-              // Resuming must not queue a second turn behind work or a pending question.
-              if (observation.busy || observation.blocked || observation.usageLimit !== null)
-                return yield* refuse(
-                  "The run's thread is busy or waiting on you; finish that before resuming.",
-                );
-              const resumed = yield* startSend(
-                task,
-                state,
-                { ...current, attempt: 0, hasWork: current.hasWork || observation.started },
-                now,
-                observation.threadMissing,
-              );
-              return resumed._tag === "refused"
-                ? fork(Effect.fail(resumed.error), current)
-                : fork(
-                    deliverAdmitted(task.id, resumed.run.id, resumed.send, admit(resumed.run.id)),
-                    resumed.run,
-                  );
-            }
-            // A scheduled fork trigger is identified by its slot, so a replayed fire is the same run.
-            const slot = forkScheduledSlot(task, trigger, input.startedAt) ?? iso(now);
-            if (
-              input.manualRequestId === undefined &&
-              state.runs.some((run) => run.id === `${task.id}:${slot}`)
-            ) {
-              if (trigger !== "scheduled")
-                return yield* refuse(
-                  "A run of this task already started at this instant; try again.",
-                );
-              yield* consumeSlot(task, input.startedAt);
-              yield* deps.changed;
-              return skipDecision;
-            }
-            const run = newRun(state, task, slot, input.manualRequestId);
-            const withRun: CheckState = { ...state, runs: [...state.runs, run] };
-            if (state.kind === "command") {
-              // Stored as running before anything is spawned: a restart never runs it twice.
-              yield* store(state, withRun, task);
-              return fork(launchCommand(task, run, state.command!, admit(run.id)), run);
-            }
-            const started = yield* startSend(task, withRun, run, now);
-            return started._tag === "refused"
-              ? fork(Effect.fail(started.error), run)
-              : fork(
-                  deliverAdmitted(task.id, started.run.id, started.send, admit(started.run.id)),
-                  started.run,
-                );
-          }),
-        ).pipe(
-          Effect.catchTags({
-            SchemaError: () => Effect.fail(refuse("The task's fork state is unreadable.")),
-            SqlError: () => Effect.fail(refuse("Could not read the task's fork state.")),
-            CheckStateConflict: () =>
-              Effect.fail(refuse("The task changed while it was starting; try again.")),
-            ScheduledTaskCheckError: (error) => Effect.fail(refuse(error.message)),
-          }),
-        );
+        }
+        // A scheduled fork trigger is identified by its slot, so a replayed fire is the same run.
+        const slot = forkScheduledSlot(task, trigger, input.startedAt) ?? iso(now);
+        if (
+          input.manualRequestId === undefined &&
+          state.runs.some((run) => run.id === `${task.id}:${slot}`)
+        ) {
+          if (trigger !== "scheduled")
+            return yield* refuse("A run of this task already started at this instant; try again.");
+          yield* consumeSlot(task, input.startedAt);
+          yield* deps.changed;
+          return skipDecision;
+        }
+        const run = newRun(state, task, slot, input.manualRequestId);
+        const withRun: CheckState = { ...state, runs: [...state.runs, run] };
+        if (state.kind === "command") {
+          // Stored as running before anything is spawned: a restart never runs it twice.
+          yield* store(state, withRun, task);
+          return fork(launchCommand(task, run, state.command!, admit(run.id)), run);
+        }
+        const started = yield* startSend(task, withRun, run, now);
+        return started._tag === "refused"
+          ? fork(Effect.fail(started.error), run)
+          : fork(
+              deliverAdmitted(task.id, started.run.id, started.send, admit(started.run.id)),
+              started.run,
+            );
+      }),
+    ).pipe(
+      Effect.catchTags({
+        SchemaError: () => Effect.fail(refuse("The task's fork state is unreadable.")),
+        SqlError: () => Effect.fail(refuse("Could not read the task's fork state.")),
+        CheckStateConflict: () =>
+          Effect.fail(refuse("The task changed while it was starting; try again.")),
+        ScheduledTaskCheckError: (error) => Effect.fail(refuse(error.message)),
+      }),
+    );
 
   const check = Effect.fn("ScheduledTaskChecksEngine.check")(function* (
     task: ScheduledTask,
@@ -900,7 +926,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
   };
 
   /**
-   * Agent-tool writes: refuses webhook tasks, kind changes and a judged
+   * Refuses checks and commands on webhooks, kind changes and a judged
    * thread's own task. Callers hold the task's lock (see `withTaskLock`).
    */
   const commitSaveUnlocked = Effect.fn("ScheduledTaskChecksEngine.commitSaveUnlocked")(function* (
@@ -921,26 +947,38 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     if (requestDigest(state) !== requestDigest(expectedState))
       return yield* fail("The check definition changed during live authorization.");
     yield* judgedGuard(state, input.actorThreadId);
-    const checkFields =
+    const outcomeCheckFields =
       fields.checkCommand !== undefined ||
       fields.checkReason !== undefined ||
-      fields.revertCheckVersion !== undefined ||
-      fields.role !== undefined ||
-      fields.lane !== undefined;
+      fields.revertCheckVersion !== undefined;
+    const roleFields = fields.role !== undefined || fields.lane !== undefined;
     const commandField = fields.command !== undefined;
-    if (input.schedule.type === "webhook" && (checkFields || commandField || state !== null))
-      return yield* fail(
-        "Webhook tasks cannot have an outcome check, a Prism role or a shell command.",
-      );
+    if (
+      input.schedule.type === "webhook" &&
+      (outcomeCheckFields ||
+        commandField ||
+        state?.kind === "command" ||
+        (state !== null && activeCheck(state) !== undefined))
+    )
+      return yield* fail("Webhook tasks cannot have an outcome check or a shell command.");
+    const checkFields = outcomeCheckFields || roleFields;
     if (checkFields && commandField)
       return yield* fail("A command task runs a shell command and has no outcome check or role.");
+    const next = effectiveRole(fields, state);
+    if ("error" in next) return yield* fail(next.error);
+    if (state === null && !commandField && !outcomeCheckFields && next.role === null) return null;
     // A post keeps its thread's model, so restricted roles must launch their own thread.
-    if (fields.role === "writer" && state?.role !== "writer" && input.threadId !== null)
+    if (next.role === "writer" && state?.role !== "writer" && input.threadId !== null)
       return yield* fail(
         "A writer task must launch on a writing Color. Set bindToCurrentThread to false.",
       );
     // Binding a task already on the lane is refused by `upsert`, which knows its current thread.
-    if (fields.lane === "ui" && state?.lane !== "ui" && input.threadId !== null)
+    if (
+      next.role === "worker" &&
+      next.lane === "ui" &&
+      state?.lane !== "ui" &&
+      input.threadId !== null
+    )
       return yield* fail(
         "A ui lane task must launch its own thread on the ui lane's Colors. Set bindToCurrentThread to false.",
       );
@@ -979,8 +1017,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
         revision: 0,
         kind: "agent",
         command: null,
-        role: fields.role ?? (unchecked || fields.lane === "ui" ? "worker" : null),
-        lane: fields.lane ?? null,
+        ...next,
         checks: unchecked
           ? []
           : [
@@ -1038,8 +1075,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     return yield* store(state, {
       ...state,
       checks,
-      role: fields.role ?? state.role ?? (fields.lane === "ui" ? "worker" : null),
-      lane: fields.lane ?? state.lane,
+      ...next,
     });
   });
 

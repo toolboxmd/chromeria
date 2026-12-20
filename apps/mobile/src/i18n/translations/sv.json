@@ -8133,6 +8133,45 @@
   "a4a1a04f16fcc710": "Röstsamtalet kopplades från.",
   "08678f2a9f2e857d": "Röstsamtalet avslutades eftersom en annan app tog ljudfokus.",
   "5602d61816870977": "Inget svar",
+  "d5b14dce4da94d53": "Lätt",
+  "1385dbf1d12edecf": "Medel",
+  "d64e5b49472ca8b1": "Svår",
+  "46d3a85bb2d94ae0": "UI",
+  "4b18ae8c3e97d843": "Planerare",
+  "a1aa0b61d8602452": "Utredare",
+  "5862fe33b9c69fec": "Granskare",
+  "12f1369dc48dfd0c": "Designer",
+  "4561b63a09a33832": "Utförare",
+  "f7a3549e4cee0e5a": "Skribent",
+  "5bf087f4b4b88b08": "Datoranvändning",
+  "2333207c07960d16": "Kritiker",
+  "cf06c96c7cb99efb": "Recensent",
+  "fa1508cc31f229d6": "Domare",
+  "5ef98c7efcbb39c1": "Promachos",
+  "056b5ce06386d98b": [
+    "Prism · ",
+    [
+      "role"
+    ]
+  ],
+  "7ec0be74c1f37187": [
+    "Prism · ",
+    [
+      "role"
+    ],
+    " (",
+    [
+      "lane"
+    ],
+    ")"
+  ],
+  "6a0657b7b597bb93": "Prism-rollen sparades inte",
+  "5f70414139e892f2": "Den här miljön kör en äldre Chromeria, så uppgiften använder en fast modell. Uppdatera den för att köra uppgifter via Prism.",
+  "7bc652fc5773882e": "Fast modell",
+  "e5ea45c06a4f367d": "Prism-roll",
+  "36295887495040a7": "Arbetarens spår",
+  "5fb2d5d33f45dcc0": "Prism väljer varje körnings modell från rollens kit, eller miljöns standardmodell medan kitet är tomt.",
+  "dd1d62eb926c93bc": "Prism väljer varje körnings modell från rollens kit. Körningar misslyckas medan kitet är tomt.",
   "5f6aaaac8ca19fe2": "Ange en giltig hemlighetsreferens.",
   "3dbd481b811d7e9c": "Ange ett giltigt värde. Det sparades inte.",
   "a5da2235db62fa30": ["Argument ", ["number"]],

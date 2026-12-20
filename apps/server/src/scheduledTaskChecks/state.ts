@@ -18,9 +18,10 @@ import {
   OrchestrationV2LinkOrigin,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
 } from "@t3tools/contracts/orchestrationV2";
-import { PrismLane, StoredPrismRole } from "@t3tools/contracts/prism";
+import { DEFAULT_PRISM_LANE, PrismLane, StoredPrismRole } from "@t3tools/contracts/prism";
 import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
+  type ScheduledTaskPrismRole,
   ScheduledTaskRunStage,
   type ScheduledTaskCommand,
   type ScheduledTaskOutcomeCheck,
@@ -234,6 +235,13 @@ export const truncateOutput = (text: string) => {
   while (Buffer.byteLength(output) > CHECK_OUTPUT_BYTES) output = output.slice(0, -1);
   return output;
 };
+
+export function prismRoleSummary(state: CheckState): ScheduledTaskPrismRole | undefined {
+  if (state.kind !== "agent" || state.role === null) return undefined;
+  return state.role === "worker"
+    ? { role: state.role, lane: state.lane ?? DEFAULT_PRISM_LANE }
+    : { role: state.role };
+}
 
 /** The read-model summary of an agent task's outcome check, if it has one. */
 export function outcomeCheckSummary(state: CheckState): ScheduledTaskOutcomeCheck | undefined {

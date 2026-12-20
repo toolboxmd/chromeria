@@ -70,6 +70,7 @@ const state = vi.hoisted(() => ({
   providers: null as unknown as Atom.Writable<ReadonlyArray<ServerProvider>>,
   settings: null as unknown as UnifiedSettings,
   upsert: vi.fn(),
+  prismRoles: false,
 }));
 const secondaryId = EnvironmentId.make("secondary");
 const permissions = new Map<string, Atom.Writable<boolean>>();
@@ -88,6 +89,7 @@ function setup() {
   state.providers = Atom.make<ReadonlyArray<ServerProvider>>([]);
   state.settings = DEFAULT_UNIFIED_SETTINGS;
   state.upsert.mockReset().mockReturnValue(Effect.succeed({ id: task.id }));
+  state.prismRoles = false;
   permissions.clear();
   taskLists.clear();
   permissions.set(environmentId, Atom.make(true));
@@ -111,7 +113,15 @@ function environment() {
     entry: { target: { _tag: "PrimaryConnectionTarget" } },
     connection: { phase: state.pendingPhase ?? (state.connected ? "connected" : "disconnected") },
     serverConfig: state.connected
-      ? { environment: { platform: "linux", capabilities: { oneTimeSchedules: true } } }
+      ? {
+          environment: {
+            platform: "linux",
+            capabilities: {
+              oneTimeSchedules: true,
+              ...(state.prismRoles ? { scheduledTaskPrismRoles: true } : {}),
+            },
+          },
+        }
       : null,
   };
 }
@@ -459,6 +469,64 @@ describe("ScheduledTasksSettings", () => {
         input: expect.objectContaining({ shellCommand: "sweep --all", prompt: task.prompt }),
       }),
     );
+  });
+
+  it("defaults a fresh task to Prism only where the server offers roles", async () => {
+    setupEffortTask();
+    state.prismRoles = true;
+    const writerTask = { ...state.tasks[0]!, prismRole: { role: "writer" as const } };
+    state.tasks = [writerTask];
+    state.upsert.mockImplementation((_, { input }) =>
+      Effect.succeed({ task: { ...writerTask, prismRole: input.prismRole ?? undefined } }),
+    );
+    const savedInput = () => state.upsert.mock.lastCall?.[1].input;
+    // A fresh registry, so the list does not show another test's cached tasks.
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    const view = (taskId?: ScheduledTaskId) => (
+      <RegistryContext.Provider value={registry}>
+        <ScheduledTasksSettings {...(taskId ? { taskId } : {})} />
+      </RegistryContext.Provider>
+    );
+    await using screen = await render(view());
+    await expect.element(screen.getByText("Review issues", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Prism · Writer", { exact: true })).toBeVisible();
+
+    await screen.getByRole("button", { name: "New task" }).click();
+    await page.getByRole("combobox", { name: "Workspace" }).click();
+    await page.getByRole("option", { name: "Use the project checkout" }).click();
+    await fillTitleAndPrompt();
+    await expect
+      .element(page.getByRole("combobox", { name: "Prism role" }))
+      .toHaveTextContent("Worker");
+    await expect
+      .element(page.getByRole("combobox", { name: "Worker lane" }))
+      .toHaveTextContent("Medium");
+    expect(page.getByRole("button", { name: "GPT-5.4", exact: true }).query()).toBeNull();
+    await page.getByRole("button", { name: "Fixed model" }).click();
+    await expect.element(page.getByRole("button", { name: "GPT-5.4", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Create task" }).click();
+    await vi.waitFor(() => expect(state.upsert).toHaveBeenCalledTimes(1));
+    expect(savedInput()).toMatchObject({ prismRole: null });
+
+    await screen.rerender(view(task.id));
+    await expect
+      .element(page.getByRole("combobox", { name: "Prism role" }))
+      .toHaveTextContent("Writer");
+    expect(page.getByRole("combobox", { name: "Worker lane" }).query()).toBeNull();
+    await page.getByRole("button", { name: "Save task" }).click();
+    await vi.waitFor(() => expect(state.upsert).toHaveBeenCalledTimes(2));
+    expect(savedInput()).toMatchObject({ prismRole: { role: "writer" } });
+
+    // An older server would drop the role, so the form neither shows nor sends one.
+    state.prismRoles = false;
+    await screen.rerender(view());
+    await screen.rerender(view(task.id));
+    await expect.element(page.getByRole("button", { name: "GPT-5.4", exact: true })).toBeVisible();
+    expect(page.getByRole("combobox", { name: "Prism role" }).query()).toBeNull();
+    await page.getByRole("button", { name: "Save task" }).click();
+    await vi.waitFor(() => expect(state.upsert).toHaveBeenCalledTimes(3));
+    expect(savedInput()).not.toHaveProperty("prismRole");
   });
 
   it("blocks saving while the task subscription is failed and keeps the draft", async () => {

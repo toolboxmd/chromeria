@@ -2,6 +2,7 @@ import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import type { ScheduledTaskOutcomeCheck } from "@t3tools/contracts/scheduledTaskChecks";
 import type { ScheduledTaskRunRecord } from "@t3tools/contracts/scheduledTaskRuns";
+import { mSource, type M } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -10,7 +11,11 @@ import {
   forkScheduleLabel,
   forkTaskSummary,
   outcomeCheckLabel,
+  prismRoleLabel,
+  prismRoleName,
   scheduledTaskFrequency,
+  scheduledTaskPrismRoleField,
+  withPrismRole,
   scheduledTaskFrequencyGroups,
   scheduledTaskRunsStale,
   scheduledTaskRunViews,
@@ -19,6 +24,59 @@ import {
 } from "./scheduledTaskFork.ts";
 
 describe("fork schedule labels", () => {
+  it("shows a lane only for workers, including the default lane", () => {
+    expect(prismRoleLabel({ role: "worker" })).toBe("Prism · Worker (Medium)");
+    expect(prismRoleLabel({ role: "worker", lane: "ui" })).toBe("Prism · Worker (UI)");
+    expect(prismRoleLabel({ role: "computer-use" })).toBe("Prism · Computer use");
+  });
+
+  it("translates role names as well as lanes", () => {
+    const marked = ((message, values) =>
+      message == null ? message : `[${mSource(message, values)}]`) as M;
+    expect(prismRoleName("reviewer", marked)).toBe("[Reviewer]");
+    expect(prismRoleLabel({ role: "worker", lane: "hard" }, marked)).toBe(
+      "[Prism · [Worker] ([Hard])]",
+    );
+    expect(prismRoleLabel({ role: "judge" }, marked)).toBe("[Prism · [Judge]]");
+  });
+
+  it("keeps a lane only on the worker when the role changes", () => {
+    expect(withPrismRole(null, "worker")).toEqual({ role: "worker", lane: "medium" });
+    expect(withPrismRole({ role: "worker", lane: "hard" }, "writer")).toEqual({ role: "writer" });
+    expect(withPrismRole({ role: "worker", lane: "ui" }, "worker")).toEqual({
+      role: "worker",
+      lane: "ui",
+    });
+  });
+
+  it("sends a Settings save's Prism role only where the server should change it", () => {
+    const writer = { role: "writer" } as const;
+    const base = {
+      offersPrismRoles: true,
+      commandTask: false,
+      creating: false,
+      threadId: null,
+      savedThreadId: null,
+      prismRole: writer,
+    };
+    const cases = [
+      [{ creating: true }, { prismRole: writer }],
+      [{ creating: true, prismRole: null }, { prismRole: null }],
+      [{ creating: true, threadId: "t1" }, { prismRole: null }],
+      // Binding an unbound Writer task, with or without Fixed model, lifts the role.
+      [{ threadId: "t1" }, { prismRole: null }],
+      [{ threadId: "t1", prismRole: null }, { prismRole: null }],
+      [{ threadId: "t2", savedThreadId: "t1" }, { prismRole: null }],
+      // A task bound after its first run keeps its role.
+      [{ threadId: "t1", savedThreadId: "t1" }, {}],
+      [{ threadId: "t1", savedThreadId: "t1", prismRole: null }, { prismRole: null }],
+      [{ commandTask: true }, {}],
+      [{ offersPrismRoles: false, creating: true }, {}],
+    ] as const;
+    for (const [overrides, expected] of cases)
+      expect(scheduledTaskPrismRoleField({ ...base, ...overrides })).toEqual(expected);
+  });
+
   it("show a one-shot's instant in the viewer's zone", () => {
     const label = forkScheduleLabel(
       { type: "once", at: "2026-10-08T12:00:00Z" },

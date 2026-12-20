@@ -3,6 +3,10 @@ import { connectionStatusTitle } from "@t3tools/client-runtime/connection";
 import {
   forkTaskSummary,
   isScheduledTaskHistory,
+  prismLaneLabel,
+  prismRoleLabel,
+  prismRoleName,
+  withPrismRole,
   type ScheduledTaskFrequency,
   type ScheduledTaskListEntry,
   scheduledTaskEntryKey,
@@ -11,9 +15,15 @@ import {
   uniqueMachineLabels,
 } from "@t3tools/client-runtime/scheduled-task-fork";
 import type { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
+import { DEFAULT_PRISM_LANE, PrismLane, PrismRole } from "@t3tools/contracts/prism";
 import type { ScheduledTask, ScheduledTaskUpsertSchedule } from "@t3tools/contracts/scheduledTask";
-import { isForkScheduledTaskSchedule } from "@t3tools/contracts/scheduledTaskChecks";
+import {
+  isForkScheduledTaskSchedule,
+  type ScheduledTaskPrismRole,
+} from "@t3tools/contracts/scheduledTaskChecks";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
+import { DEFAULT_SCHEDULED_TASK_PRISM_ROLE } from "@t3tools/client-runtime/scheduled-task-fork";
+import * as Schema from "effect/Schema";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
@@ -28,10 +38,12 @@ import { formatEnvironmentQueryError, useEnvironmentQuery } from "../../state/qu
 import { ChromeriaFeatureMark } from "../ChromeriaFeatureMark";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { serverEnvironment } from "../../state/server";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Skeleton } from "../ui/skeleton";
 import { Toggle as DayToggleBase } from "../ui/toggle";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
@@ -416,13 +428,20 @@ export function ForkTaskSummary({
   readonly environmentId: EnvironmentId;
   readonly task: ScheduledTask;
 }) {
+  const messages = useMessages();
   const summary = forkTaskSummary(task);
-  if (summary === null && !isForkScheduledTaskSchedule(task.schedule)) return null;
+  const prismRole =
+    task.prismRole !== undefined && task.command === undefined
+      ? prismRoleLabel(task.prismRole, messages)
+      : null;
+  if (summary === null && prismRole === null && !isForkScheduledTaskSchedule(task.schedule))
+    return null;
   const run = task.command?.run;
   return (
     <>
       <span className="inline-flex items-center gap-1.5">
         <ChromeriaFeatureMark />
+        {prismRole === null ? null : <Badge variant="outline">{prismRole}</Badge>}
         {summary === null ? null : <span>{summary}</span>}
       </span>
       <AbandonReportAction environmentId={environmentId} task={task} />
@@ -650,5 +669,114 @@ function DayToggle(props: {
     >
       {props.day}
     </DayToggleBase>
+  );
+}
+
+// A product name, so it stays English.
+const PRISM = "Prism";
+const isPrismRole = Schema.is(PrismRole);
+const isPrismLane = Schema.is(PrismLane);
+
+/** Restricted kits never fall back to the environment's default model. */
+const fallsBackWhenEmpty = (prismRole: ScheduledTaskPrismRole) =>
+  prismRole.role !== "writer" && !(prismRole.role === "worker" && prismRole.lane === "ui");
+
+/**
+ * A fresh-thread task's choice between a Prism role, which picks each run's model, and the fixed
+ * model picker below it. Switching back to Prism restores the last role chosen here.
+ */
+export function PrismModelChoice({
+  prismRole,
+  disabled,
+  onChange,
+}: {
+  readonly prismRole: ScheduledTaskPrismRole | null;
+  readonly disabled: boolean;
+  readonly onChange: (prismRole: ScheduledTaskPrismRole | null) => void;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const [lastPrismRole, setLastPrismRole] = useState(
+    prismRole ?? DEFAULT_SCHEDULED_TASK_PRISM_ROLE,
+  );
+  const choose = (next: ScheduledTaskPrismRole) => {
+    setLastPrismRole(next);
+    onChange(next);
+  };
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <ToggleGroup
+          variant="outline"
+          size="sm"
+          aria-label={gt`Model choice`}
+          disabled={disabled}
+          value={[prismRole === null ? "fixed" : "prism"]}
+          onValueChange={(values) => {
+            if (values[0] === "prism" && prismRole === null) onChange(lastPrismRole);
+            if (values[0] === "fixed" && prismRole !== null) onChange(null);
+          }}
+        >
+          <Toggle value="prism">
+            <ChromeriaFeatureMark />
+            {PRISM}
+          </Toggle>
+          <Toggle value="fixed">
+            <T>Fixed model</T>
+          </Toggle>
+        </ToggleGroup>
+        {prismRole === null ? null : (
+          <>
+            <Select
+              value={prismRole.role}
+              disabled={disabled}
+              onValueChange={(role) => {
+                if (isPrismRole(role)) choose(withPrismRole(prismRole, role));
+              }}
+            >
+              <SelectTrigger size="sm" aria-label={gt`Prism role`}>
+                <SelectValue>{prismRoleName(prismRole.role, messages)}</SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                {PrismRole.literals.map((role) => (
+                  <SelectItem key={role} value={role}>
+                    {prismRoleName(role, messages)}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+            {prismRole.role === "worker" ? (
+              <Select
+                value={prismRole.lane ?? DEFAULT_PRISM_LANE}
+                disabled={disabled}
+                onValueChange={(lane) => {
+                  if (isPrismLane(lane)) choose({ role: "worker", lane });
+                }}
+              >
+                <SelectTrigger size="sm" aria-label={gt`Worker lane`}>
+                  <SelectValue>
+                    {prismLaneLabel(prismRole.lane ?? DEFAULT_PRISM_LANE, messages)}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  {PrismLane.literals.map((lane) => (
+                    <SelectItem key={lane} value={lane}>
+                      {prismLaneLabel(lane, messages)}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            ) : null}
+          </>
+        )}
+      </div>
+      {prismRole === null ? null : (
+        <p className="text-xs text-muted-foreground">
+          {fallsBackWhenEmpty(prismRole)
+            ? gt`Prism picks each run's model from this role's kit, or the environment's default model while the kit is empty.`
+            : gt`Prism picks each run's model from this role's kit. Runs fail while the kit is empty.`}
+        </p>
+      )}
+    </div>
   );
 }

@@ -54,6 +54,10 @@ import {
 import * as ScheduledTaskFork from "./scheduledTaskFork";
 import { ScheduledTaskOpenRunsBadge, ScheduledTaskRuns } from "./ScheduledTaskRuns";
 import { fixedTimeForkDraft, fixedTimeZone } from "./scheduledTaskFork.logic";
+import {
+  DEFAULT_SCHEDULED_TASK_PRISM_ROLE,
+  scheduledTaskPrismRoleField,
+} from "@t3tools/client-runtime/scheduled-task-fork";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import {
   DEFAULT_WEBHOOK_PROMPT,
@@ -247,6 +251,7 @@ const EMPTY_DRAFT: DraftState = {
   savedFilters: [],
   preservedSchedule: null,
   fixedTimeFork: fixedTimeForkDraft(null),
+  prismRole: DEFAULT_SCHEDULED_TASK_PRISM_ROLE,
 };
 
 const TASK_TEMPLATE_ICONS: Record<ScheduledTaskTemplate["id"], ReactNode> = {
@@ -1356,6 +1361,9 @@ function ScheduledTaskEditorForm({
     environment?.serverConfig?.environment.capabilities.scheduledTaskThreadModes === true;
   const offersGateScripts =
     environment?.serverConfig?.environment.capabilities.scheduledTaskGateScripts === true;
+  // Chromeria (toolboxmd fork): only a fresh thread runs through a Prism role.
+  const offersPrismRole =
+    environment?.serverConfig?.environment.capabilities.scheduledTaskPrismRoles === true;
   const connected =
     environment?.connection.phase === "connected" && environment.serverConfig !== null;
   const tasksQuery = useEnvironmentQuery(
@@ -1588,6 +1596,14 @@ function ScheduledTaskEditorForm({
       interactionMode: draft.interactionMode,
       ...(offersGateScripts ? { gateScript: draft.gateScript.trim() || null } : {}),
       ...(command === null || command === task?.command?.command ? {} : { shellCommand: command }),
+      ...scheduledTaskPrismRoleField({
+        offersPrismRoles: offersPrismRole,
+        commandTask: command !== null,
+        creating: !draft.editingId,
+        threadId: draft.threadId || null,
+        savedThreadId: draft.savedThreadId || null,
+        prismRole: draft.prismRole,
+      }),
       creationSource: "web",
     };
     // Lock before React renders, and keep successful creates locked until the form closes.
@@ -1614,10 +1630,22 @@ function ScheduledTaskEditorForm({
       );
       return;
     }
+    // Chromeria (toolboxmd fork): servers before Prism roles drop the field and save the rest.
+    if (input.prismRole != null && result.value.task.prismRole === undefined) {
+      reportFailure(
+        gt`Prism role not saved`,
+        gt`This environment runs an older Chromeria, so the task uses a fixed model. Update it to run tasks through Prism.`,
+      );
+      // A retry would create a second task.
+      if (!draft.editingId) onClose();
+      else submissionPending.current = false;
+      return;
+    }
     onClose();
   };
 
   const commandTask = draft.command !== null;
+  const choosesPrismRole = offersPrismRole && draft.threadId === "";
 
   return (
     <>
@@ -1938,7 +1966,17 @@ function ScheduledTaskEditorForm({
               </Field>
 
               <Field label={gt`Model`}>
-                <div className="flex flex-wrap items-center gap-1.5">
+                {choosesPrismRole ? (
+                  <ScheduledTaskFork.PrismModelChoice
+                    prismRole={draft.prismRole}
+                    disabled={saving || !connected}
+                    onChange={(prismRole) => setDraft((current) => ({ ...current, prismRole }))}
+                  />
+                ) : null}
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  hidden={choosesPrismRole && draft.prismRole !== null}
+                >
                   <ProviderModelPicker
                     environmentId={environmentId}
                     // The saved selection only seeds new threads; bound runs ignore it.
