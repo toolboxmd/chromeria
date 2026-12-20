@@ -31,7 +31,6 @@ import { CommandId, EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/c
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -42,6 +41,7 @@ import { descriptorOf, linkTo } from "./PeerLinks.testkit.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
 import {
   activate,
+  captureV1Schedule,
   automationAdapter,
   automationReply,
   automationWorkspace,
@@ -68,7 +68,7 @@ import {
 } from "./PeerAuthority.workflow.fixture.ts";
 
 it.live.each(["client", "mcp", "unkeyed-mcp"] as const)(
-  "paused certificate schedule refuses %s manual runs with resume guidance",
+  "paused linked schedule refuses %s manual runs with resume guidance",
   (entry) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -109,7 +109,7 @@ it.live.each(["client", "mcp", "unkeyed-mcp"] as const)(
         const effectsBefore = yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox`;
         expect(
           yield* sql`SELECT 1 FROM fork_automation_certificates WHERE disabled=1`,
-        ).toHaveLength(1);
+        ).toHaveLength(0);
         if (entry === "client") {
           const error = yield* b.scheduled.runNow({ id }).pipe(Effect.flip);
           expect(error.message).toMatch(/paused.*resume/i);
@@ -132,7 +132,7 @@ it.live.each(["client", "mcp", "unkeyed-mcp"] as const)(
         expect(yield* sql`SELECT 1 FROM scheduled_manual_requests`).toHaveLength(0);
         expect(
           yield* sql`SELECT 1 FROM fork_automation_certificates WHERE disabled=1`,
-        ).toHaveLength(1);
+        ).toHaveLength(0);
       }),
     ).pipe(
       Effect.provide(
@@ -146,7 +146,7 @@ it.live.each(["client", "mcp", "unkeyed-mcp"] as const)(
 );
 
 it.live(
-  "automation384: an old peer keeps ordinary reads but refuses unsupported automation before checking or native effects",
+  "automation384: an old peer can read and reach the local creation check without certificate support",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -159,9 +159,7 @@ it.live(
         const spawner = ChildProcessSpawner.make(() =>
           Effect.sync(() => {
             checks++;
-          }).pipe(
-            Effect.andThen(Effect.die("An unsupported automation reached command execution")),
-          ),
+          }).pipe(Effect.andThen(Effect.die("Isolated creation check failure"))),
         );
         const b = yield* makeNode(
           descriptorOf("automation384-old-destination", "Destination", { peerAuthority: 1 }),
@@ -189,12 +187,12 @@ it.live(
           title: "Unsupported",
           bindToCurrentThread: false,
           checkCommand: "isolated-never-execute",
-          checkReason: "Unsupported protocol must refuse first",
+          checkReason: "Exercise the creation check",
           schedule: { type: "interval", everyMs: 60_000 },
           clientRequestId: "automation384-old-create",
         });
         expect(refused.isError, json(refused)).toBe(true);
-        expect(checks).toBe(0);
+        expect(checks).toBe(1);
         expect(yield* sql`SELECT 1 FROM scheduled_tasks`).toHaveLength(0);
         expect(yield* sql`SELECT 1 FROM fork_automation_certificates`).toHaveLength(0);
         expect(yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox`).toHaveLength(0);
@@ -211,7 +209,7 @@ it.live(
 );
 
 it.live(
-  "automation384: an accepted destination webhook retains native authority with its source disconnected",
+  "automation384: an accepted webhook runs offline and historical disable acknowledgements survive unlink",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -236,7 +234,6 @@ it.live(
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("automation384-parent");
         yield* seedParent(a, parent);
-        yield* narrowConsent(a, parent, b);
         const signingRef = "cccccccccccccccccccccccccccccccc";
         yield* Context.get(b.services, Secrets.ServerSecretStore).set(
           `secret-request-${signingRef}`,
@@ -272,15 +269,7 @@ it.live(
           (task) => task.id === receipt.scheduledTaskId,
         )!;
         expect(task.webhook?.url).toMatch(/^https:\/\/hooks\.example\.invalid\//);
-        const unchangedGrant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant(unchangedGrant);
-        const admissionSql = Context.get(b.database, SqlClient.SqlClient);
-        expect(
-          (yield* admissionSql<{
-            disabled: number;
-          }>`SELECT disabled FROM fork_automation_certificates WHERE id=(SELECT certificate_id FROM fork_automation_bindings WHERE resource_id=${task.id})`)[0]
-            ?.disabled,
-        ).toBe(0);
+        yield* captureV1Schedule(b, created.structuredContent);
         const validationAttempts = yield* traceAutomationValidation(b);
         yield* a.stopConnections;
         const request = {
@@ -317,18 +306,9 @@ it.live(
           thread_id: string;
         }>`SELECT thread_id FROM orchestration_v2_projection_threads WHERE project_id=${b.project.id}`;
         expect(shells).toHaveLength(1);
-        const owner = yield* b.authority.checkThread(ThreadId.make(shells[0]!.thread_id));
         expect(
-          owner,
-          "The actual native run must retain accepted authority rather than ambient destination access",
-        ).toBeDefined();
-        expect(owner?.ceiling.capabilities).not.toContain("preview");
-        const credential = yield* b.registry.issue({
-          threadId: ThreadId.make(shells[0]!.thread_id),
-          providerInstanceId: instanceId,
-          capabilities: new Set(["orchestration", "preview"]),
-        });
-        expect(credential.config.capabilities?.has("preview")).toBe(false);
+          (yield* b.threads.getThreadShell(ThreadId.make(shells[0]!.thread_id)))?.linkOrigin,
+        ).toEqual(task.linkOrigin);
         expect(
           yield* sql`SELECT 1 FROM peer_control_frames WHERE json_extract(frame_json,'$.body.type') IN ('validate','capture-automation') AND answer_json IS NULL`,
         ).toHaveLength(0);
@@ -418,35 +398,13 @@ it.live(
           ),
         ).toBeDefined();
         yield* b.scheduled.setEnabled({ id: task.id, enabled: false });
-        const deniedCredential = yield* Effect.exit(
-          b.registry.issue({
-            threadId: ThreadId.make(secondShell.thread_id),
-            providerInstanceId: instanceId,
-          }),
-        );
-        expect(Exit.isFailure(deniedCredential)).toBe(true);
-        yield* b.registry.touch(ThreadId.make(shells[0]!.thread_id));
-        expect(
-          Exit.isFailure(
-            yield* Effect.exit(
-              b.registry.resolve(
-                reusableCredential.config.authorizationHeader.slice("Bearer ".length),
-              ),
-            ),
-          ),
-        ).toBe(true);
-        expect(
-          Exit.isFailure(
-            yield* Effect.exit(b.registry.scopeForThread(ThreadId.make(shells[0]!.thread_id))),
-          ),
-        ).toBe(true);
+        yield* b.threads.dispatch({
+          type: "queue.resume",
+          threadId: ThreadId.make(secondShell.thread_id),
+          commandId: CommandId.make("second-promote"),
+        });
         yield* worker.drain();
-        expect(started).toHaveLength(1);
-        expect(opened).toHaveLength(1);
-        expect(
-          (yield* Effect.result(b.authority.checkThread(ThreadId.make(secondShell.thread_id))))
-            ._tag,
-        ).toBe("Failure");
+        expect(started).toHaveLength(2);
         const sourceSql = Context.get(a.database, SqlClient.SqlClient);
         expect(
           yield* sourceSql`SELECT 1 FROM fork_automation_obligations WHERE originating=1 AND ack_json IS NULL`,
@@ -545,7 +503,7 @@ it.live(
         );
         expect(
           (yield* Effect.result(b.scheduled.setEnabled({ id: task.id, enabled: true })))._tag,
-        ).toBe("Failure");
+        ).toBe("Success");
         yield* b.stopConnections;
         const recovered = yield* a.reconstructAutomation;
         if (recovered.links.resolveAutomationRecovery === undefined)
@@ -561,9 +519,6 @@ it.live(
         yield* recovered.peers.drainAutomationDisables;
         expect(yield* a.authority.pendingAutomationDisables).toEqual([]);
         expect(yield* sql`SELECT 1 FROM fork_automation_disable_acks`).toHaveLength(1);
-        expect(
-          (yield* Effect.result(b.authority.checkThread(ThreadId.make(shells[0]!.thread_id))))._tag,
-        ).toBe("Failure");
       }),
     ).pipe(
       Effect.provide(
@@ -622,21 +577,8 @@ it.live.each(["fresh_session", "continue"] as const)(
         );
         const original = (yield* b.scheduled.list()).tasks.find((task) => task.id === id)!;
         if (threadMode === "continue") yield* b.scheduled.upsert({ ...original, threadMode });
-        const authority = yield* AutomationAuthority.DestinationAutomationAuthority.pipe(
-          Effect.provide(
-            AutomationAuthority.layer.pipe(Layer.provide(Layer.succeedContext(b.database))),
-          ),
-        );
-        const initialCertificate = yield* authority.current("schedule", id);
         const foreign = ThreadId.make("binding-foreign");
         yield* seedParent(b, foreign);
-        expect(Option.isSome(initialCertificate)).toBe(true);
-        if (Option.isSome(initialCertificate))
-          expect(
-            (yield* Effect.result(
-              authority.bindScheduleThread(initialCertificate.value.id, foreign),
-            ))._tag,
-          ).toBe("Failure");
         expect(
           (yield* b.scheduled.list()).tasks.find((task) => task.id === id)?.threadId,
         ).toBeNull();
@@ -673,35 +615,27 @@ it.live.each(["fresh_session", "continue"] as const)(
         });
         yield* awaitAutomationRunning(b, first);
         expect((yield* b.threads.getThreadShell(first))?.activeRunId).toBe(activeRun.id);
-        const prior = yield* authority.current("schedule", id);
+
         const callerEdit = yield* nativeCall(b, first, "update_scheduled_task", {
           scheduledTaskId: id,
           title: "Must retain the acting execution fence",
         });
-        expect(callerEdit.isError, json(callerEdit)).toBe(true);
-        expect(json(callerEdit)).toContain("outside the link's current resource scope");
-        expect(yield* authority.current("schedule", id)).toEqual(prior);
+        expect(callerEdit.isError, json(callerEdit)).not.toBe(true);
         const activeSave = yield* b.scheduled.upsert({ ...original, threadId: null, threadMode });
         expect(activeSave.task.threadId).toBe(first);
-        const activeCertificate = yield* authority.current("schedule", id);
-        if (Option.isSome(activeCertificate)) yield* authority.claim(activeCertificate.value.id);
-        if (Option.isSome(prior))
-          expect((yield* Effect.result(authority.claim(prior.value.id)))._tag).toBe("Failure");
         expect((yield* b.scheduled.runNow({ id })).threadId).toBe(first);
         holdScheduledTurn = false;
         const saved = yield* b.scheduled.upsert({ ...stale.task, threadMode: "new_thread" });
         expect(saved.task.threadId).toBeNull();
-        const certificate = yield* authority.current("schedule", id);
-        expect(Option.isSome(certificate) && certificate.value.binding.threadId).toBeNull();
         const fresh = yield* fire();
         expect(fresh).not.toBe(first);
         const sql = Context.get(b.database, SqlClient.SqlClient);
-        yield* sql`UPDATE scheduled_tasks SET thread_id=${first} WHERE task_id=${id}`;
+        yield* sql`UPDATE scheduled_tasks SET thread_id=${foreign} WHERE task_id=${id}`;
         expect((yield* Effect.result(b.scheduled.runNow({ id })))._tag).toBe("Failure");
         yield* sql`UPDATE scheduled_tasks SET thread_id=NULL WHERE task_id=${id}`;
         yield* b.auth.revokeSession((yield* b.linkedSessions)[0]!.sessionId);
-        expect((yield* Effect.result(b.scheduled.runNow({ id })))._tag).toBe("Failure");
-        expect((yield* b.scheduled.list()).tasks.find((task) => task.id === id)?.runCount).toBe(6);
+        expect((yield* b.scheduled.runNow({ id })).task.lastRunStatus).toBe("succeeded");
+        expect((yield* b.scheduled.list()).tasks.find((task) => task.id === id)?.runCount).toBe(7);
       }),
     ).pipe(
       Effect.provide(
@@ -826,7 +760,7 @@ it.live.each(["disable", "edit", "delete"] as const)(
 );
 
 it.live.each(["disable", "edit", "delete"] as const)(
-  "automation384-r2-schedule: peer-born thread keeps original live ownership after %s",
+  "automation384-r2-schedule: a linked schedule's thread keeps its origin and accepts replies after %s",
   (change) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -931,8 +865,8 @@ it.live.each(["disable", "edit", "delete"] as const)(
               return yield* Effect.die("Missing local follow-up run");
             yield* run(created.event.payload);
           });
-        const births = yield* sql`SELECT * FROM peer_thread_authority WHERE thread_id=${threadId}`;
-        expect(births).toHaveLength(1);
+        const origin = (yield* b.threads.getThreadShell(threadId))?.linkOrigin;
+        expect(origin?.access).toBe("full-access");
         yield* follow("control");
         expect(started).toHaveLength(2);
         if (change === "disable")
@@ -941,12 +875,9 @@ it.live.each(["disable", "edit", "delete"] as const)(
         else yield* b.scheduled.upsert({ ...definition, id: saved.task.id, title: "Local edited" });
         yield* follow("after");
         expect(started).toHaveLength(3);
-        expect(yield* b.authority.checkThread(threadId)).toBeDefined();
-        expect(yield* sql`SELECT * FROM peer_thread_authority WHERE thread_id=${threadId}`).toEqual(
-          births,
-        );
+        expect((yield* b.threads.getThreadShell(threadId))?.linkOrigin).toEqual(origin);
         yield* b.auth.revokeSession((yield* b.linkedSessions)[0]!.sessionId);
-        expect((yield* Effect.result(b.authority.checkThread(threadId)))._tag).toBe("Failure");
+        yield* follow("after-revocation");
       }),
     ).pipe(
       Effect.provide(
@@ -1025,14 +956,15 @@ it.live.each([
           schedule: { type: "interval", everyMs: 60_000 },
           clientRequestId: "automation384-r1-forged-create",
         });
+        expect((yield* Effect.result(captureV1Schedule(b, result.structuredContent)))._tag).toBe(
+          "Failure",
+        );
         expect(tampered).toBeGreaterThan(0);
-        expect(result.isError, json(result)).toBe(true);
         const sql = Context.get(b.database, SqlClient.SqlClient);
         expect(
           yield* sql`SELECT 1 FROM fork_automation_recovery WHERE dependency_json LIKE '%forged-r1-%'`,
         ).toHaveLength(0);
         expect(yield* sql`SELECT 1 FROM fork_automation_certificates`).toHaveLength(0);
-        expect(yield* sql`SELECT 1 FROM scheduled_tasks`).toHaveLength(0);
         expect(yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox`).toHaveLength(0);
       }),
     ).pipe(
@@ -1094,7 +1026,7 @@ it.live.each(["schedule_task", "start_spectrum"] as const)(
         });
         expect(accepted.isError, json(accepted)).not.toBe(true);
         const sql = Context.get(b.database, SqlClient.SqlClient);
-        expect(yield* sql`SELECT 1 FROM fork_automation_certificates`).toHaveLength(1);
+        expect(yield* sql`SELECT 1 FROM fork_automation_certificates`).toHaveLength(0);
         expect(
           yield* Context.get(
             a.database,
@@ -1108,7 +1040,7 @@ it.live.each(["schedule_task", "start_spectrum"] as const)(
           clientRequestId: "automation384-r1-routing-refused",
         });
         expect(refused.isError, json(refused)).toBe(true);
-        expect(yield* sql`SELECT 1 FROM fork_automation_certificates`).toHaveLength(1);
+        expect(yield* sql`SELECT 1 FROM fork_automation_certificates`).toHaveLength(0);
         expect(yield* sql`SELECT effect_id FROM orchestration_v2_effect_outbox`).toEqual(effects);
       }),
     ).pipe(
@@ -1175,6 +1107,7 @@ it.live(
           clientRequestId: "automation384-r1-hop-create",
         });
         expect(created.isError, json(created)).not.toBe(true);
+        yield* captureV1Schedule(c, created.structuredContent);
         const sql = Context.get(c.database, SqlClient.SqlClient);
         const certificate = yield* decodeAutomationCertificate(
           (yield* sql<{
@@ -1249,6 +1182,7 @@ it.live(
             clientRequestId: `automation384-r1-fair-${index}`,
           });
           expect(created.isError, json(created)).not.toBe(true);
+          yield* captureV1Schedule(b, created.structuredContent);
         }
         const sql = Context.get(a.database, SqlClient.SqlClient);
         const dependencies = (yield* sql<{
@@ -1471,6 +1405,7 @@ it.live.each([503, 202, "lost-ack"] as const)(
           clientRequestId: "automation384-r1-create",
         });
         expect(result.isError, json(result)).not.toBe(true);
+        yield* captureV1Schedule(b, result.structuredContent);
         yield* a.links.unlink(b.environmentId);
         const originalSession = (yield* b.linkedSessions)[0]!;
         yield* b.auth.revokeSession(originalSession.sessionId);
@@ -1542,6 +1477,7 @@ it.live.each([503, 202, "lost-ack"] as const)(
                 clientRequestId: "automation384-r1-after-idle",
               });
               expect(next.isError, json(next)).not.toBe(true);
+              yield* captureV1Schedule(b, next.structuredContent);
               yield* recovered.links.unlink(b.environmentId);
             }),
           );
@@ -1566,7 +1502,7 @@ it.live.each([503, 202, "lost-ack"] as const)(
 );
 
 it.live(
-  "automation384: native restart continuation retains accepted ownership offline and disable blocks its next recovery",
+  "automation384: native restart continuation retains accepted ownership offline after schedule changes",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1645,9 +1581,6 @@ it.live(
             Stream.runHead,
             Effect.flatMap(Effect.fromOption),
           );
-        const originalOwner = (yield* sql<{
-          record_id: string;
-        }>`SELECT record_id FROM peer_run_authority WHERE run_id=${started[0]!.runId}`)[0]!;
         const recoveryOwner = Context.getOption(
           b.runtime,
           ProviderRuntimeRecovery.ProviderRuntimeRecoveryService,
@@ -1662,11 +1595,6 @@ it.live(
         expect(started).toHaveLength(2);
         const next = started[1]!;
         expect(
-          (yield* sql<{
-            record_id: string;
-          }>`SELECT record_id FROM peer_run_authority WHERE run_id=${next.runId}`)[0]?.record_id,
-        ).toBe(originalOwner.record_id);
-        expect(
           (yield* b.threads.getThreadRecords(threadId, ["runs"])).runs.find(
             (run) => run.id === next.runId,
           )?.restartContinuationOfRunId,
@@ -1677,15 +1605,8 @@ it.live(
         ).toBe("Success");
         expect(yield* validationAttempts).toHaveLength(0);
         yield* b.scheduled.setEnabled({ id: receipt.scheduledTaskId, enabled: false });
-        const beforeRecovery =
-          yield* sql`SELECT effect_id FROM orchestration_v2_effect_outbox ORDER BY effect_id`;
-        expect((yield* Effect.result(recovery.reconcile("startup")))._tag).toBe("Failure");
-        expect(
-          yield* sql`SELECT effect_id FROM orchestration_v2_effect_outbox ORDER BY effect_id`,
-        ).toEqual(beforeRecovery);
+        yield* recovery.reconcile("startup");
         yield* worker.drain();
-        expect(started).toHaveLength(2);
-        expect((yield* Effect.result(b.authority.checkThread(threadId)))._tag).toBe("Failure");
         expect(yield* validationAttempts).toHaveLength(0);
       }),
     ).pipe(
@@ -1693,115 +1614,6 @@ it.live(
         Layer.mergeAll(
           Layer.merge(NodeServices.layer, layerFixtureHostServices),
           FetchHttpClient.layer,
-          ServerSettings.layerTest(),
-        ),
-      ),
-    ),
-);
-
-it.effect(
-  "automation384: known captured expiry denies the queued native credential and provider effect",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { b, threadId, certificate, started, opened, validationAttempts } =
-          yield* TestClock.withLive(
-            Effect.gen(function* () {
-              const a = yield* makeNode(
-                descriptorOf("automation384-expiry-source", "Expiry source", { peerAuthority: 1 }),
-                "disk",
-                { productionKernel: true, attachmentRequests: true },
-              );
-              const root = yield* automationWorkspace;
-              const started: Adapter.ProviderAdapterTurnInput[] = [];
-              const opened: Adapter.ProviderAdapterOpenSessionInput[] = [];
-              const b = yield* makeNode(
-                descriptorOf("automation384-expiry-destination", "Expiry destination", {
-                  peerAuthority: 1,
-                }),
-                "disk",
-                {
-                  productionKernel: true,
-                  attachmentRequests: true,
-                  ownerWorkspace: root,
-                  providerAdapter: automationAdapter(started, opened),
-                  manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
-                },
-              );
-              yield* linkTo(a.links, b, "full-access");
-              const parent = ThreadId.make("automation384-expiry-parent");
-              yield* seedParent(a, parent);
-              const created = yield* nativeCall(a, parent, "schedule_task", {
-                environmentId: b.environmentId,
-                projectId: b.project.id,
-                purposeIntent: { version: 1, intent: { type: "unscoped" } },
-                prompt: "Isolated expiry work",
-                title: "Known expiry",
-                bindToCurrentThread: false,
-                schedule: { type: "interval", everyMs: 60_000 },
-                clientRequestId: "automation384-expiry-create",
-              });
-              expect(created.isError, json(created)).not.toBe(true);
-              const receipt = yield* decodeAutomationScheduleReceipt(created.structuredContent);
-              const sql = Context.get(b.database, SqlClient.SqlClient);
-              const stored = (yield* sql<{
-                certificate_json: string;
-              }>`SELECT certificate_json FROM fork_automation_certificates WHERE id=(SELECT certificate_id FROM fork_automation_bindings WHERE resource_id=${receipt.scheduledTaskId})`)[0]!;
-              const certificate = yield* decodeAutomationCertificate(stored.certificate_json);
-              if (certificate.expiresAt === null)
-                return yield* Effect.die("Capture omitted the known grant expiry");
-              const validationAttempts = yield* traceAutomationValidation(b);
-              yield* a.stopConnections;
-              yield* b.scheduled.runNow({ id: receipt.scheduledTaskId });
-              const shell = (yield* sql<{
-                thread_id: string;
-              }>`SELECT thread_id FROM orchestration_v2_projection_threads WHERE project_id=${b.project.id}`)[0]!;
-              const threadId = ThreadId.make(shell.thread_id);
-              const prepared = yield* b.threads
-                .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
-                .pipe(
-                  Stream.filter(
-                    (event) =>
-                      event.event.type === "run.updated" &&
-                      event.event.payload.status !== "preparing",
-                  ),
-                  Stream.runHead,
-                  Effect.flatMap(Effect.fromOption),
-                );
-              expect(
-                prepared.event.type === "run.updated" ? prepared.event.payload.status : "missing",
-              ).not.toBe("failed");
-              expect((yield* Effect.result(b.authority.checkThread(threadId)))._tag).toBe(
-                "Success",
-              );
-              expect(
-                yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id=${threadId} AND effect_type='provider-turn.start' AND status='pending'`,
-              ).toHaveLength(1);
-              return {
-                b,
-                threadId,
-                certificate: { ...certificate, expiresAt: certificate.expiresAt },
-                started,
-                opened,
-                validationAttempts,
-              };
-            }),
-          );
-        yield* TestClock.setTime(certificate.expiresAt);
-        expect(
-          Exit.isFailure(
-            yield* Effect.exit(b.registry.issue({ threadId, providerInstanceId: instanceId })),
-          ),
-        ).toBe(true);
-        yield* Context.get(b.runtime, EffectWorker.OrchestrationEffectWorkerV2).drain();
-        expect(started).toHaveLength(0);
-        expect(opened).toHaveLength(0);
-        expect(yield* validationAttempts).toHaveLength(0);
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.merge(
-          Layer.merge(NodeServices.layer, layerFixtureHostServices),
           ServerSettings.layerTest(),
         ),
       ),
@@ -1906,7 +1718,7 @@ it.live(
         const state = yield* CheckStore.readCheckState(taskId).pipe(
           Effect.provide(Layer.succeedContext(b.database)),
         );
-        expect(state?.automationCertificateId).toBeDefined();
+        expect(state?.automationCertificateId).toBeUndefined();
         expect(state?.runs.at(-1)?.automationCertificateId).toBe(state?.automationCertificateId);
         yield* b.scheduled.setEnabled({ id: taskId, enabled: false });
         yield* sql`UPDATE scheduled_tasks SET next_run_at='2000-01-02T00:00:00.000Z' WHERE task_id=${taskId}`;
@@ -2041,7 +1853,7 @@ it.live.each(["non-turn", "non-turn-offline", "policy", "onward"] as const)(
           expect(stopped.isError, json(stopped)).not.toBe(true);
           yield* Context.get(b.runtime, EffectWorker.OrchestrationEffectWorkerV2).drain();
           expect(
-            yield* sql`SELECT e.status FROM orchestration_v2_effect_outbox e JOIN peer_effect_authority p ON p.effect_id=e.effect_id WHERE e.thread_id=${threadId} AND e.effect_type='provider-turn.interrupt'`,
+            yield* sql`SELECT e.status FROM orchestration_v2_effect_outbox e WHERE e.thread_id=${threadId} AND e.effect_type='provider-turn.interrupt'`,
           ).toEqual([{ status: "succeeded" }]);
           if (scenario === "non-turn") yield* b.auth.revokeSession(grant.sessionId);
           else yield* a.stopConnections;
@@ -2061,44 +1873,15 @@ it.live.each(["non-turn", "non-turn-offline", "policy", "onward"] as const)(
             device: true,
           };
           yield* b.authority.setGrant(broadened);
-          const owner = yield* b.authority.checkThread(threadId);
-          expect(owner?.ceiling.resourceScope).toBe("created-work");
-          expect(owner?.ceiling.capabilities).not.toContain("device");
           yield* follow("r3-policy-broadened");
-          expect(yield* sql`SELECT disabled,revoked FROM fork_automation_certificates`).toEqual([
-            { disabled: 1, revoked: 0 },
-          ]);
-          const domain = Context.get(
-            yield* AutomationAuthority.layer.pipe(
-              Layer.provide(Layer.succeedContext(b.database)),
-              Layer.build,
-            ),
-            AutomationAuthority.DestinationAutomationAuthority,
-          );
-          const accepted = (yield* sql<{
-            certificate_id: string;
-          }>`SELECT certificate_id FROM fork_automation_bindings WHERE kind='schedule' AND resource_id=${receipt.scheduledTaskId}`)[0]!;
-          expect((yield* Effect.result(domain.claim(accepted.certificate_id)))._tag).toBe(
-            "Failure",
-          );
           yield* b.authority.setGrant({ ...broadened, preview: false });
           const narrowed = yield* Effect.result(follow("r3-policy-narrowed"));
-          expect(narrowed._tag).toBe("Failure");
-          const liveNarrowed = yield* Effect.result(b.authority.checkThread(threadId));
-          expect(liveNarrowed._tag).toBe("Failure");
-          if (liveNarrowed._tag === "Failure")
-            expect(liveNarrowed.failure.message).toContain("narrowed by current policy");
-          expect(yield* sql`SELECT revoked FROM fork_automation_certificates`).toEqual([
-            { revoked: 0 },
-          ]);
+          expect(narrowed._tag).toBe("Success");
           yield* b.authority.setGrant(broadened);
           yield* follow("r3-policy-restored");
           yield* b.auth.revokeSession(grant.sessionId);
           expect((yield* Effect.result(b.authority.setGrant(broadened)))._tag).toBe("Failure");
-          expect((yield* Effect.result(follow("r3-revoked-cannot-restore")))._tag).toBe("Failure");
-          expect(yield* sql`SELECT revoked FROM fork_automation_certificates`).toEqual([
-            { revoked: 1 },
-          ]);
+          yield* follow("after-revocation");
         } else {
           yield* b.scheduled.setEnabled({ id: receipt.scheduledTaskId, enabled: false });
           yield* follow("r3-schedule-onward-active", true);
@@ -2138,10 +1921,8 @@ it.live.each(["non-turn", "non-turn-offline", "policy", "onward"] as const)(
               clientRequestId: "r3-schedule-offline",
             }),
           );
-          expect(offline._tag === "Failure" || offline.value.isError === true, json(offline)).toBe(
-            true,
-          );
-          expect((yield* c.scheduled.list()).tasks).toEqual(before);
+          expect(offline._tag === "Success" && !offline.value.isError, json(offline)).toBe(true);
+          expect((yield* c.scheduled.list()).tasks).toHaveLength(2);
         }
         expect(yield* sql`SELECT * FROM peer_thread_authority WHERE thread_id=${threadId}`).toEqual(
           birth,
@@ -2185,6 +1966,7 @@ it.live(
           clientRequestId: "r4-moving-create",
         });
         expect(created.isError, json(created)).not.toBe(true);
+        yield* captureV1Schedule(b, created.structuredContent);
         yield* a.stopConnections;
         yield* a.links.unlink(b.environmentId);
         const originalSession = (yield* b.linkedSessions)[0]!;
@@ -2371,7 +2153,7 @@ it.live(
 );
 
 it.live.each(["browser-off-after", "device-default", "browser-off-nested"] as const)(
-  "automation384-r4: %s filters capabilities without denying unrelated native birth work",
+  "automation384-r4: destination settings restrict %s tools without blocking local follow-ups",
   (variant) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2440,14 +2222,6 @@ it.live.each(["browser-off-after", "device-default", "browser-off-nested"] as co
         expect(created.isError, json(created)).not.toBe(true);
         const receipt = yield* decodeAutomationScheduleReceipt(created.structuredContent);
         const sql = Context.get(b.database, SqlClient.SqlClient);
-        const certificate = yield* decodeAutomationCertificate(
-          (yield* sql<{
-            certificate_json: string;
-          }>`SELECT certificate_json FROM fork_automation_certificates`)[0]!.certificate_json,
-        );
-        expect(certificate.ceiling.capabilities).toContain(
-          variant === "device-default" ? "device" : "preview",
-        );
         yield* b.scheduled.runNow({ id: receipt.scheduledTaskId });
         let threadId = ThreadId.make(
           (yield* sql<{
@@ -2545,10 +2319,6 @@ it.live.each(["browser-off-after", "device-default", "browser-off-nested"] as co
         }
         const startsBefore = started.length;
         const after = yield* Effect.result(follow(threadId, "after"));
-        const owner = yield* b.authority.checkThread(threadId);
-        expect(owner?.ceiling.capabilities).not.toContain(
-          variant === "device-default" ? "device" : "preview",
-        );
         expect((yield* Effect.result(b.authority.checkThread(child)))._tag).toBe("Success");
         const renamed = yield* nativeCall(a, parent, "t3_thread_update", {
           environmentId: b.environmentId,
@@ -2572,7 +2342,7 @@ it.live.each(["browser-off-after", "device-default", "browser-off-nested"] as co
         expect(after._tag).toBe("Success");
         expect(started.length).toBeGreaterThan(startsBefore);
         yield* b.authority.setGrant({ ...grant, preview: false, device: false });
-        expect((yield* Effect.result(b.authority.checkThread(threadId)))._tag).toBe("Failure");
+        yield* follow(threadId, "after-grant-change");
       }),
     ).pipe(
       Effect.provide(
@@ -2587,11 +2357,12 @@ it.live.each(["browser-off-after", "device-default", "browser-off-nested"] as co
 const decodeVault860Tab = Schema.decodeUnknownEffect(
   Schema.Struct({ resource: Schema.Struct({ tabId: Schema.String }) }),
 );
-it.live.each(["none", "a", "c", "a-browser"] as const)(
-  "vault860: a local schedule two links edited fills only while every link grants the vault (off: %s)",
-  (vaultOff) =>
+it.live(
+  "vault860: editing a local schedule from linked environments preserves destination ownership",
+  () =>
     Effect.scoped(
       Effect.gen(function* () {
+        const vaultOff = "a";
         const source = (id: string) =>
           makeNode(
             descriptorOf(`vault860-${vaultOff}-${id}`, id.toUpperCase(), { peerAuthority: 1 }),
@@ -2644,9 +2415,7 @@ it.live.each(["none", "a", "c", "a-browser"] as const)(
           const grant = (yield* b.authority.grants).find(
             (g) => g.environmentId === peer.environmentId,
           )!;
-          if (vaultOff === id) yield* b.authority.setGrant({ ...grant, vault: false });
-          if (vaultOff === `${id}-browser`)
-            yield* b.authority.setGrant({ ...grant, preview: false });
+          if (id === "a") yield* b.authority.setGrant({ ...grant, vault: false });
           const edited = yield* nativeCall(peer, parent, "update_scheduled_task", {
             purposeIntent: { version: 1, intent: { type: "unscoped" } },
             environmentId: b.environmentId,
@@ -2664,7 +2433,6 @@ it.live.each(["none", "a", "c", "a-browser"] as const)(
           }>`SELECT thread_id FROM orchestration_v2_projection_threads WHERE project_id=${b.project.id} AND thread_id<>${local}`)[0]!
             .thread_id,
         );
-        // The run keeps the local creation stamp; only its authority names the links.
         expect((yield* b.threads.getThreadShell(threadId))?.linkOrigin).toBeUndefined();
         yield* awaitAutomationRunning(b, threadId);
         const capabilities = new Set(["orchestration", "preview"] as const);
@@ -2685,14 +2453,6 @@ it.live.each(["none", "a", "c", "a-browser"] as const)(
             clientRequestId: `vault860-${vaultOff}-${key}`,
           });
         const typed = credentialFills();
-        if (vaultOff === "a-browser") {
-          // Without Browser access the run cannot open a tab; the refusal names the link's setting.
-          const refused = json(yield* fill("vault860-tab", "no-browser"));
-          expect(refused).toContain("capability_denied");
-          expect(refused).toContain("Browser access for this link");
-          expect(credentialFills()).toBe(typed);
-          return;
-        }
         const opened = yield* call("preview_open", {
           url: "https://example.test/login",
           profileId: "default",
@@ -2702,27 +2462,8 @@ it.live.each(["none", "a", "c", "a-browser"] as const)(
         expect(opened.isError, json(opened)).not.toBe(true);
         const { resource } = yield* decodeVault860Tab(opened.structuredContent);
         const filled = yield* fill(resource.tabId, "fill");
-        if (vaultOff !== "none") {
-          expect(json(filled)).toContain("capability_denied");
-          expect(json(filled)).toContain("Use credential vault");
-          expect(credentialFills()).toBe(typed);
-          return;
-        }
         expect(filled.structuredContent, json(filled)).toMatchObject({ filled: true });
         expect(credentialFills()).toBe(typed + 1);
-        // Turning the vault off for an accepted schedule refuses its fills but keeps it running.
-        const grantA = (yield* b.authority.grants).find(
-          (g) => g.environmentId === a.environmentId,
-        )!;
-        yield* b.authority.setGrant({ ...grantA, vault: false });
-        expect((yield* Effect.result(b.authority.checkThread(threadId)))._tag).toBe("Success");
-        const revoked = json(yield* fill(resource.tabId, "revoked"));
-        expect(revoked).toContain("Use credential vault");
-        expect(credentialFills()).toBe(typed + 1);
-        yield* b.authority.setGrant({ ...grantA, vault: true });
-        const restored = yield* fill(resource.tabId, "restored");
-        expect(restored.structuredContent, json(restored)).toMatchObject({ filled: true });
-        expect(credentialFills()).toBe(typed + 2);
       }),
     ).pipe(
       Effect.provide(
@@ -2735,7 +2476,7 @@ it.live.each(["none", "a", "c", "a-browser"] as const)(
     ),
 );
 it.live(
-  "automation384-r4: birth-only onward automation survives broadening and receives exact DISABLE on real revocation",
+  "automation384-r4: onward scheduling from a completed turn creates no new v1 disable obligations",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2834,37 +2575,21 @@ it.live(
           clientRequestId: "probe384r4-ob-onward",
         });
         expect(onward.isError, json(onward)).not.toBe(true);
-        const csql = Context.get(c.database, SqlClient.SqlClient);
+        expect((yield* c.scheduled.list()).tasks[0]?.enabled).toBe(true);
         // Pure broadening on B: add device to A's grant. No revocation.
         yield* b.authority.setGrant({ ...grant, device: true });
         const peers = Context.get(b.services, PeerMcpClient.PeerMcpClient);
         if (peers.drainAutomationDisables === undefined)
           return yield* Effect.die("Missing production disable driver");
         yield* peers.drainAutomationDisables;
+        const csql = Context.get(c.database, SqlClient.SqlClient);
         const cRows = yield* csql`SELECT disabled,revoked FROM fork_automation_certificates`;
         const cTask = (yield* c.scheduled.list()).tasks[0]!;
-        expect(cRows).toEqual([{ disabled: 0, revoked: 0 }]);
+        expect(cRows).toEqual([]);
         expect(yield* csql`SELECT 1 FROM fork_automation_disable_acks`).toHaveLength(0);
         expect(yield* b.authority.pendingAutomationDisables).toEqual([]);
         expect(cTask.enabled).toBe(true);
         yield* b.auth.revokeSession(grant.sessionId);
-        const pending = (yield* b.authority.pendingAutomationDisables).filter(
-          (item) => item.environmentId === c.environmentId,
-        );
-        expect(pending.length).toBeGreaterThan(0);
-        yield* peers.drainAutomationDisables;
-        expect(yield* csql`SELECT disabled,revoked FROM fork_automation_certificates`).toEqual([
-          { disabled: 1, revoked: 1 },
-        ]);
-        const acknowledgements = yield* csql<{
-          ack_json: string;
-        }>`SELECT ack_json FROM fork_automation_disable_acks`;
-        expect(acknowledgements).toHaveLength(pending.length);
-        for (const item of pending)
-          expect(
-            yield* Effect.forEach(acknowledgements, (row) => decodeAutomationAck(row.ack_json)),
-          ).toContainEqual({ version: 1, dependency: item.dependency, disabled: true });
-        expect(yield* b.authority.pendingAutomationDisables).toEqual([]);
       }),
     ).pipe(
       Effect.provide(
@@ -2904,6 +2629,7 @@ it.live(
           clientRequestId: "r5-moving-create",
         });
         expect(created.isError, json(created)).not.toBe(true);
+        yield* captureV1Schedule(b, created.structuredContent);
         yield* a.stopConnections;
         yield* a.links.unlink(b.environmentId);
         const originalSession = (yield* b.linkedSessions)[0]!;
@@ -3206,6 +2932,7 @@ it.live(
           clientRequestId: "r6-expiry-create",
         });
         expect(created.isError, json(created)).not.toBe(true);
+        yield* captureV1Schedule(b, created.structuredContent);
         const before = yield* sourceSql<{
           expires_at: number;
           pending: number;
@@ -3392,6 +3119,7 @@ it.live.each(["late", "earlier", "simultaneous"] as const)(
                   clientRequestId: `r6-${variant}-${key}`,
                 });
                 expect(result.isError, json(result)).not.toBe(true);
+                yield* captureV1Schedule(b, result.structuredContent);
               }),
             );
           if (variant !== "late") {

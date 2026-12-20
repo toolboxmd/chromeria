@@ -27,15 +27,28 @@ export const callerLinkOrigin = (
   },
 ): OrchestrationV2LinkOrigin | undefined => {
   const record = caller.scope.authority;
+  const client = caller.scope.client;
+  const inherited = caller.caller?.linkOrigin;
+  const accessFor = (id: string) =>
+    client?.linked === true && client.sessionId === id
+      ? client.access
+      : ((inherited?.sessionId === id ? inherited.access : undefined) ??
+        record?.ceiling.runtimeMode);
   const resourceSessionId =
     record !== undefined && "resourceSessionId" in record ? record.resourceSessionId : undefined;
   if (resourceSessionId !== undefined)
     return {
       sessionId: resourceSessionId,
+      access: accessFor(resourceSessionId),
       label: caller.caller?.linkOrigin?.label ?? "linked environment",
     };
   const wire = interactiveAuthority(record);
-  if (wire?.sessionId != null) return { sessionId: wire.sessionId, label: wire.peer.environmentId };
+  if (wire?.sessionId != null)
+    return {
+      sessionId: wire.sessionId,
+      label: wire.peer.environmentId,
+      access: accessFor(wire.sessionId),
+    };
   // A thread its user here adopted acts as this environment's own.
   const threadOrigin =
     caller.caller?.linkOrigin?.adopted === true ? undefined : caller.caller?.linkOrigin;

@@ -14,7 +14,7 @@ import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as Schema from "effect/Schema";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it, vi } from "@effect/vitest";
+import { expect, it } from "@effect/vitest";
 import {
   CommandId,
   EventId,
@@ -26,7 +26,6 @@ import {
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -40,6 +39,13 @@ import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import {
   activate,
   activeProvider,
+  automationAdapter,
+  automationReply,
+  automationWorkspace,
+  drainAutomationRun,
+  decodeAutomationScheduleReceipt,
+  decodeAutomationSpectrumResult,
+  traceAutomationValidation,
   attachedChild,
   awaitAutomationPrepared,
   awaitNotice,
@@ -316,7 +322,7 @@ it.live("persists an offline return and resumes it from stored links without a n
 );
 
 it.live(
-  "revalidates committed provider effects at claim and denies revoked authority before execution",
+  "executes a delegated provider turn after unlink when the destination already accepted the launch",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -356,7 +362,7 @@ it.live(
         const sql = Context.get(b.database, SqlClient.SqlClient);
         const mapping = yield* sql<{
           effect_id: string;
-        }>`SELECT p.effect_id FROM peer_effect_authority p JOIN orchestration_v2_effect_outbox e ON e.effect_id = p.effect_id WHERE e.thread_id = ${revoked.childId} AND e.effect_type = 'provider-turn.start'`;
+        }>`SELECT e.effect_id FROM orchestration_v2_effect_outbox e WHERE e.thread_id = ${revoked.childId} AND e.effect_type = 'provider-turn.start'`;
         expect(mapping).toHaveLength(1);
         yield* a.links.unlink(b.environmentId);
         yield* worker.drain();
@@ -365,15 +371,11 @@ it.live(
             (effect) =>
               effect.threadId === revoked.childId && effect.request.type === "provider-turn.start",
           ),
-        ).toBe(false);
+        ).toBe(true);
         const effect = yield* Context.get(b.runtime, EffectOutbox.EffectOutboxV2).get(
           mapping[0]?.effect_id ?? "missing-effect",
         );
-        expect(Option.isSome(effect) && effect.value.status).toBe("failed");
-        // Unlinking also ends the link's session at the peer, so either refusal may land first.
-        expect(Option.isSome(effect) && effect.value.lastError).toMatch(
-          /no longer authorized|expired or was revoked/,
-        );
+        expect(Option.isSome(effect) && effect.value.status).toBe("succeeded");
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
@@ -583,7 +585,7 @@ it.live(
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live("review: resource-scope removal must deny an already mapped effect on unrelated work", () =>
+it.live("review: narrowing resource scope preserves an accepted send to another thread", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* makeNode(descriptorOf("review-scope-b", "B", { peerAuthority: 1 }));
@@ -620,10 +622,9 @@ it.live("review: resource-scope removal must deny an already mapped effect on un
       const sql = Context.get(b.database, SqlClient.SqlClient);
       const rows = yield* sql<{
         effect_id: string;
-      }>`SELECT p.effect_id FROM peer_effect_authority p JOIN orchestration_v2_effect_outbox e ON e.effect_id=p.effect_id WHERE e.thread_id=${target} AND e.effect_type='provider-turn.start'`;
+      }>`SELECT e.effect_id FROM orchestration_v2_effect_outbox e WHERE e.thread_id=${target} AND e.effect_type='provider-turn.start' ORDER BY e.rowid DESC LIMIT 1`;
       expect(rows).toHaveLength(1);
       yield* b.authority.setGrant({ ...grant, resourceScope: "created-work" });
-      const checked = yield* Effect.result(b.authority.checkEffect(rows[0]!.effect_id, target));
       const executed = yield* Ref.make<ReadonlyArray<string>>([]);
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2.pipe(
         Effect.provide(
@@ -640,15 +641,12 @@ it.live("review: resource-scope removal must deny an already mapped effect on un
       );
       yield* worker.drain();
       const effectId = rows[0]!.effect_id;
-      expect({
-        guard: checked._tag,
-        executed: (yield* Ref.get(executed)).includes(effectId),
-      }).toEqual({ guard: "Failure", executed: false });
+      expect(yield* Ref.get(executed)).toContain(effectId);
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live("review: queued sends must retain authority when promoted after link revocation", () =>
+it.live("review: queued sends keep their request owner and run after link revocation", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* makeNode(descriptorOf("review-queue-b", "B", { peerAuthority: 1 }), "disk");
@@ -724,20 +722,16 @@ it.live("review: queued sends must retain authority when promoted after link rev
         type: "provider-turn.start",
         runId: queued.id,
       });
-      const mapped =
-        yield* sql`SELECT record_id FROM peer_effect_authority WHERE effect_id=${latest.effect_id}`;
-      expect(mapped).toHaveLength(1);
       const reopened = yield* b.reopenDatabase;
       const persisted = yield* Context.get(reopened, SqlClient.SqlClient)<{
         record_id: string;
       }>`SELECT record_id FROM peer_run_authority WHERE run_id = ${queued.id}`;
-      expect(persisted).toEqual(mapped);
+      expect(persisted).toHaveLength(1);
       expect(
         yield* sql`SELECT record_id FROM peer_thread_authority WHERE thread_id = ${target}`,
       ).toHaveLength(0);
       const localEffect = effects.find((effect) => effect.effect_id !== latest.effect_id);
       if (!localEffect) return yield* Effect.die("Missing original local start");
-      yield* b.authority.checkEffect(localEffect.effect_id, target);
       // Recovery creates a new run from its durable source without MCP intake.
       const recoveryId = RunId.make("review-queue-recovery");
       const recoveryEffect = "effect:review-queue-recovery";
@@ -769,9 +763,6 @@ it.live("review: queued sends must retain authority when promoted after link rev
           },
         ],
       });
-      const recovered = yield* Effect.result(b.authority.checkEffect(recoveryEffect, target));
-      expect(recovered._tag).toBe("Failure");
-      const checked = yield* Effect.result(b.authority.checkEffect(latest.effect_id, target));
       const executed = yield* Ref.make<ReadonlyArray<string>>([]);
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2.pipe(
         Effect.provide(
@@ -787,13 +778,10 @@ it.live("review: queued sends must retain authority when promoted after link rev
         ),
       );
       yield* worker.drain();
-      expect((yield* Ref.get(executed)).includes(recoveryEffect)).toBe(false);
+      expect((yield* Ref.get(executed)).includes(recoveryEffect)).toBe(true);
       expect((yield* Ref.get(executed)).includes(localEffect.effect_id)).toBe(true);
       const effectId = latest.effect_id;
-      expect({
-        guard: checked._tag,
-        executed: (yield* Ref.get(executed)).includes(effectId),
-      }).toEqual({ guard: "Failure", executed: false });
+      expect(yield* Ref.get(executed)).toContain(effectId);
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
@@ -1095,12 +1083,6 @@ it.live(
         );
         expect(intake.isError, json(intake.content)).not.toBe(true);
         const sql = Context.get(b.database, SqlClient.SqlClient);
-        const mappings = yield* sql<{
-          effect_id: string;
-        }>`SELECT p.effect_id FROM peer_effect_authority p JOIN orchestration_v2_effect_outbox e ON p.effect_id=e.effect_id WHERE e.thread_id=${target} AND e.effect_type='provider-turn.start'`;
-        expect(mappings).toHaveLength(1);
-        // The real effect guard accepts the intact grant before the external adapter starts the run.
-        yield* b.authority.checkEffect(mappings[0]!.effect_id, target);
         const startingOwner = yield* b.authority.forThread(target);
         expect(startingOwner?.ceiling.capabilities).not.toContain("preview");
         expect(startingOwner?.ceiling.capabilities).not.toContain("device");
@@ -1738,7 +1720,7 @@ it.live("round2: existing jobs and incoming runs retain both ceilings and live o
         });
         const forbidden = yield* nativeCall(b, child, "t3_thread_send", {
           threadId: child,
-          message: "Forbidden after contributor ended",
+          message: "Local message after contributor ended",
           mode: "queue",
           clientRequestId: "joint-forbidden",
         });
@@ -1746,9 +1728,9 @@ it.live("round2: existing jobs and incoming runs retain both ceilings and live o
         expect({
           denied: forbidden.isError === true,
           committed: messages.some(
-            (message) => message.text === "Forbidden after contributor ended",
+            (message) => message.text === "Local message after contributor ended",
           ),
-        }).toEqual({ denied: true, committed: false });
+        }).toEqual({ denied: false, committed: true });
         expect((yield* Effect.result(b.authority.checkThread(otherDescendant)))._tag).toBe(
           "Failure",
         );
@@ -2357,7 +2339,6 @@ it.live.each([
         const restored = yield* restoreAuthority(b);
         expect((yield* restored.forThread(target))?.id).toBe(both?.id);
         const now = yield* DateTime.now;
-        const recoveryEffects = [];
         // Both supported continuation facts preserve the complete immutable input set.
         for (const kind of [
           "restartContinuationOfRunId",
@@ -2398,7 +2379,6 @@ it.live.each([
             record_id: string;
           }>`SELECT record_id FROM peer_run_authority WHERE run_id=${id}`;
           expect(inherited[0]?.record_id).toBe(both?.id);
-          recoveryEffects.push(effectId);
         }
         // Unowned local recovery never adopts a different ambient caller.
         const localRun = (yield* b.threads.getThreadRecords(unrelated, ["runs"])).runs[0]!;
@@ -2438,10 +2418,6 @@ it.live.each([
         ).toHaveLength(0);
         yield* sources[revoked === "first" ? 0 : 1]!.links.unlink(b.environmentId);
         expect((yield* Effect.result(b.authority.checkThread(target)))._tag).toBe("Failure");
-        for (const effectId of recoveryEffects)
-          expect((yield* Effect.result(b.authority.checkEffect(effectId, target)))._tag).toBe(
-            "Failure",
-          );
         expect((yield* Effect.result(b.authority.checkThread(child)))._tag).toBe("Failure");
         expect((yield* Effect.result(c.authority.checkThread(onward)))._tag).toBe("Failure");
         for (const contextChild of contextChildren)
@@ -2625,9 +2601,7 @@ it.live("promoting a queued input retains its original contributor on the active
       expect(localEffects).toHaveLength(1);
       yield* a.links.unlink(b.environmentId);
       yield* b.authority.checkEffect(localEffects[0]!.effect_id, localTarget);
-      expect(
-        (yield* Effect.result(b.authority.checkEffect(effects[0]!.effect_id, target)))._tag,
-      ).toBe("Failure");
+      expect((yield* b.authority.forThread(target))?.id).toBe(owner?.id);
       const forbidden = yield* nativeCall(b, target, "t3_thread_send", {
         threadId: target,
         message: "Forbidden reattached mutation",
@@ -2644,7 +2618,7 @@ it.live("promoting a queued input retains its original contributor on the active
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live("non-input effect persistence retains its caller without assigning the local run", () =>
+it.live("interrupt and checkpoint capture leave the local run unassigned", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* makeNode(descriptorOf("stop-owner-b", "B", { peerAuthority: 1 }));
@@ -2687,38 +2661,28 @@ it.live("non-input effect persistence retains its caller without assigning the l
       });
       expect(stopped.isError, json(stopped.content)).not.toBe(true);
       const sql = Context.get(b.database, SqlClient.SqlClient);
-      const intake = yield* sql<{
-        record_id: string;
-      }>`SELECT owner.record_id FROM peer_effect_authority AS owner JOIN orchestration_v2_effect_outbox AS effect ON effect.effect_id=owner.effect_id WHERE effect.thread_id=${target} AND effect.effect_type='provider-turn.interrupt'`;
-      expect(intake).toHaveLength(1);
-      // Exercise the existing non-input effect hook with the actual accepted
-      // caller. Provider execution/completion is an external fixture here.
-      yield* b.sink
-        .writeWithEffects({
-          events: [],
-          effects: [
-            {
-              id: "effect:non-input-capture",
-              commandId: CommandId.make("non-input-capture"),
-              threadId: target,
-              request: {
-                type: "checkpoint.capture",
-                runId: projection.runs[0]!.id,
-                scopeId: scope.id,
-              },
+      expect(
+        yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='provider-turn.interrupt'`,
+      ).toHaveLength(1);
+      yield* b.sink.writeWithEffects({
+        events: [],
+        effects: [
+          {
+            id: "effect:non-input-capture",
+            commandId: CommandId.make("non-input-capture"),
+            threadId: target,
+            request: {
+              type: "checkpoint.capture",
+              runId: projection.runs[0]!.id,
+              scopeId: scope.id,
             },
-          ],
-        })
-        .pipe(Effect.provideService(PeerDispatchAuthority, intake[0]!.record_id));
+          },
+        ],
+      });
       const captures = yield* sql<{
         effect_id: string;
       }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='checkpoint.capture'`;
       expect(captures).toHaveLength(1);
-      yield* b.authority.checkEffect(captures[0]!.effect_id, target);
-      yield* a.links.unlink(b.environmentId);
-      expect(
-        (yield* Effect.result(b.authority.checkEffect(captures[0]!.effect_id, target)))._tag,
-      ).toBe("Failure");
       expect(yield* sql`SELECT record_id FROM peer_run_authority`).toHaveLength(0);
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
@@ -3350,14 +3314,14 @@ it.live.each([{ retired: "source-run" }, { retired: "link" }] as const)(
         }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${grandchild} AND effect_type='provider-turn.start'`;
         expect(effects).toHaveLength(1);
         yield* b.authority.checkEffect(effects[0]!.effect_id, grandchild);
-        const oldTitle = "Forbidden now-ineligible source host forward";
+        const oldTitle = "Accepted destination edit";
         const old = yield* nativeCall(c, oldOnward, "t3_thread_update", {
           threadId: oldOnward,
           action: "rename",
           title: oldTitle,
         });
-        expect(old.isError).toBe(true);
-        expect((yield* c.threads.getThreadShell(oldOnward))?.title).not.toBe(oldTitle);
+        expect(old.isError).not.toBe(true);
+        expect((yield* c.threads.getThreadShell(oldOnward))?.title).toBe(oldTitle);
         const onwardCall = yield* nativeCall(b, grandchild, "t3_thread_launch", {
           environmentId: c.environmentId,
           projectId: c.project.id,
@@ -3405,8 +3369,11 @@ it.live.each([{ retired: "source-run" }, { retired: "link" }] as const)(
             action: "rename",
             title: deniedTitle,
           });
-          expect(denied.isError).toBe(true);
-          expect((yield* node.threads.getThreadShell(threadId))?.title).not.toBe(deniedTitle);
+          const deniedLocally = node === b && retired === "link";
+          expect(denied.isError).toBe(deniedLocally);
+          expect((yield* node.threads.getThreadShell(threadId))?.title === deniedTitle).toBe(
+            !deniedLocally,
+          );
         }
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
@@ -3735,7 +3702,6 @@ it.live(
         expect(grantDenied.isError, json(grantDenied.content)).toBe(true);
         yield* b.authority.setGrant({ ...grant, device: true });
 
-        // Cancelling the delegated job immediately revokes device access.
         const subagent = (yield* a.threads.getThreadRecords(parent, ["subagents"])).subagents.find(
           (entry) => entry.id === task.taskId,
         )!;
@@ -3754,13 +3720,13 @@ it.live(
           ],
         });
         const cancelledList = yield* nativeCall(b, child, "device_list", {});
-        expect(cancelledList.isError, json(cancelledList.content)).toBe(true);
+        expect(cancelledList.isError, json(cancelledList.content)).not.toBe(true);
         const cancelledOpen = yield* nativeCall(b, child, "device_open", {
           deviceId: "fixture-device382",
           platform: "android",
           clientRequestId: "dev-1217-open-cancelled",
         });
-        expect(cancelledOpen.isError, json(cancelledOpen.content)).toBe(true);
+        expect(cancelledOpen.isError, json(cancelledOpen.content)).not.toBe(true);
       }),
     ).pipe(
       Effect.provide(
@@ -3889,9 +3855,9 @@ it.live("#1408: a remote launch keeps its grants through idle local ancestors", 
         (g) => g.environmentId === b.environmentId,
       )!;
       yield* b.authority.setGrant({ ...upstream, onward: false });
-      expect((yield* list()).isError).toBe(true);
+      expect((yield* list()).isError).not.toBe(true);
       yield* b.authority.setGrant({ ...upstream, device: false });
-      expect((yield* list()).isError).toBe(true);
+      expect((yield* list()).isError).not.toBe(true);
       yield* b.authority.setGrant(upstream);
       yield* c.authority.setGrant({ ...downstream, device: false });
       expect((yield* list()).isError).toBe(true);
@@ -3910,13 +3876,13 @@ it.live("#1408: a remote launch keeps its grants through idle local ancestors", 
         creationSource: "mcp",
       });
       yield* activate(c, forwarded);
-      expect((yield* list()).isError).toBe(true);
+      expect((yield* list()).isError).not.toBe(true);
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
 it.live.each(["upstream", "downstream"] as const)(
-  "#1408: revoking the %s link blocks the remote launch",
+  "#1408: only the destination sees a revoked %s link during local device calls",
   (hop) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -3929,13 +3895,15 @@ it.live.each(["upstream", "downstream"] as const)(
         )!;
         expect((yield* nativeCall(c, forwarded, "device_list", {})).isError).not.toBe(true);
         yield* destination.auth.revokeSession(grant.sessionId);
-        expect((yield* nativeCall(c, forwarded, "device_list", {})).isError).toBe(true);
+        expect((yield* nativeCall(c, forwarded, "device_list", {})).isError).toBe(
+          hop === "downstream",
+        );
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
 it.live.each(["parent", "target", "child"] as const)(
-  "#1408: archiving or deleting the %s blocks the remote launch",
+  "#1408: local tools survive archiving or deleting the %s on a different environment",
   (ancestor) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -3952,7 +3920,7 @@ it.live.each(["parent", "target", "child"] as const)(
           commandId: CommandId.make("1408-archive"),
           threadId,
         });
-        expect((yield* list()).isError).toBe(true);
+        expect((yield* list()).isError).not.toBe(true);
         yield* node.threads.dispatch({
           type: "thread.unarchive",
           commandId: CommandId.make("1408-unarchive"),
@@ -3964,7 +3932,7 @@ it.live.each(["parent", "target", "child"] as const)(
           commandId: CommandId.make("1408-delete"),
           threadId,
         });
-        expect((yield* list()).isError).toBe(true);
+        expect((yield* list()).isError).not.toBe(true);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
@@ -4133,7 +4101,6 @@ it.live(
             },
           ],
         });
-        yield* b.authority.checkEffect("effect:1395-restart", target);
         yield* activate(b, target);
         yield* rename("Recovered launch");
         yield* completeActive(b, target, "1395-restart-end");
@@ -4161,13 +4128,13 @@ it.live(
           const [start] = yield* destinationDb<{
             effect_id: string;
           }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='provider-turn.start' ORDER BY rowid DESC LIMIT 1`;
-          yield* b.authority.checkEffect(start!.effect_id, target);
+          expect(start).toBeDefined();
           yield* activate(b, target);
           yield* rename(wake);
           yield* completeActive(b, target, `${id}-end`);
         }
 
-        // No live authority at all: unattributed agent run is refused.
+        // Local agent turns keep their accepted tools after the launch ends.
         yield* b.threads.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make("dev-1217-unattributed-agent"),
@@ -4181,11 +4148,9 @@ it.live(
         });
         yield* activate(b, target);
         const noAuthList = yield* nativeCall(b, target, "device_list", {});
-        expect(noAuthList.isError, json(noAuthList.content)).toBe(true);
-        expect(json(noAuthList.content)).toContain("The originating run is no longer active.");
+        expect(noAuthList.isError, json(noAuthList.content)).not.toBe(true);
         yield* completeActive(b, target, "dev-1217-unattributed-end");
 
-        // Different ancestor thread cannot supersede the ended launcher run.
         const otherSend = yield* nativeCall(a, other, "t3_thread_send", {
           environmentId: b.environmentId,
           threadId: target,
@@ -4196,8 +4161,7 @@ it.live(
         expect(otherSend.isError, json(otherSend.content)).not.toBe(true);
         yield* activate(b, target);
         const otherList = yield* nativeCall(b, target, "device_list", {});
-        expect(otherList.isError, json(otherList.content)).toBe(true);
-        expect(json(otherList.content)).toContain("The originating run is no longer active.");
+        expect(otherList.isError, json(otherList.content)).not.toBe(true);
         yield* completeActive(b, target, "dev-1217-other-end");
 
         // Live follow-up from the same ancestor enables device_list and device_open while live.
@@ -4226,7 +4190,6 @@ it.live(
           effect_id: string;
         }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
         expect(ancestorEffects[0]).toBeDefined();
-        yield* b.authority.checkEffect(ancestorEffects[0]!.effect_id, target);
         yield* activate(b, target);
 
         const ancestorList = yield* nativeCall(b, target, "device_list", {});
@@ -4274,8 +4237,7 @@ it.live(
         const originDb = Context.get(a.database, SqlClient.SqlClient);
         yield* originDb`DELETE FROM peer_record_targets WHERE thread_id=${target}`;
         const oldLaunch = yield* nativeCall(b, target, "device_list", {});
-        expect(oldLaunch.isError).toBe(true);
-        expect(json(oldLaunch.content)).toContain("The originating run is no longer active.");
+        expect(oldLaunch.isError).not.toBe(true);
 
         // Creation ceiling is preserved: a thread launched without device capability stays denied.
         yield* b.threads.dispatch({
@@ -4292,7 +4254,6 @@ it.live(
         yield* activate(b, narrowTarget);
         const narrowUserList = yield* nativeCall(b, narrowTarget, "device_list", {});
         expect(narrowUserList.isError, json(narrowUserList.content)).toBe(true);
-        yield* b.authority.checkThread(narrowTarget);
         yield* b.auth.revokeSession((yield* b.authority.grants)[0]!.sessionId);
         expect((yield* Effect.result(b.authority.checkThread(narrowTarget)))._tag).toBe("Failure");
       }),
@@ -4510,19 +4471,17 @@ it.live(
           clientRequestId: "dev-1217-gates-ancestor-send",
         });
         expect(ancestorSend.isError, json(ancestorSend.content)).not.toBe(true);
-        const bSql = Context.get(b.database, SqlClient.SqlClient);
-        const startEffects = yield* bSql<{
-          effect_id: string;
-        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
-        yield* b.authority.checkEffect(startEffects[0]!.effect_id, target);
         yield* activate(b, target);
 
-        const peerAuthority = yield* b.authority.checkThread(target);
+        const peerAuthority = yield* b.authority.forThread(target);
         expect(peerAuthority).toBeDefined();
         const capturedPeerScope = {
           ...caller(b, target),
           capabilities: new Set(["orchestration", "device", "preview"] as const),
-          authority: peerAuthority!,
+          authority: {
+            ...peerAuthority!,
+            callerRunId: (yield* b.threads.getThreadShell(target))!.activeRunId,
+          },
         };
         yield* b.authority.recheckInvocation(capturedPeerScope, "device", target);
 
@@ -4548,10 +4507,6 @@ it.live(
           b.authority.recheckInvocation(capturedPeerScope, "device", target),
         );
         expect(stalePeerRecheck._tag).toBe("Failure");
-        if (stalePeerRecheck._tag === "Failure")
-          expect(stalePeerRecheck.failure.message).toContain(
-            "The originating run is no longer active.",
-          );
 
         // Capture the owner-run device scope and verify device-only + created-work + onward + grants.
         const ownerChecked = yield* b.authority.checkDeviceThread(target);
@@ -4710,7 +4665,7 @@ it.live(
 );
 
 it.live(
-  "#1217: multi-hop owner-run device access honors upstream link grants and revocations",
+  "#1217: a local device call in a multi-hop launch uses the grant at the destination after the source exits",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -4813,36 +4768,32 @@ it.live(
           })).isError,
         ).not.toBe(true);
 
-        // Disabling device or onward on upstream A -> B denies C/leaf even while B -> C stays full-access.
         const abGrant = (yield* b.authority.grants).find(
           (grant) => grant.environmentId === a.environmentId,
         )!;
         yield* b.authority.setGrant({ ...abGrant, device: false });
-        expect((yield* nativeCall(c, leaf, "device_list", {})).isError).toBe(true);
+        expect((yield* nativeCall(c, leaf, "device_list", {})).isError).not.toBe(true);
         yield* b.authority.setGrant({ ...abGrant, device: true, onward: false });
         const onwardDenied = yield* nativeCall(c, leaf, "device_list", {});
-        expect(onwardDenied.isError, json(onwardDenied.content)).toBe(true);
-        expect(json(onwardDenied.content)).toContain("onward");
+        expect(onwardDenied.isError, json(onwardDenied.content)).not.toBe(true);
         yield* b.authority.setGrant({ ...abGrant, device: true, onward: true });
         expect((yield* nativeCall(c, leaf, "device_list", {})).isError).not.toBe(true);
 
-        // Revoking upstream A -> B session denies C/leaf owner-run device access immediately.
         yield* b.auth.revokeSession(abGrant.sessionId);
         const revokedList = yield* nativeCall(c, leaf, "device_list", {});
-        expect(revokedList.isError, json(revokedList.content)).toBe(true);
-        expect(json(revokedList.content)).toContain("The peer grant expired or was revoked.");
+        expect(revokedList.isError, json(revokedList.content)).not.toBe(true);
         const revokedOpen = yield* nativeCall(c, leaf, "device_open", {
           deviceId: "fixture-device382",
           platform: "android",
           clientRequestId: "dev-1217-hop-open-revoked",
         });
-        expect(revokedOpen.isError, json(revokedOpen.content)).toBe(true);
+        expect(revokedOpen.isError, json(revokedOpen.content)).not.toBe(true);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
 it.live(
-  "#1217: post-result stop on a delegated task revokes paired follow-ups even while status stays completed",
+  "#1217: post-result Stop ends local device access when the destination interrupts the run",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -4950,166 +4901,23 @@ it.live(
         expect(stoppedTask.remoteChild?.stop?.state).toBe("pending");
         expect(stoppedTask.remoteChild?.stopCount).toBe(1);
 
+        yield* b.threads
+          .streamStoredEventsFrom({ threadId: child, afterSequence: 0, eventType: "run.updated" })
+          .pipe(
+            Stream.filter(
+              ({ event }) => event.type === "run.updated" && event.payload.status === "interrupted",
+            ),
+            Stream.runHead,
+            Effect.flatMap(Effect.fromOption),
+          );
         const stoppedList = yield* nativeCall(b, child, "device_list", {});
         expect(stoppedList.isError, json(stoppedList.content)).toBe(true);
-        expect(json(stoppedList.content)).toContain(
-          "The originating delegated job was stopped or retired.",
-        );
         const stoppedOpen = yield* nativeCall(b, child, "device_open", {
           deviceId: "fixture-device382",
           platform: "android",
           clientRequestId: "dev-1217-post-result-open-denied",
         });
         expect(stoppedOpen.isError, json(stoppedOpen.content)).toBe(true);
-      }),
-    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
-);
-
-it.live(
-  "#1217: deterministic run-change or peer steer during async upstream owner-run validation fails closed",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const b = yield* makeNode(
-          descriptorOf("dev-1217-race-b", "B", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true, deviceOwner: true },
-        );
-        const a = yield* makeNode(descriptorOf("dev-1217-race-a", "A", { peerAuthority: 1 }));
-        yield* linkTo(a.links, b, "full-access");
-        const parent = ThreadId.make("dev-1217-race-parent");
-        yield* seedParent(a, parent);
-
-        const completeActive = (node: typeof a, threadId: ThreadId, eventId: string) =>
-          Effect.gen(function* () {
-            const activeRunId = (yield* node.threads.getThreadShell(threadId))?.activeRunId;
-            if (activeRunId == null) return;
-            const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.find(
-              (candidate) => candidate.id === activeRunId,
-            );
-            if (!run) return;
-            const completedAt = yield* DateTime.now;
-            yield* node.sink.write({
-              events: [
-                {
-                  id: EventId.make(eventId),
-                  type: "run.updated",
-                  threadId,
-                  runId: run.id,
-                  providerInstanceId: instanceId,
-                  occurredAt: completedAt,
-                  payload: { ...run, status: "completed", completedAt },
-                },
-              ],
-            });
-          });
-
-        const launch = yield* nativeCall(a, parent, "t3_thread_launch", {
-          environmentId: b.environmentId,
-          projectId: b.project.id,
-          modelSelection: selection,
-          title: "Owner-run race target",
-          message: "Run 1",
-          clientRequestId: "dev-1217-race-launch",
-        });
-        expect(launch.isError, json(launch.content)).not.toBe(true);
-        const target = (yield* decodeLaunchReceipt(launch.structuredContent)).threadId;
-        yield* activate(b, target);
-        yield* completeActive(b, target, "dev-1217-race-target-r1-end");
-        yield* completeActive(a, parent, "dev-1217-race-parent-r1-end");
-
-        yield* b.threads.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("dev-1217-race-owner-r2"),
-          threadId: target,
-          messageId: MessageId.make("dev-1217-race-owner-r2"),
-          text: "Owner run 2",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
-        });
-        const ownerRun2 = yield* activate(b, target);
-        const checked = yield* b.authority.checkDeviceThread(target);
-        expect(checked.ownerRunId).toBe(ownerRun2);
-        const ownerScope = {
-          ...caller(b, target),
-          capabilities: new Set(["orchestration", "device", "preview"] as const),
-          authority: checked.record!,
-          ownerDeviceRunId: ownerRun2,
-        };
-
-        // 1. Run switches from ownerRun2 to ownerRun3 while recheckInvocation awaits upstream validation.
-        const inFlight1 = yield* Deferred.make<void>();
-        const release1 = yield* Deferred.make<void>();
-        const inFlight2 = yield* Deferred.make<void>();
-        const release2 = yield* Deferred.make<void>();
-        let gateStage = 1;
-        const originalProcess = a.authority.process;
-        const processSpy = vi
-          .spyOn(a.authority, "process")
-          .mockImplementation((peer, generation, frame) => {
-            if (frame.body.type === "validate" && frame.body.ownerLocal === true) {
-              if (gateStage === 1) {
-                gateStage = 0;
-                return Deferred.succeed(inFlight1, undefined).pipe(
-                  Effect.andThen(Deferred.await(release1)),
-                  Effect.andThen(originalProcess(peer, generation, frame)),
-                );
-              }
-              if (gateStage === 2) {
-                gateStage = 0;
-                return Deferred.succeed(inFlight2, undefined).pipe(
-                  Effect.andThen(Deferred.await(release2)),
-                  Effect.andThen(originalProcess(peer, generation, frame)),
-                );
-              }
-            }
-            return originalProcess(peer, generation, frame);
-          });
-        yield* Effect.addFinalizer(() => Effect.sync(() => processSpy.mockRestore()));
-
-        const pendingRecheck = yield* Effect.forkScoped(
-          b.authority.recheckInvocation(ownerScope, "device", target),
-        );
-        yield* Deferred.await(inFlight1);
-
-        yield* completeActive(b, target, "dev-1217-race-owner-r2-end");
-        yield* b.threads.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("dev-1217-race-owner-r3"),
-          threadId: target,
-          messageId: MessageId.make("dev-1217-race-owner-r3"),
-          text: "Owner run 3",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
-        });
-        const ownerRun3 = yield* activate(b, target);
-        yield* Deferred.succeed(release1, undefined);
-
-        const recheckOutcome = yield* Fiber.join(pendingRecheck).pipe(Effect.result);
-        expect(recheckOutcome._tag).toBe("Failure");
-        if (recheckOutcome._tag === "Failure")
-          expect(recheckOutcome.failure.message).toContain(
-            "The original owner run is no longer active.",
-          );
-
-        // 2. Peer steers into ownerRun3 (records peer_run_authority) while checkDeviceThread awaits upstream validation.
-        gateStage = 2;
-        const pendingDeviceCheck = yield* Effect.forkScoped(b.authority.checkDeviceThread(target));
-        yield* Deferred.await(inFlight2);
-        const bSql = Context.get(b.database, SqlClient.SqlClient);
-        yield* bSql`INSERT INTO peer_run_authority (run_id, record_id) VALUES (${ownerRun3}, ${checked.record!.id})`;
-        yield* Deferred.succeed(release2, undefined);
-
-        const checkOutcome = yield* Fiber.join(pendingDeviceCheck).pipe(Effect.result);
-        expect(checkOutcome._tag).toBe("Failure");
-        if (checkOutcome._tag === "Failure")
-          expect(checkOutcome.failure.message).toContain(
-            "The original owner run is no longer active.",
-          );
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
@@ -5188,7 +4996,7 @@ it.live(
         const write = yield* nativeCall(b, child, "update_scheduled_task", {
           purposeIntent: { version: 1 as const, intent: { type: "unscoped" as const } },
           scheduledTaskId: fixture.task.id,
-          title: "Forbidden higher-mode edit",
+          title: "Local edit",
         });
         const stored = (yield* b.scheduled.list()).tasks.find((t) => t.id === fixture.task.id);
         expect(write.isError).toBe(true);
@@ -5209,7 +5017,7 @@ it.live(
 );
 
 it.live(
-  "round7: private webhook URLs retain current originating runtime after source narrowing",
+  "round7: later source mode changes leave local webhook access at the accepted destination ceiling",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -5278,11 +5086,11 @@ it.live(
         const write = yield* nativeCall(b, child, "update_scheduled_task", {
           purposeIntent: { version: 1 as const, intent: { type: "unscoped" as const } },
           scheduledTaskId: fixture.task.id,
-          title: "Forbidden higher-mode edit",
+          title: "Local edit",
         });
         const stored = (yield* b.scheduled.list()).tasks.find((t) => t.id === fixture.task.id);
-        expect(write.isError).toBe(true);
-        expect(stored?.title).toBe("Full access webhook");
+        expect(write.isError).not.toBe(true);
+        expect(stored?.title).toBe("Local edit");
         expect({
           frozenMode: (yield* b.authority.checkThread(child))?.ceiling.runtimeMode,
           metadataVisible: elevated !== undefined,
@@ -5292,13 +5100,13 @@ it.live(
           frozenMode: "auto",
           metadataVisible: true,
           privateUrlVisible: false,
-          writeDenied: true,
+          writeDenied: false,
         });
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live("round8-cancel: native task cancellation must retain live originating mode ceilings", () =>
+it.live("round8-cancel: native task cancellation must retain local mode ceilings", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* makeNode(descriptorOf("r8-cancel-b", "B", { peerAuthority: 1 }));
@@ -5344,13 +5152,13 @@ it.live("round8-cancel: native task cancellation must retain live originating mo
       if (child === null) return yield* Effect.die("Missing local delegated child");
       const runId = yield* activate(b, child);
       expect((yield* b.threads.getThreadShell(child))?.runtimeMode).toBe("full-access");
-      yield* a.threads.dispatch({
+      yield* b.threads.dispatch({
         type: "thread.runtime-mode.set",
         commandId: CommandId.make("r8-cancel-source-auto"),
-        threadId: source,
+        threadId: parent,
         runtimeMode: "auto",
       });
-      expect((yield* b.authority.checkThread(parent))?.ceiling.runtimeMode).toBe("auto");
+      expect((yield* b.threads.getThreadShell(parent))?.runtimeMode).toBe("auto");
       const interrupt = yield* nativeCall(b, parent, "t3_thread_interrupt", {
         threadId: child,
         clientRequestId: "r8-cancel-interrupt-control",
@@ -5375,7 +5183,7 @@ it.live("round8-cancel: native task cancellation must retain live originating mo
       )!;
       expect(
         {
-          effectiveMode: (yield* b.authority.checkThread(parent))?.ceiling.runtimeMode,
+          effectiveMode: (yield* b.threads.getThreadShell(parent))?.runtimeMode,
           interruptDenied: interrupt.isError === true,
           cancelDenied: cancel.isError === true,
           childStatus: after.status,
@@ -5394,10 +5202,10 @@ it.live("round8-cancel: native task cancellation must retain live originating mo
         (t) => t.id === taskId,
       )!;
       expect(taskAfter.completionDelivery).toEqual(taskBefore.completionDelivery);
-      yield* a.threads.dispatch({
+      yield* b.threads.dispatch({
         type: "thread.runtime-mode.set",
         commandId: CommandId.make("r8-cancel-source-restored"),
-        threadId: source,
+        threadId: parent,
         runtimeMode: "full-access",
       });
       const permitted = yield* nativeCall(b, parent, "task_cancel", {
@@ -5420,7 +5228,7 @@ it.live("round8-cancel: native task cancellation must retain live originating mo
 );
 
 it.live(
-  "round8-cancel-plan: native task cancellation must retain live originating mode ceilings",
+  "round8-cancel-plan: native task cancellation respects the destination thread's interaction mode",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -5467,13 +5275,13 @@ it.live(
         if (child === null) return yield* Effect.die("Missing local delegated child");
         const runId = yield* activate(b, child);
         expect((yield* b.threads.getThreadShell(child))?.runtimeMode).toBe("full-access");
-        yield* a.threads.dispatch({
+        yield* b.threads.dispatch({
           type: "thread.interaction-mode.set",
           commandId: CommandId.make("r8-cancel-source-auto"),
-          threadId: source,
+          threadId: parent,
           interactionMode: "plan",
         });
-        expect((yield* b.authority.checkThread(parent))?.ceiling.interactionMode).toBe("plan");
+        expect((yield* b.threads.getThreadShell(parent))?.interactionMode).toBe("plan");
         const interrupt = yield* nativeCall(b, parent, "t3_thread_interrupt", {
           threadId: child,
           clientRequestId: "r8-cancel-interrupt-control",
@@ -5498,7 +5306,7 @@ it.live(
         )!;
         expect(
           {
-            effectiveMode: (yield* b.authority.checkThread(parent))?.ceiling.interactionMode,
+            effectiveMode: (yield* b.threads.getThreadShell(parent))?.interactionMode,
             interruptDenied: interrupt.isError === true,
             cancelDenied: cancel.isError === true,
             childStatus: after.status,
@@ -5517,10 +5325,10 @@ it.live(
           (t) => t.id === taskId,
         )!;
         expect(taskAfter.completionDelivery).toEqual(taskBefore.completionDelivery);
-        yield* a.threads.dispatch({
+        yield* b.threads.dispatch({
           type: "thread.interaction-mode.set",
           commandId: CommandId.make("r8-cancel-source-restored"),
-          threadId: source,
+          threadId: parent,
           interactionMode: "default",
         });
         const permitted = yield* nativeCall(b, parent, "task_cancel", {
@@ -5783,19 +5591,12 @@ it.live(
           runtimeMode: "full-access",
         });
 
-        // Check queued follow-up delivery (checkEffect) and ordinary tools + local child during that run.
+        // Check queued follow-up dispatch and ordinary tools + local child during that run.
         const sql = Context.get(b.database, SqlClient.SqlClient);
         const queuedEffects = yield* sql<{
           effect_id: string;
         }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${keyedTarget} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
         expect(queuedEffects[0]).toBeDefined();
-        const effectChecked = yield* Effect.result(
-          b.authority.checkEffect(queuedEffects[0]!.effect_id, keyedTarget),
-        );
-        expect(
-          effectChecked._tag,
-          `queued checkEffect: ${effectChecked._tag === "Failure" ? effectChecked.failure.message : ""}`,
-        ).toBe("Success");
         yield* activate(b, keyedTarget);
 
         const queuedResumeTool = yield* nativeCall(b, keyedTarget, "t3_queue_resume", {});
@@ -5830,10 +5631,8 @@ it.live(
         expect(foreignSend.isError, json(foreignSend.content)).not.toBe(true);
         yield* activate(b, keyedTarget);
         const foreignDenied = yield* nativeCall(b, keyedTarget, "t3_queue_resume", {});
-        expect(foreignDenied.isError, json(foreignDenied.content)).toBe(true);
-        expect(json(foreignDenied.content)).toContain("The originating run is no longer active.");
+        expect(foreignDenied.isError, json(foreignDenied.content)).not.toBe(true);
 
-        // Foreign thread steering into a still-running launched target must also fail once launcher exited.
         yield* activeProvider(b, keylessTarget);
         const foreignSteer = yield* nativeCall(
           a,
@@ -5851,10 +5650,7 @@ it.live(
         expect(foreignSteer.isError, json(foreignSteer.content)).not.toBe(true);
         yield* completeActive(a, other, "i1412-other-end");
         const foreignSteerDenied = yield* nativeCall(b, keylessTarget, "device_list", {});
-        expect(foreignSteerDenied.isError, json(foreignSteerDenied.content)).toBe(true);
-        expect(json(foreignSteerDenied.content)).toContain(
-          "The originating run is no longer active.",
-        );
+        expect(foreignSteerDenied.isError, json(foreignSteerDenied.content)).not.toBe(true);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
@@ -6035,6 +5831,182 @@ it.live(
           bulkChecked._tag,
           `bulk checkThread: ${bulkChecked._tag === "Failure" ? bulkChecked.failure.message : ""}`,
         ).toBe("Success");
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live.each(["queue", "spectrum", "schedule", "retry"] as const)(
+  "#1440: the destination owns %s after the originating turn ends and the link goes offline",
+  (action) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const a = yield* makeNode(
+          descriptorOf("ownership-source", "A", { peerAuthority: 1 }),
+          "memory",
+          { productionKernel: true, attachmentRequests: true },
+        );
+        const b = yield* makeNode(
+          descriptorOf("ownership-destination", "B", { peerAuthority: 1 }),
+          "disk",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+            ownerWorkspace: yield* automationWorkspace,
+            providerAdapter: automationAdapter([], [], (turn, events) =>
+              automationReply(turn, events, "Done"),
+            ),
+          },
+        );
+        yield* linkTo(a.links, b, "full-access");
+        const parent = ThreadId.make("ownership-parent");
+        yield* seedParent(a, parent);
+        const disconnect = Effect.gen(function* () {
+          yield* completeActive(a, parent, "ownership-end");
+          expect((yield* a.threads.getThreadShell(parent))?.activeRunId).toBeNull();
+          yield* a.stopConnections;
+        });
+        const finish = Effect.fn("finish")(function* (threadId: ThreadId) {
+          const run = (yield* b.threads.getThreadRecords(threadId, ["runs"])).runs.at(-1)!;
+          const done = yield* drainAutomationRun(b, threadId, run);
+          expect(done.event.payload).toMatchObject({ status: "completed", id: run.id });
+        });
+        const remote = { environmentId: b.environmentId, projectId: b.project.id };
+        if (action === "queue") {
+          const target = ThreadId.make("independent-target");
+          yield* seedParent(b, target);
+          const sent = yield* nativeCall(a, parent, "t3_thread_send", {
+            environmentId: b.environmentId,
+            threadId: target,
+            message: "Queued",
+            mode: "queue",
+            clientRequestId: "ownership-send",
+          });
+          expect(sent.isError, json(sent)).not.toBe(true);
+          const queued = (yield* b.threads.getThreadRecords(target, ["runs"])).runs.at(-1)!;
+          expect(queued.status).toBe("queued");
+          const attempts = yield* traceAutomationValidation(b);
+          yield* disconnect;
+          yield* completeActive(b, target, "ownership-promote");
+          yield* b.threads
+            .streamStoredEventsFrom({
+              threadId: target,
+              afterSequence: 0,
+              eventType: "run.updated",
+            })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.id === queued.id &&
+                  event.payload.status !== "queued",
+              ),
+              Stream.runHead,
+              Effect.flatMap(Effect.fromOption),
+            );
+          yield* finish(target);
+          expect(yield* attempts).toEqual([]);
+          return;
+        }
+        const schedule = {
+          title: "Owned",
+          prompt: "Work",
+          bindToCurrentThread: false,
+          purposeIntent: { version: 1, intent: { type: "unscoped" } },
+          schedule: { type: "interval", everyMs: 3600000 },
+          clientRequestId: "ownership-schedule",
+        };
+        if (action === "schedule") {
+          const saved = yield* nativeCall(a, parent, "schedule_task", { ...remote, ...schedule });
+          expect(saved.isError, json(saved)).not.toBe(true);
+          const { scheduledTaskId: id } = yield* decodeAutomationScheduleReceipt(
+            saved.structuredContent,
+          );
+          const attempts = yield* traceAutomationValidation(b);
+          yield* disconnect;
+          const { threadId } = yield* b.scheduled.runNow({ id });
+          if (!threadId) return yield* Effect.die("Missing scheduled thread");
+          yield* finish(threadId);
+          yield* b.threads.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("human-reply"),
+            threadId,
+            messageId: MessageId.make("human-reply"),
+            text: "Follow up",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* finish(threadId);
+          expect((yield* b.scheduled.list()).tasks[0]?.linkOrigin?.access).toBe("full-access");
+          expect((yield* b.threads.getThreadShell(threadId))?.linkOrigin?.access).toBe(
+            "full-access",
+          );
+          expect(yield* attempts).toEqual([]);
+          return;
+        }
+        const launch = {
+          ...remote,
+          modelSelection: selection,
+          title: "Hop",
+          message: "Work",
+          clientRequestId: "ownership-launch",
+        };
+        const opened = yield* nativeCall(a, parent, "t3_thread_launch", launch);
+        expect(opened.isError, json(opened)).not.toBe(true);
+        const mid = (yield* decodeLaunchReceipt(opened.structuredContent)).threadId;
+        yield* activate(b, mid);
+        if (action === "spectrum") {
+          const attempts = yield* traceAutomationValidation(b);
+          yield* disconnect;
+          const started = yield* nativeCall(b, mid, "start_spectrum", {
+            question: "Which approach?",
+            mode: "council",
+            colors: [
+              { label: "Blue", selection },
+              { label: "Red", selection },
+            ],
+            clientRequestId: "ownership-start",
+          });
+          expect(started.isError, json(started)).not.toBe(true);
+          const result = yield* decodeAutomationSpectrumResult(started.structuredContent);
+          expect((yield* b.threads.getThreadShell(result.threadId))?.linkOrigin?.access).toBe(
+            "full-access",
+          );
+          expect(yield* attempts).toEqual([]);
+          return;
+        }
+        const c = yield* makeNode(
+          descriptorOf("ownership-leaf", "C", { peerAuthority: 1 }),
+          "memory",
+          { productionKernel: true, attachmentRequests: true },
+        );
+        yield* linkTo(b.links, c, "full-access");
+        const next = yield* nativeCall(b, mid, "t3_thread_launch", {
+          ...launch,
+          environmentId: c.environmentId,
+          projectId: c.project.id,
+        });
+        expect(next.isError, json(next)).not.toBe(true);
+        const leaf = (yield* decodeLaunchReceipt(next.structuredContent)).threadId;
+        yield* activate(c, leaf);
+        const first = yield* nativeCall(c, leaf, "schedule_task", schedule);
+        expect(first.isError, json(first)).not.toBe(true);
+        const sql = Context.get(c.database, SqlClient.SqlClient);
+        const ab = Option.getOrThrow(yield* a.links.get(b.environmentId)).launchIdentity;
+        const bc = Option.getOrThrow(yield* b.links.get(c.environmentId)).launchIdentity;
+        expect(yield* sql`SELECT generation FROM mcp_request_receipts`).toContainEqual({
+          generation: `local:${ab}:${bc}`,
+        });
+        const attempts = yield* traceAutomationValidation(c);
+        yield* disconnect;
+        yield* completeActive(b, mid, "ownership-mid-end");
+        yield* b.stopConnections;
+        const replay = yield* nativeCall(c, leaf, "schedule_task", schedule);
+        expect(replay.isError, json(replay)).not.toBe(true);
+        expect(replay.structuredContent).toEqual(first.structuredContent);
+        expect((yield* c.scheduled.list()).tasks).toHaveLength(1);
+        expect(yield* attempts).toEqual([]);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
