@@ -10395,6 +10395,7 @@
   ],
   "9bbecec926c3b695": "Försök igen",
   "de5331276861cb54": "Kopiera meddelande",
+  "adbc79728e399f1e": "Kopiera som oformaterad text",
   "4e61e6a74e395adc": [
     [
       "count",
@@ -12398,6 +12399,7 @@
   "32906eedaf3f26c6": ["Stoppa ", ["name"]],
   "933754876d6ccd32": "Stoppa",
   "b7fc3c8b11777d62": ["Öppna ", ["name"]],
+  "5c8cbf5fb7113613": "Kopiera citat som oformaterad text",
   "cc58d74d2f63d6fc": "Visa enhet",
   "f9e08a2beb1ea60a": "Visa webbläsare",
   "c85769280573010d": ["Starta ", ["name"]],

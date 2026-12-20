@@ -1179,6 +1179,28 @@ describe("MessagesTimeline messages", () => {
     expect((globalThis as { __t3Xss?: number }).__t3Xss).toBeUndefined();
   });
 
+  it("copies a quote, and the whole reply, as plain text or Markdown", async () => {
+    const reply =
+      "Here is the draft:\n\n> **Dear Sir,**\n>\n> See [the form](https://example.com).<br><br><br>Thanks.\n>\n> Best,  \n> Luke\n>\n> ```py\n> # Configuration\n> enabled = True\n> ```";
+    const quote =
+      "Dear Sir,\n\nSee the form.\n\n\nThanks.\n\nBest,\nLuke\n\n# Configuration\nenabled = True";
+    await using screen = await renderTimeline([message(reply, { role: "assistant" })]);
+    using writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+
+    await page.getByRole("button", { name: "Copy quote as plain text" }).click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenLastCalledWith(quote));
+
+    const copyMessage = screen.button("Copy message");
+    for (const [item, copied] of [
+      ["Copy as plain text", `Here is the draft:\n\n${quote}`],
+      ["Copy as Markdown", reply],
+    ] as const) {
+      await click(copyMessage);
+      await page.getByRole("menuitem", { name: item }).click();
+      await vi.waitFor(() => expect(writeText).toHaveBeenLastCalledWith(copied));
+    }
+  });
+
   it("renders sanitized raw HTML in assistant messages", async () => {
     await using screen = await renderTimeline([
       message(

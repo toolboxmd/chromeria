@@ -5064,3 +5064,31 @@ sources and reasons.
   "keywords": ["inferDefaultVariant", "omlx", "1378"]
 }
 ```
+
+## plain-text-copy
+
+```json
+{
+  "id": "plain-text-copy",
+  "purpose": "Copy a Markdown blockquote as plain text in one click, and copy a reply as plain text or as Markdown from its Copy menu on web (Code and Promachos mode) and iOS.",
+  "issues": ["https://github.com/toolboxmd/chromeria/issues/1446"],
+  "prs": ["https://github.com/toolboxmd/chromeria/compare/main...feat/1446-plain-text-copy"],
+  "newFiles": [
+    "apps/mobile/src/features/threads/MessageCopyMenuButton.tsx",
+    "apps/web/src/components/chat/CopyableBlockquote.tsx",
+    "apps/web/src/components/chat/MessageCopyMenuButton.tsx",
+    "packages/shared/src/markdownPlainText.test.ts",
+    "packages/shared/src/markdownPlainText.ts"
+  ],
+  "upstreamFiles": [],
+  "sharedFiles": [
+    "apps/mobile/src/features/threads/ThreadFeed.tsx",
+    "apps/web/src/components/ChatMarkdown.tsx",
+    "apps/web/src/components/chat/MessagesTimeline.browser.test.tsx",
+    "apps/web/src/components/chat/TimelineAssistantRows.tsx",
+    "apps/web/src/components/promachos/PromachosChat.browser.test.tsx",
+    "packages/shared/package.json"
+  ],
+  "keywords": ["markdownToPlainText", "CopyableBlockquote", "Copy as plain text", "1446"]
+}
+```
