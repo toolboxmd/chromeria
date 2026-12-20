@@ -2560,8 +2560,6 @@ sources and reasons.
     "packages/client-runtime/src/device/screenshot.ts",
     "apps/web/src/state/entities.ts",
     "packages/client-runtime/src/state/subagentRuntime.ts",
-    "apps/mobile/src/features/settings/SettingsEnvironmentDetailRouteScreen.tsx",
-    "packages/client-runtime/stories/CommandPermissions.story.ts",
     "apps/server/src/auth/McpOAuth.ts",
     "apps/server/src/mcp/McpHttpServer.test.ts",
     "apps/server/src/http.test.ts",
