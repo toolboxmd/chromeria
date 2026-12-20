@@ -1,4 +1,7 @@
 import {
+  DEFAULT_PRISM_LANE,
+  PRISM_ROLE_LABELS,
+  type ScheduledTaskPrismRole,
   isEveryWeekday,
   type ScheduledTask,
   type ScheduledTaskCommand,
@@ -22,6 +25,20 @@ import type { EnvironmentThreadShell } from "./state/models.ts";
  * Fork: what web and mobile show for the fork's
  * scheduled task extensions. Upstream screens reach this through one call per label.
  */
+
+const workerLanes = {
+  easy: msg("Easy"),
+  medium: msg("Medium"),
+  hard: msg("Hard"),
+  ui: msg("UI"),
+};
+
+export function prismRoleLabel(prismRole: ScheduledTaskPrismRole, resolve: M = mSource): string {
+  const role = PRISM_ROLE_LABELS[prismRole.role];
+  if (prismRole.role !== "worker") return resolve(msg`Prism · ${{ role }}`);
+  const lane = resolve(workerLanes[prismRole.lane ?? DEFAULT_PRISM_LANE]);
+  return resolve(msg`Prism · ${{ role }} (${{ lane }})`);
+}
 
 const WEEKDAYS = [
   msg({ context: "weekday abbreviation" })`Sun`,

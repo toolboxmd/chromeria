@@ -1,6 +1,7 @@
 import { requestDigest } from "../mcp/McpRequestReceipts.ts";
 import * as MutationReceipts from "../scheduledTasks/mutationReceipts.ts";
 import {
+  DEFAULT_PRISM_LANE,
   isForkScheduledTaskSchedule,
   linkOriginIsFenced,
   scheduledTaskThreadMode,
@@ -45,8 +46,16 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import { nextScheduledRunAt } from "../scheduledTasks/Schedule.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { COMMAND_TIMEOUT_MS, startShellCommand } from "./commandRunner.ts";
-import { ScheduledTaskDispatchPolicy } from "./DispatchPolicy.ts";
-import { makeCheckedRuns, ScheduledTaskCheckError, type CheckedRuns } from "./engine.ts";
+import {
+  ScheduledTaskDispatchPolicy,
+  type ScheduledTaskDispatchDecision,
+} from "./DispatchPolicy.ts";
+import {
+  effectiveRole,
+  makeCheckedRuns,
+  ScheduledTaskCheckError,
+  type CheckedRuns,
+} from "./engine.ts";
 import { followSend, reportsFence, ScheduledTaskSpectra } from "./handoff.ts";
 import {
   chooseMinutes,
@@ -56,10 +65,12 @@ import {
 } from "./schedules.ts";
 import {
   CHECK_OUTPUT_BYTES,
+  activeCheck,
   checkedRunPassed,
   checkedRunStatus,
   commandSummary,
   outcomeCheckSummary,
+  prismRoleSummary,
   unfinishedRun,
   type CheckState,
   type CheckedRun,
@@ -70,16 +81,16 @@ import { ownedCheckedRunThreadId, ownsScheduledThread } from "./runPrompt.ts";
 
 /** The fork summaries an agent sees on a listed task. */
 export const forkSummaryFields = (task: ScheduledTask) => ({
+  ...(task.prismRole === undefined ? {} : { prismRole: task.prismRole }),
   ...(task.outcomeCheck === undefined ? {} : { outcomeCheck: task.outcomeCheck }),
   ...(task.command === undefined ? {} : { command: task.command }),
 });
 
-/** Whether an agent-tool call sets any fork field. */
-const hasOutcomeCheckFields = (fields: ScheduledTaskOutcomeCheckUpdate) =>
+const hasForkFields = (fields: ScheduledTaskOutcomeCheckUpdate, creating = false) =>
   fields.checkCommand !== undefined ||
   fields.checkReason !== undefined ||
   fields.revertCheckVersion !== undefined ||
-  fields.role !== undefined ||
+  (fields.role !== undefined && (!creating || fields.role !== null)) ||
   fields.lane !== undefined ||
   fields.command !== undefined;
 
@@ -143,6 +154,14 @@ export class ScheduledTaskChecks extends Context.Service<
   }
 >()("t3/scheduledTaskChecks/ScheduledTaskChecks") {}
 
+class PendingRole extends Context.Reference<Pick<ScheduledTaskOutcomeCheckUpdate, "role" | "lane">>(
+  "t3/scheduledTaskChecks/PendingRole",
+  { defaultValue: () => ({}) },
+) {}
+
+const effectiveThreadId = (input: ScheduledTaskUpsertInput, existing?: ScheduledTask) =>
+  ScheduledTaskService.resolveThreadBinding(input, existing ?? null).threadId;
+
 /** The agent thread deleting a task through its tools, for the judged-thread guard; null otherwise. */
 class ScheduledTaskDeleteActor extends Context.Reference<ThreadId | null>(
   "t3/scheduledTaskChecks/ScheduledTaskDeleteActor",
@@ -155,7 +174,7 @@ const rethrowSql = <A, E, R>(effect: Effect.Effect<A, E | SqlError, R>) =>
 
 const unavailableHere = () =>
   new ScheduledTaskError({
-    message: "Outcome checks and command tasks are not available in this environment.",
+    message: "Outcome checks, Prism roles and command tasks are not available in this environment.",
   });
 
 /** The hooks where the service exists; otherwise every fork field is refused, never ignored. */
@@ -164,9 +183,9 @@ export const orRefuse = (
 ): ScheduledTaskChecks["Service"] =>
   Option.getOrElse(checks, () => ({
     schedule: (hook, save) => (input) =>
-      hasOutcomeCheckFields(hook.input) ? Effect.fail(unavailableHere()) : save(input),
+      hasForkFields(hook.input) ? Effect.fail(unavailableHere()) : save(input),
     update: (hook, save) => (input) =>
-      hasOutcomeCheckFields(hook.input) ? Effect.fail(unavailableHere()) : save(input),
+      hasForkFields(hook.input) ? Effect.fail(unavailableHere()) : save(input),
     delete: (_hook, remove) => remove,
     reconcile: Effect.void,
   }));
@@ -472,6 +491,37 @@ const makeEngine = Effect.gen(function* () {
         return yield* new ScheduledTaskCheckError({ message: "Target project not found." });
       return project.value.workspaceRoot;
     }),
+    recoverAcceptedWebhook: Effect.fn("ScheduledTaskChecks.recoverAcceptedWebhook")(
+      function* (
+        task,
+        deliveryId,
+      ): Effect.fn.Return<ScheduledTaskDispatchDecision | undefined, ScheduledTaskCheckError> {
+        const base = `scheduled-task:${task.id}:webhook:${deliveryId}`;
+        const initial = `${base}:initial-message`;
+        const receipts = yield* sql<{
+          command_id: string;
+          command_type: string;
+          aggregate_id: ThreadId;
+        }>`
+          SELECT command_id, command_type, aggregate_id FROM orchestration_command_receipts
+          WHERE command_id IN (${base}, ${initial}) AND status = 'accepted'
+        `.pipe(Effect.mapError(checkError("Could not read the webhook's receipts")));
+        const receipt = receipts.find((row) => row.command_id === base);
+        if (receipt?.command_type === "message.dispatch") return { _tag: "upstream" };
+        if (receipt?.command_type !== "thread.create") return undefined;
+        if (task.threadId !== null) {
+          // The first launch bound its thread before the pending delivery could finish.
+          return receipts.some((row) => row.command_id === initial)
+            ? { _tag: "fork", dispatch: Effect.void }
+            : undefined;
+        }
+        const shell = yield* shellOf(receipt.aggregate_id);
+        return {
+          _tag: "upstream",
+          role: shell === null ? undefined : { modelSelection: shell.modelSelection },
+        };
+      },
+    ),
     role: Effect.fn("ScheduledTaskChecks.role")(function* (state, task, threadId) {
       if (state.role === null) return null;
       const launching = threadId === null;
@@ -493,6 +543,7 @@ const makeEngine = Effect.gen(function* () {
           // Validate new launches before dispatch. Posts retain their existing model.
           ...(launching
             ? {
+                inherited: task.modelSelection,
                 validate: (selection: ModelSelection) =>
                   Prism.validateLaunchSelection(selection, task.bare !== undefined).pipe(
                     Effect.provideService(ProviderAdapterRegistryV2, adapters),
@@ -573,11 +624,15 @@ function withoutCommandOutput(task: ScheduledTask): ScheduledTask {
 function withForkState(task: ScheduledTask, state: CheckState | undefined): ScheduledTask {
   if (state === undefined) return task;
   const status = checkedRunStatus(state);
+  const prismRole = prismRoleSummary(state);
   return {
     ...task,
     ...(state.kind === "command"
       ? { command: commandSummary(state) }
-      : { outcomeCheck: outcomeCheckSummary(state) }),
+      : {
+          outcomeCheck: outcomeCheckSummary(state),
+          ...(prismRole === undefined ? {} : { prismRole }),
+        }),
     ...(status === null ? {} : { lastRunStatus: status.status, lastRunError: status.error }),
   };
 }
@@ -620,6 +675,7 @@ const decoratedLayer = Layer.effect(
   Effect.gen(function* () {
     const inner = yield* ScheduledTaskService.ScheduledTaskService;
     const { runs, changes, sql } = yield* Engine;
+    const crypto = yield* SecureRandom.SecureRandom;
     const withSql = <A, E>(effect: Effect.Effect<A, E, SqlClient.SqlClient>) =>
       Effect.provideService(effect, SqlClient.SqlClient, sql);
     const awaitCheckedRunPass = Effect.fn("ScheduledTaskChecks.awaitCheckedRunPass")(function* (
@@ -722,6 +778,7 @@ const decoratedLayer = Layer.effect(
       function* (
         input: ScheduledTaskUpsertInput,
         options?: Parameters<ScheduledTaskService.ScheduledTaskService["Service"]["upsert"]>[1],
+        settings?: ScheduledTaskOutcomeCheckUpdate,
       ) {
         const mutation = yield* MutationReceipts.CurrentMutation;
         if (
@@ -741,21 +798,32 @@ const decoratedLayer = Layer.effect(
           input.id === undefined ? undefined : tasks.find((task) => task.id === input.id);
         const state =
           input.id === undefined
-            ? undefined
-            : (yield* states.pipe(Effect.mapError(toTaskError(input.id)))).get(input.id);
-        if (state !== undefined && input.schedule.type === "webhook")
-          return yield* refused(
-            "Webhook tasks cannot have an outcome check, a Prism role or a shell command.",
-            input.id,
-          );
-        // A first run can bind a restricted task to the thread Prism launched for it.
+            ? null
+            : yield* withSql(readCheckState(input.id)).pipe(Effect.mapError(toTaskError(input.id)));
         if (
-          (state?.lane === "ui" || state?.role === "writer") &&
-          (input.threadId ?? null) !== null &&
-          input.threadId !== existing?.threadId
+          state !== null &&
+          (state.kind === "command" || activeCheck(state) !== undefined) &&
+          input.schedule.type === "webhook"
         )
           return yield* refused(
-            state.role === "writer"
+            "Webhook tasks cannot have an outcome check or a shell command.",
+            input.id,
+          );
+        if (settings?.command !== undefined && state?.kind !== "command")
+          return yield* refused("Only a command task has a shell command.", input.id);
+        if (settings?.role !== undefined && state?.kind === "command")
+          return yield* refused("Only an agent task can use a Prism role.", input.id);
+        const nextThreadId = effectiveThreadId(input, existing);
+        const next = effectiveRole(settings ?? (yield* PendingRole), state);
+        if ("error" in next) return yield* refused(next.error, input.id);
+        // A first run can bind a restricted task to the thread Prism launched for it.
+        if (
+          ((next.role === "worker" && next.lane === "ui") || next.role === "writer") &&
+          nextThreadId !== null &&
+          nextThreadId !== existing?.threadId
+        )
+          return yield* refused(
+            next.role === "writer"
               ? "A writer task must launch on a writing Color, so it cannot be bound to a thread."
               : "A ui lane task must launch its own thread on the ui lane's Colors, so it cannot be bound to a thread.",
             input.id,
@@ -800,37 +868,56 @@ const decoratedLayer = Layer.effect(
                 : chooseMinutes(schedule, busyMinutes(tasks, input.id, now), now);
           schedule = chosen === undefined ? requested : { ...requested, chosen };
         }
-        const save = inner
-          .upsert({ ...input, schedule }, options)
-          .pipe(
-            Effect.tap(() =>
-              existing?.enabled === false && input.enabled
-                ? PubSub.publish(changes, undefined).pipe(Effect.asVoid)
-                : Effect.void,
+        let extension = yield* MutationReceipts.DefinitionExtension;
+        if (
+          settings !== undefined &&
+          input.id !== undefined &&
+          (settings.command !== undefined ||
+            existing === undefined ||
+            (state?.role ?? null) !== next.role ||
+            (state?.lane ?? null) !== next.lane)
+        ) {
+          const taskId = input.id;
+          const prepare = withSql(
+            runs.prepareSave({
+              taskId,
+              projectId: input.projectId,
+              threadId: nextThreadId,
+              schedule,
+              fields: settings,
+              actor: "user",
+              actorThreadId: null,
+            }),
+          ).pipe(
+            Effect.map((commit) =>
+              withSql(commit).pipe(Effect.asVoid, Effect.mapError(toTaskError(taskId))),
+            ),
+            Effect.mapError(toTaskError(taskId)),
+          );
+          extension = { prepare };
+        }
+        if (input.id !== undefined && input.schedule.type === "fixed_time") {
+          // A newer save must not overwrite fields this merge read outside the transaction.
+          const taskId = input.id;
+          const unchanged = storedScheduleJson(taskId).pipe(
+            Effect.flatMap((current) =>
+              current === before
+                ? Effect.void
+                : Effect.fail(refused("The task changed while saving; try again.", taskId)),
             ),
           );
-        if (input.id === undefined || input.schedule.type !== "fixed_time")
-          return { task: yield* attach((yield* save).task) };
-        // The merge read the stored task outside upstream's transaction; inside it, a newer
-        // save refuses this one instead of overwriting fields it left out.
-        const taskId = input.id;
-        const unchanged = storedScheduleJson(taskId).pipe(
-          Effect.flatMap((current) =>
-            current === before
-              ? Effect.void
-              : Effect.fail(refused("The task changed while saving; try again.", taskId)),
-          ),
-        );
-        const outer = yield* MutationReceipts.DefinitionExtension;
-        const result = yield* save.pipe(
-          Effect.provideService(MutationReceipts.DefinitionExtension, {
+          extension = {
             prepare:
-              outer === undefined
+              extension === undefined
                 ? Effect.succeed(unchanged)
-                : outer.prepare.pipe(Effect.map((commit) => Effect.andThen(unchanged, commit))),
-          }),
-        );
-        return { task: yield* attach(result.task) };
+                : extension.prepare.pipe(Effect.map((commit) => Effect.andThen(unchanged, commit))),
+          };
+        }
+        const { task } = yield* inner
+          .upsert({ ...input, schedule }, options)
+          .pipe(Effect.provideService(MutationReceipts.DefinitionExtension, extension));
+        if (existing?.enabled === false && input.enabled) yield* PubSub.publish(changes, undefined);
+        return { task: yield* attach(task) };
       },
       Effect.catchTags({
         OrchestratorMcpFailure: (cause) =>
@@ -854,42 +941,31 @@ const decoratedLayer = Layer.effect(
         ),
       streamChanges: Stream.merge(inner.streamChanges ?? Stream.empty, Stream.fromPubSub(changes)),
       upsert: Effect.fn("ScheduledTaskChecks.upsert")(function* (request, options) {
-        const { shellCommand: command, ...input } = request;
+        const { shellCommand: command, prismRole, ...input } = request;
         if (command !== undefined) {
-          // Settings edits the command of an existing command task; agents use their tools.
-          const taskId = input.id;
-          const state =
-            taskId === undefined
-              ? undefined
-              : (yield* states.pipe(Effect.mapError(toTaskError(taskId)))).get(taskId);
-          if (taskId === undefined || state?.kind !== "command")
-            return yield* refused("Only a command task has a shell command.", taskId);
-          const prepare = withSql(
-            runs.prepareSave({
-              taskId,
-              projectId: input.projectId,
-              threadId: null,
-              schedule: input.schedule,
-              fields: { command },
-              actor: "user",
-              actorThreadId: null,
-            }),
-          ).pipe(
-            Effect.map((commit) =>
-              withSql(commit).pipe(Effect.asVoid, Effect.mapError(toTaskError(taskId))),
-            ),
-            Effect.mapError(toTaskError(taskId)),
-          );
-          return yield* runs.withTaskLock(
-            taskId,
-            upsertTask(input, options).pipe(
-              Effect.provideService(MutationReceipts.DefinitionExtension, {
-                prepare,
-              }),
-            ),
-          );
+          if (prismRole !== undefined)
+            return yield* refused(
+              "A command task runs a shell command and has no outcome check or role.",
+              input.id,
+            );
+          if (input.id === undefined)
+            return yield* refused("Only a command task has a shell command.", input.id);
+          return yield* runs.withTaskLock(input.id, upsertTask(input, options, { command }));
         }
-        return yield* upsertTask(input, options);
+        if (prismRole === undefined || (prismRole === null && input.id === undefined))
+          return yield* upsertTask(input, options);
+        const id =
+          input.id ??
+          (input.commandId !== undefined
+            ? ScheduledTaskService.scheduledTaskIdForCommand(input.commandId)
+            : ScheduledTaskId.make(`scheduled-task:${yield* crypto.uuidV4().pipe(Effect.orDie)}`));
+        const fields =
+          prismRole === null
+            ? { role: null }
+            : prismRole.role === "worker"
+              ? { ...prismRole, lane: prismRole.lane ?? DEFAULT_PRISM_LANE }
+              : prismRole;
+        return yield* runs.withTaskLock(id, upsertTask({ ...input, id }, options, fields));
       }),
       setEnabled: Effect.fn("ScheduledTaskService.ScheduledTaskService.setEnabled")((input) =>
         inner.setEnabled(input).pipe(
@@ -985,16 +1061,30 @@ const checksLayer = Layer.effect(
     yield* scheduler.register("scheduled-task-checks", reconcile);
     return ScheduledTaskChecks.of({
       schedule:
-        ({ input: fields, projectId, parent, bindToCurrentThread, scope }, save) =>
+        ({ input: requested, projectId, parent, bindToCurrentThread, scope }, save) =>
         (input) =>
           Effect.gen(function* () {
-            if (!hasOutcomeCheckFields(fields)) return yield* save(input);
+            const defaultFreshRole =
+              requested.command === undefined &&
+              requested.role === undefined &&
+              requested.lane === undefined &&
+              !bindToCurrentThread;
+            const fields = defaultFreshRole
+              ? { ...requested, role: "worker" as const, lane: DEFAULT_PRISM_LANE }
+              : requested;
+            if (!hasForkFields(fields, true)) return yield* save(input);
             // A retried call with the same request key reaches the same task.
-            const key =
-              fields.clientRequestId === undefined
-                ? yield* crypto.uuidV4().pipe(Effect.orDie)
-                : `${scope.requestNamespace}:${fields.clientRequestId}`;
-            const id = ScheduledTaskId.make(`scheduled-task:${key}`);
+            const id =
+              input.id ??
+              (input.commandId !== undefined
+                ? ScheduledTaskService.scheduledTaskIdForCommand(input.commandId)
+                : ScheduledTaskId.make(
+                    `scheduled-task:${
+                      fields.clientRequestId === undefined
+                        ? yield* crypto.uuidV4().pipe(Effect.orDie)
+                        : `${scope.requestNamespace}:${fields.clientRequestId}`
+                    }`,
+                  ));
             const prepare = withSql(
               runs.prepareSave({
                 taskId: id,
@@ -1014,6 +1104,7 @@ const checksLayer = Layer.effect(
             return yield* runs.withTaskLock(
               id,
               save({ ...input, id }).pipe(
+                Effect.provideService(PendingRole, fields),
                 Effect.provideService(MutationReceipts.DefinitionExtension, {
                   prepare,
                 }),
@@ -1080,7 +1171,7 @@ const checksLayer = Layer.effect(
                     runs.prepareSave({
                       taskId: current.id,
                       projectId,
-                      threadId: boundThread,
+                      threadId: effectiveThreadId(updated, current),
                       schedule: updated.schedule,
                       fields,
                       actor: parent?.thread.id ?? "agent",
@@ -1100,6 +1191,7 @@ const checksLayer = Layer.effect(
                   });
                 });
                 return yield* save(updated).pipe(
+                  Effect.provideService(PendingRole, fields),
                   Effect.provideService(MutationReceipts.DefinitionExtension, {
                     prepare,
                   }),

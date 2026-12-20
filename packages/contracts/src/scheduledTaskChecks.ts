@@ -185,8 +185,15 @@ export const ScheduledTaskCommand = Schema.Struct({
 });
 export type ScheduledTaskCommand = typeof ScheduledTaskCommand.Type;
 
+export const ScheduledTaskPrismRole = Schema.Struct({
+  role: PrismRole,
+  lane: Schema.optional(PrismLane),
+});
+export type ScheduledTaskPrismRole = typeof ScheduledTaskPrismRole.Type;
+
 /** Read-model fields spread into upstream's `ScheduledTask`. */
 export const ScheduledTaskForkFields = {
+  prismRole: Schema.optional(ScheduledTaskPrismRole),
   /** Present on tasks with an outcome check. */
   outcomeCheck: Schema.optional(ScheduledTaskOutcomeCheck),
   /** Present on command tasks. */
@@ -200,10 +207,8 @@ const CHECK_COMMAND =
 const CheckReason = TrimmedNonEmptyString.check(Schema.isMaxLength(2_000));
 const CHECK_REASON =
   "Why passing this check proves the task is done. Required with checkCommand or revertCheckVersion.";
-const Role = PrismRole.annotate({
-  description:
-    "Prism role whose kit and model list start each run, such as planner, worker or writer. Writer needs bindToCurrentThread false and uses only writing Colors. A role that Prism cannot place makes the run retry; it never falls back to another model.",
-});
+const ROLE =
+  "Prism role whose kit and model list start each run, such as planner, worker or writer. Writer needs bindToCurrentThread false and uses only writing Colors. A role that Prism cannot place makes the run retry; it never falls back to another model.";
 const Lane = PrismLane.annotate({
   description:
     "Lane for the worker role: easy, medium (default) or hard for difficulty, or ui for UI and frontend work, which runs only on the ui lane's Colors and so needs bindToCurrentThread false.",
@@ -212,11 +217,11 @@ const ShellCommand = TrimmedNonEmptyString.check(Schema.isMaxLength(8_000));
 const SHELL_COMMAND =
   "Run this shell command once per run with /bin/sh in the project root instead of starting an agent. Exit code 0 passes; anything else notifies. {date}, {run_id} and {task_id} are filled in. Cannot be combined with checkCommand or role.";
 
-/** Optional fields on `schedule_task`. Webhook tasks cannot have them. */
+/** Optional fields on `schedule_task`. */
 export const ScheduledTaskOutcomeCheckCreateFields = {
   checkCommand: Schema.optional(CheckCommand).annotateKey({ description: CHECK_COMMAND }),
   checkReason: Schema.optional(CheckReason).annotateKey({ description: CHECK_REASON }),
-  role: Schema.optional(Role),
+  role: Schema.optional(Schema.NullOr(PrismRole)).annotate({ description: ROLE }),
   lane: Schema.optional(Lane),
   command: Schema.optional(ShellCommand).annotateKey({ description: SHELL_COMMAND }),
 };
@@ -233,6 +238,7 @@ export const ScheduledTaskOutcomeCheckUpdateFields = {
 
 /** Fork fields spread into upstream's `ScheduledTaskUpsertInput`, which Settings saves through. */
 export const ScheduledTaskUpsertForkFields = {
+  prismRole: Schema.optional(Schema.NullOr(ScheduledTaskPrismRole)),
   /**
    * A command task's new shell command; omitted keeps it. Named apart from the read model's
    * `command` so a task spread into an upsert never sends it. A task's kind never changes.

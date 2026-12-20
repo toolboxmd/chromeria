@@ -12,6 +12,7 @@ import {
   forkScheduleLabel,
   forkTaskSummary,
   outcomeCheckLabel,
+  prismRoleLabel,
   scheduledTaskFrequency,
   scheduledTaskFrequencyGroups,
   scheduledTaskRunsStale,
@@ -21,6 +22,12 @@ import {
 } from "./scheduledTaskFork.ts";
 
 describe("fork schedule labels", () => {
+  it("shows a lane only for workers, including the default lane", () => {
+    expect(prismRoleLabel({ role: "worker" })).toBe("Prism · Worker (Medium)");
+    expect(prismRoleLabel({ role: "worker", lane: "ui" })).toBe("Prism · Worker (UI)");
+    expect(prismRoleLabel({ role: "computer-use" })).toBe("Prism · Computer use");
+  });
+
   it("show a one-shot's instant in the viewer's zone", () => {
     const label = forkScheduleLabel(
       { type: "once", at: "2026-10-08T12:00:00Z" },
