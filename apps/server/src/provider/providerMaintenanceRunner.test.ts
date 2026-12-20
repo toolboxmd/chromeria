@@ -408,8 +408,10 @@ describe("providerMaintenanceRunner", () => {
         }),
       );
       yield* drop;
-      yield* drop;
       assert.equal(calls, 1);
+      yield* TestClock.adjust("30 minutes");
+      yield* drop;
+      assert.equal(calls, 2);
       yield* sweep;
       assert.deepStrictEqual(installed, ["native-agent"]);
       assert.strictEqual((yield* registry.getProviders)[1]?.updateState?.status, "failed");

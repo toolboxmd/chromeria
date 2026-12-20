@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 
 import { promachosMultipleModelSelections } from "@t3tools/client-runtime/promachos/start";
 
+import { pickHomeProject } from "../../homeDraft";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useClientSettings } from "../../hooks/useSettings";
@@ -170,26 +171,22 @@ export function usePromachosHome(active = true): {
   };
 }
 
-/**
- * The project the landing page starts a draft in, from the projects most recent first. In
- * Promachos mode it is the home, so a discarded draft or a remembered conversation that is gone
- * leaves the user in his chats. In Code it is the first project outside the home, whose drafts
- * the Code list shows.
- */
-export function usePromachosLanding<T extends { environmentId: EnvironmentId; id: ProjectId }>(
-  projects: ReadonlyArray<T>,
+type LandingInput = Parameters<typeof pickHomeProject>[0];
+
+export function pickCodeLanding(input: LandingInput, refs: ReadonlyArray<ScopedProjectRef>) {
+  const projects = input.projects.filter(
+    (project) => !isInPromachosHome(scopeProjectRef(project.environmentId, project.id), refs),
+  );
+  return pickHomeProject({ ...input, projects }) ?? pickHomeProject(input);
+}
+
+export function usePromachosLanding(
+  input: LandingInput,
 ): { environmentId: EnvironmentId; id: ProjectId } | null {
   const [enabled] = usePromachosMode();
   const { start, refs } = usePromachosHome();
   if (enabled && start !== null) return { environmentId: start.environmentId, id: start.projectId };
-  return (
-    projects.find(
-      (project) =>
-        !isInPromachosHome({ environmentId: project.environmentId, projectId: project.id }, refs),
-    ) ??
-    projects[0] ??
-    null
-  );
+  return pickCodeLanding(input, refs);
 }
 
 /** The home's projects as `environmentId:projectId` keys, as the sidebar keys its drafts. */
