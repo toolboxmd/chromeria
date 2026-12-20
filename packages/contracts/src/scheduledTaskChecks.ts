@@ -226,9 +226,31 @@ export const ScheduledTaskOutcomeCheckCreateFields = {
   command: Schema.optional(ShellCommand).annotateKey({ description: SHELL_COMMAND }),
 };
 
-/** Optional fields on `update_scheduled_task`. A task's kind never changes. */
+/**
+ * Optional fields on `update_scheduled_task`. A task's kind never changes. Descriptions stay short
+ * because `schedule_task` carries the full guidance and both tool lists ship to every agent.
+ */
 export const ScheduledTaskOutcomeCheckUpdateFields = {
-  ...ScheduledTaskOutcomeCheckCreateFields,
+  checkCommand: Schema.optional(CheckCommand).annotateKey({
+    description: "New post-run check, as on schedule_task: exit code 0 means done.",
+  }),
+  checkReason: Schema.optional(CheckReason).annotateKey({
+    description:
+      "Why the new or reverted check proves the task is done. Required with checkCommand or revertCheckVersion.",
+  }),
+  role: Schema.optional(Schema.NullOr(PrismRole)).annotate({
+    description:
+      "Prism role for each run, as on schedule_task; null pins a fixed model. writer needs bindToCurrentThread false.",
+  }),
+  lane: Schema.optional(
+    PrismLane.annotate({
+      description:
+        "Worker lane: easy, medium, hard or ui, as on schedule_task. ui needs bindToCurrentThread false.",
+    }),
+  ),
+  command: Schema.optional(ShellCommand).annotateKey({
+    description: "New shell command for a command task.",
+  }),
   revertCheckVersion: Schema.optional(
     PositiveInt.annotate({
       description: "Make an earlier check version active again, as a new version.",
