@@ -75,9 +75,9 @@ export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (seen: Seen
       .pipe(Effect.ignore);
     // A dropped update puts back the state it replaced, so only a finished attempt counts.
     const after = (yield* registry.getProviders).find((p) => p.instanceId === instanceId);
+    release.installAt = now + DAY_MS;
     if (after?.updateState?.finishedAt !== finishedAt) {
       release.attempts += 1;
-      release.installAt = now + DAY_MS;
     } else {
       skippedInstallations.add(installation);
     }

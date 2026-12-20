@@ -203,6 +203,9 @@ async function recordingMicrophone() {
         createMediaStreamSource() {
           return { connect() {}, disconnect() {} };
         }
+        suspend = async () => {
+          this.state = "suspended";
+        };
         resume = async () => {
           this.state = "running";
           this.dispatchEvent(new Event("statechange"));

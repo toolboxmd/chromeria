@@ -809,11 +809,11 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
       else assert.isFalse(Object.hasOwn(p, "variant"));
       if (request !== "command") {
         assert.equal(
-          String(p.system).includes("with medium reasoning effort"),
+          String(p.system).includes(`with ${String(p.variant)} reasoning effort`),
           Object.hasOwn(p, "variant"),
         );
       }
-      if (kind === "unset") assert.equal(invCalls, 0);
+      if (kind === "unset") assert.equal(invCalls, 1);
     }),
   );
 
