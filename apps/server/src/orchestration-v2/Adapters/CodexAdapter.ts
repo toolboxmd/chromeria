@@ -6818,6 +6818,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               };
               return;
             }
+            markUsageStreamBroken(context);
             const updatedAt = yield* DateTime.now;
             const previous = (yield* Ref.get(providerRetries)).get(context.providerTurnId);
             const progress = parseCodexRetryProgress(payload.error.message);

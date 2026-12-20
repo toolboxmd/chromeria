@@ -88,10 +88,8 @@ import {
   useThreadHasSubagents,
 } from "../../state/entities";
 import {
-  useEnvironmentConnected,
   useEnvironmentLabel,
   useConnectedEnvironmentIds,
-  useEnvironment,
   useEnvironmentProvidersIgnoringCheckedAt,
 } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";

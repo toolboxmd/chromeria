@@ -319,7 +319,6 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
   type ThreadShellOptions,
-  isSteerTurnItem,
 } from "./ProjectionStore.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -4901,7 +4900,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         ];
         // Nobody can resend a wake, so only a person's steer gets the notice.
-        yield* writeSystemEvents(item.type === "notification" ? dropped.slice(0, 1) : dropped);
+        yield* writeSystemEvents(dropped);
         continue;
       }
       // The message's first steer effect recorded which runs were queued before it was sent; a

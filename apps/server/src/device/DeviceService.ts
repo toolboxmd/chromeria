@@ -1637,19 +1637,21 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     );
     // Readiness can wait while authority changes; recheck before the device action.
     yield* recheckAction;
-    yield* ready.devices.shutdown({ id: deviceId, platform });
-    yield* Effect.forEach(closing, forgetCommandSession, { discard: true });
-    yield* publish((state) => ({
-      ...state,
-      sessions: ending
-        ? state.sessions.filter((session) => !ending.includes(session))
-        : state.sessions,
-      devices: state.devices.map((device) =>
-        device.hostId === ready.hostId && device.id === deviceId
-          ? { ...device, booted: false }
-          : device,
-      ),
-    }));
+    const shutdown = ready.devices.shutdown({ id: deviceId, platform });
+    const retire = Effect.gen(function* () {
+      yield* Effect.forEach(closing, forgetCommandSession, { discard: true });
+      yield* publish((state) => ({
+        ...state,
+        sessions: ending
+          ? state.sessions.filter((session) => !ending.includes(session))
+          : state.sessions,
+        devices: state.devices.map((device) =>
+          device.hostId === ready.hostId && device.id === deviceId
+            ? { ...device, booted: false }
+            : device,
+        ),
+      }));
+    });
     yield* (ending ? shutdownWithLaunchers(ending, shutdown) : shutdown).pipe(
       Effect.onExitIf(Exit.isSuccess, () => Effect.asVoid(retire)),
     );
@@ -2089,7 +2091,6 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           }
         }
         yield* Effect.forEach(ending, retireCommandSession, { discard: true });
-        if (input.shutdown) yield* releaseLaunchers(ending);
         const shutdownTargets: Array<{
           readonly session: DeviceSession;
           readonly ready: DeviceReadiness;
@@ -2141,7 +2142,16 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         // Stop mirrors before shutdown while the device is still online.
         const stoppedMirrors = yield* stopUnusedAndroidMirrors(mirrorCandidates, remainingSessions);
         for (const target of shutdownTargets) {
-          yield* shutdownDevice(target.ready, target.session.deviceId, target.session.platform);
+          yield* shutdownDevice(
+            target.ready,
+            target.session.deviceId,
+            target.session.platform,
+            ending.filter(
+              (session) =>
+                session.hostId === target.session.hostId &&
+                session.deviceId === target.session.deviceId,
+            ),
+          );
           pendingMirrorCleanups.delete(target.key);
           const targetHost = hosts.get(target.session.hostId);
           if (targetHost) clearUnconfirmedAndroidStartup(targetHost, target.session.deviceId);

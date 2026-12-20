@@ -149,12 +149,12 @@ function PendingSecretRequestForm(props: {
   const inputRefs = useRef<Array<SecretTextInputHandle | null>>([]);
   const fill = useEffectEvent((value: string) => {
     if (inFlight.current || source !== null) return false;
-    const input = inputs.find(
-      (candidate) => candidate.secret && !secretRequestValue(values, candidate.key),
+    const input = fields.find(
+      (candidate) => candidate.secret !== false && !values.get(candidate.name)?.trim(),
     );
     if (!input) return false;
     setError(null);
-    setValues((current) => ({ ...current, [input.key]: value }));
+    setValues((current) => new Map(current).set(input.name, value));
     return true;
   });
   const requestKey = `${props.environmentId}\u0000${item.threadId}`;
