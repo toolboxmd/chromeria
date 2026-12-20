@@ -283,7 +283,7 @@ it.effect.each([
         configure: Effect.void,
       }),
       Layer.mock(DesktopAppActivation.DesktopAppActivation, { start: Effect.void }),
-      Layer.mock(DesktopLifecycle.DesktopLifecycle, { register: Effect.void }),
+      Layer.mock(DesktopLifecycle.DesktopLifecycle, { register: () => Effect.void }),
       Layer.mock(DesktopLinuxUrlHandler.DesktopLinuxUrlHandler, { register: Effect.void }),
       Layer.mock(DesktopClerk.DesktopClerk, { configure: () => Effect.void }),
       Layer.succeed(DesktopClockFormat.DesktopClockFormat, { hourCycle: undefined }),
