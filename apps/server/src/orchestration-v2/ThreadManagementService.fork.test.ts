@@ -558,8 +558,9 @@ it.effect.each([
                   ),
                 }) as unknown as OrchestrationV2ThreadProjection,
             ),
-          dispatch: (command) =>
+          settleThreadIfUnchanged: (input) =>
             Effect.gen(function* () {
+              const command = { ...input, type: "thread.settle" as const };
               if (followUp !== "none" && !pendingCheck && !raced) {
                 raced = true;
                 rejectedCommandId = command.commandId;
@@ -578,7 +579,7 @@ it.effect.each([
                 });
               }
               dispatched.push(command.type);
-              return { sequence: 1, storedEvents: [] } as never;
+              return "settled" as const;
             }),
         }),
       ),
