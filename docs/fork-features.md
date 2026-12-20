@@ -642,7 +642,14 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/cli/doctor.test.ts",
     "apps/server/src/cloud/bootService.test.ts"
   ],
-  "sharedFiles": [],
+  "sharedFiles": [
+    "apps/server/src/orchestration-v2/ProjectionStore.ts",
+    "apps/web/src/components/chat/MessagesTimeline.logic.test.ts",
+    "apps/web/src/session-logic.ts",
+    "packages/client-runtime/src/work-log/presentation.ts",
+    "packages/client-runtime/src/work-log/threadFeed.ts",
+    "packages/client-runtime/src/work-log/threadFeed.test.ts"
+  ],
   "keywords": [
     "chromeria-v2.sqlite",
     "reconcileShells",
