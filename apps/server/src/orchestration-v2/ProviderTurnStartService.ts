@@ -1035,6 +1035,9 @@ export const layer: Layer.Layer<
         const policyPaths = workspace?.folders.map((folder) => folder.path) ?? [];
         if (cwd !== null) policyPaths.push(cwd);
         if (policyPaths.some((folder) => !sharedPaths.has(folder))) {
+          const current = yield* projectionStore.getRun(threadId, runId);
+          if (current?.activeAttemptId !== run.activeAttemptId || current?.status !== "starting")
+            return;
           return { retryCheckout: { thread: projection.thread, policyPaths } };
         }
       }
