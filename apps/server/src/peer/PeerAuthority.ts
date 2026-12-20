@@ -207,6 +207,11 @@ export const Exchange = Schema.Struct({
 });
 export const ExchangeResult = Schema.Struct({ frames: Schema.Array(Frame), cursor: Schema.Number });
 export type Exchange = typeof Exchange.Type;
+export interface DirectReturn {
+  readonly taskId: PeerReturnPair["taskId"];
+  readonly directRequestId: string;
+  readonly acknowledge: (result: unknown) => Effect.Effect<void, OrchestratorMcpFailure>;
+}
 const ReturnReceipt = OrchestratorMcpThreadSendResult;
 const json = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeSecretOrigin = Schema.decodeUnknownEffect(RemoteSecretOrigin);
@@ -484,7 +489,10 @@ export class PeerAuthority extends Context.Service<
         clientRequestId?: string;
         replayOnly?: boolean;
       },
-    ) => Effect.Effect<typeof ReturnReceipt.Type | undefined, OrchestratorMcpFailure>;
+    ) => Effect.Effect<
+      typeof ReturnReceipt.Type | DirectReturn | undefined,
+      OrchestratorMcpFailure
+    >;
     readonly registerPair: (
       envelope: PeerAuthorityEnvelope,
       pair: PeerReturnPair,
@@ -1099,6 +1107,15 @@ const make = Effect.gen(function* () {
       ),
     );
   });
+  const recordAnswer = Effect.fn("PeerAuthority.recordAnswer")(function* (
+    sessionId: string,
+    answer: typeof Answer.Type,
+  ) {
+    yield* sql`UPDATE peer_control_frames SET answer_json = ${json(answer.result)} WHERE id = ${answer.id} AND session_id = ${sessionId} AND answer_json IS NULL`.pipe(
+      Effect.mapError(unavailable),
+    );
+    yield* wake(`frame:${answer.id}`);
+  });
   const exchange: PeerAuthority["Service"]["exchange"] = Effect.fn("PeerAuthority.exchange")(
     function* (scope, input, transport = "poll") {
       if (input.answers.length > 32) return yield* denied("Too many peer control answers.");
@@ -1113,10 +1130,7 @@ const make = Effect.gen(function* () {
           yield* wake(`frame:${answer.id}`);
           continue;
         }
-        yield* sql`UPDATE peer_control_frames SET answer_json = ${json(answer.result)} WHERE id = ${answer.id} AND session_id = ${sessionId} AND answer_json IS NULL`.pipe(
-          Effect.mapError(unavailable),
-        );
-        yield* wake(`frame:${answer.id}`);
+        yield* recordAnswer(sessionId, answer);
       }
       const skipTransientDelivery = input.wait === false && input.answers.length > 0;
       if (!skipTransientDelivery && transport === "poll" && mailbox !== undefined) {
@@ -4758,14 +4772,44 @@ const make = Effect.gen(function* () {
     const requestId = input.clientRequestId ?? (yield* crypto.uuidV4().pipe(Effect.orDie));
     const noticeIdentity = yield* hash({ pair, requestId });
     const id = `return:${noticeIdentity}`;
-    // A v1 notice may already have committed before the parent advertised direct delivery.
-    if (
-      input.replayOnly &&
-      (yield* sql`SELECT 1 FROM peer_control_frames WHERE id=${id} AND session_id=${record.sessionId}`.pipe(
+    const frame: Frame = {
+      id,
+      body: {
+        type: "return",
+        pair,
+        senderRunId,
+        requestId,
+        text: input.text,
+        mode: input.mode ?? "auto",
+      },
+    };
+    if (input.replayOnly) {
+      const [stored] = yield* sql<{
+        frame_json: string;
+        answer_json: string | null;
+      }>`SELECT frame_json,answer_json FROM peer_control_frames WHERE id=${id} AND session_id=${record.sessionId}`.pipe(
         Effect.mapError(unavailable),
-      )).length === 0
-    )
-      return undefined;
+      );
+      if (stored === undefined) return undefined;
+      if (stored.frame_json !== json(frame))
+        return yield* denied("The control request identity was reused with changed input.");
+      // A missing acknowledgment can also mean the parent committed before disconnecting.
+      if (stored.answer_json === null) {
+        const sessionId = record.sessionId;
+        const directRequestId = `peer-return:${noticeIdentity}`;
+        return {
+          taskId: pair.taskId,
+          directRequestId,
+          acknowledge: Effect.fn("PeerAuthority.acknowledgeDirectReturn")(function* (
+            result: unknown,
+          ) {
+            const receipt = yield* decodeReceipt(result).pipe(Effect.mapError(unavailable));
+            if (receipt.messageId !== directRequestId) return yield* unavailable();
+            yield* recordAnswer(sessionId, { id, result: { ok: true, value: receipt } });
+          }),
+        };
+      }
+    }
     const pending = {
       threadId: pair.parentThreadId,
       messageId: MessageId.make(`peer-return:${noticeIdentity}`),
@@ -4774,21 +4818,7 @@ const make = Effect.gen(function* () {
       status: "queued",
       delivery: "pending",
     };
-    const value = yield* ask(
-      record.sessionId,
-      {
-        id,
-        body: {
-          type: "return",
-          pair,
-          senderRunId,
-          requestId,
-          text: input.text,
-          mode: input.mode ?? "auto",
-        },
-      },
-      pending,
-    );
+    const value = yield* ask(record.sessionId, frame, pending);
     return yield* decodeReceipt(value).pipe(Effect.mapError(unavailable));
   });
   const verifyTask: (

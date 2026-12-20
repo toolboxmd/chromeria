@@ -17,64 +17,66 @@ import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { clientModeCeiling, intersectModes } from "../mcp/McpInvocationContext.ts";
 import { readThread, unavailable, type Caller } from "../mcp/threadAccess.ts";
 
-/** Verified subagent ancestry uses local edges and authenticated delegation pairs. */
+// Only native subagent edges connect a local descendant to the returned remote job.
+export const pendingRoot = Effect.fn("childThreads.pendingRoot")(function* (
+  threads: Caller["threads"],
+  targetId: ThreadId,
+  callerId?: ThreadId,
+) {
+  const seen = new Set<ThreadId>();
+  let id = targetId;
+  while (!seen.has(id) && seen.size < 256) {
+    seen.add(id);
+    const shell = yield* threads.getThreadShell(id);
+    if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) return;
+    if (
+      shell.id === callerId ||
+      shell.lineage.relationshipToParent !== "subagent" ||
+      shell.lineage.parentThreadId === null
+    )
+      return shell;
+    id = shell.lineage.parentThreadId;
+  }
+}, Effect.mapError(unavailable));
+
 export const isCallerAncestor = Effect.fn("childThreads.isCallerAncestor")(function* (
   context: Caller,
   targetId: ThreadId,
 ) {
-  const sender =
-    context.scope.client?.linked === true ? context.scope.client.senderThread : undefined;
-  if (
-    sender === undefined &&
-    context.scope.client?.linked &&
-    context.scope.authority !== undefined
-  ) {
-    // v1 clients and relays identify the original actor only through the envelope.
+  const client = context.scope.client;
+  const sender = client?.linked ? client.senderThread : undefined;
+  const local = sender === undefined ? context.caller?.id : undefined;
+  if (local === targetId) return false;
+  const root = yield* pendingRoot(context.threads, targetId, local);
+  if (root === undefined) return false;
+  if (root.id === local) return true;
+  const parent = root.delegatedFrom;
+  if (client?.linked) {
+    if (
+      sender !== undefined &&
+      root.linkOrigin?.sessionId === client.sessionId &&
+      parent?.environmentId === sender.environmentId &&
+      parent.threadId === sender.threadId
+    )
+      return true;
+    // v1 clients omitted the sender, or named an ancestor above the delegating thread.
+    if (context.scope.authority === undefined) return false;
     const authority = yield* Effect.serviceOption(PeerAuthority);
     return (
       Option.isSome(authority) &&
       (yield* authority.value.pendingActor(context.scope, targetId)) !== undefined
     );
   }
-  if (sender === undefined && (context.caller === undefined || context.caller.id === targetId))
-    return false;
-  const seen = new Set<ThreadId>();
-  let id = targetId;
-  while (!seen.has(id) && seen.size < 256) {
-    seen.add(id);
-    const shell = yield* context.threads.getThreadShell(id);
-    if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) return false;
-    if (sender === undefined && context.caller?.id === id) return true;
-    if (
-      shell.lineage.relationshipToParent === "subagent" &&
-      shell.lineage.parentThreadId !== null
-    ) {
-      id = shell.lineage.parentThreadId;
-      continue;
-    }
-    const parent = shell.delegatedFrom;
-    if (parent === undefined) return false;
-    if (sender !== undefined)
-      return (
-        shell.linkOrigin?.sessionId === context.scope.client?.sessionId &&
-        parent.environmentId === sender.environmentId &&
-        parent.threadId === sender.threadId
-      );
-    if (context.caller === undefined) return false;
-    // A subagent can delegate back to its parent's environment.
-    const { subagents } = yield* context.threads.getThreadRecords(
-      context.caller.id,
-      ["subagents"],
-      { delegationEdgesOnly: true },
-    );
-    return subagents.some(
-      (t) =>
-        t.remoteChild?.environmentId === parent.environmentId &&
-        t.remoteChild.threadId === parent.threadId,
-    );
-  }
-  return false;
-}, Effect.mapError(unavailable));
+  if (local === undefined || parent === undefined) return false;
+  const { subagents } = yield* context.threads
+    .getThreadRecords(local, ["subagents"], { delegationEdgesOnly: true })
+    .pipe(Effect.mapError(unavailable));
+  return subagents.some(
+    (t) =>
+      t.remoteChild?.environmentId === parent.environmentId &&
+      t.remoteChild.threadId === parent.threadId,
+  );
+});
 
 /**
  * An ancestor with running work, or with any activity this recently, keeps

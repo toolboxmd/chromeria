@@ -438,6 +438,7 @@ const make = Effect.gen(function* () {
           }
         }
       }
+      let directReturn: PeerAuthority.DirectReturn | undefined;
       const legacy =
         Option.isSome(authority) &&
         (oneWayReturn ||
@@ -462,7 +463,8 @@ const make = Effect.gen(function* () {
             ? { clientRequestId: args.clientRequestId }
             : {}),
         });
-        if (returned !== undefined)
+        if (returned !== undefined && "directRequestId" in returned) directReturn = returned;
+        else if (returned !== undefined)
           return yield* Schema.decodeEffect(success as Schema.Decoder<unknown>)(returned).pipe(
             Effect.mapError(unavailable),
           );
@@ -1182,10 +1184,9 @@ const make = Effect.gen(function* () {
         );
       }
       if (typeof args.clientRequestId === "string") {
-        args.clientRequestId = yield* scopedRequestId(
-          requestNamespace(scope),
-          args.clientRequestId,
-        );
+        args.clientRequestId =
+          directReturn?.directRequestId ??
+          (yield* scopedRequestId(requestNamespace(scope), args.clientRequestId));
       }
       const link = Option.isSome(authority)
         ? yield* links.get(environmentId).pipe(Effect.mapError(unavailable))
@@ -1351,7 +1352,7 @@ const make = Effect.gen(function* () {
                     : toolName === "t3_thread_send" &&
                         caller.caller?.delegatedFrom?.environmentId === environmentId &&
                         caller.caller.delegatedFrom.threadId === args.threadId
-                      ? caller.caller.linkOrigin?.taskId
+                      ? (directReturn?.taskId ?? caller.caller.linkOrigin?.taskId)
                       : undefined,
               }
             : { authority: envelope }),
@@ -1375,6 +1376,7 @@ const make = Effect.gen(function* () {
               ),
           }),
         );
+      if (directReturn !== undefined) yield* directReturn.acknowledge(result);
       if (envelope !== undefined && options?.pair !== undefined && Option.isSome(authority)) {
         const child = yield* decodeLaunchedChild(result).pipe(Effect.mapError(unavailable));
         yield* authority.value.registerPair(envelope, {

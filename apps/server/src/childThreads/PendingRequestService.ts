@@ -29,7 +29,12 @@ import {
   unavailable,
 } from "../mcp/threadAccess.ts";
 import { assertSameLink } from "../mcp/linkOrigin.ts";
-import { isCallerAncestor, readPendingRequest, pendingSubtree } from "./pendingRequests.ts";
+import {
+  isCallerAncestor,
+  readPendingRequest,
+  pendingRoot,
+  pendingSubtree,
+} from "./pendingRequests.ts";
 import { PeerForwarding } from "../peer/PeerForwarding.ts";
 import * as Tools from "../mcp/toolkits/thread/tools.ts";
 import { CurrentRequest, CommandIndex, McpRequestReceipts } from "../mcp/McpRequestReceipts.ts";
@@ -211,17 +216,18 @@ const make = Effect.gen(function* () {
     const root = input.threadId ?? caller.caller?.id;
     if (root === undefined) return yield* denied();
     if (input.requestTarget !== undefined) {
+      const here = caller.scope.environmentId;
+      const hop = input.requestRoute?.[0] ?? input.requestTarget;
       if (
-        (input.requestTarget.environmentId !== caller.scope.environmentId ||
+        (hop.environmentId !== here ||
+          input.requestTarget.environmentId !== here ||
           input.requestTarget.threadId !== root) &&
         caller.caller?.id !== root &&
         !(yield* isCallerAncestor(caller, root))
       )
         return yield* denied();
       const { seen, tasks } = yield* pendingSubtree(threads, root);
-      const here = caller.scope.environmentId;
-      if (input.requestTarget.environmentId !== here) {
-        const hop = input.requestRoute?.[0] ?? input.requestTarget;
+      if (hop.environmentId !== here) {
         const task = tasks.find(
           (task) =>
             task.remoteChild?.environmentId === hop.environmentId &&
@@ -237,7 +243,8 @@ const make = Effect.gen(function* () {
           task.threadId,
         ).pipe(Effect.provideService(PendingRequestRelay, task.threadId));
       }
-      if (!seen.has(input.requestTarget.threadId)) return yield* denied();
+      if (input.requestTarget.environmentId !== here || !seen.has(input.requestTarget.threadId))
+        return yield* denied();
     }
     const target = input.requestTarget?.threadId ?? root;
     const context = yield* readPendingRequest(
@@ -408,18 +415,21 @@ const make = Effect.gen(function* () {
         task.remoteChild.launch.linkIdentity,
         input.parentThreadId,
       );
-      if (input.requestTarget.environmentId === here) {
-        const target = yield* threads
-          .getThreadShell(input.requestTarget.threadId)
-          .pipe(Effect.mapError(unavailable));
+      const hop = input.requestRoute?.[0];
+      if (
+        input.requestTarget.environmentId === here &&
+        (hop === undefined || (hop.environmentId === here && input.requestRoute?.length === 1))
+      ) {
+        const root = yield* pendingRoot(threads, input.requestTarget.threadId);
         if (
-          target?.delegatedFrom?.environmentId !== task.remoteChild.environmentId ||
-          target.delegatedFrom.threadId !== task.remoteChild.threadId
+          root?.delegatedFrom?.environmentId !== task.remoteChild.environmentId ||
+          root.delegatedFrom.threadId !== task.remoteChild.threadId ||
+          (hop !== undefined && hop.threadId !== root.id)
         )
           return yield* denied();
         perform = execute(
           {
-            threadId: target.id,
+            threadId: input.requestTarget.threadId,
             requestId: input.requestId,
             ...(operation.type === "read" ? {} : { expectedRevision: operation.expectedRevision }),
           },

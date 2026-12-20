@@ -687,6 +687,66 @@ it.live(
             (message) => message.text === "Which color?\nSilver",
           ),
         ).toHaveLength(1);
+        yield* Ref.set(a.descriptor, descriptorOf(a.environmentId, "A"));
+        yield* Ref.set(b.descriptor, descriptorOf(b.environmentId, "B"));
+        const c = yield* makeNode(descriptorOf("pending369-human-c", "C"), "disk", {
+          attachmentRequests: true,
+        });
+        yield* linkTo(b.links, c, "full-access");
+        yield* linkTo(c.links, a, "full-access");
+        const middle = yield* delegate(b, c, child.childId, "pending369-middle");
+        yield* activate(c, middle.childId);
+        const returned = yield* delegate(c, a, middle.childId, "pending369-return-from-c");
+        yield* activate(a, returned.childId);
+        for (const root of [back.childId, returned.childId]) {
+          const spawned = yield* nativeCall(a, root, "delegate_task", {
+            task: "Ask locally",
+            target: {
+              projectId: a.project.id,
+              providerInstanceId: instanceId,
+              model: selection.model,
+            },
+            mode: "async",
+            clientRequestId: "nested-return",
+          });
+          expect(spawned.isError, json(spawned.content)).not.toBe(true);
+          const nested = yield* decodePending369LocalTask(spawned.structuredContent);
+          if (!("childThreadId" in nested) || nested.childThreadId === null)
+            return yield* Effect.die("Missing local child");
+          yield* activate(a, nested.childThreadId);
+          const route = [
+            ...(root === back.childId
+              ? []
+              : [{ environmentId: c.environmentId, threadId: middle.childId }]),
+            { environmentId: a.environmentId, threadId: root },
+          ];
+          const nestedBase = {
+            ...base,
+            requestId: yield* seedPending369(a, nested.childThreadId),
+            requestTarget: { environmentId: a.environmentId, threadId: nested.childThreadId },
+            requestRoute: route,
+          };
+          const opened = yield* a.pendingRequests.fromTask(sessionId, {
+            ...nestedBase,
+            operation: { type: "read" },
+          });
+          if (!("kind" in opened) || opened.revision === undefined)
+            return yield* Effect.die("Missing nested request");
+          yield* a.pendingRequests.fromTask(sessionId, {
+            ...nestedBase,
+            operation: {
+              type: "respond",
+              expectedRevision: opened.revision,
+              clientRequestId: "nested-answer-" + root,
+              answers: { color: "Teal" },
+            },
+          });
+          expect(
+            (yield* a.threads.getThreadRecords(nested.childThreadId, ["messages"])).messages.filter(
+              (m) => m.text === "Which color?\nTeal",
+            ),
+          ).toHaveLength(1);
+        }
         yield* sessions.revoke({ sessionId, revokedAt: now });
         const denied = yield* a.pendingRequests.fromTask(sessionId, action).pipe(Effect.result);
         expect(denied._tag).toBe("Failure");
@@ -1443,6 +1503,41 @@ it.live(
         yield* activate(a, local.childThreadId);
         const remote = yield* delegate(a, b, local.childThreadId, "pending369-local-pair");
         yield* activate(b, remote.childId);
+        // Old agents sent the calling root's identity, even when its local child delegated.
+        const v1 = {
+          expectedLinkIdentity: (yield* a.links
+            .get(b.environmentId)
+            .pipe(Effect.flatMap(Effect.fromOption))).launchIdentity,
+          sender: { environmentId: a.environmentId, threadId: root, title: "Root" },
+        };
+        const target = {
+          threadId: remote.childId,
+          requestId: yield* seedPending369(b, remote.childId, "v1-root"),
+        };
+        const original = yield* a.forwarding.call(
+          caller(a, root),
+          ThreadToolkit.tools.t3_pending_request_read,
+          b.environmentId,
+          target,
+          v1,
+        );
+        yield* a.forwarding.call(
+          caller(a, root),
+          ThreadToolkit.tools.t3_pending_request_respond,
+          b.environmentId,
+          {
+            ...target,
+            expectedRevision: original.revision,
+            answers: { color: "Copper" },
+            clientRequestId: "root-answer",
+          },
+          v1,
+        );
+        expect(
+          (yield* b.threads.getThreadRecords(remote.childId, ["messages"])).messages.filter(
+            (m) => m.text === "Which color?\nCopper",
+          ),
+        ).toHaveLength(1);
         const requestId = yield* seedPending369(b, remote.childId);
         const args = { environmentId: b.environmentId, threadId: remote.childId, requestId };
         const read = yield* nativeCall(a, root, "t3_pending_request_read", args);

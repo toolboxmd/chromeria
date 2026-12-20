@@ -514,6 +514,58 @@ it.live("delegates A to B to C and returns notices using each parent's own task 
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
+it.live.each([false, true])(
+  "retries an unanswered v1 notice over a reciprocal link after upgrade (committed %s)",
+  (committed) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const a = yield* makeNode(
+          descriptorOf("notice-upgrade-a", "A", { peerAuthority: 1 }),
+          "disk",
+          { attachmentRequests: true },
+        );
+        const b = yield* makeNode(
+          descriptorOf("notice-upgrade-b", "B", { peerAuthority: 1 }),
+          "disk",
+          { attachmentRequests: true },
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* linkTo(b.links, a, "full-access");
+        const parent = ThreadId.make("upgrade-parent");
+        yield* seedParent(a, parent);
+        const { childId } = yield* delegate(a, b, parent, "notice-upgrade");
+        yield* activate(b, childId);
+        if (!committed) yield* a.stopConnections;
+        const send = () =>
+          sendNotice(b, childId, a.environmentId, parent, "In flight", "in-flight");
+        const first = yield* send();
+        const db = Context.get(b.database, SqlClient.SqlClient);
+        if (committed) {
+          yield* awaitNotice(a, parent, "In flight");
+          yield* a.stopConnections;
+          // Model a restart between the parent's durable commit and its acknowledgment.
+          yield* db`UPDATE peer_control_frames SET answer_json=NULL WHERE id LIKE 'return:%'`;
+        } else expect(first.delivery).toBe("pending");
+        expect(
+          yield* db`SELECT 1 FROM peer_control_frames WHERE id LIKE 'return:%' AND answer_json IS NULL`,
+        ).toHaveLength(1);
+        yield* Ref.set(a.descriptor, descriptorOf(a.environmentId, "A"));
+        const retry = yield* send();
+        expect(retry.delivery).toBe("queued");
+        expect(retry.messageId).toBe(first.messageId);
+        expect(
+          yield* db`SELECT 1 FROM peer_control_frames WHERE id LIKE 'return:%' AND answer_json IS NULL`,
+        ).toHaveLength(0);
+        expect((yield* send()).messageId).toBe(retry.messageId);
+        expect(
+          (yield* a.threads.getThreadRecords(parent, ["messages"])).messages.filter(
+            (m) => m.notification?.detail === "In flight",
+          ),
+        ).toHaveLength(1);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
 it.live("persists an offline return and resumes it from stored links without a new tool call", () =>
   Effect.scoped(
     Effect.gen(function* () {

@@ -5854,6 +5854,15 @@ const make = Effect.gen(function* () {
                     task.remoteChild.stoppedThere !== true &&
                     task.id === scope.taskId)),
             );
+      // A v1 parent may have committed the notice but lost its reply before upgrading.
+      const returnKey =
+        scope.peer !== undefined && /^peer-return:[0-9a-f]{64}$/.test(key) ? key : undefined;
+      if (returnKey !== undefined && (task === undefined || task.id !== scope.taskId))
+        return yield* failure(
+          "capability_denied",
+          "The original delegated return no longer matches this task.",
+        );
+      const deliveryMessageId = returnKey === undefined ? messageId : MessageId.make(returnKey);
       const result = yield* threadManagement
         .sendToThread({
           ...(task === undefined || sender === undefined
@@ -5868,18 +5877,21 @@ const make = Effect.gen(function* () {
           purposeIntent: input.purposeIntent,
           purposeSource,
           projectId: target.thread.projectId,
-          commandId: stableCommandId({
-            scope,
-            requestKey: key,
-            operation: "thread-send",
-          }),
+          commandId:
+            returnKey === undefined
+              ? stableCommandId({
+                  scope,
+                  requestKey: key,
+                  operation: "thread-send",
+                })
+              : CommandId.make(returnKey),
           threadId: input.threadId,
           ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
           // A linked environment's agent has no thread here; the link names it.
           ...(parent === undefined && scope.client?.senderThread !== undefined
             ? { linkedSender: scope.client.senderThread }
             : {}),
-          messageId,
+          messageId: deliveryMessageId,
           text: input.message,
           attachments: [],
           mode,
@@ -5904,7 +5916,7 @@ const make = Effect.gen(function* () {
       return {
         threadId: input.threadId,
         link: threadLinkFor(scope, input.threadId, target.thread.title),
-        messageId,
+        messageId: deliveryMessageId,
         runId: result.run.id,
         purpose: executionPurposeOf(result.run),
         warnings: executionPurposeWarnings(executionPurposeOf(result.run)),
