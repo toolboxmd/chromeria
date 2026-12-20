@@ -128,7 +128,12 @@ export function withCreationProvenance(
       return { ...rest, ...provenance };
     }
     case "message.dispatch": {
-      const { senderThreadId: _sender, scheduledTaskId: _schedule, ...message } = command;
+      const {
+        senderThreadId: _sender,
+        linkedSender: _linked,
+        scheduledTaskId: _schedule,
+        ...message
+      } = command;
       return { ...message, ...provenance };
     }
     case "runtime-request.respond":
