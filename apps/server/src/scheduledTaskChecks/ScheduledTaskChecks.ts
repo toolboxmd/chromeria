@@ -975,7 +975,9 @@ const decoratedLayer = Layer.effect(
               ? prismRole === null
               : stored.kind === "agent" &&
                 stored.role === fields.role &&
-                stored.lane === (fields.role === "worker" ? fields.lane : null)
+                (fields.role === "worker"
+                  ? stored.lane === fields.lane
+                  : prismRole?.lane === undefined && stored.lane === null)
           )
             return yield* upsertTask(input, options);
         }

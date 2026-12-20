@@ -1812,6 +1812,13 @@ it.effect(
           (yield* service.upsert({ ...edit, prismRole: { role: "worker" } })).task.prismRole,
           { role: "worker", lane: "medium" },
         );
+        yield* service.upsert({ ...edit, prismRole: { role: "writer" } });
+        assert.include(
+          (yield* Effect.flip(
+            service.upsert({ ...edit, prismRole: { role: "writer", lane: "ui" } }),
+          )).message,
+          "lane only applies to the worker role.",
+        );
         assert.isUndefined((yield* service.upsert({ ...edit, prismRole: null })).task.prismRole);
       }).pipe(Effect.provide(runtime(database)), Effect.scoped);
     }).pipe(Effect.scoped),
