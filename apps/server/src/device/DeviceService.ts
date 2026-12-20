@@ -443,21 +443,26 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const digest = yield* Digest.Digest;
   const random = yield* SecureRandom.SecureRandom;
   const commandLock = yield* Semaphore.make(1);
+  const recheckDevice = Effect.fn("DeviceService.recheckDevice")(function* (
+    original: Invocation.McpThreadInvocationScope,
+  ) {
+    const owner = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
+    if (Option.isSome(owner))
+      return yield* owner.value.recheckInvocation(original, "device", original.thread.threadId);
+    if (original.client?.linked || original.authority !== undefined)
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: "Current invocation authority is unavailable.",
+      });
+    return original;
+  });
   const recheckAction = Effect.gen(function* () {
     // Reads have verified invocation authority too, without a mutation receipt.
     // Direct native UI calls retain their existing owner when there is no MCP scope.
     const invocation = yield* Effect.serviceOption(Invocation.McpInvocationContext);
     if (Option.isNone(invocation) || invocation.value.thread === undefined) return;
     const original = yield* Invocation.requireThreadScope(invocation.value, "Device action");
-    const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-    if (Option.isSome(authority)) {
-      // The authority owner consumes the returned current ceiling before admitting this effect.
-      yield* authority.value.recheckInvocation(original, "device", original.thread.threadId);
-    } else if (original.authority !== undefined || original.client?.linked === true)
-      return yield* new OrchestratorMcpFailure({
-        code: "capability_denied",
-        message: "Current invocation authority is unavailable.",
-      });
+    yield* recheckDevice(original);
   }).pipe(
     Effect.mapError(
       (cause) =>
@@ -2584,18 +2589,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         );
         let scope = originalScope;
         const recheck = Effect.gen(function* () {
-          const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-          if (Option.isSome(authority))
-            scope = yield* authority.value.recheckInvocation(
-              originalScope,
-              "device",
-              originalScope.thread.threadId,
-            );
-          else if (originalScope.authority !== undefined || originalScope.client?.linked === true)
-            return yield* new OrchestratorMcpFailure({
-              code: "capability_denied",
-              message: "Current invocation authority is unavailable.",
-            });
+          scope = yield* recheckDevice(originalScope);
         });
         yield* recheck;
         const runtime = yield* commandPreflight(input.target.hostId);
@@ -3254,8 +3248,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         let targetPlatform: DevicePlatform | undefined;
         if (target !== undefined) {
           const current = yield* Effect.serviceOption(Invocation.McpInvocationContext);
-          const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-          if (Option.isNone(current) || Option.isNone(authority) || target.hostId !== host.id)
+          if (Option.isNone(current) || target.hostId !== host.id)
             return yield* new OrchestratorMcpFailure({
               code: "capability_denied",
               message: "Exact device input preflight is unavailable.",
@@ -3264,11 +3257,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             current.value,
             "Device input preflight",
           );
-          const scope = yield* authority.value.recheckInvocation(
-            original,
-            "device",
-            original.thread.threadId,
-          );
+          const scope = yield* recheckDevice(original);
           const session = (yield* sessionsForThread(scope.thread.threadId)).find(
             (session) =>
               session.hostId === target.hostId &&
@@ -3286,7 +3275,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               code: "capability_denied",
               message: "This exact device opening is unavailable to the input caller.",
             });
-          yield* authority.value.recheckInvocation(original, "device", original.thread.threadId);
+          yield* recheckDevice(original);
         }
         return {
           protocol: 1 as const,

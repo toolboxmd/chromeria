@@ -50,6 +50,7 @@ import { ForkCommitGuardRejected, type ForkCommitPlan } from "../childThreads/Fo
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import { projectStoredEventForWire } from "./WireProjection.ts";
+import { migrateLinkOrigins } from "../peer/migrateLinkOrigins.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
@@ -339,6 +340,7 @@ const layerBase: Layer.Layer<
     const threadViewers = yield* ThreadViewers.ThreadViewers;
     const peerLinkEvents = yield* Effect.serviceOption(PeerLinkEvents.PeerLinkEvents);
     yield* initializePeerEffectAuthority.pipe(Effect.orDie);
+    yield* migrateLinkOrigins.pipe(Effect.orDie);
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
     const eventStore = yield* EventStore.EventStoreV2;

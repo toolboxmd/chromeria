@@ -113,20 +113,20 @@ flowchart TD
     %% PGR: #380 #1395 #1408 #1412 #1440 PR #1443
     XM --> PGR
     RTL["Remote delegated task lifecycle"]
-    %% RTL: #381 #1068 PR #392 PR #582 PR #641 PR #703
+    %% RTL: #381 #1068 PR #392 PR #582 PR #641 PR #703 #1440
     PGR --> RTL
     DNC["Destination child discovery"]
     %% DNC: PR #546 #379 #386
     PGR --> DNC
     PAR["Peer attachments and request recovery"]
-    %% PAR: #382 #1110 PR #563
+    %% PAR: #382 #1110 PR #563 #1440
     RTL --> PAR
     RPR["Remote descendant requests and notices"]
-    %% RPR: #369 #379 #532 #587 PR #420 PR #539 PR #531
+    %% RPR: #369 #379 #532 #587 PR #420 PR #539 PR #531 #1440
     RTL --> RPR
     PAR --> RPR
     RBD["Remote browser and device control"]
-    %% RBD: #1304 #383 #592 #588 PR #421 PR #534 PR #596 PR #595
+    %% RBD: #1304 #383 #592 #588 PR #421 PR #534 PR #596 PR #595 #1440
     PGR --> RBD
     RBD --> PLI
     PAR --> RBD
@@ -136,7 +136,7 @@ flowchart TD
     PAR --> DAA
     RPR --> DAA
     DSR["Destination secret requests"]
-    %% DSR: #385 PR #599
+    %% DSR: #385 PR #599 #1440
     RPR --> DSR
     DAA --> DSR
     NR["Network routes"]
