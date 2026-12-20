@@ -15039,6 +15039,8 @@
   "8415c1dc0b258a4c": "Modelo fixo",
   "6a0657b7b597bb93": "Função do Prism não salva",
   "5f70414139e892f2": "Este ambiente executa uma versão mais antiga do Chromeria, então a tarefa usa um modelo fixo. Atualize-o para executar tarefas pelo Prism.",
+  "adbc79728e399f1e": "Copiar como texto simples",
+  "5c8cbf5fb7113613": "Copiar citação como texto simples",
   "66d9d64f86af6d49": "Use letras, números e sublinhados no nome e não comece com um número.",
   "39c008a0b477ef12": "Este provedor já tem uma variável com esse nome.",
   "9f9e7a9a88cb93e1": "Esta variável tem um campo próprio em Configuração. Defina-a lá.",

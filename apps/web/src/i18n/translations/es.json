@@ -15074,6 +15074,8 @@
   "8415c1dc0b258a4c": "Modelo fijo",
   "6a0657b7b597bb93": "Rol de Prism no guardado",
   "5f70414139e892f2": "Este entorno ejecuta una versión anterior de Chromeria, así que la tarea usa un modelo fijo. Actualízalo para ejecutar tareas a través de Prism.",
+  "adbc79728e399f1e": "Copiar como texto sin formato",
+  "5c8cbf5fb7113613": "Copiar cita como texto sin formato",
   "66d9d64f86af6d49": "Usa letras, números y guiones bajos en el nombre, y no lo empieces con un número.",
   "39c008a0b477ef12": "Este proveedor ya tiene una variable con ese nombre.",
   "9f9e7a9a88cb93e1": "Esta variable tiene su propio campo en Configuración. Defínela ahí.",

@@ -220,7 +220,8 @@
     "./forkToolInstructions": "./src/forkToolInstructions.ts",
     "./browserCookieMirror": "./src/browserCookieMirror.ts",
     "./browserLoginImport": "./src/browserLoginImport.ts",
-    "./noReply": "./src/noReply.ts"
+    "./noReply": "./src/noReply.ts",
+    "./markdownPlainText": "./src/markdownPlainText.ts"
   },
   "dependencies": {
     "@noble/curves": "catalog:",

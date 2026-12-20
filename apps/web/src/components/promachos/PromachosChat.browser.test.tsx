@@ -72,7 +72,7 @@ it("attaches the card to the composer once when the chat has no host", async () 
   );
 });
 
-it("reveals Reply and time beside his messages on hover without reserving vertical gap, and renders clickable column-fitted status lines", async () => {
+it("reveals Copy, Reply and time beside his messages on hover without reserving vertical gap, and renders clickable column-fitted status lines", async () => {
   const threadId = ThreadId.make("thread-hover-meta");
   const childThreadId = ThreadId.make("thread-child-task");
   const runId = RunId.make("run-1");
@@ -210,7 +210,7 @@ it("reveals Reply and time beside his messages on hover without reserving vertic
 
     expect(
       [...meta.querySelectorAll("button")].map((button) => button.getAttribute("aria-label")),
-    ).toEqual(["Reply to this response"]);
+    ).toEqual(["Copy message", "Reply to this response"]);
     expect(meta.querySelector("p")?.textContent).toMatch(/\d{1,2}:\d{2}/);
 
     await page.elementLocator(meta).getByRole("button", { name: "Reply to this response" }).click();

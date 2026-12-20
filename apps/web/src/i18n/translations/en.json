@@ -14553,6 +14553,8 @@
   "8415c1dc0b258a4c": "Fixed model",
   "6a0657b7b597bb93": "Prism role not saved",
   "5f70414139e892f2": "This environment runs an older Chromeria, so the task uses a fixed model. Update it to run tasks through Prism.",
+  "adbc79728e399f1e": "Copy as plain text",
+  "5c8cbf5fb7113613": "Copy quote as plain text",
   "66d9d64f86af6d49": "Use letters, numbers, and underscores for the name, and don't start with a number.",
   "39c008a0b477ef12": "This provider already has a variable with that name.",
   "9f9e7a9a88cb93e1": "This variable has its own field under Setup. Set it there.",

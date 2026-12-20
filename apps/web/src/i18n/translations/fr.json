@@ -15132,6 +15132,8 @@
   "8415c1dc0b258a4c": "Modèle fixe",
   "6a0657b7b597bb93": "Rôle Prism non enregistré",
   "5f70414139e892f2": "Cet environnement exécute une ancienne version de Chromeria : la tâche utilise donc un modèle fixe. Mettez-le à jour pour exécuter les tâches via Prism.",
+  "adbc79728e399f1e": "Copier en texte brut",
+  "5c8cbf5fb7113613": "Copier la citation en texte brut",
   "66d9d64f86af6d49": "Utilisez des lettres, des chiffres et des tirets bas pour le nom, sans commencer par un chiffre.",
   "39c008a0b477ef12": "Ce fournisseur a déjà une variable portant ce nom.",
   "9f9e7a9a88cb93e1": "Cette variable a son propre champ dans Configuration. Définissez-la à cet endroit.",

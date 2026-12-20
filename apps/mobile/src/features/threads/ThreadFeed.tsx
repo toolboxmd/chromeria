@@ -277,6 +277,7 @@ import {
   type MediaVideoPreviewSource,
 } from "../../lib/videoPreviewSource";
 import { CopyTextButton } from "./CopyTextButton";
+import { MessageCopyMenuButton } from "./MessageCopyMenuButton";
 import { Menu } from "../../components/ui/Menu";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 import { useBarInset, useContentTopInset } from "../../components/ui/useBarInset";
@@ -2388,6 +2389,8 @@ type AssistantMessageRowProps = {
   readonly promachos: boolean;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly showAssistantMeta: boolean;
+  /** Fork: a settled Promachos reply offers Copy under its bubble on iOS (toolboxmd/chromeria#1446). */
+  readonly showPromachosCopy: boolean;
   readonly failedRun: boolean;
   readonly markdownContentWidth: number;
   readonly markdownStyles: MarkdownStyleSet;
@@ -2472,12 +2475,22 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
         onPressPreview={props.onPressPreview}
         onPlaybackStart={props.onPlaybackStart}
       />
+      {props.showPromachosCopy && !isNoReplyNote && assistantText.trim().length > 0 ? (
+        <View className="mt-1 flex-row items-center gap-1">
+          <MessageCopyMenuButton
+            text={assistantText}
+            onBeforeCopy={props.onCancelPendingWorkRowCopy}
+            tintColor={iconSubtleColor}
+            buttonSize={props.replyActionSize.button}
+            iconSize={props.replyActionSize.icon}
+          />
+        </View>
+      ) : null}
       {showAssistantMeta ? (
         <View className="mt-1 flex-row items-center gap-1">
           {!isNoReplyNote && assistantText.trim().length > 0 ? (
             <>
-              <CopyTextButton
-                accessibilityLabel={m(msg("Copy message"))}
+              <MessageCopyMenuButton
                 text={assistantText}
                 onBeforeCopy={props.onCancelPendingWorkRowCopy}
                 tintColor={iconSubtleColor}
@@ -2822,8 +2835,7 @@ function renderFeedEntryRow(
         </MarkdownImageAvailableWidthContext>
         {entry.text.trim().length > 0 ? (
           <View className="mt-1 flex-row items-center gap-1">
-            <CopyTextButton
-              accessibilityLabel={m(msg("Copy message"))}
+            <MessageCopyMenuButton
               text={entry.text}
               onBeforeCopy={props.onCancelPendingWorkRowCopy}
               tintColor={iconSubtleColor}
@@ -3515,6 +3527,14 @@ function renderFeedEntryRow(
         promachos={props.promachos}
         attachments={attachments}
         showAssistantMeta={showAssistantMeta}
+        showPromachosCopy={
+          Platform.OS === "ios" &&
+          props.promachos &&
+          message.role === "assistant" &&
+          entry.terminalAssistant &&
+          message.runId !== props.unsettledTurnId &&
+          !message.streaming
+        }
         failedRun={entry.failedRun}
         markdownContentWidth={props.markdownContentWidth}
         markdownStyles={styles}
