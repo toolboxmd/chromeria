@@ -736,6 +736,8 @@ describe("usageLimitNoticeResetAt", () => {
         nowMs: Date.parse(now),
       }),
     ).toBe(expected);
+  });
+});
 describe("notificationSubagentId", () => {
   it("names the one delegated task a notification reports", () => {
     const taskId = NodeId.make("task-remote");

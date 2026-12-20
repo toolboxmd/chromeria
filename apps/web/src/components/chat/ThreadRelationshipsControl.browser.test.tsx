@@ -460,6 +460,7 @@ it("formats subagent tooltip previews as plain text and hides completion placeho
   await screen.getByRole("button", { name: /Placeholder child/ }).hover();
   const placeholderTooltip = await waitForTooltip("Placeholder child");
   expect(placeholderTooltip).not.toContain("Child task ended with status completed");
+});
 it("shows a remote subagent's current title and reads it when its environment is unavailable", async () => {
   setup();
   const longTitle = "Investigate a remote subagent issue across linked environments";

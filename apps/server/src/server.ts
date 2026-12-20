@@ -848,7 +848,12 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   layerIdleCompactionWorker,
   StorageCleanup.layer.pipe(
     Layer.provide(
-      Layer.mergeAll(ProjectionStoreV2.layer, ThreadCommandExecutor.layer, RuntimeLayer.layerEventSink, IdAllocator.layer),
+      Layer.mergeAll(
+        ProjectionStoreV2.layer,
+        ThreadCommandExecutor.layer,
+        RuntimeLayer.layerEventSink,
+        IdAllocator.layer,
+      ),
     ),
   ),
   DatabaseStorage.layer.pipe(
