@@ -14,7 +14,7 @@ import {
 import type { PreviewSnapshotTool } from "../mcp/toolkits/preview/tools.ts";
 import { toolEffect } from "../mcp/McpToolEffects.ts";
 import { McpAttachmentInput } from "../mcp/toolkits/attachment/input.ts";
-import { requestNamespace } from "../mcp/requestIdentity.ts";
+import { requestGeneration, requestNamespace } from "../mcp/requestIdentity.ts";
 import * as Predicate from "effect/Predicate";
 import {
   type EnvironmentId,
@@ -55,6 +55,7 @@ import * as Tool from "effect/ai/Tool";
 import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
 import { assertNotLinked, callerLinkOrigin } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { pendingSubtree } from "../childThreads/pendingRequests.ts";
 import { loadCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { PurposeAdmissionError } from "../orchestration-v2/ExecutionPurpose.ts";
@@ -87,6 +88,13 @@ const isPurposeIntent = Schema.is(PurposeIntent);
 
 type Scope = McpInvocationContext.McpInvocationScope;
 
+interface ForwardOptions {
+  readonly expectedLinkIdentity: string;
+  readonly pair?: PeerAuthority.Authority["pair"];
+  readonly sender?: import("@t3tools/contracts").OrchestrationV2LinkedSender;
+  readonly onDispatch?: (stage: PeerMcpClient.PeerDispatchStage) => void;
+}
+
 /**
  * Runs T3 MCP tools in a linked environment for an agent here. The tool's own
  * declaration checks the agent here first; the linked environment then holds
@@ -108,11 +116,7 @@ export class PeerForwarding extends Context.Service<
       tool: T,
       environmentId: EnvironmentId,
       params: Tool.Parameters<T>,
-      options?: {
-        readonly expectedLinkIdentity: string;
-        readonly pair?: PeerAuthority.Authority["pair"];
-        readonly onDispatch?: (stage: PeerMcpClient.PeerDispatchStage) => void;
-      },
+      options?: ForwardOptions,
     ) => Effect.Effect<Tool.Success<T>, OrchestratorMcpFailure>;
     /**
      * Runs `here` unless `params.environmentId` names a linked environment, in
@@ -228,7 +232,7 @@ const make = Effect.gen(function* () {
     const pendingRelay = yield* PeerAuthority.PendingRequestRelay;
     return yield* loadCaller().pipe(
       Effect.tap((caller) =>
-        pendingRelay && scope.client?.linked === true && scope.authority !== undefined
+        pendingRelay && scope.client?.linked === true
           ? Effect.void
           : callerLinkOrigin(caller) === undefined
             ? assertNotLinked(caller, "use this environment's links")
@@ -301,11 +305,7 @@ const make = Effect.gen(function* () {
     success: Schema.Top,
     environmentId: EnvironmentId,
     params: unknown,
-    options?: {
-      readonly expectedLinkIdentity: string;
-      readonly pair?: PeerAuthority.Authority["pair"];
-      readonly onDispatch?: (stage: PeerMcpClient.PeerDispatchStage) => void;
-    },
+    options?: ForwardOptions,
     readOnly?: boolean,
   ) => Effect.Effect<unknown, OrchestratorMcpFailure> = Effect.fn("PeerForwarding.forward")(
     function* (
@@ -315,11 +315,7 @@ const make = Effect.gen(function* () {
       success: Schema.Top,
       environmentId: EnvironmentId,
       params: unknown,
-      options?: {
-        readonly expectedLinkIdentity: string;
-        readonly pair?: PeerAuthority.Authority["pair"];
-        readonly onDispatch?: (stage: PeerMcpClient.PeerDispatchStage) => void;
-      },
+      options?: ForwardOptions,
       readOnly: boolean = false,
     ) {
       if (toolName === "request_secret")
@@ -328,6 +324,12 @@ const make = Effect.gen(function* () {
           message:
             "Remote secrets require the dedicated negotiated owner; generic forwarding is unsupported.",
         });
+      // Returning on a one-way v1 pair needs no onward grant or network probe.
+      const oneWayReturn =
+        toolName === "t3_thread_send" &&
+        Option.isSome(authority) &&
+        Option.isNone(yield* links.get(environmentId).pipe(Effect.mapError(unavailable)));
+      const checked = oneWayReturn ? undefined : yield* forwardingCaller(scope);
       if (
         toolName === "t3_pending_request_respond" ||
         toolName === "t3_pending_request_dismiss" ||
@@ -436,13 +438,24 @@ const make = Effect.gen(function* () {
           }
         }
       }
+      let directReturn: PeerAuthority.DirectReturn | undefined;
+      const legacy =
+        Option.isSome(authority) &&
+        (oneWayReturn ||
+          (yield* links.resolve(environmentId).pipe(Effect.mapError(linkStorageFailure)))
+            .capabilities?.peerAuthority === 1);
       if (
+        (legacy ||
+          (typeof args.clientRequestId === "string" &&
+            checked?.caller?.delegatedFrom?.environmentId === environmentId &&
+            checked.caller.delegatedFrom.threadId === args.threadId)) &&
         toolName === "t3_thread_send" &&
         Option.isSome(authority) &&
         typeof args.threadId === "string" &&
         typeof args.message === "string"
       ) {
         const returned = yield* authority.value.returnNotice(scope, environmentId, {
+          replayOnly: !legacy,
           threadId: args.threadId as PeerReturnPair["parentThreadId"],
           text: args.message,
           ...(typeof args.mode === "string" ? { mode: args.mode } : {}),
@@ -450,13 +463,36 @@ const make = Effect.gen(function* () {
             ? { clientRequestId: args.clientRequestId }
             : {}),
         });
-        if (returned !== undefined)
+        if (returned !== undefined && "directRequestId" in returned) directReturn = returned;
+        else if (returned !== undefined)
           return yield* Schema.decodeEffect(success as Schema.Decoder<unknown>)(returned).pipe(
             Effect.mapError(unavailable),
           );
       }
-      const caller = yield* forwardingCaller(scope);
+      const caller = checked ?? (yield* forwardingCaller(scope));
       const limits = caller.limits;
+      let sender = caller.caller;
+      if (
+        toolName.startsWith("t3_pending_request") &&
+        typeof args.requestId === "string" &&
+        sender !== undefined &&
+        typeof args.threadId === "string" &&
+        options?.sender === undefined
+      ) {
+        const { tasks } = yield* pendingSubtree(threads, sender.id);
+        const edge = tasks.find(
+          (t) =>
+            t.remoteChild?.environmentId === environmentId &&
+            t.remoteChild.threadId === args.threadId,
+        );
+        if (edge !== undefined && edge.threadId !== sender.id) {
+          const parent = yield* threads
+            .getThreadShell(edge.threadId)
+            .pipe(Effect.mapError(unavailable));
+          if (parent === null) return yield* unavailable();
+          sender = parent;
+        }
+      }
       if (
         !readOnly &&
         Option.isSome(requestOwner) &&
@@ -600,23 +636,29 @@ const make = Effect.gen(function* () {
           ...(args.hostId === undefined ? {} : { hostId: args.hostId }),
           ...(args.contextThreadId === undefined ? {} : { contextThreadId: args.contextThreadId }),
         };
-        const discoveryAuthority = yield* authority.value.prepare(
-          scope,
-          environmentId,
-          expectedLinkIdentity,
-          "device_commands",
-          discoveryArgs,
-          limits,
-          undefined,
-          true,
-        );
+        const discoveryAuthority = legacy
+          ? yield* authority.value.prepare(
+              scope,
+              environmentId,
+              expectedLinkIdentity,
+              "device_commands",
+              discoveryArgs,
+              limits,
+              undefined,
+              true,
+            )
+          : undefined;
         yield* peers.call({
           environmentId,
           tool: "device_commands",
-          arguments: discoveryArgs,
+          arguments: legacy
+            ? discoveryArgs
+            : { ...discoveryArgs, contextCapabilities: peerCapabilities(scope.capabilities) },
           limits,
           success: DeviceCommandCatalog,
-          authority: discoveryAuthority,
+          ...(discoveryAuthority === undefined
+            ? { sourceEnvironmentId: scope.environmentId }
+            : { authority: discoveryAuthority }),
           expectedLinkIdentity,
         });
       }
@@ -1142,10 +1184,9 @@ const make = Effect.gen(function* () {
         );
       }
       if (typeof args.clientRequestId === "string") {
-        args.clientRequestId = yield* scopedRequestId(
-          requestNamespace(scope),
-          args.clientRequestId,
-        );
+        args.clientRequestId =
+          directReturn?.directRequestId ??
+          (yield* scopedRequestId(requestNamespace(scope), args.clientRequestId));
       }
       const link = Option.isSome(authority)
         ? yield* links.get(environmentId).pipe(Effect.mapError(unavailable))
@@ -1175,10 +1216,19 @@ const make = Effect.gen(function* () {
         delegatedChildTask.linkIdentity === link.value.launchIdentity
           ? { parentThreadId: scope.thread.threadId, taskId: delegatedChildTask.id }
           : undefined);
+      const sourceGeneration =
+        caller.caller?.linkOrigin?.requestGeneration ?? requestGeneration(scope);
+      const owner =
+        needsRequestProtocol && Option.isSome(link)
+          ? {
+              namespace: requestNamespace(scope),
+              generation: `${sourceGeneration}:${link.value.launchIdentity}`,
+            }
+          : undefined;
       let envelope =
-        Option.isSome(authority) && Option.isSome(link)
+        legacy && Option.isSome(authority) && Option.isSome(link)
           ? yield* authority.value.prepare(
-              scope,
+              { ...scope, requestGeneration: sourceGeneration },
               environmentId,
               link.value.launchIdentity,
               toolName,
@@ -1189,6 +1239,7 @@ const make = Effect.gen(function* () {
               (!readOnly && Option.isSome(requestOwner)) || stableReadIdentity,
             )
           : undefined;
+      let secretOrigin: import("@t3tools/contracts").RemoteSecretOrigin | undefined;
       if (toolName === "schedule_task") {
         const parsed = yield* decodeSecretSchedule(args).pipe(Effect.mapError(unavailable));
         const handle =
@@ -1200,7 +1251,8 @@ const make = Effect.gen(function* () {
             handle.environmentId !== environmentId ||
             parsed.projectId === undefined ||
             typeof args.clientRequestId !== "string" ||
-            envelope?.requestOwner === undefined ||
+            owner === undefined ||
+            caller.caller?.activeRunId == null ||
             Option.isNone(link) ||
             callerRequestId === undefined ||
             peers.remoteSecret === undefined
@@ -1209,15 +1261,12 @@ const make = Effect.gen(function* () {
               code: "invalid_request",
               message: "Remote secret consumption needs its exact keyed destination and project.",
             });
+          secretOrigin = { ...owner, threadId: caller.caller.id, runId: caller.caller.activeRunId };
           yield* peers.remoteSecret(environmentId, link.value.launchIdentity);
           const operation = {
-            id: RequestReceipts.requestDigest([
-              envelope.requestOwner.namespace,
-              toolName,
-              args.clientRequestId,
-            ]),
+            id: RequestReceipts.requestDigest([owner.namespace, toolName, args.clientRequestId]),
             clientRequestId: args.clientRequestId,
-            generation: envelope.requestOwner.generation,
+            generation: owner.generation,
             inputDigest: RequestReceipts.requestDigest(
               Object.fromEntries(
                 Object.entries(args).filter(([key]) => key !== "contextCapabilities"),
@@ -1227,7 +1276,7 @@ const make = Effect.gen(function* () {
           const query = {
             handle,
             projectId: parsed.projectId,
-            envelope,
+            ...(envelope === undefined ? {} : { envelope }),
             request: operation,
           } satisfies RemoteSecretReceiptQuery;
           if (Option.isNone(secretSql)) return yield* unavailable();
@@ -1264,8 +1313,10 @@ const make = Effect.gen(function* () {
             RequestReceipts.canonicalRequest(operation)
           )
             return yield* unavailable();
-          yield* authority.value.checkInteractiveRecord(original.envelope.recordId);
-          envelope = original.envelope;
+          if (legacy && original.envelope !== undefined) {
+            yield* authority.value.checkInteractiveRecord(original.envelope.recordId);
+            envelope = original.envelope;
+          }
         }
       }
       const result = yield* peers
@@ -1276,13 +1327,13 @@ const make = Effect.gen(function* () {
           limits,
           success: success as Schema.Decoder<unknown>,
           // So a message sent there names the thread that sent it, even to a client that cannot reach here.
-          ...(caller.caller === undefined
+          ...(sender === undefined
             ? {}
             : {
                 sender: {
                   environmentId: scope.environmentId,
-                  threadId: caller.caller.id,
-                  title: caller.caller.title,
+                  threadId: sender.id,
+                  title: sender.title,
                 },
               }),
           ...((toolName === "t3_pending_request" || toolName.startsWith("t3_pending_request_")) &&
@@ -1290,7 +1341,21 @@ const make = Effect.gen(function* () {
           isPromachosThread(caller.caller)
             ? { promachosThreadId: caller.caller.id }
             : {}),
-          ...(envelope === undefined ? {} : { authority: envelope }),
+          ...(envelope === undefined
+            ? {
+                ...(Option.isSome(link) ? { sourceEnvironmentId: scope.environmentId } : {}),
+                requestOwner: owner,
+                secretOrigin,
+                taskId:
+                  toolName === "t3_thread_launch"
+                    ? pair?.taskId
+                    : toolName === "t3_thread_send" &&
+                        caller.caller?.delegatedFrom?.environmentId === environmentId &&
+                        caller.caller.delegatedFrom.threadId === args.threadId
+                      ? (directReturn?.taskId ?? caller.caller.linkOrigin?.taskId)
+                      : undefined,
+              }
+            : { authority: envelope }),
           ...(options === undefined ? {} : options),
           ...(expectedLinkIdentity === undefined ? {} : { expectedLinkIdentity }),
         })
@@ -1311,6 +1376,7 @@ const make = Effect.gen(function* () {
               ),
           }),
         );
+      if (directReturn !== undefined) yield* directReturn.acknowledge(result);
       if (envelope !== undefined && options?.pair !== undefined && Option.isSome(authority)) {
         const child = yield* decodeLaunchedChild(result).pipe(Effect.mapError(unavailable));
         yield* authority.value.registerPair(envelope, {
@@ -1351,11 +1417,7 @@ const make = Effect.gen(function* () {
     tool: T,
     environmentId: EnvironmentId,
     params: Tool.Parameters<T>,
-    options?: {
-      readonly expectedLinkIdentity: string;
-      readonly pair?: PeerAuthority.Authority["pair"];
-      readonly onDispatch?: (stage: PeerMcpClient.PeerDispatchStage) => void;
-    },
+    options?: ForwardOptions,
   ) => {
     const readOnly =
       (toolEffect(tool, params) ??

@@ -93,7 +93,7 @@ export const RemoteSecretReceiptIdentity = Schema.Struct({
 export const RemoteSecretReceiptQuery = Schema.Struct({
   handle: RemoteSecretHandle,
   projectId: ProjectId,
-  envelope: PeerAuthorityEnvelope,
+  envelope: Schema.optionalKey(PeerAuthorityEnvelope),
   request: RemoteSecretReceiptIdentity,
 });
 export type RemoteSecretReceiptQuery = typeof RemoteSecretReceiptQuery.Type;

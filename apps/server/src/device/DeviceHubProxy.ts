@@ -302,7 +302,9 @@ export const layerViewers = Layer.effect(
         binding.input.resource.toolSessionId !== input.resource.toolSessionId ||
         binding.input.operation !== input.operation ||
         (scope !== undefined &&
-          (binding.type !== "incoming" || scope.authority?.id !== binding.scope.authority?.id))
+          (binding.type !== "incoming" ||
+            scope.peer?.generation !== binding.scope.peer?.generation ||
+            scope.authority?.id !== binding.scope.authority?.id))
       )
         return yield* new OrchestratorMcpFailure({
           code: "capability_denied",
@@ -429,12 +431,7 @@ export const layerViewers = Layer.effect(
         return yield* retire(viewerId);
       }),
       accept: Effect.fn("DeviceHubProxy.accept")(function* (scope, input) {
-        if (
-          Option.isNone(authority) ||
-          scope.client?.linked !== true ||
-          scope.authority === undefined ||
-          !("envelope" in scope.authority)
-        )
+        if (Option.isNone(authority) || scope.client?.linked !== true || scope.peer === undefined)
           return yield* new OrchestratorMcpFailure({
             code: "capability_denied",
             message: "The device viewer needs its original authenticated peer authority.",
@@ -444,7 +441,7 @@ export const layerViewers = Layer.effect(
         yield* authority.value.recheckDeviceViewer(scope, input);
         yield* devices.authorizeViewer(input.resource);
         yield* authority.value.recheckDeviceViewer(scope, input);
-        const generation = scope.authority.peer.generation;
+        const generation = scope.peer.generation;
         return yield* issue(AuthSessionId.make(scope.client.sessionId), input, generation, {
           type: "incoming",
           scope,
