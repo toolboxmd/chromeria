@@ -30,7 +30,8 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { SecretInput } from "./SecretInput";
 import { SecretSourceSelect } from "./SecretSourceInput";
-import { compareLanguageLabels, languageLabel } from "./SpeechLanguageSelect";
+import { speechLanguageLabel as languageLabel } from "@t3tools/client-runtime/speech-model-search";
+import { compareLanguageLabels } from "./SpeechLanguageSelect";
 import { SettingsRow, SettingsSearchTarget, SettingsSection } from "./settingsLayout";
 import { useOptionalSettingsScope } from "./SettingsScopeContext";
 import {

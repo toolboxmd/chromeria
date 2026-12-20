@@ -156,7 +156,12 @@ describe("side-chat first prompt purpose", () => {
       const { parent, child, modelSelection, onError, hook } = setupSideChat(versions);
 
       expect(
-        await hook.open({ text: "Discuss this", titleSeed: "Discussion", attachments: [] }),
+        await hook.open({
+          text: "Discuss this",
+          titleSeed: "Discussion",
+          attachments: [],
+          draftAttachments: [],
+        }),
       ).toBe(true);
 
       expect(state.waitForShell).toHaveBeenCalledWith(child);

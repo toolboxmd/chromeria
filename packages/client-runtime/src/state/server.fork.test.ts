@@ -86,6 +86,7 @@ describe("server config cache", () => {
         saveShell: () => Effect.void,
         loadThread: () => Effect.succeedNone,
         saveThread: () => Effect.void,
+        saveThreadIfNewer: () => Effect.succeed(false),
         removeThread: () => Effect.void,
         loadServerConfig: () => Effect.succeedSome({ ...CONFIG, providers: credited(111) }),
         saveServerConfig: (_environmentId, config) => Queue.offer(savedConfigs, config),

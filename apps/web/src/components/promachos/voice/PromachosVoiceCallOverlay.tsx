@@ -16,7 +16,8 @@ import { useShownThreadRouteTarget } from "../../../hooks/useShownThreadRouteTar
 import { buildThreadRouteParams } from "../../../threadRoutes";
 import { tickTextContent } from "~/lib/tickTextContent";
 import { cn } from "~/lib/utils";
-import { compareLanguageLabels, languageLabel } from "../../settings/SpeechLanguageSelect";
+import { speechLanguageLabel as languageLabel } from "@t3tools/client-runtime/speech-model-search";
+import { compareLanguageLabels } from "../../settings/SpeechLanguageSelect";
 import { Button } from "../../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";
 import {

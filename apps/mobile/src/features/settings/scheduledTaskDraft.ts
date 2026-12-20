@@ -16,6 +16,7 @@ import {
   isForkScheduledTaskSchedule,
 } from "@t3tools/contracts/scheduledTaskChecks";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import {
   purposeScopeOfSavedIntent,
   type ExecutionPurposeScope,

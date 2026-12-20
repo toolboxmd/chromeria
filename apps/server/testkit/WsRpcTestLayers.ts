@@ -431,6 +431,7 @@ export const makeSessionStore = (
   overrides: Partial<SessionStore.SessionStore["Service"]> = {},
 ): SessionStore.SessionStore["Service"] =>
   SessionStore.SessionStore.of({
+    verifyActive: unusedMethod,
     cookieName: "config-test",
     legacyCookieName: undefined,
     issue: unusedMethod,
@@ -485,6 +486,8 @@ const makeThreadManagementService = (
   overrides: Partial<ThreadManagement.ThreadManagementService["Service"]> = {},
 ): ThreadManagement.ThreadManagementService["Service"] =>
   ThreadManagement.ThreadManagementService.of({
+    hasAcceptedReceipt: unusedMethod,
+    streamReactorEvents: unusedStreamMethod,
     searchThreadStream: unusedStreamMethod,
     searchThread: unusedMethod,
     ensureLegacyTranscript: unusedMethod,
@@ -854,6 +857,8 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
   Layer.succeed(
     Orchestrator.OrchestratorV2,
     Orchestrator.OrchestratorV2.of({
+      settleThreadIfUnchanged: unusedMethod,
+      streamReactorEvents: unusedStreamMethod,
       resumeQueuedRuns: unusedEffect,
       recoverDelegatedTasks: unusedEffect,
       recoverDelegatedTask: unusedMethod,
@@ -1342,6 +1347,7 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
   Layer.succeed(
     TriageService.TriageService,
     TriageService.TriageService.of({
+      drain: unusedEffect,
       prepare: unusedMethod,
     }),
   ),

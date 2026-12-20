@@ -4370,8 +4370,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             nativeTurnId: string,
           ) {
             const terminalizedNativeTurns = yield* Ref.get(terminalizedNonCompletedNativeTurns);
-            const cutIn = cutInFor(subagent.parentContext);
-            let ancestor: ActiveCodexTurnContext | undefined = subagent.parentContext;
+            const cutIn = cutInFor(parent);
+            let ancestor: ActiveCodexTurnContext | undefined = parent;
             while (ancestor !== undefined) {
               // This callback runs on the serial reader. Register governed work
               // here; the cut-in call sends its interrupt outside the reader.
@@ -4472,7 +4472,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               runningWebSearchItems: new Map(),
               runningFileChangeItems: new Map(),
             };
-            cutIn?.targets.set(turn.nativeTurnId, activeContext);
+            cutInFor(subagent.parentContext)?.targets.set(turn.nativeTurnId, activeContext);
             beginTurnTokenUsage(activeContext);
             endSessionApprovalsOnModeChange(activeContext);
             yield* Ref.update(activeTurns, (current) => {
@@ -6984,6 +6984,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               };
               return;
             }
+            markUsageStreamBroken(context);
             const updatedAt = yield* DateTime.now;
             const previous = (yield* Ref.get(providerRetries)).get(context.providerTurnId);
             const progress = parseCodexRetryProgress(payload.error.message);

@@ -244,6 +244,7 @@ export function ScheduledTaskList({
   disconnected,
   projectIds,
   projectName,
+  renderTemplates,
   renderRow,
 }: {
   readonly now: number;
@@ -252,6 +253,7 @@ export function ScheduledTaskList({
   /** Null when no project is selected. */
   readonly projectIds: (environmentId: EnvironmentId) => ReadonlyArray<ProjectId> | null;
   readonly projectName: (environmentId: EnvironmentId, projectId: ProjectId) => string | undefined;
+  readonly renderTemplates: (environment: EnvironmentPresentation) => ReactNode;
   readonly renderRow: (row: ScheduledTaskListRow) => ReactNode;
 }) {
   const gt = useGT();
@@ -370,6 +372,7 @@ export function ScheduledTaskList({
           </AppText>
         </Pressable>
       ) : null}
+      {loaded && entries.length === 0 && environments[0] ? renderTemplates(environments[0]) : null}
       {loaded && entries.length === 0 ? (
         <AppText className="px-2 text-base text-foreground-muted">
           {environments.some((entry) => projectIds(entry.environmentId) !== null)

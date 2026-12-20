@@ -153,6 +153,8 @@ function layerProjectionStore(
   return Layer.succeed(
     ProjectionStore.ProjectionStoreV2,
     ProjectionStore.ProjectionStoreV2.of({
+      isRunShownByLiveFork: () => Effect.die("unused"),
+      getPullRequestThreadContext: () => Effect.die("unused"),
       apply: () => Effect.void,
       getCheckpointScopeCwds: () => Effect.die("unused getCheckpointScopeCwds"),
       getLiveSessionCwds: () => Effect.die("unused getLiveSessionCwds"),

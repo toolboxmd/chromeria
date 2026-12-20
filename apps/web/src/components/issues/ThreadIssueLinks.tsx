@@ -17,7 +17,7 @@ import { useRightPanelStore } from "~/rightPanelStore";
 import { issueLinkEnvironment } from "~/state/issueLinks";
 import { useDescendantThreadShells } from "~/state/threadDescendants";
 import { useAtomCommand } from "~/state/use-atom-command";
-import { formatRelativeTimeLabel } from "~/timestampFormat";
+import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
 import {
   PULL_REQUEST_ROW_CLASS,
   PULL_REQUEST_ROW_NUMBER_CLASS,
@@ -94,7 +94,7 @@ function IssueRow({
                   ...link.sources.map((source) => ISSUE_LINK_SOURCE_LABELS[source]),
                   ...(link.linkedAt === null
                     ? []
-                    : [formatRelativeTimeLabel(link.linkedAt, undefined, messages)]),
+                    : [formatRelativeTimeLabel(link.linkedAt, messages)]),
                 ].join(" · ")}
               </TooltipPopup>
             </Tooltip>

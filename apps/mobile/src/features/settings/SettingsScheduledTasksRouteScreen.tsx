@@ -418,7 +418,7 @@ export function SettingsScheduledTasksRouteScreen() {
           (member) => member.project.environmentId === entry.environmentId,
         ) === true),
   );
-  const { startEditor, resetEditor } = useScheduledTaskEditor();
+  const { startEditor, resetEditor, draftForEnvironment } = useScheduledTaskEditor();
   const navigation = useNavigation<NativeStackNavigationProp<ScheduledTaskRoutes>>();
   const insets = useSafeAreaInsets();
   const environmentMenu = useSettingsEnvironmentMenu();
@@ -452,6 +452,23 @@ export function SettingsScheduledTasksRouteScreen() {
       >
         {visibleEnvironments.length > 0 || disconnectedEnvironments.length > 0 ? (
           <ScheduledTaskFork.ScheduledTaskList
+            renderTemplates={(environment) => (
+              <ScheduledTaskTemplates
+                onUseTemplate={(template) => {
+                  startEditor({
+                    environmentId: environment.environmentId,
+                    environmentLabel: environment.label,
+                    draft: {
+                      ...draftForEnvironment(environment.environmentId),
+                      title: m(template.title),
+                      prompt: template.description,
+                      schedule: scheduleDraftForTask(template),
+                    },
+                  });
+                  navigation.navigate("SettingsScheduledTaskNew");
+                }}
+              />
+            )}
             now={now}
             environments={visibleEnvironments}
             disconnected={disconnectedEnvironments}
@@ -1046,7 +1063,7 @@ function TaskForm({
               prismRole={draft.prismRole}
               disabled={saving || dictationPending || environmentUnavailable}
               onChange={(prismRole) => setDraft((current) => ({ ...current, prismRole }))}
-              SelectRow={SelectRow}
+              SelectRow={SettingsSelectRow}
             />
           ) : null}
           {choosesPrismRole && draft.prismRole !== null ? null : (

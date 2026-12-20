@@ -300,7 +300,6 @@ import {
   type ShellSnapshotOptions,
   ProjectionStoreThreadNotFoundError,
   type ThreadShellOptions,
-  isSteerTurnItem,
 } from "./ProjectionStore.ts";
 import { openDeliveryRuns } from "../childThreads/delegatedFollowupQueries.ts";
 import { pendingResponseAdmission } from "../childThreads/pendingResponseAdmission.ts";
@@ -5035,7 +5034,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         ];
         // Nobody can resend a wake, so only a person's steer gets the notice.
-        yield* writeSystemEvents(item.type === "notification" ? dropped.slice(0, 1) : dropped);
+        yield* writeSystemEvents(dropped);
         continue;
       }
       // The message's first steer effect recorded which runs were queued before it was sent; a

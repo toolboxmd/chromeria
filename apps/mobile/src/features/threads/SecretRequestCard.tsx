@@ -1,7 +1,5 @@
 import {
-  SECRET_REQUEST_DEFAULT_PLACEHOLDER,
   secretRequestAnswerInput,
-  secretRequestComplete,
   secretRequestDisplay,
   secretRequestFailureMessage,
   secretRequestLink,
@@ -9,10 +7,12 @@ import {
   secretRequestPrivacyNote,
   secretRequestReference,
   configuredSecretSources,
-  secretRequestFields,
   type SecretRequestItem,
   type SecretRequestReply,
   type SecretRequestSource,
+  SECRET_REQUEST_DEFAULT_PLACEHOLDER,
+  secretRequestComplete,
+  secretRequestFields,
 } from "@t3tools/client-runtime/secret-request";
 import {
   isAtomCommandInterrupted,
@@ -26,9 +26,8 @@ import type { SecretProviderId } from "@t3tools/contracts/secretReference";
 import type { ServerSettings } from "@t3tools/contracts/settings";
 import { useAtomValue } from "@effect/atom-react";
 import { useGT, useMessages } from "gt-react-native";
-import { use, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState, use } from "react";
 import { Pressable, View, type ColorValue } from "react-native";
-
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
 import * as Dialog from "../../components/ui/Dialog";
@@ -147,12 +146,12 @@ function PendingSecretRequestForm(props: {
   const inputRefs = useRef<Array<SecretTextInputHandle | null>>([]);
   const fill = useEffectEvent((value: string) => {
     if (inFlight.current || source !== null) return false;
-    const input = inputs.find(
-      (candidate) => candidate.secret && !secretRequestValue(values, candidate.key).trim(),
+    const input = fields.find(
+      (candidate) => candidate.secret !== false && !values.get(candidate.name)?.trim(),
     );
     if (!input) return false;
     setError(null);
-    setValues((current) => ({ ...current, [input.key]: value }));
+    setValues((current) => new Map(current).set(input.name, value));
     return true;
   });
   const requestKey = `${props.environmentId}\u0000${item.threadId}`;

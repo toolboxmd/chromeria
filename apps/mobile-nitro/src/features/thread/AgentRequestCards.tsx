@@ -267,7 +267,7 @@ function PendingSecretRequest(props: {
       });
       if (!confirmed) return;
       consume();
-      await send({ type: "save", values: { [input.key]: value } });
+      await send({ type: "save", values: new Map([[input.key, value]]) });
     });
     return true;
   });
