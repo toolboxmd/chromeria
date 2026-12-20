@@ -621,6 +621,9 @@ only when that file set changes; this is not an exhaustive history of follow-ups
   "upstreamFiles": [
     "apps/server/src/git/GitManager.ts",
     "apps/server/src/orchestration-v2/ProjectionMaintenance.ts",
+    "apps/server/src/cli/doctor.ts",
+    "apps/server/src/persistence/DatabaseMaintenance.ts",
+    "apps/server/src/persistence/DatabaseStorage.ts",
     "apps/server/src/orchestration-v2/ProjectionRecovery.test.ts",
     "apps/server/src/persistence/Migrations.ts",
     "apps/server/src/persistence/initializeV2Database.test.ts",

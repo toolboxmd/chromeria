@@ -3463,12 +3463,20 @@ export function buildThreadFeed(
     | Map<OrchestrationV2ExecutionNode["id"], OrchestrationV2RunAttempt>
     | undefined;
   let nodeById: Map<OrchestrationV2ExecutionNode["id"], OrchestrationV2ExecutionNode> | undefined;
+  const soleAttempt = new Map<RunId, RunAttemptId | null>();
   const resolveAttemptId = (item: OrchestrationV2TurnItem): RunAttemptId | null => {
     if (!hasAttempts || item.nodeId === null || item.runId === null) return null;
     if (attemptByRootNodeId === undefined) {
       attemptByRootNodeId = new Map();
       for (const attempt of options?.attempts ?? []) {
         attemptByRootNodeId.set(attempt.rootNodeId, attempt);
+        soleAttempt.set(
+          attempt.runId,
+          !soleAttempt.has(attempt.runId) &&
+            ["completed", "failed", "interrupted", "cancelled"].includes(attempt.status)
+            ? attempt.id
+            : null,
+        );
       }
       nodeById = new Map();
       for (const node of options?.nodes ?? []) {
@@ -3478,7 +3486,8 @@ export function buildThreadFeed(
     const firstAttempt = attemptByRootNodeId.get(item.nodeId);
     if (firstAttempt?.runId === item.runId) return firstAttempt.id;
     let node = nodeById!.get(item.nodeId);
-    if (node === undefined) return null;
+    // Settled leaves can be pruned. Keep their work grouped with the same attempt as the root.
+    if (node === undefined) return soleAttempt.get(item.runId) ?? null;
     const firstRootAttempt = attemptByRootNodeId.get(node.rootNodeId);
     if (firstRootAttempt?.runId === item.runId) return firstRootAttempt.id;
     let nodeId = node.parentNodeId;

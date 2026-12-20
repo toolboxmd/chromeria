@@ -1135,6 +1135,14 @@ describe("buildThreadFeed", () => {
         entry.type === "activity-group" ? entry.activities[0]?.attemptId : null,
       ),
     ).toEqual(["attempt-1", "attempt-2"]);
+    const single = buildThreadFeed(
+      [
+        projected(firstCommand, 0),
+        projected({ ...secondCommand, nodeId: NodeId.make("pruned") }, 1),
+      ],
+      { attempts: attempts.slice(0, 1) },
+    );
+    expect(single).toHaveLength(1);
   });
 
   it("retains inherited and synthetic rows with their original projected identity", () => {
