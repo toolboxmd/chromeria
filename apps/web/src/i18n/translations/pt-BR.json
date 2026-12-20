@@ -42179,5 +42179,7 @@
   "dd1d62eb926c93bc": "O Prism escolhe o modelo de cada execução no kit desta função. As execuções falham enquanto o kit estiver vazio.",
   "8415c1dc0b258a4c": "Modelo fixo",
   "6a0657b7b597bb93": "Função do Prism não salva",
-  "5f70414139e892f2": "Este ambiente executa uma versão mais antiga do Chromeria, então a tarefa usa um modelo fixo. Atualize-o para executar tarefas pelo Prism."
+  "5f70414139e892f2": "Este ambiente executa uma versão mais antiga do Chromeria, então a tarefa usa um modelo fixo. Atualize-o para executar tarefas pelo Prism.",
+  "adbc79728e399f1e": "Copiar como texto simples",
+  "5c8cbf5fb7113613": "Copiar citação como texto simples"
 }

@@ -42000,5 +42000,7 @@
   "dd1d62eb926c93bc": "Prism choisit le modèle de chaque exécution dans le kit de ce rôle. Les exécutions échouent tant que le kit est vide.",
   "8415c1dc0b258a4c": "Modèle fixe",
   "6a0657b7b597bb93": "Rôle Prism non enregistré",
-  "5f70414139e892f2": "Cet environnement exécute une ancienne version de Chromeria : la tâche utilise donc un modèle fixe. Mettez-le à jour pour exécuter les tâches via Prism."
+  "5f70414139e892f2": "Cet environnement exécute une ancienne version de Chromeria : la tâche utilise donc un modèle fixe. Mettez-le à jour pour exécuter les tâches via Prism.",
+  "adbc79728e399f1e": "Copier en texte brut",
+  "5c8cbf5fb7113613": "Copier la citation en texte brut"
 }

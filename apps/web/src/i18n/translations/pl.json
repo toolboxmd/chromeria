@@ -49768,5 +49768,7 @@
   "dd1d62eb926c93bc": "Prism wybiera model każdego uruchomienia z zestawu tej roli. Gdy zestaw jest pusty, uruchomienia kończą się błędem.",
   "8415c1dc0b258a4c": "Stały model",
   "6a0657b7b597bb93": "Nie zapisano roli Prism",
-  "5f70414139e892f2": "To środowisko działa na starszej wersji Chromeria, więc zadanie używa stałego modelu. Zaktualizuj je, aby uruchamiać zadania przez Prism."
+  "5f70414139e892f2": "To środowisko działa na starszej wersji Chromeria, więc zadanie używa stałego modelu. Zaktualizuj je, aby uruchamiać zadania przez Prism.",
+  "adbc79728e399f1e": "Kopiuj jako zwykły tekst",
+  "5c8cbf5fb7113613": "Kopiuj cytat jako zwykły tekst"
 }

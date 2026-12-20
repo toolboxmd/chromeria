@@ -42217,5 +42217,7 @@
   "dd1d62eb926c93bc": "Prism picks each run's model from this role's kit. Runs fail while the kit is empty.",
   "8415c1dc0b258a4c": "Fixed model",
   "6a0657b7b597bb93": "Prism role not saved",
-  "5f70414139e892f2": "This environment runs an older Chromeria, so the task uses a fixed model. Update it to run tasks through Prism."
+  "5f70414139e892f2": "This environment runs an older Chromeria, so the task uses a fixed model. Update it to run tasks through Prism.",
+  "adbc79728e399f1e": "Copy as plain text",
+  "5c8cbf5fb7113613": "Copy quote as plain text"
 }

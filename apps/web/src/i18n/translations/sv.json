@@ -42136,5 +42136,7 @@
   "dd1d62eb926c93bc": "Prism väljer varje körnings modell från rollens kit. Körningar misslyckas medan kitet är tomt.",
   "8415c1dc0b258a4c": "Fast modell",
   "6a0657b7b597bb93": "Prism-rollen sparades inte",
-  "5f70414139e892f2": "Den här miljön kör en äldre Chromeria, så uppgiften använder en fast modell. Uppdatera den för att köra uppgifter via Prism."
+  "5f70414139e892f2": "Den här miljön kör en äldre Chromeria, så uppgiften använder en fast modell. Uppdatera den för att köra uppgifter via Prism.",
+  "adbc79728e399f1e": "Kopiera som oformaterad text",
+  "5c8cbf5fb7113613": "Kopiera citat som oformaterad text"
 }

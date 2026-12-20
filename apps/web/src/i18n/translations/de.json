@@ -42202,5 +42202,7 @@
   "dd1d62eb926c93bc": "Prism wählt das Modell jeder Ausführung aus dem Kit dieser Rolle. Solange das Kit leer ist, schlagen Ausführungen fehl.",
   "8415c1dc0b258a4c": "Festes Modell",
   "6a0657b7b597bb93": "Prism-Rolle nicht gespeichert",
-  "5f70414139e892f2": "Diese Umgebung läuft mit einer älteren Chromeria-Version, daher verwendet die Aufgabe ein festes Modell. Aktualisiere sie, um Aufgaben über Prism auszuführen."
+  "5f70414139e892f2": "Diese Umgebung läuft mit einer älteren Chromeria-Version, daher verwendet die Aufgabe ein festes Modell. Aktualisiere sie, um Aufgaben über Prism auszuführen.",
+  "adbc79728e399f1e": "Als reinen Text kopieren",
+  "5c8cbf5fb7113613": "Zitat als reinen Text kopieren"
 }

@@ -95,6 +95,7 @@ const order = [
   "bridge-linked-thread",
   "captcha-solver-tool",
   "opencode-variant-defaults",
+  "plain-text-copy",
   "fork-maintenance",
 ];
 

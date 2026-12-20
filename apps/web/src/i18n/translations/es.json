@@ -42230,5 +42230,7 @@
   "dd1d62eb926c93bc": "Prism elige el modelo de cada ejecución del kit de este rol. Las ejecuciones fallan mientras el kit esté vacío.",
   "8415c1dc0b258a4c": "Modelo fijo",
   "6a0657b7b597bb93": "Rol de Prism no guardado",
-  "5f70414139e892f2": "Este entorno ejecuta una versión anterior de Chromeria, así que la tarea usa un modelo fijo. Actualízalo para ejecutar tareas a través de Prism."
+  "5f70414139e892f2": "Este entorno ejecuta una versión anterior de Chromeria, así que la tarea usa un modelo fijo. Actualízalo para ejecutar tareas a través de Prism.",
+  "adbc79728e399f1e": "Copiar como texto sin formato",
+  "5c8cbf5fb7113613": "Copiar cita como texto sin formato"
 }
