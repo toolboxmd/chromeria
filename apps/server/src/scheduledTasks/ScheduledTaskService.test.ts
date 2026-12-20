@@ -458,7 +458,10 @@ it.effect("a server stop before a one-time run is dispatched still sends it afte
             decorateLaunch: (real) => ({
               ...real,
               launch: (input) =>
-                Ref.update(launches, (all) => [...all, input.initialMessage?.text ?? ""]).pipe(
+                Ref.update(launches, (all) => [
+                  ...all,
+                  (input.initialMessage?.text ?? "").split("\n\n[T3 Code scheduled run]")[0]!,
+                ]).pipe(
                   Effect.as(makeStubLaunchResult(ThreadId.make("thread:once-stopped"), input)),
                 ),
             }),

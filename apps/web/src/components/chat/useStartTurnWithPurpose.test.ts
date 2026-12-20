@@ -88,7 +88,7 @@ function setupSideChat(purposeVersions: ReadonlyArray<number> | undefined) {
     .mockReset()
     .mockImplementation((ref: ScopedThreadRef) =>
       ref.environmentId === child.environmentId && ref.threadId === child.threadId
-        ? { ...scoped, runtimeMode: "approval-required" }
+        ? { ...scoped, archivedAt: null, runtimeMode: "approval-required" }
         : { purposeSelection: { revision: 99, scope: { type: "unscoped", reason: "deliberate" } } },
     );
   state.configs.mockReset().mockReturnValue(
@@ -191,7 +191,8 @@ describe("side-chat first prompt purpose", () => {
           modelSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
-          resendUntilAnswered: true,
+          commandId: "side-command",
+          resendAfterSocketLoss: false,
           createdAt: expect.any(String),
           ...(expectedPurpose === undefined ? {} : { purposeIntent: expectedPurpose }),
         },
