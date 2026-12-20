@@ -287,7 +287,9 @@ export function monitorUpdateRunIds(
       .filter(
         (message) =>
           message.notification?.source.kind === "monitor" &&
-          message.notification.outcome === "updated",
+          // A stopped monitor also reports no task result, even if its wake finished.
+          (message.notification.outcome === "updated" ||
+            message.notification.outcome === "cancelled"),
       )
       .map((message) => message.runId),
   );

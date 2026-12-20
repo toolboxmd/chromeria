@@ -1,10 +1,6 @@
 import * as RemoteSecretRequests from "../secrets/RemoteSecretRequests.ts";
-import * as Automation from "./DestinationAutomationAuthority.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
-import * as Invocation from "../mcp/McpInvocationContext.ts";
-import { PeerAcceptedAutomation } from "../peer/peerEffectAuthority.ts";
 import { requestDigest } from "../mcp/McpRequestReceipts.ts";
-import { SavedPurposeIntent, type ExecutionPurpose, peerCapabilities } from "@t3tools/contracts";
+import { linkOriginIsFenced, SavedPurposeIntent, type ExecutionPurpose } from "@t3tools/contracts";
 import * as PurposeAdmission from "../orchestration-v2/ExecutionPurpose.ts";
 import * as MutationReceipts from "./mutationReceipts.ts";
 import * as CommandReceipts from "../orchestration-v2/CommandReceiptStore.ts";
@@ -268,7 +264,6 @@ const decodeTaskId = Schema.decodeUnknownOption(ScheduledTaskId);
 const decodePurposeIntentJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(SavedPurposeIntent),
 );
-const encodeAutomationStamp = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const encodePurposeIntentJson = Schema.encodeSync(Schema.fromJsonString(SavedPurposeIntent));
 const decodeScheduleJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
@@ -674,11 +669,6 @@ export const layer = Layer.effect(
     const random = yield* SecureRandom.SecureRandom;
     const digest = yield* Digest.Digest;
     const mac = yield* Mac.Mac;
-    const automation = yield* Automation.DestinationAutomationAuthority;
-    const peerAuthority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-    const notifyAutomationChanges = Option.isSome(peerAuthority)
-      ? peerAuthority.value.notifyAutomationChanges
-      : Effect.void;
     yield* MutationReceipts.schema.pipe(Effect.orDie);
     const nativeReceipts = yield* Effect.serviceOption(CommandReceipts.CommandReceiptStoreV2);
     // New authenticated admissions establish prospective ownership for imported
@@ -1265,7 +1255,6 @@ export const layer = Layer.effect(
         task: ScheduledTask,
         threadId: ThreadId,
         recheck: Effect.Effect<void, OrchestratorMcpFailure>,
-        certificateId?: string,
       ) {
         const bareState =
           task.bare === undefined
@@ -1289,26 +1278,17 @@ export const layer = Layer.effect(
               return yield* taskError("The schedule changed before its first thread was bound.", {
                 taskId: task.id,
               });
-            if (certificateId !== undefined)
-              yield* automation.bindScheduleThread(certificateId, threadId);
-            else {
-              if (Option.isSome(yield* automation.current("schedule", task.id)))
-                return yield* taskError(
-                  "The accepted schedule changed before its first thread was bound.",
-                  { taskId: task.id },
-                );
-              const changed = yield* sql`
+            const changed = yield* sql`
           UPDATE scheduled_tasks SET thread_id = ${threadId}
           WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
             AND project_id = ${task.projectId}
             AND thread_id IS NULL AND thread_mode != 'new_thread'
           RETURNING task_id
         `;
-              if (changed.length !== 1)
-                return yield* taskError("The schedule changed before its first thread was bound.", {
-                  taskId: task.id,
-                });
-            }
+            if (changed.length !== 1)
+              return yield* taskError("The schedule changed before its first thread was bound.", {
+                taskId: task.id,
+              });
             if (bareState !== undefined && content !== undefined)
               yield* sql`UPDATE scheduled_tasks SET bare_json=${encodeScheduledBare({ ...bareState, binding: { threadId, content } })} WHERE task_id=${task.id}`;
           }),
@@ -1324,7 +1304,6 @@ export const layer = Layer.effect(
     );
     const validateBinding = Effect.fn("ScheduledTaskService.validateBinding")(function* (
       task: Pick<ScheduledTask, "id" | "threadId" | "linkOrigin" | "bare">,
-      liveAcceptance = false,
     ) {
       if (task.bare !== undefined && task.threadId !== null) {
         const target = yield* threadManagement
@@ -1354,16 +1333,9 @@ export const layer = Layer.effect(
           );
       }
 
-      const accepted = yield* automation.current("schedule", task.id);
-      if (Option.isSome(accepted) && !liveAcceptance) {
-        yield* automation.claim(accepted.value.id);
-        if (task.threadId !== accepted.value.binding.threadId)
-          return yield* taskError("The accepted schedule binding changed.", { taskId: task.id });
-      }
       if (
-        !liveAcceptance &&
-        Option.isNone(accepted) &&
         task.linkOrigin !== undefined &&
+        linkOriginIsFenced(task.linkOrigin) &&
         task.threadId !== null
       ) {
         const target = yield* threadManagement
@@ -1381,6 +1353,13 @@ export const layer = Layer.effect(
       }
     });
 
+    const ownsRunThread = (task: ScheduledTask) =>
+      ownsScheduledThread(task).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.mapError((cause) =>
+          taskError("Could not read scheduled thread ownership.", { taskId: task.id, cause }),
+        ),
+      );
     const dispatchTask = Effect.fn("ScheduledTaskService.dispatchTask")(function* (
       active: ScheduledTask,
       commandId: CommandId,
@@ -1389,62 +1368,6 @@ export const layer = Layer.effect(
       decision: import("../scheduledTaskChecks/DispatchPolicy.ts").ScheduledTaskDispatchDecision,
       stableThreadId?: ThreadId,
       bareReadGrantOverride?: BareReadGrant,
-      acceptedAutomation?: { readonly certificateId: string | null },
-    ) {
-      const acceptance = yield* automation.current("schedule", active.id);
-      if (acceptedAutomation?.certificateId === null && Option.isSome(acceptance))
-        return yield* taskError(
-          "An unstamped historical run cannot borrow a newer automation definition.",
-          { taskId: active.id },
-        );
-      const certificateId =
-        acceptedAutomation === undefined
-          ? Option.getOrUndefined(acceptance)?.id
-          : acceptedAutomation.certificateId;
-      if (certificateId !== null && certificateId !== undefined) {
-        if (Option.isNone(peerAuthority))
-          return yield* taskError("Native automation execution is unavailable.", {
-            taskId: active.id,
-          });
-        const execution = yield* peerAuthority.value.automationExecution(certificateId, commandId);
-        return yield* dispatchOwnedTask(
-          active,
-          commandId,
-          messageId,
-          prompt,
-          decision,
-          stableThreadId,
-          bareReadGrantOverride,
-          certificateId,
-        ).pipe(Effect.provideService(PeerAcceptedAutomation, execution.id));
-      }
-      return yield* dispatchOwnedTask(
-        active,
-        commandId,
-        messageId,
-        prompt,
-        decision,
-        stableThreadId,
-        bareReadGrantOverride,
-      );
-    });
-
-    const ownsRunThread = (task: ScheduledTask) =>
-      ownsScheduledThread(task).pipe(
-        Effect.provideService(SqlClient.SqlClient, sql),
-        Effect.mapError((cause) =>
-          taskError("Could not read scheduled thread ownership.", { taskId: task.id, cause }),
-        ),
-      );
-    const dispatchOwnedTask = Effect.fn("ScheduledTaskService.dispatchOwnedTask")(function* (
-      active: ScheduledTask,
-      commandId: CommandId,
-      messageId: MessageId,
-      prompt: string,
-      decision: import("../scheduledTaskChecks/DispatchPolicy.ts").ScheduledTaskDispatchDecision,
-      stableThreadId?: ThreadId,
-      bareReadGrantOverride?: BareReadGrant,
-      certificateId?: string,
     ) {
       const bareAuthority =
         active.bare === undefined
@@ -1571,7 +1494,7 @@ export const layer = Layer.effect(
               Effect.tap((threadId) =>
                 threadId === undefined || threadMode === "new_thread"
                   ? Effect.void
-                  : bindThread(active, threadId, bindingFence, certificateId),
+                  : bindThread(active, threadId, bindingFence),
               ),
               Effect.map((threadId) => ({ threadId, queued: false })),
             ),
@@ -2038,20 +1961,6 @@ export const layer = Layer.effect(
               return yield* new WebhookAdmissionChanged();
           }
           return yield* binding.failure;
-        }
-        if (trigger === "manual") {
-          const scope = yield* Effect.serviceOption(Invocation.McpInvocationContext);
-          if (Option.isSome(scope) && scope.value.authority !== undefined) {
-            if (Option.isNone(peerAuthority))
-              return yield* taskError("Live manual-run admission is unavailable.", {
-                taskId: active.id,
-              });
-            yield* peerAuthority.value
-              .checkInteractiveRecord(scope.value.authority.id)
-              .pipe(
-                Effect.mapError((cause) => taskError(cause.message, { taskId: active.id, cause })),
-              );
-          }
         }
         // Outcome writes are fenced by the start time, so two runs must not share one.
         if (
@@ -2667,49 +2576,6 @@ export const layer = Layer.effect(
           yield* requireDestinationThread(capturedThread.threadId, input.projectId, id);
         }
         const extension = yield* MutationReceipts.DefinitionExtension;
-        const scope = yield* Effect.serviceOption(Invocation.McpInvocationContext);
-        if (
-          Option.isNone(peerAuthority) &&
-          Option.isSome(scope) &&
-          scope.value.authority !== undefined
-        )
-          return yield* taskError("Destination automation authority is unavailable.", {
-            taskId: id,
-          });
-        const definition = {
-          ...input,
-          ...capturedThread,
-          id,
-          commandId: undefined,
-          requireExisting: undefined,
-          extension: extension?.definition,
-        };
-        const nativeActionId = input.commandId ?? `scheduled-task:${uuid}`;
-        const binding: Automation.AutomationBinding = {
-          kind: "schedule",
-          resourceId: id,
-          projectId: input.projectId,
-          threadId: capturedThread.threadId,
-          definitionGeneration: mutation?.request.id ?? nativeActionId,
-          definitionDigest: requestDigest(definition),
-          incarnation: null,
-        };
-        const accepted = Option.isNone(peerAuthority)
-          ? undefined
-          : yield* peerAuthority.value.captureAutomation(
-              Option.getOrUndefined(scope),
-              binding,
-              mutation?.request ?? { nativeCommandId: nativeActionId },
-              {
-                runtimeMode: input.runtimeMode,
-                interactionMode: input.interactionMode,
-                resourceScope: "environment-resources",
-                onward: true,
-                capabilities: Option.isSome(scope)
-                  ? peerCapabilities(scope.value.capabilities)
-                  : ["orchestration", "worktree", "pull-requests", "preview", "device"],
-              },
-            );
         const extensionCommit = extension === undefined ? undefined : yield* extension.prepare;
         return yield* MutationReceipts.accept(
           id,
@@ -2726,7 +2592,7 @@ export const layer = Layer.effect(
                   taskId: id,
                 });
               if (moving) {
-                yield* dispatchPolicy.beforeDefinitionChange(id, "move");
+                yield* dispatchPolicy.beforeDefinitionChange(id);
                 const destination = yield* sql`
                   SELECT 1 FROM projection_projects
                   WHERE project_id = ${input.projectId} AND deleted_at IS NULL
@@ -2744,15 +2610,6 @@ export const layer = Layer.effect(
                   );
               }
               if (extensionCommit !== undefined) yield* extensionCommit;
-              if (!moving && existingTask !== null && accepted !== undefined) {
-                // Replacing a certificate would leave a checked run using retired authority.
-                const current = yield* automation.current("schedule", id);
-                if (Option.getOrUndefined(current)?.id !== accepted.certificate.id)
-                  yield* dispatchPolicy.beforeDefinitionChange(
-                    id,
-                    !existingTask.enabled && input.enabled ? "resume" : "edit",
-                  );
-              }
               const currentThread = resolveThreadBinding(input, existingTask);
               if (requestDigest(currentThread) !== requestDigest(capturedThread))
                 return yield* taskError(
@@ -2794,15 +2651,12 @@ export const layer = Layer.effect(
                   })
                   .pipe(Effect.mapError((cause) => taskError(cause.message, { cause })));
               const linkOrigin = existingTask === null ? input.linkOrigin : existingTask.linkOrigin;
-              yield* validateBinding(
-                {
-                  ...(bare === undefined ? {} : { bare }),
-                  id,
-                  threadId,
-                  ...(linkOrigin === undefined ? {} : { linkOrigin }),
-                },
-                accepted !== undefined,
-              );
+              yield* validateBinding({
+                ...(bare === undefined ? {} : { bare }),
+                id,
+                threadId,
+                ...(linkOrigin === undefined ? {} : { linkOrigin }),
+              });
               // Keep the existing next_run_at when the schedule itself is untouched:
               // editing a title or prompt must not postpone (or resurrect) a due
               // run — only schedule/enabled changes restart the clock.
@@ -2967,38 +2821,12 @@ export const layer = Layer.effect(
                         : {}),
                     },
               );
-              if (accepted !== undefined) {
-                const incarnation = (yield* sql<{
-                  incarnation: string;
-                }>`SELECT incarnation FROM scheduled_task_request_incarnations WHERE task_id=${id}`)[0]
-                  ?.incarnation;
-                if (incarnation === undefined)
-                  return yield* taskError("The schedule incarnation is unavailable.", {
-                    taskId: id,
-                  });
-                yield* automation.accept(accepted, { ...binding, incarnation });
-                if (extension?.accepted !== undefined)
-                  yield* extension.accepted(accepted.certificate.id);
-                const stamp = yield* encodeAutomationStamp({
-                  type: "destination-automation-v1",
-                  certificateId: accepted.certificate.id,
-                  schedule: task.schedule,
-                }).pipe(
-                  Effect.mapError((cause) =>
-                    taskError("Could not encode the accepted schedule.", { taskId: id, cause }),
-                  ),
-                );
-                yield* sql`UPDATE scheduled_tasks SET schedule_json=${stamp} WHERE task_id=${id}`;
-              }
               yield* notifyChanged;
               return { task: (yield* findTask(id)) ?? task };
             }),
           ),
           loadTask(id).pipe(Effect.map((task) => ({ task }))),
-        ).pipe(
-          Effect.provideService(SqlClient.SqlClient, sql),
-          Effect.tap(() => notifyAutomationChanges),
-        );
+        ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
       },
       Effect.catchTags({
         OrchestratorMcpFailure: (cause) => Effect.fail(taskError(cause.message, { cause })),
@@ -3012,76 +2840,55 @@ export const layer = Layer.effect(
       readonly enabled: boolean;
     }) => Effect.Effect<ScheduledTaskMutationResult, ScheduledTaskError> = Effect.fn(
       "ScheduledTaskService.applyEnabled",
-    )(
-      function* (input: { readonly id: ScheduledTaskId; readonly enabled: boolean }) {
-        const existing = yield* loadTask(input.id);
-        if (existing.enabled === input.enabled) return { task: existing };
-        if (input.enabled && existing.purposeIntent === undefined)
-          return yield* taskError(
-            "Choose an Issue, PR or deliberately unscoped purpose before enabling this legacy schedule.",
-            { taskId: input.id },
-          );
-        if (
-          input.enabled &&
-          existing.schedule.type === "webhook" &&
-          webhookPolicyBlock !== undefined
-        ) {
-          return yield* taskError(webhookPolicyBlock, { taskId: input.id });
-        }
-        const modeDenial =
-          input.enabled && existing.threadId === null
-            ? managedRuntimeModeDenial(managedPolicy.summary, existing.runtimeMode)
-            : undefined;
-        if (modeDenial !== undefined) return yield* taskError(modeDenial, { taskId: input.id });
-        const now = yield* localNow;
-        yield* requireFutureOnce(
-          { enabled: input.enabled, schedule: existing.schedule },
-          now,
-          input.id,
+    )(function* (input: { readonly id: ScheduledTaskId; readonly enabled: boolean }) {
+      const existing = yield* loadTask(input.id);
+      if (existing.enabled === input.enabled) return { task: existing };
+      if (input.enabled && existing.purposeIntent === undefined)
+        return yield* taskError(
+          "Choose an Issue, PR or deliberately unscoped purpose before enabling this legacy schedule.",
+          { taskId: input.id },
         );
-        const next = nextRunAt({ enabled: input.enabled, schedule: existing.schedule }, now);
-        // RETURNING so a task deleted between the load and this UPDATE is a
-        // visible not-found error, not a false success.
-        const updated = yield* sql.withTransaction(
-          Effect.gen(function* () {
-            if (!input.enabled) yield* automation.disableLocal("schedule", input.id);
-            return yield* sql<{ task_id: string }>`
+      if (
+        input.enabled &&
+        existing.schedule.type === "webhook" &&
+        webhookPolicyBlock !== undefined
+      ) {
+        return yield* taskError(webhookPolicyBlock, { taskId: input.id });
+      }
+      const modeDenial =
+        input.enabled && existing.threadId === null
+          ? managedRuntimeModeDenial(managedPolicy.summary, existing.runtimeMode)
+          : undefined;
+      if (modeDenial !== undefined) return yield* taskError(modeDenial, { taskId: input.id });
+      const now = yield* localNow;
+      yield* requireFutureOnce(
+        { enabled: input.enabled, schedule: existing.schedule },
+        now,
+        input.id,
+      );
+      const next = nextRunAt({ enabled: input.enabled, schedule: existing.schedule }, now);
+      // RETURNING so a task deleted between the load and this UPDATE is a
+      // visible not-found error, not a false success.
+      const updated = yield* sql<{ task_id: string }>`
           UPDATE scheduled_tasks
           SET enabled = ${input.enabled ? 1 : 0},
               next_run_at = ${next},
               updated_at = ${iso(now)}
-          WHERE task_id = ${input.id}
+          WHERE task_id = ${input.id} AND project_id = ${existing.projectId} AND updated_at = ${existing.updatedAt}
           RETURNING task_id
         `.pipe(
-              Effect.mapError((cause) =>
-                taskError("Could not update schedule task.", { taskId: input.id, cause }),
-              ),
-            );
-          }),
-        );
-        if (updated.length === 0) {
-          return yield* taskError("Schedule task not found.", { taskId: input.id });
-        }
-        yield* notifyAutomationChanges;
-        yield* notifyChanged;
-        return {
-          task: { ...existing, enabled: input.enabled, nextRunAt: next, updatedAt: iso(now) },
-        };
-      },
-      (effect, input) =>
-        effect.pipe(
-          Effect.catchTags({
-            OrchestratorMcpFailure: (cause) => Effect.fail(taskError(cause.message, { cause })),
-            SqlError: (cause) =>
-              Effect.fail(
-                taskError("Could not atomically update schedule authority.", {
-                  taskId: input.id,
-                  cause,
-                }),
-              ),
-          }),
+        Effect.mapError((cause) =>
+          taskError("Could not update schedule task.", { taskId: input.id, cause }),
         ),
-    );
+      );
+      if (updated.length === 0) {
+        return yield* taskError("Schedule task not found.", { taskId: input.id });
+      }
+      yield* notifyChanged;
+      return {
+        task: { ...existing, enabled: input.enabled, nextRunAt: next, updatedAt: iso(now) },
+      };
+    });
 
     const setEnabled: ScheduledTaskService["Service"]["setEnabled"] = Effect.fn(
       "ScheduledTaskService.setEnabled",
@@ -3138,34 +2945,6 @@ export const layer = Layer.effect(
       "ScheduledTaskService.setEnabled",
     )(
       function* (input) {
-        const existing = yield* loadTask(input.id);
-        // Re-accepting an automation records its own keyed receipt through upsert.
-        const reaccept =
-          input.enabled && !existing.enabled && existing.purposeIntent !== undefined
-            ? Option.isSome(yield* automation.current("schedule", input.id))
-            : false;
-        if (reaccept) {
-          const unchanged = Effect.gen(function* () {
-            const current = yield* loadTask(input.id);
-            if (
-              current.createdAt !== existing.createdAt ||
-              current.updatedAt !== existing.updatedAt ||
-              current.projectId !== existing.projectId
-            )
-              return yield* taskError(
-                "The task changed before it could resume. Read it and retry.",
-                {
-                  taskId: input.id,
-                },
-              );
-          });
-          return yield* upsert({ ...existing, enabled: true, requireExisting: true }).pipe(
-            Effect.provideService(MutationReceipts.DefinitionExtension, {
-              definition: undefined,
-              prepare: Effect.succeed(unchanged),
-            }),
-          );
-        }
         return yield* MutationReceipts.accept(
           input.id,
           applyEnabled(input),
@@ -3181,9 +2960,7 @@ export const layer = Layer.effect(
       MutationReceipts.accept(
         input.id,
         sql
-          .withTransaction(
-            automation.disableLocal("schedule", input.id).pipe(Effect.andThen(deleteRow(input.id))),
-          )
+          .withTransaction(deleteRow(input.id))
           .pipe(
             Effect.andThen(forgetWebhookTask(input.id)),
             Effect.andThen(notifyChanged),
@@ -3192,11 +2969,10 @@ export const layer = Layer.effect(
         Effect.succeed({ id: input.id }),
       ).pipe(
         Effect.provideService(SqlClient.SqlClient, sql),
-        Effect.tap(() => notifyAutomationChanges),
         Effect.catchTags({
           SqlError: (cause) =>
             Effect.fail(
-              taskError("Could not atomically delete schedule authority.", {
+              taskError("Could not delete the schedule.", {
                 taskId: input.id,
                 cause,
               }),
@@ -3209,7 +2985,6 @@ export const layer = Layer.effect(
       task: ScheduledTask,
       role: Schema.optional(ScheduledTaskRole),
       bareReadGrant: Schema.optional(BareReadGrant),
-      automationCertificateId: Schema.optionalKey(Schema.String),
     });
     const encodeManualSnapshot = Schema.encodeEffect(Schema.fromJsonString(ManualSnapshot));
     const encodeManualReference = Schema.encodeEffect(
@@ -3284,15 +3059,6 @@ export const layer = Layer.effect(
           }),
         )
         .pipe(Effect.mapError(manualUnavailable), Effect.andThen(notifyChanged));
-    const validateManualRun = Effect.fn("ScheduledTaskService.validateManualRun")(function* (
-      task: ScheduledTask,
-    ) {
-      if (!task.enabled && Option.isSome(yield* automation.current("schedule", task.id)))
-        return yield* taskError("This schedule is paused. Resume it before running it now.", {
-          taskId: task.id,
-        });
-    });
-
     // Only one live caller may dispatch a manual key. Durable stages survive
     // restart; this owner ends with the call, allowing receipt-based recovery.
     const manualDispatchOwners = yield* Ref.make<ReadonlySet<string>>(new Set());
@@ -3347,9 +3113,6 @@ export const layer = Layer.effect(
               (yield* Ref.get(activeRuns)).has(input.id)
             )
               return yield* taskError("Schedule task is already running.", { taskId: input.id });
-            yield* validateManualRun(current).pipe(
-              Effect.mapError((error) => manualFailed(error.message)),
-            );
             yield* validateBinding(current);
             const startedAt = yield* localNow;
             const bareAuthority =
@@ -3359,12 +3122,8 @@ export const layer = Layer.effect(
                     Effect.provideService(SqlClient.SqlClient, sql),
                     Effect.mapError(manualUnavailable),
                   );
-            const acceptedAutomation = yield* automation.current("schedule", current.id);
             const snapshot = {
               task: current,
-              ...(Option.isSome(acceptedAutomation)
-                ? { automationCertificateId: acceptedAutomation.value.id }
-                : {}),
               ...(bareAuthority === undefined ? {} : { bareReadGrant: bareAuthority.readGrant }),
             };
             const decision = yield* dispatchPolicy
@@ -3513,7 +3272,6 @@ export const layer = Layer.effect(
               { _tag: "upstream", role: snapshot.role },
               threadId,
               snapshot.bareReadGrant,
-              { certificateId: snapshot.automationCertificateId ?? null },
             ),
           );
           const failure: Cause.Cause<unknown> | undefined =
@@ -3626,13 +3384,6 @@ export const layer = Layer.effect(
           taskId: input.id,
         });
       }
-      yield* validateManualRun(task).pipe(
-        Effect.mapError((cause) =>
-          cause._tag === "ScheduledTaskError"
-            ? cause
-            : taskError("Could not validate schedule task.", { taskId: input.id, cause }),
-        ),
-      );
       return yield* runTask(task, "manual").pipe(
         Effect.mapError((cause) =>
           isScheduledTaskError(cause)
@@ -4696,4 +4447,4 @@ export const layer = Layer.effect(
       triggerWebhook,
     });
   }),
-).pipe(Layer.provide(Automation.layer));
+);
