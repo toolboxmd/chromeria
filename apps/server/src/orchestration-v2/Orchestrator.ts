@@ -23404,9 +23404,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
         limitRecoveryRequestId,
       );
+    // Stop blocks a general queue resume. A queue of held launch results contains no other work to restart.
+    let resumeLaunchNotices = false;
+    if (state?.retired && command.type === "queue.resume") {
+      const { runs } = yield* loadProjectionForCommand(command, ["runs"], {
+        runStatuses: ["queued"],
+      });
+      if (runs.length > 0 && runs.every((run) => run.queueHeld === true)) {
+        const messages = yield* projectionStore
+          .getMessagesById(
+            command.threadId,
+            runs.map((run) => run.userMessageId),
+          )
+          .pipe(mapDispatchError(command));
+        resumeLaunchNotices = runs.every((run) => {
+          const message = messages.get(run.userMessageId);
+          return message !== undefined && isLaunchCompletion(message);
+        });
+      }
+    }
     // A person retrying a stopped workspace setup, or sending one held message now, resumes
     // the thread as their message would. Only clients issue queued-run.start; agents cannot.
     const explicitResume =
+      resumeLaunchNotices ||
       (command.type === "message.dispatch" && explicitMessage(command)) ||
       command.type === "prepared-run.retry" ||
       command.type === "queued-run.start";
@@ -23416,7 +23436,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       state?.retired === true &&
       command.type === "message.dispatch" &&
       command.createdBy === "agent" &&
-      command.creationSource === "provider" &&
+      (command.creationSource === "provider" ||
+        (command.steerFollowUpOfRunId !== undefined && isLaunchCompletion(command))) &&
       command.dispatchMode.type === "queue_after_active";
     const retirementPlan =
       state === undefined
@@ -23458,7 +23479,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             event.threadId === command.threadId &&
             event.payload.userMessageId === command.messageId,
         );
-        // Buffered provider output may persist after Stop, but cannot start work or resume it.
+        // Buffered provider output and unread launch notices may persist after Stop, but cannot start work or resume it.
         if (
           wake?.type !== "run.created" ||
           wake.payload.status !== "queued" ||

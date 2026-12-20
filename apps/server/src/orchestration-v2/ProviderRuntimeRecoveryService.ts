@@ -552,7 +552,7 @@ export const make = Effect.gen(function* () {
           });
           continue;
         }
-        resentRuns.push({ ...run, waitingForProviderUpdate: undefined });
+        resentRuns.push(run);
         resends.push({
           id: `effect:restart-resend:${run.id}:${commandId}`,
           commandId: resendCommandId,
@@ -568,7 +568,7 @@ export const make = Effect.gen(function* () {
           runId: run.id,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: run,
+          payload: { ...run, waitingForProviderUpdate: undefined },
         });
       }
       const retryableRuns = unstartedRuns.filter(

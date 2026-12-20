@@ -226,6 +226,7 @@ function startWithMissingWorktree(
         layerWorktreeLocation(),
         layerNoTaskFolders,
         Layer.mock(GitWorkflow.GitWorkflowService)({
+          repositoryRoot: () => Effect.succeed(null),
           pruneWorktrees,
           createWorktree,
           listLocalBranchNames,
@@ -236,7 +237,10 @@ function startWithMissingWorktree(
         }),
         Layer.mock(ProjectStore.ProjectStoreV2)({
           get: () =>
-            Effect.succeedSome({ workspaceRoot: "/tmp/provider-turn-start-project" } as never),
+            Effect.succeedSome({
+              trackedFolders: [],
+              workspaceRoot: "/tmp/provider-turn-start-project",
+            } as never),
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getForkSourceRunIds: () => Effect.succeed(projection.runs.map((run) => run.id)),
@@ -377,6 +381,7 @@ const layerRestoreLeaseTest = () =>
         } as never),
         layerWorktreeLocation(),
         Layer.mock(GitWorkflow.GitWorkflowService)({
+          repositoryRoot: () => Effect.succeed(null),
           pruneWorktrees: () => Effect.void,
           createWorktree: restoreLeaseCreateWorktree,
           listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
@@ -387,7 +392,10 @@ const layerRestoreLeaseTest = () =>
         }),
         Layer.mock(ProjectStore.ProjectStoreV2)({
           get: () =>
-            Effect.succeedSome({ workspaceRoot: "/tmp/provider-turn-start-project" } as never),
+            Effect.succeedSome({
+              trackedFolders: [],
+              workspaceRoot: "/tmp/provider-turn-start-project",
+            } as never),
         }),
       ),
     ),
@@ -487,6 +495,7 @@ effectIt.effect("hands a checkout left by a failed recreate to the next restore 
             } as never),
             layerWorktreeLocation(),
             Layer.mock(GitWorkflow.GitWorkflowService)({
+              repositoryRoot: () => Effect.succeed(null),
               pruneWorktrees: () => Effect.void,
               createWorktree,
               listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
@@ -497,7 +506,10 @@ effectIt.effect("hands a checkout left by a failed recreate to the next restore 
             }),
             Layer.mock(ProjectStore.ProjectStoreV2)({
               get: () =>
-                Effect.succeedSome({ workspaceRoot: "/tmp/provider-turn-start-project" } as never),
+                Effect.succeedSome({
+                  trackedFolders: [],
+                  workspaceRoot: "/tmp/provider-turn-start-project",
+                } as never),
             }),
           ),
         ),
@@ -542,7 +554,9 @@ it.each([
               worktreesDir: managedWorktreesDir,
             } as ServerConfig.ServerConfig["Service"]),
             ServerSettings.layerTest(),
-            Layer.mock(GitWorkflow.GitWorkflowService)({}),
+            Layer.mock(GitWorkflow.GitWorkflowService)({
+              repositoryRoot: () => Effect.succeed(null),
+            }),
             Layer.mock(ProjectService.ProjectService)({
               getById: () =>
                 Effect.succeedSome({
@@ -552,6 +566,7 @@ it.each([
             Layer.mock(ProjectStore.ProjectStoreV2)({
               get: () =>
                 Effect.succeedSome({
+                  trackedFolders: [],
                   workspaceRoot: input.workspaceRoot ?? "/tmp/t3-home/scratch",
                 } as never),
             }),
@@ -1613,6 +1628,7 @@ function makeLocalCommandHarness(input: {
           : Layer.succeed(FileSystem.FileSystem, input.fileSystem),
         input.gitWorkflow === undefined
           ? Layer.mock(GitWorkflow.GitWorkflowService)({
+              repositoryRoot: () => Effect.succeed(null),
               pruneWorktrees: () => Effect.void,
               listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
               createWorktree,
@@ -1628,6 +1644,7 @@ function makeLocalCommandHarness(input: {
         Layer.mock(ProjectStore.ProjectStoreV2)({
           get: () =>
             Effect.succeedSome({
+              trackedFolders: [],
               workspaceRoot: input.workspaceRoot ?? "/tmp/native-account-project",
             } as never),
         }),
