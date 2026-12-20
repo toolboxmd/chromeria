@@ -318,8 +318,6 @@ apps/web/src/components/files/BrowserDocumentFrame.tsx
 
 # Peer links: upstream port and fork hooks (#164, #380)
 apps/mobile/src/features/home/HomeRouteScreen.tsx
-apps/mobile/src/features/settings/SettingsEnvironmentDetailRouteScreen.tsx
-packages/client-runtime/stories/CommandPermissions.story.ts
 apps/server/src/auth/McpOAuth.ts
 apps/server/src/mcp/McpHttpServer.test.ts
 apps/server/src/mcp/McpInvocationContext.ts
