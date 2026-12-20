@@ -506,9 +506,11 @@ it("shows a remote subagent's current title and reads it when its environment is
       },
     ],
   };
+  let revision = 0;
   const panel = () => (
     <div style={{ width: 320 }}>
       <ThreadRelationshipsPanel
+        key={revision}
         environmentId={environmentId}
         threadId={threadId}
         showLineage
@@ -565,7 +567,9 @@ it("shows a remote subagent's current title and reads it when its environment is
       },
     },
   ];
+  revision++;
   await screen.rerender(panel());
+  await screen.getByRole("button", { name: /Previous agents/ }).click();
   const renamedRow = screen.getByRole("button", { name: new RegExp(renamed) });
   await expect.element(renamedRow).toBeVisible();
   await userEvent.hover(screen.getByRole("button", { name: /Previous agents/ }));
@@ -578,7 +582,9 @@ it("shows a remote subagent's current title and reads it when its environment is
   state.relatedShells = state.relatedShells.filter((entry) => !("shell" in (entry as object)));
   state.connectedEnvironment = remoteEnvId;
   state.threadTitles[remoteThreadId] = "Renamed idle remote child";
+  revision++;
   await screen.rerender(panel());
+  await screen.getByRole("button", { name: /Previous agents/ }).click();
   await expect
     .element(screen.getByRole("button", { name: /Renamed idle remote child/ }))
     .toBeVisible();

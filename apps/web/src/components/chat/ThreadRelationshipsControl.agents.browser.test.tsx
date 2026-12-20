@@ -40,6 +40,10 @@ vi.mock(import("../../state/entities"), async (original) => ({
 }));
 vi.mock(import("../../state/environments"), async (original) => ({
   ...(await original()),
+  useEnvironmentConnected: ((id: string) =>
+    state.configs.has(id) &&
+    !state.disabledEnvironments.has(id) &&
+    !state.offlineEnvironments.has(id)) as never,
   useConnectedEnvironmentIds: (() =>
     [...state.configs.keys()].filter(
       (id) => !state.disabledEnvironments.has(id) && !state.offlineEnvironments.has(id),
@@ -140,7 +144,8 @@ it("shows a child delegated to a linked environment and opens it there", async (
     await act(async () => screen.rerender(element));
   }
   // The mocked hooks read `state` while rendering, so a new element picks up changes.
-  const update = () => act(async () => screen.rerender(cloneElement(current)));
+  let revision = 0;
+  const update = () => act(async () => screen.rerender(cloneElement(current, { key: ++revision })));
   const click = (element: HTMLElement) => act(async () => element.click());
   const buttons = () => [...container.querySelectorAll("button")];
   const allByLabel = (label: string) =>
@@ -384,20 +389,21 @@ it.each([
       pendingBackgroundTasks: [],
     };
     state.shells = [{ environmentId: "test", source: { ...shell, ...liveState } }];
-    const view = () => (
+    const view = (key: string) => (
       <ThreadRelationshipsPanel
+        key={key}
         environmentId={EnvironmentId.make("test")}
         threadId={ThreadId.make("parent")}
         showLineage={true}
         showSideChats={true}
       />
     );
-    await using screen = await render(view());
+    await using screen = await render(view("live"));
     expect(screen.container.querySelector('[aria-label="Expand Review"]')).not.toBeNull();
     expect(screen.container.textContent).toContain(label);
     expect(screen.container.textContent).not.toContain("Previous agents");
     state.shells = [{ environmentId: "test", source: shell }];
-    await act(async () => screen.rerender(view()));
+    await act(async () => screen.rerender(view("settled")));
     expect(screen.container.textContent).toContain("Previous agents");
     expect(screen.container.querySelector('[aria-label="Expand Review"]')).toBeNull();
   },

@@ -88,6 +88,7 @@ import {
   useThreadHasSubagents,
 } from "../../state/entities";
 import {
+  useEnvironmentConnected,
   useEnvironmentLabel,
   useConnectedEnvironmentIds,
   useEnvironmentProvidersIgnoringCheckedAt,
@@ -389,6 +390,20 @@ function RemoteSubagentRow(props: {
   const gt = useGT();
   const m = useMessages();
   const { remoteChild } = props.agent;
+  const childRef =
+    remoteChild.threadId === undefined
+      ? null
+      : scopeThreadRef(remoteChild.environmentId, remoteChild.threadId);
+  const childTitle = useQuietThreadShellSelector(childRef, selectShellTitle);
+  const connected = useEnvironmentConnected(remoteChild.environmentId);
+  const titles = useEnvironmentQuery(
+    connected && childRef !== null && childTitle === null
+      ? orchestrationEnvironment.threadTitles({
+          environmentId: childRef.environmentId,
+          input: { threadIds: [childRef.threadId] },
+        })
+      : null,
+  );
   const status = props.agent.status;
   const failed = status === "failed";
   const timing = {
@@ -398,7 +413,11 @@ function RemoteSubagentRow(props: {
   };
   const showElapsed = !failed && deriveSubagentElapsedMs(timing, 0) !== null;
   const title = relationshipThreadTitle({
-    title: props.agent.title ?? gt`Subagent`,
+    title:
+      childTitle ??
+      (childRef === null ? null : titles.data?.[childRef.threadId]) ??
+      props.agent.title ??
+      gt`Subagent`,
     isSubagent: true,
   });
   // A launch still pending on the linked environment has no thread to open yet.

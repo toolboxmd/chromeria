@@ -1,3 +1,4 @@
+import * as Ref from "effect/Ref";
 import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -213,22 +214,22 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
       ),
     ),
   );
-  const layerRegistry = EnvironmentRegistry.layer.pipe(
-    Layer.provide(Layer.mergeAll(layerDriver, RelayEnvironmentDiscovery.layer)),
+  const layerRegistry = Layer.unwrap(
+    Effect.gen(function* () {
+      const generation = yield* Ref.make(0);
+      const discovery = Layer.effect(
+        RelayEnvironmentDiscovery.RelayEnvironmentDiscovery,
+        RelayEnvironmentDiscovery.make({ readRelayGeneration: Ref.get(generation) }),
+      );
+      return Layer.effect(
+        EnvironmentRegistry.EnvironmentRegistry,
+        EnvironmentRegistry.makeWithGeneration(generation),
+      ).pipe(Layer.provide(layerDriver), Layer.provideMerge(discovery));
+    }),
   );
   const layerOnboarding = ConnectionOnboarding.layer.pipe(Layer.provide(layerRegistry));
-  const layerDiscovery = Layer.effect(
-    RelayEnvironmentDiscovery.RelayEnvironmentDiscovery,
-    Effect.gen(function* () {
-      const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-      return yield* RelayEnvironmentDiscovery.make({
-        readRelayGeneration: registry.relayGeneration,
-      });
-    }),
-  ).pipe(Layer.provide(layerRegistry));
   const layerConnectionServices = Layer.mergeAll(
     layerRegistry,
-    layerDiscovery,
     layerOnboarding,
     ConnectionResolver.layer,
   );

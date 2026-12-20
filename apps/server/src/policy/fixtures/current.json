@@ -5,6 +5,7 @@
   "settings": {
     "addProjectBaseDirectory": { "value": "", "locked": true },
     "agentFeedback": { "value": { "mode": "off" }, "locked": true },
+    "autoBalance": { "value": null, "locked": true },
     "autoResumeLimitedThreads": { "value": false, "locked": true },
     "autoUpdateProviders": { "value": false, "locked": true },
     "automaticGitFetchInterval": { "value": 30000, "locked": true },
@@ -23,6 +24,7 @@
     },
     "codexMcpToolApprovals": { "value": [], "locked": true },
     "continueThreadsAfterServerUpdate": { "value": true, "locked": true },
+    "credentialVault": { "value": { "kind": "none" }, "locked": true },
     "defaultAppearance": { "value": "", "locked": true },
     "defaultAppearanceSetAt": { "value": "", "locked": true },
     "defaultAutoPull": { "value": false, "locked": true },
@@ -65,7 +67,16 @@
     "newWorktreesStartFromOrigin": { "value": true, "locked": true },
     "offeredSourceControlProviders": { "value": {}, "locked": true },
     "previousWorktreesDirectories": { "value": [], "locked": true },
+    "prismInstanceFallbacks": { "value": {}, "locked": true },
+    "prismRoleOverridesPartial": { "value": false, "locked": true },
+    "prismRoles": { "value": {}, "locked": true },
+    "prismUseCredits": { "value": {}, "locked": true },
     "projectSettingsFolded": { "value": false, "locked": true },
+    "promachosHome": { "value": null, "locked": true },
+    "promachosVoice": {
+      "value": { "model": "gemini-4-live", "voice": "Puck", "speed": 1, "language": "auto" },
+      "locked": true
+    },
     "promptSuggestionsEnabled": { "value": true, "locked": true },
     "providerDisplayNamesMigrated": { "value": false, "locked": true },
     "providerHealthRefreshInterval": { "value": 300000, "locked": true },
@@ -105,6 +116,16 @@
       },
       "locked": true
     },
+    "spectrum": {
+      "value": {
+        "slots": [],
+        "mode": "council",
+        "relayRounds": 2,
+        "turnsPerColor": 3,
+        "white": null
+      },
+      "locked": true
+    },
     "speechAcceleration": { "value": "auto", "locked": true },
     "speechModelId": { "value": "handy-computer/parakeet-unified-en-0.6b-gguf", "locked": true },
     "speechModelUnloadTimeout": { "value": "min_15", "locked": true },
@@ -133,6 +154,7 @@
     },
     "textGenerators": { "value": {}, "locked": true },
     "threadGroupsEnabled": { "value": false, "locked": true },
+    "threadIdleModes": { "value": {}, "locked": true },
     "threadTitleInstructions": { "value": "", "locked": true },
     "usageHistoryRetentionDays": { "value": 92, "locked": true },
     "usageLimitSources": { "value": {}, "locked": true },
@@ -142,6 +164,11 @@
       "locked": true
     },
     "usagePriceOverrides": { "value": {}, "locked": true },
+    "webResearch": {
+      "value": { "host": null, "searxngUrl": "https://search.example.org" },
+      "locked": true
+    },
+    "wightModes": { "value": {}, "locked": true },
     "workflowSkippedRunsKept": { "value": 500, "locked": true },
     "workflowsEnabled": { "value": false, "locked": true },
     "worktreeCleanup": { "value": { "mode": "off" }, "locked": true },
@@ -160,6 +187,7 @@
     "linkedEnvironments": false,
     "providers": {
       "allowedDrivers": [
+        "grok",
         "codex",
         "claudeAgent",
         "cursor",
