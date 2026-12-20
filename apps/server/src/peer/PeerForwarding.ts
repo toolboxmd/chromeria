@@ -17,6 +17,7 @@ import { McpAttachmentInput } from "../mcp/toolkits/attachment/input.ts";
 import { requestGeneration, requestNamespace } from "../mcp/requestIdentity.ts";
 import * as Predicate from "effect/Predicate";
 import {
+  AuthSessionId,
   type EnvironmentId,
   DeviceCommandCatalog,
   PreviewAutomationUploadInput,
@@ -53,7 +54,7 @@ import * as SchemaAST from "effect/SchemaAST";
 import * as Tool from "effect/ai/Tool";
 
 import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
-import { assertNotLinked, callerLinkOrigin } from "../mcp/linkOrigin.ts";
+import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { pendingSubtree } from "../childThreads/pendingRequests.ts";
 import { loadCaller, unavailable } from "../mcp/threadAccess.ts";
@@ -61,8 +62,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import { PurposeAdmissionError } from "../orchestration-v2/ExecutionPurpose.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
-import * as PeerAuthority from "./PeerAuthority.ts";
-import { PeerReturnPair } from "@t3tools/contracts";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
 import {
   ChatAttachment,
   AttachmentCreateUploadUrlInput,
@@ -90,7 +90,7 @@ type Scope = McpInvocationContext.McpInvocationScope;
 
 interface ForwardOptions {
   readonly expectedLinkIdentity: string;
-  readonly pair?: PeerAuthority.Authority["pair"];
+  readonly taskId?: import("@t3tools/contracts").NodeId;
   readonly sender?: import("@t3tools/contracts").OrchestrationV2LinkedSender;
   readonly onDispatch?: (stage: PeerMcpClient.PeerDispatchStage) => void;
 }
@@ -185,17 +185,6 @@ const readNewestOrRetry = Effect.fn("PeerForwarding.readNewestOrRetry")(function
   return yield* read(newest).pipe(Effect.catchIf(refusesBeforePosition, () => read(params)));
 });
 
-const decodeLaunchedChild = Schema.decodeUnknownEffect(
-  Schema.Struct({
-    threadId: PeerReturnPair.fields.childThreadId,
-    runId: PeerReturnPair.fields.childRunId,
-  }),
-);
-const decodeLaunchedTarget = Schema.decodeUnknownOption(
-  Schema.Struct({
-    threadId: ThreadId,
-  }),
-);
 const decodeAttachment = Schema.decodeUnknownEffect(ChatAttachment);
 const uploadParameters = Schema.Struct({
   upload: AttachmentCreateUploadUrlInput,
@@ -220,44 +209,28 @@ const make = Effect.gen(function* () {
   const crypto = yield* Digest.Digest;
   const random = yield* SecureRandom.SecureRandom;
   const threads = yield* ThreadManagement.ThreadManagementService;
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
+  const sessions = yield* Effect.serviceOption(AuthSessions.AuthSessionRepository);
   const requestOwner = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
 
-  /**
-   * The caller's own limits here, which travel with every call it forwards.
-   * Linked descendants need explicit durable onward consent. The destination
-   * validates the originating grant through the concurrent control channel.
-   */
   const forwardingCaller = Effect.fn("PeerForwarding.forwardingCaller")(function* (scope: Scope) {
-    const pendingRelay = yield* PeerAuthority.PendingRequestRelay;
+    if (scope.thread?.voiceCall === true) {
+      const sessionId = scope.thread.voiceSessionId;
+      if (sessionId === undefined || Option.isNone(sessions)) return yield* unavailable();
+      const session = yield* sessions.value
+        .getById({ sessionId: AuthSessionId.make(sessionId) })
+        .pipe(Effect.mapError(unavailable));
+      if (
+        Option.isNone(session) ||
+        session.value.revokedAt !== null ||
+        DateTime.isLessThanOrEqualTo(session.value.expiresAt, yield* DateTime.now)
+      )
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "The voice session was revoked or expired.",
+        });
+    }
     return yield* loadCaller().pipe(
-      Effect.tap((caller) =>
-        pendingRelay && scope.client?.linked === true
-          ? Effect.void
-          : callerLinkOrigin(caller) === undefined
-            ? assertNotLinked(caller, "use this environment's links")
-            : Option.isSome(authority) && scope.thread !== undefined
-              ? authority.value.forThread(scope.thread.threadId).pipe(
-                  Effect.flatMap((record) =>
-                    record?.ceiling.onward === true ||
-                    (record === undefined && caller.caller?.linkOrigin?.access === "full-access")
-                      ? Effect.void
-                      : Effect.fail(
-                          new OrchestratorMcpFailure({
-                            code: "capability_denied",
-                            message:
-                              "This child's durable grant does not permit onward delegation.",
-                          }),
-                        ),
-                  ),
-                )
-              : Effect.fail(
-                  new OrchestratorMcpFailure({
-                    code: "capability_denied",
-                    message: "A peer link cannot forward through another environment's links.",
-                  }),
-                ),
-      ),
+      Effect.tap((caller) => assertNotLinked(caller, "use this environment's links")),
       Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
       Effect.provideService(ThreadManagement.ThreadManagementService, threads),
     );
@@ -324,12 +297,7 @@ const make = Effect.gen(function* () {
           message:
             "Remote secrets require the dedicated negotiated owner; generic forwarding is unsupported.",
         });
-      // Returning on a one-way v1 pair needs no onward grant or network probe.
-      const oneWayReturn =
-        toolName === "t3_thread_send" &&
-        Option.isSome(authority) &&
-        Option.isNone(yield* links.get(environmentId).pipe(Effect.mapError(unavailable)));
-      const checked = oneWayReturn ? undefined : yield* forwardingCaller(scope);
+      const caller = yield* forwardingCaller(scope);
       if (
         toolName === "t3_pending_request_respond" ||
         toolName === "t3_pending_request_dismiss" ||
@@ -352,124 +320,63 @@ const make = Effect.gen(function* () {
         );
       const encoded = yield* encode(params);
       let { environmentId: _target, ...args } = encoded;
+      // Internal upload and device probes use smaller schemas than public tool calls.
+      if (args.contextThreadId !== undefined && args.contextCapabilities === undefined)
+        args.contextCapabilities = peerCapabilities(scope.capabilities);
       yield* assertWithinLinkAccess(environmentId, args.runtimeMode);
-      let delegatedChildTask:
-        | {
-            readonly id: import("@t3tools/contracts").NodeId;
-            readonly status: string;
-            readonly launchStarted: boolean;
-            readonly linkIdentity: string | undefined;
-            readonly cancelIntent: boolean;
-            readonly stopRequested: boolean;
-          }
-        | undefined;
-      if (toolName === "t3_thread_send" || toolName === "t3_thread_send_attachments") {
-        if (toolName === "t3_thread_send" && args.delegatedContinuation !== undefined) {
+      if (toolName === "t3_thread_send") {
+        if (args.delegatedContinuation !== undefined) {
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
             message:
               "Only the origin's recorded delegated launch can supply continuation evidence.",
           });
         }
-        const targetThreadId =
-          typeof args.threadId === "string"
-            ? args.threadId
-            : toolName === "t3_thread_send_attachments" && typeof args.contextThreadId === "string"
-              ? args.contextThreadId
-              : undefined;
-        if (scope.thread !== undefined && targetThreadId !== undefined) {
-          const needsPurpose =
-            toolName === "t3_thread_send" &&
-            (args.purposeIntent === undefined ||
-              (isPurposeIntent(args.purposeIntent) &&
-                args.purposeIntent.intent.type === "inherit")) &&
-            (args.mode === undefined || args.mode === "auto" || args.mode === "queue");
-          if (needsPurpose || (options?.pair === undefined && Option.isSome(authority))) {
-            const parent = yield* threads
-              .getThreadRecords(scope.thread.threadId, ["subagents"])
-              .pipe(Effect.mapError(unavailable));
-            const matches = parent.subagents.filter(
-              (task) =>
-                task.origin === "app_owned" &&
-                task.remoteChild?.environmentId === environmentId &&
-                task.remoteChild.threadId === targetThreadId,
-            );
-            if (needsPurpose && matches.length > 1) {
-              return yield* new OrchestratorMcpFailure({
-                code: "invalid_request",
-                message: "The original remote delegated launch is ambiguous.",
-              });
-            }
-            const task = matches.length === 1 ? matches[0] : undefined;
-            if (task !== undefined) {
-              delegatedChildTask = {
-                id: task.id,
-                status: task.status,
-                launchStarted: task.remoteChild?.launchStarted === true,
-                linkIdentity: task.remoteChild?.launch?.linkIdentity,
-                cancelIntent: task.remoteChild?.cancelIntent !== undefined,
-                stopRequested:
-                  (task.remoteChild?.stop !== undefined &&
-                    task.remoteChild.stop.state !== "refused") ||
-                  ((task.remoteChild?.stopCount ?? 0) > 0 &&
-                    task.remoteChild?.stop?.state !== "refused"),
-              };
-              if (needsPurpose) {
-                const evidence = task.remoteChild?.launch?.delegatedFrom.purposeLaunch;
-                // Only a launch recorded before omission inherited lacks evidence.
-                // Its omitted follow-up stays warned legacy unscoped there.
-                if (evidence !== undefined || args.purposeIntent !== undefined) {
-                  if (evidence === undefined || evidence.threadId !== scope.thread.threadId) {
-                    return yield* new OrchestratorMcpFailure({
-                      code: "invalid_request",
-                      message:
-                        "The original remote delegated launch has no validated purpose evidence.",
-                    });
-                  }
-                  // The destination checks its authority against arguments in schema field
-                  // order, so the evidence is encoded with them rather than appended.
-                  ({ environmentId: _target, ...args } = yield* encode({
-                    ...(params as Record<string, unknown>),
-                    delegatedContinuation: evidence,
-                  }));
-                }
+        const targetThreadId = args.threadId;
+        if (
+          scope.thread !== undefined &&
+          typeof targetThreadId === "string" &&
+          (args.purposeIntent === undefined ||
+            (isPurposeIntent(args.purposeIntent) &&
+              args.purposeIntent.intent.type === "inherit")) &&
+          (args.mode === undefined || args.mode === "auto" || args.mode === "queue")
+        ) {
+          const parent = yield* threads
+            .getThreadRecords(scope.thread.threadId, ["subagents"])
+            .pipe(Effect.mapError(unavailable));
+          const matches = parent.subagents.filter(
+            (task) =>
+              task.origin === "app_owned" &&
+              task.remoteChild?.environmentId === environmentId &&
+              task.remoteChild.threadId === targetThreadId,
+          );
+          if (matches.length > 1) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "The original remote delegated launch is ambiguous.",
+            });
+          }
+          const task = matches.length === 1 ? matches[0] : undefined;
+          if (task !== undefined) {
+            const evidence = task.remoteChild?.launch?.delegatedFrom.purposeLaunch;
+            // Only a launch recorded before omission inherited lacks evidence.
+            // Its omitted follow-up stays warned legacy unscoped there.
+            if (evidence !== undefined || args.purposeIntent !== undefined) {
+              if (evidence === undefined || evidence.threadId !== scope.thread.threadId) {
+                return yield* new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message:
+                    "The original remote delegated launch has no validated purpose evidence.",
+                });
               }
+              ({ environmentId: _target, ...args } = yield* encode({
+                ...(params as Record<string, unknown>),
+                delegatedContinuation: evidence,
+              }));
             }
           }
         }
       }
-      let directReturn: PeerAuthority.DirectReturn | undefined;
-      const legacy =
-        Option.isSome(authority) &&
-        (oneWayReturn ||
-          (yield* links.resolve(environmentId).pipe(Effect.mapError(linkStorageFailure)))
-            .capabilities?.peerAuthority === 1);
-      if (
-        (legacy ||
-          (typeof args.clientRequestId === "string" &&
-            checked?.caller?.delegatedFrom?.environmentId === environmentId &&
-            checked.caller.delegatedFrom.threadId === args.threadId)) &&
-        toolName === "t3_thread_send" &&
-        Option.isSome(authority) &&
-        typeof args.threadId === "string" &&
-        typeof args.message === "string"
-      ) {
-        const returned = yield* authority.value.returnNotice(scope, environmentId, {
-          replayOnly: !legacy,
-          threadId: args.threadId as PeerReturnPair["parentThreadId"],
-          text: args.message,
-          ...(typeof args.mode === "string" ? { mode: args.mode } : {}),
-          ...(typeof args.clientRequestId === "string"
-            ? { clientRequestId: args.clientRequestId }
-            : {}),
-        });
-        if (returned !== undefined && "directRequestId" in returned) directReturn = returned;
-        else if (returned !== undefined)
-          return yield* Schema.decodeEffect(success as Schema.Decoder<unknown>)(returned).pipe(
-            Effect.mapError(unavailable),
-          );
-      }
-      const caller = checked ?? (yield* forwardingCaller(scope));
       const limits = caller.limits;
       let sender = caller.caller;
       if (
@@ -511,7 +418,7 @@ const make = Effect.gen(function* () {
           toolName === "t3_attachment_inspect" ||
           toolName === "device_commands" ||
           (toolName === "web_read" && args.useSession === true)) &&
-        Option.isSome(authority);
+        Option.isSome(requestOwner);
       const needsRequestProtocol = (!readOnly && Option.isSome(requestOwner)) || stableReadIdentity;
       if (needsRequestProtocol && peers.requireRequestProtocol === undefined)
         return yield* unavailable();
@@ -625,7 +532,7 @@ const make = Effect.gen(function* () {
         expectedLinkIdentity = destination.value.launchIdentity;
       }
       if (toolName === "device_open") {
-        if (Option.isNone(authority) || expectedLinkIdentity === undefined)
+        if (expectedLinkIdentity === undefined)
           return yield* new OrchestratorMcpFailure({
             code: "capability_denied",
             message: "The destination cannot negotiate typed device commands before opening.",
@@ -636,29 +543,16 @@ const make = Effect.gen(function* () {
           ...(args.hostId === undefined ? {} : { hostId: args.hostId }),
           ...(args.contextThreadId === undefined ? {} : { contextThreadId: args.contextThreadId }),
         };
-        const discoveryAuthority = legacy
-          ? yield* authority.value.prepare(
-              scope,
-              environmentId,
-              expectedLinkIdentity,
-              "device_commands",
-              discoveryArgs,
-              limits,
-              undefined,
-              true,
-            )
-          : undefined;
         yield* peers.call({
           environmentId,
           tool: "device_commands",
-          arguments: legacy
-            ? discoveryArgs
-            : { ...discoveryArgs, contextCapabilities: peerCapabilities(scope.capabilities) },
+          arguments: {
+            ...discoveryArgs,
+            contextCapabilities: peerCapabilities(scope.capabilities),
+          },
           limits,
           success: DeviceCommandCatalog,
-          ...(discoveryAuthority === undefined
-            ? { sourceEnvironmentId: scope.environmentId }
-            : { authority: discoveryAuthority }),
+          sourceEnvironmentId: scope.environmentId,
           expectedLinkIdentity,
         });
       }
@@ -702,7 +596,6 @@ const make = Effect.gen(function* () {
         let previewCurrent: Effect.Effect<void, OrchestratorMcpFailure> | undefined;
         if (preview?.artifacts !== undefined) {
           if (
-            Option.isNone(authority) ||
             expectedLinkIdentity === undefined ||
             requestProtocol?.attachments !== true ||
             preview.resource === undefined
@@ -711,17 +604,12 @@ const make = Effect.gen(function* () {
               code: "invalid_request",
               message: "This peer cannot negotiate qualified browser input before dispatch.",
             });
-          const original = yield* McpInvocationContext.requireThreadScope(
-            scope,
-            "Qualified browser input",
-          );
-          const actualAuthority = authority.value;
+          yield* McpInvocationContext.requireThreadScope(scope, "Qualified browser input");
           const resource = preview.resource;
           const generation = expectedLinkIdentity;
           const context =
             args.contextThreadId === undefined ? {} : { contextThreadId: args.contextThreadId };
           previewCurrent = Effect.gen(function* () {
-            yield* actualAuthority.recheckInvocation(original, "preview", original.thread.threadId);
             const support = yield* forward<PeerAttachmentInspectResult>(
               scope,
               "t3_attachment_inspect",
@@ -770,7 +658,6 @@ const make = Effect.gen(function* () {
           if (
             Option.isNone(staging) ||
             Option.isNone(fs) ||
-            Option.isNone(authority) ||
             scope.thread === undefined ||
             expectedLinkIdentity === undefined ||
             requestProtocol?.attachments !== true ||
@@ -780,10 +667,6 @@ const make = Effect.gen(function* () {
               code: "invalid_request",
               message: "Qualified input transfer is unsupported; no upload was accepted.",
             });
-          const original = yield* McpInvocationContext.requireThreadScope(
-            scope,
-            "Qualified input transfer",
-          );
           const generation = expectedLinkIdentity;
           const destination = `peer:${environmentId}:${generation}`;
           const consumer = `peer-request:${RequestReceipts.requestDigest([requestNamespace(scope), toolName, args.clientRequestId])}`;
@@ -805,11 +688,6 @@ const make = Effect.gen(function* () {
           const context =
             args.contextThreadId === undefined ? {} : { contextThreadId: args.contextThreadId };
           const current = Effect.gen(function* () {
-            yield* authority.value.recheckInvocation(
-              original,
-              preview === undefined ? "device" : "preview",
-              original.thread.threadId,
-            );
             if (previewCurrent !== undefined) return yield* previewCurrent;
             if (intent === undefined) return yield* unavailable();
             const catalog = yield* forward<DeviceCommandCatalog>(
@@ -844,11 +722,6 @@ const make = Effect.gen(function* () {
                 });
             }
           });
-          yield* authority.value.recheckInvocation(
-            original,
-            preview === undefined ? "device" : "preview",
-            original.thread.threadId,
-          );
           const support = yield* forward<PeerAttachmentInspectResult>(
             scope,
             "t3_attachment_inspect",
@@ -1057,12 +930,7 @@ const make = Effect.gen(function* () {
         const staging = yield* Effect.serviceOption(AttachmentStaging.AttachmentStaging);
         const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
         const destination = yield* links.get(environmentId).pipe(Effect.mapError(unavailable));
-        if (
-          Option.isNone(staging) ||
-          Option.isNone(fs) ||
-          Option.isNone(destination) ||
-          Option.isNone(authority)
-        )
+        if (Option.isNone(staging) || Option.isNone(fs) || Option.isNone(destination))
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
             message: "Durable peer attachment transfer is unavailable.",
@@ -1184,11 +1052,12 @@ const make = Effect.gen(function* () {
         );
       }
       if (typeof args.clientRequestId === "string") {
-        args.clientRequestId =
-          directReturn?.directRequestId ??
-          (yield* scopedRequestId(requestNamespace(scope), args.clientRequestId));
+        args.clientRequestId = yield* scopedRequestId(
+          requestNamespace(scope),
+          args.clientRequestId,
+        );
       }
-      const link = Option.isSome(authority)
+      const link = needsRequestProtocol
         ? yield* links.get(environmentId).pipe(Effect.mapError(unavailable))
         : Option.none();
       if (
@@ -1200,22 +1069,6 @@ const make = Effect.gen(function* () {
           code: "capability_denied",
           message: "The destination grant changed before dispatch.",
         });
-      // A parent continuing its own active delegated remote child stays bound to that job's pair
-      // so the follow-up outlives the parent's sending turn while still being revoked by Stop/cancel.
-      const pair =
-        options?.pair ??
-        (scope.thread !== undefined &&
-        scope.client === undefined &&
-        Option.isSome(link) &&
-        delegatedChildTask !== undefined &&
-        delegatedChildTask.launchStarted &&
-        !delegatedChildTask.cancelIntent &&
-        !delegatedChildTask.stopRequested &&
-        delegatedChildTask.status !== "cancelled" &&
-        delegatedChildTask.status !== "interrupted" &&
-        delegatedChildTask.linkIdentity === link.value.launchIdentity
-          ? { parentThreadId: scope.thread.threadId, taskId: delegatedChildTask.id }
-          : undefined);
       const sourceGeneration =
         caller.caller?.linkOrigin?.requestGeneration ?? requestGeneration(scope);
       const owner =
@@ -1224,20 +1077,6 @@ const make = Effect.gen(function* () {
               namespace: requestNamespace(scope),
               generation: `${sourceGeneration}:${link.value.launchIdentity}`,
             }
-          : undefined;
-      let envelope =
-        legacy && Option.isSome(authority) && Option.isSome(link)
-          ? yield* authority.value.prepare(
-              { ...scope, requestGeneration: sourceGeneration },
-              environmentId,
-              link.value.launchIdentity,
-              toolName,
-              args,
-              limits,
-              pair,
-              readOnly,
-              (!readOnly && Option.isSome(requestOwner)) || stableReadIdentity,
-            )
           : undefined;
       let secretOrigin: import("@t3tools/contracts").RemoteSecretOrigin | undefined;
       if (toolName === "schedule_task") {
@@ -1276,7 +1115,6 @@ const make = Effect.gen(function* () {
           const query = {
             handle,
             projectId: parsed.projectId,
-            ...(envelope === undefined ? {} : { envelope }),
             request: operation,
           } satisfies RemoteSecretReceiptQuery;
           if (Option.isNone(secretSql)) return yield* unavailable();
@@ -1298,8 +1136,7 @@ const make = Effect.gen(function* () {
           if (
             retained === undefined ||
             retained.input_digest !== RequestReceipts.requestInputDigest(encoded) ||
-            retained.generation !== link.value.launchIdentity ||
-            Option.isNone(authority)
+            retained.generation !== link.value.launchIdentity
           )
             return yield* new OrchestratorMcpFailure({
               code: "capability_denied",
@@ -1313,10 +1150,6 @@ const make = Effect.gen(function* () {
             RequestReceipts.canonicalRequest(operation)
           )
             return yield* unavailable();
-          if (legacy && original.envelope !== undefined) {
-            yield* authority.value.checkInteractiveRecord(original.envelope.recordId);
-            envelope = original.envelope;
-          }
         }
       }
       const result = yield* peers
@@ -1341,21 +1174,17 @@ const make = Effect.gen(function* () {
           isPromachosThread(caller.caller)
             ? { promachosThreadId: caller.caller.id }
             : {}),
-          ...(envelope === undefined
-            ? {
-                ...(Option.isSome(link) ? { sourceEnvironmentId: scope.environmentId } : {}),
-                requestOwner: owner,
-                secretOrigin,
-                taskId:
-                  toolName === "t3_thread_launch"
-                    ? pair?.taskId
-                    : toolName === "t3_thread_send" &&
-                        caller.caller?.delegatedFrom?.environmentId === environmentId &&
-                        caller.caller.delegatedFrom.threadId === args.threadId
-                      ? (directReturn?.taskId ?? caller.caller.linkOrigin?.taskId)
-                      : undefined,
-              }
-            : { authority: envelope }),
+          sourceEnvironmentId: scope.environmentId,
+          requestOwner: owner,
+          secretOrigin,
+          taskId:
+            toolName === "t3_thread_launch"
+              ? options?.taskId
+              : toolName === "t3_thread_send" &&
+                  caller.caller?.delegatedFrom?.environmentId === environmentId &&
+                  caller.caller.delegatedFrom.threadId === args.threadId
+                ? caller.caller.linkOrigin?.taskId
+                : undefined,
           ...(options === undefined ? {} : options),
           ...(expectedLinkIdentity === undefined ? {} : { expectedLinkIdentity }),
         })
@@ -1376,23 +1205,6 @@ const make = Effect.gen(function* () {
               ),
           }),
         );
-      if (directReturn !== undefined) yield* directReturn.acknowledge(result);
-      if (envelope !== undefined && options?.pair !== undefined && Option.isSome(authority)) {
-        const child = yield* decodeLaunchedChild(result).pipe(Effect.mapError(unavailable));
-        yield* authority.value.registerPair(envelope, {
-          parentEnvironmentId: scope.environmentId,
-          parentThreadId: options.pair.parentThreadId,
-          taskId: options.pair.taskId,
-          childEnvironmentId: environmentId,
-          childThreadId: child.threadId,
-          childRunId: child.runId,
-        });
-      }
-      if (envelope !== undefined && toolName === "t3_thread_launch" && Option.isSome(authority)) {
-        const launched = decodeLaunchedTarget(result);
-        if (Option.isSome(launched))
-          yield* authority.value.bindTargetThread(envelope, launched.value.threadId);
-      }
       return result;
     },
   );
@@ -1526,7 +1338,6 @@ const make = Effect.gen(function* () {
     "PeerForwarding.authorizeSavedPreview",
   )(function* (scope, environmentId, parameters, request) {
     if (
-      Option.isNone(authority) ||
       Option.isNone(requestOwner) ||
       peers.authorizeSavedPreview === undefined ||
       parameters.contextThreadId === undefined ||
@@ -1582,18 +1393,14 @@ const make = Effect.gen(function* () {
       contextThreadId: parameters.contextThreadId,
       operationId: request.id,
     };
-    const envelope = yield* authority.value.prepare(
-      scope,
-      environmentId,
-      link.value.launchIdentity,
-      "preview_snapshot",
-      input,
+    yield* peers.authorizeSavedPreview({
+      request: input,
       limits,
-      undefined,
-      true,
-      true,
-    );
-    yield* peers.authorizeSavedPreview({ request: input, authority: envelope, limits });
+      requestOwner: {
+        namespace: requestNamespace(scope),
+        generation: `${requestGeneration(scope)}:${link.value.launchIdentity}`,
+      },
+    });
   });
   return PeerForwarding.of({
     authorizeSavedPreview,

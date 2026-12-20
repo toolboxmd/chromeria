@@ -1,7 +1,5 @@
 import * as Config from "../config.ts";
-import { layerFixtureHostServices } from "./PeerAuthority.workflow.fixture.ts";
-import * as PeerLinkEvents from "./PeerLinkEvents.ts";
-import * as PubSub from "effect/PubSub";
+import { layerFixtureHostServices } from "./PeerWorkflow.fixture.ts";
 import * as SpectrumMcp from "../spectrum/mcpToolkit.ts";
 import * as SpectrumStore from "../spectrum/store.ts";
 import * as SpectrumReports from "../spectrum/ReportService.ts";
@@ -25,7 +23,6 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Adapter from "@t3tools/provider-core/server/ProviderAdapter";
-import * as PeerAuthority from "./PeerAuthority.ts";
 import { descriptorOf, linkTo } from "./PeerLinks.testkit.ts";
 import * as Receipts from "../orchestration-v2/CommandReceiptStore.ts";
 import {
@@ -42,7 +39,7 @@ import {
   nativeCall,
   seedParent,
   selection,
-} from "./PeerAuthority.workflow.fixture.ts";
+} from "./PeerWorkflow.fixture.ts";
 
 it.live(
   "automation384: the destination can reopen a Spectrum after the initiating link is revoked",
@@ -50,14 +47,12 @@ it.live(
     Effect.scoped(
       Effect.gen(function* () {
         const a = yield* makeNode(
-          descriptorOf("automation384-spectrum-source", "Spectrum source", { peerAuthority: 1 }),
+          descriptorOf("automation384-spectrum-source", "Spectrum source"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
         const b = yield* makeNode(
-          descriptorOf("automation384-spectrum-destination", "Spectrum destination", {
-            peerAuthority: 1,
-          }),
+          descriptorOf("automation384-spectrum-destination", "Spectrum destination"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -69,8 +64,6 @@ it.live(
         });
         expect(discovered.isError, json(discovered)).not.toBe(true);
         const incoming = (yield* b.linkedSessions)[0]!;
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, resourceScope: "environment-resources" });
         const { childId } = yield* delegate(a, b, parent, "automation384-spectrum-child");
         yield* activate(b, childId);
         const started = yield* nativeCall(b, childId, "start_spectrum", {
@@ -90,7 +83,6 @@ it.live(
           Effect.map(Option.getOrThrow),
         );
         const commandContext = yield* SpectrumCommands.layer.pipe(
-          Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.database)),
           Layer.build,
         );
@@ -151,14 +143,12 @@ it.live.each(["council", "free"] as const)(
     Effect.scoped(
       Effect.gen(function* () {
         const a = yield* makeNode(
-          descriptorOf(`automation384-${mode}-source`, "Round source", { peerAuthority: 1 }),
+          descriptorOf(`automation384-${mode}-source`, "Round source"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
         const b = yield* makeNode(
-          descriptorOf(`automation384-${mode}-destination`, "Round destination", {
-            peerAuthority: 1,
-          }),
+          descriptorOf(`automation384-${mode}-destination`, "Round destination"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -169,12 +159,7 @@ it.live.each(["council", "free"] as const)(
           (yield* nativeCall(a, parent, "t3_project_list", { environmentId: b.environmentId }))
             .isError,
         ).not.toBe(true);
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({
-          ...grant,
-          resourceScope: "environment-resources",
-          onward: true,
-        });
+        const session = (yield* b.linkedSessions)[0]!;
         const { childId } = yield* delegate(a, b, parent, `automation384-${mode}-child`);
         yield* activate(b, childId);
         const started = yield* nativeCall(b, childId, "start_spectrum", {
@@ -189,22 +174,11 @@ it.live.each(["council", "free"] as const)(
         expect(started.isError, json(started)).not.toBe(true);
         const result = yield* decodeAutomationSpectrumResult(started.structuredContent);
         yield* linkTo(b.links, a, "full-access");
-        const enrolled = yield* nativeCall(b, childId, "t3_project_list", {
-          environmentId: a.environmentId,
-        });
-        expect((yield* a.authority.grants).length, json(enrolled)).toBeGreaterThan(0);
-        const onwardGrant = (yield* a.authority.grants)[0]!;
-        yield* a.authority.setGrant({
-          ...onwardGrant,
-          resourceScope: "environment-resources",
-          onward: true,
-        });
         const online = yield* nativeCall(b, result.participants[0]!.threadId, "t3_project_list", {
           environmentId: a.environmentId,
         });
         expect(online.isError, json(online)).not.toBe(true);
         const commands = yield* SpectrumCommands.layer.pipe(
-          Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.database)),
           Layer.build,
         );
@@ -252,7 +226,6 @@ it.live.each(["council", "free"] as const)(
         yield* a.stopConnections;
         const makeRounds = SpectrumRounds.layer.pipe(
           Layer.provide(Config.layer(b.config)),
-          Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.runtime)),
           Layer.provide(Layer.succeedContext(b.database)),
           Layer.fresh,
@@ -277,14 +250,12 @@ it.live.each(["council", "free"] as const)(
         const effects =
           yield* sql`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE command_id=${pending.commandId}`;
         expect(effects.length).toBeGreaterThan(0);
-        expect(
-          yield* sql`SELECT 1 FROM peer_control_frames WHERE answer_json IS NULL AND json_extract(frame_json,'$.body.type') IN ('validate','capture-automation')`,
-        ).toHaveLength(0);
+        yield* a.auth.revokeSession((yield* a.linkedSessions)[0]!.sessionId);
         const offline = yield* nativeCall(b, pending.threadId, "t3_project_list", {
           environmentId: a.environmentId,
         });
         expect(offline.isError, json(offline)).toBe(true);
-        yield* b.auth.revokeSession(grant.sessionId);
+        yield* b.auth.revokeSession(session.sessionId);
         const reconstructed = Context.get(yield* makeRounds, SpectrumRounds.SpectrumRoundService);
         const recovered = yield* reconstructed.dispatch(result.threadId, pending.commandId);
         expect(
@@ -315,9 +286,7 @@ it.live.each(["council", "free"] as const)(
     Effect.scoped(
       Effect.gen(function* () {
         const a = yield* makeNode(
-          descriptorOf(`automation384-${mode}-complete-source`, "Complete source", {
-            peerAuthority: 1,
-          }),
+          descriptorOf(`automation384-${mode}-complete-source`, "Complete source"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -329,9 +298,7 @@ it.live.each(["council", "free"] as const)(
           prefix: "automation384-rounds-",
         });
         const b = yield* makeNode(
-          descriptorOf(`automation384-${mode}-complete-destination`, "Complete destination", {
-            peerAuthority: 1,
-          }),
+          descriptorOf(`automation384-${mode}-complete-destination`, "Complete destination"),
           "disk",
           {
             productionKernel: true,
@@ -361,8 +328,6 @@ it.live.each(["council", "free"] as const)(
           (yield* nativeCall(a, parent, "t3_project_list", { environmentId: b.environmentId }))
             .isError,
         ).not.toBe(true);
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, resourceScope: "environment-resources" });
         const { childId } = yield* delegate(a, b, parent, `automation384-${mode}-complete-child`);
         callerThreadId = childId;
         const callerPrepared = yield* b.threads
@@ -409,7 +374,6 @@ it.live.each(["council", "free"] as const)(
           Layer.provide(Receipts.layer),
           Layer.provide(ThreadCommandExecutor.layer),
           Layer.provide(Config.layer(b.config)),
-          Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.runtime)),
           Layer.provide(Layer.succeedContext(b.database)),
           Layer.build,
@@ -457,17 +421,13 @@ it.live.each(["council", "free"] as const)(
         for (const color of result.participants)
           expect(startedTurns.some((turn) => turn.threadId === color.threadId)).toBe(true);
         expect(settled.report).not.toBeNull();
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        expect(
-          yield* sql`SELECT 1 FROM peer_control_frames WHERE answer_json IS NULL AND json_extract(frame_json,'$.body.type') IN ('validate','capture-automation')`,
-        ).toHaveLength(0);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
 it.live.each(
   (["council", "free"] as const).flatMap((mode) =>
-    (["offline", "revoked", "narrowed", "expired", "unlinked"] as const).map((reason) => ({
+    (["offline", "revoked", "expired", "unlinked"] as const).map((reason) => ({
       mode,
       reason,
     })),
@@ -478,9 +438,7 @@ it.live.each(
     Effect.scoped(
       Effect.gen(function* () {
         const a = yield* makeNode(
-          descriptorOf(`automation384-${mode}-complete-source`, "Complete source", {
-            peerAuthority: 1,
-          }),
+          descriptorOf(`automation384-${mode}-complete-source`, "Complete source"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -492,9 +450,7 @@ it.live.each(
           prefix: "automation384-rounds-",
         });
         const b = yield* makeNode(
-          descriptorOf(`automation384-${mode}-complete-destination`, "Complete destination", {
-            peerAuthority: 1,
-          }),
+          descriptorOf(`automation384-${mode}-complete-destination`, "Complete destination"),
           "disk",
           {
             productionKernel: true,
@@ -524,13 +480,7 @@ it.live.each(
           (yield* nativeCall(a, parent, "t3_project_list", { environmentId: b.environmentId }))
             .isError,
         ).not.toBe(true);
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({
-          ...grant,
-          resourceScope: "environment-resources",
-          preview: true,
-          onward: reason === "narrowed" ? true : grant.onward,
-        });
+        const session = (yield* b.linkedSessions)[0]!;
         const { childId } = yield* delegate(a, b, parent, `automation384-${mode}-complete-child`);
         callerThreadId = childId;
         const callerPrepared = yield* b.threads
@@ -576,7 +526,6 @@ it.live.each(
           Layer.provide(Receipts.layer),
           Layer.provide(ThreadCommandExecutor.layer),
           Layer.provide(Config.layer(b.config)),
-          Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.runtime)),
           Layer.provide(Layer.succeedContext(b.database)),
           Layer.build,
@@ -625,8 +574,6 @@ it.live.each(
           expect(startedTurns.some((turn) => turn.threadId === color.threadId)).toBe(true);
         expect(settled.report).not.toBeNull();
         const sql = Context.get(b.database, SqlClient.SqlClient);
-        const births = yield* sql`SELECT * FROM peer_thread_authority ORDER BY thread_id`;
-        expect((yield* Effect.result(b.authority.checkThread(childId)))._tag).toBe("Success");
         for (const member of [...result.participants, result.white]) {
           const follow = yield* b.threads.dispatch({
             type: "message.dispatch",
@@ -647,18 +594,10 @@ it.live.each(
             completed.event.type === "run.updated" ? completed.event.payload.status : undefined,
           ).toBe("completed");
         }
-        expect(yield* sql`SELECT * FROM peer_thread_authority ORDER BY thread_id`).toEqual(births);
         if (reason === "offline") yield* a.stopConnections;
-        else if (reason === "revoked") yield* b.auth.revokeSession(grant.sessionId);
-        else if (reason === "narrowed")
-          yield* b.authority.setGrant({
-            ...grant,
-            resourceScope: "environment-resources",
-            preview: false,
-            onward: false,
-          });
+        else if (reason === "revoked") yield* b.auth.revokeSession(session.sessionId);
         else if (reason === "expired")
-          yield* sql`UPDATE auth_sessions SET expires_at='2020-01-01T00:00:00.000Z' WHERE session_id=${grant.sessionId}`;
+          yield* sql`UPDATE auth_sessions SET expires_at='2020-01-01T00:00:00.000Z' WHERE session_id=${session.sessionId}`;
         else {
           yield* a.links.unlink(b.environmentId);
         }
@@ -693,9 +632,7 @@ it.live.each(["council", "free"] as const)(
           prefix: "automation384-rounds-",
         });
         const b = yield* makeNode(
-          descriptorOf(`automation384-r1-${mode}-local-destination`, "Complete destination", {
-            peerAuthority: 1,
-          }),
+          descriptorOf(`automation384-r1-${mode}-local-destination`, "Complete destination"),
           "disk",
           {
             productionKernel: true,
@@ -723,8 +660,6 @@ it.live.each(["council", "free"] as const)(
         yield* seedParent(b, childId);
         yield* Context.get(b.runtime, EffectWorker.OrchestrationEffectWorkerV2).drain();
 
-        const changes = yield* Context.get(b.services, PeerLinkEvents.PeerLinkEvents)
-          .subscribeAutomationChanges;
         const openedSpectrum = yield* nativeCall(b, childId, "start_spectrum", {
           question: "Isolated native complete round proof",
           mode,
@@ -739,7 +674,6 @@ it.live.each(["council", "free"] as const)(
         expect(openedSpectrum.isError, json(openedSpectrum)).not.toBe(true);
         const result = yield* decodeAutomationSpectrumResult(openedSpectrum.structuredContent);
         council = result;
-        yield* PubSub.take(changes);
         const services = yield* SpectrumController.layer.pipe(
           Layer.provide(
             Layer.mergeAll(SpectrumRounds.layer, SpectrumReports.layer, SpectrumTranscript.layer),
@@ -747,7 +681,6 @@ it.live.each(["council", "free"] as const)(
           Layer.provide(Receipts.layer),
           Layer.provide(ThreadCommandExecutor.layer),
           Layer.provide(Config.layer(b.config)),
-          Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.runtime)),
           Layer.provide(Layer.succeedContext(b.database)),
           Layer.build,
@@ -795,7 +728,6 @@ it.live.each(["council", "free"] as const)(
         for (const color of result.participants)
           expect(startedTurns.some((turn) => turn.threadId === color.threadId)).toBe(true);
         expect(settled.report).not.toBeNull();
-        expect(settled.automationCertificateId).toBeUndefined();
         for (const member of [...result.participants, result.white]) {
           const followed = yield* b.threads.dispatch({
             type: "message.dispatch",
@@ -815,11 +747,9 @@ it.live.each(["council", "free"] as const)(
           expect(
             completed.event.type === "run.updated" ? completed.event.payload.status : undefined,
           ).toBe("completed");
-          expect(yield* b.authority.checkThread(member.threadId)).toBeUndefined();
         }
 
         const commands = yield* SpectrumCommands.layer.pipe(
-          Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.database)),
           Layer.build,
         );
@@ -859,11 +789,6 @@ it.live.each(["council", "free"] as const)(
         const reopened = yield* read;
         expect(reopened.status).toBe("active");
         expect(reopened.generation).toBe(stopped.generation + 1);
-        expect(reopened.automationCertificateId).toBeUndefined();
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        expect(
-          yield* sql`SELECT 1 FROM peer_control_frames WHERE answer_json IS NULL AND json_extract(frame_json,'$.body.type') IN ('validate','capture-automation')`,
-        ).toHaveLength(0);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
@@ -874,9 +799,7 @@ it.live.each(["council", "free"] as const)(
     Effect.scoped(
       Effect.gen(function* () {
         const a = yield* makeNode(
-          descriptorOf(`automation384-${mode}-complete-source`, "Complete source", {
-            peerAuthority: 1,
-          }),
+          descriptorOf(`automation384-${mode}-complete-source`, "Complete source"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -888,9 +811,7 @@ it.live.each(["council", "free"] as const)(
           prefix: "automation384-rounds-",
         });
         const b = yield* makeNode(
-          descriptorOf(`automation384-${mode}-complete-destination`, "Complete destination", {
-            peerAuthority: 1,
-          }),
+          descriptorOf(`automation384-${mode}-complete-destination`, "Complete destination"),
           "disk",
           {
             productionKernel: true,
@@ -921,13 +842,6 @@ it.live.each(["council", "free"] as const)(
           (yield* nativeCall(a, parent, "t3_project_list", { environmentId: b.environmentId }))
             .isError,
         ).not.toBe(true);
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({
-          ...grant,
-          resourceScope: "environment-resources",
-          preview: true,
-          onward: true,
-        });
         const { childId } = yield* delegate(a, b, parent, `automation384-${mode}-complete-child`);
         callerThreadId = childId;
         const callerPrepared = yield* b.threads
@@ -973,7 +887,6 @@ it.live.each(["council", "free"] as const)(
           Layer.provide(Receipts.layer),
           Layer.provide(ThreadCommandExecutor.layer),
           Layer.provide(Config.layer(b.config)),
-          Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.runtime)),
           Layer.provide(Layer.succeedContext(b.database)),
           Layer.build,
@@ -1022,20 +935,15 @@ it.live.each(["council", "free"] as const)(
           expect(startedTurns.some((turn) => turn.threadId === color.threadId)).toBe(true);
         expect(settled.report).not.toBeNull();
 
-        const c = yield* makeNode(
-          descriptorOf("r3-onward-c", "Onward C", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const c = yield* makeNode(descriptorOf("r3-onward-c", "Onward C"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         yield* linkTo(b.links, c, "full-access");
         expect(
           (yield* nativeCall(b, childId, "t3_project_list", { environmentId: c.environmentId }))
             .isError,
         ).not.toBe(true);
-        yield* c.authority.setGrant({
-          ...(yield* c.authority.grants)[0]!,
-          resourceScope: "environment-resources",
-        });
         const args = {
           environmentId: c.environmentId,
           projectId: c.project.id,
@@ -1082,9 +990,6 @@ it.live.each(["council", "free"] as const)(
               Effect.flatMap(Effect.fromOption),
             );
         yield* worker.drain();
-        expect((yield* Effect.result(b.authority.checkThread(member.threadId)))._tag).toBe(
-          "Success",
-        );
         const renamed = yield* nativeCall(a, parent, "t3_thread_update", {
           environmentId: b.environmentId,
           threadId: member.threadId,
@@ -1103,17 +1008,15 @@ it.live.each(["council", "free"] as const)(
         const receipt = yield* decodeAutomationScheduleReceipt(onward.structuredContent);
         const before = (yield* c.scheduled.list()).tasks;
         expect(before.some((task) => task.id === receipt.scheduledTaskId)).toBe(true);
-        if (mode === "council") {
-          yield* b.auth.revokeSession(grant.sessionId);
-        } else yield* a.stopConnections;
-        const denied = yield* Effect.exit(
-          nativeCall(b, member.threadId, "schedule_task", {
-            ...args,
-            clientRequestId: "r3-denied",
-          }),
-        );
-        expect(denied._tag === "Failure" || denied.value.isError === true, json(denied)).toBe(true);
-        expect((yield* c.scheduled.list()).tasks).toEqual(before);
+        if (mode === "council")
+          yield* b.auth.revokeSession((yield* b.linkedSessions)[0]!.sessionId);
+        else yield* a.stopConnections;
+        const again = yield* nativeCall(b, member.threadId, "schedule_task", {
+          ...args,
+          clientRequestId: "r3-independent",
+        });
+        expect(again.isError, json(again)).not.toBe(true);
+        expect((yield* c.scheduled.list()).tasks).toHaveLength(before.length + 1);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );

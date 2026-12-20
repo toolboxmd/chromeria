@@ -6,7 +6,6 @@ import {
   authScopeRequiredResponse,
   AssetCreateUrlInput,
   AuthAccessReadScope,
-  AuthAccessWriteScope,
   ServerSettingsPatch,
   ProviderInstanceMutation,
   requiredScopesForServerSettingsPatch,
@@ -117,8 +116,6 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.remoteTaskRequest]: AuthOrchestrationOperateScope,
   [WS_METHODS.remoteTaskRequestRead]: AuthOrchestrationReadScope,
   [WS_METHODS.remoteTaskView]: AuthOrchestrationReadScope,
-  [WS_METHODS.peerGrantsList]: AuthAccessReadScope,
-  [WS_METHODS.peerGrantsUpdate]: AuthAccessWriteScope,
   [WS_METHODS.peerLinksList]: AuthAccessReadScope,
   // Names only, so a client that reads threads can open a linked environment's.
   [WS_METHODS.peerLinksNames]: AuthOrchestrationReadScope,

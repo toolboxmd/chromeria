@@ -1,5 +1,4 @@
 import { toolPolicyRejection, ToolPolicyError } from "@t3tools/provider-core/server/toolPolicy";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
   BareLaunchError,
@@ -31,7 +30,6 @@ import {
   type OrchestrationV2TurnItem,
   type ProviderThreadId,
   type ProviderTurnId,
-  isPeerCapability,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -546,7 +544,6 @@ export const layerWithOptions = (
       const fileSystem = yield* FileSystem.FileSystem;
       const prepareTextCache = yield* DocumentText.makeAttachmentTextPreparer();
       const mcpSessionRegistry = yield* McpSessionRegistry.McpSessionRegistry;
-      const peerAuthority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
@@ -901,19 +898,8 @@ export const layerWithOptions = (
                 const { tools: configured, mcpProject, mcpGatewayEnabled } = accessSettings;
                 const routedFingerprint = mcpGatewayEnabled ? configured.fingerprint : undefined;
                 const tools = yield* withEnvironmentReferences(threadId, configured);
-                const frozenAuthority = Option.isSome(peerAuthority)
-                  ? yield* peerAuthority.value.forThread(threadId).pipe(Effect.orDie)
-                  : undefined;
-                const frozenCeiling =
-                  frozenAuthority?.ceiling ??
-                  (Option.isSome(peerAuthority)
-                    ? yield* peerAuthority.value.legacyCeiling(threadId).pipe(Effect.orDie)
-                    : undefined);
-                const browserToolsAvailable =
-                  accessSettings.browser &&
-                  (frozenCeiling?.capabilities.includes("preview") ?? true);
-                const deviceToolsAvailable =
-                  accessSettings.device && (frozenCeiling?.capabilities.includes("device") ?? true);
+                const { browser: browserToolsAvailable, device: deviceToolsAvailable } =
+                  accessSettings;
                 const capabilities = new Set<
                   import("../mcp/McpInvocationContext.ts").McpCapability
                 >(["orchestration", "worktree", "pull-requests", "issues"]);
@@ -931,14 +917,6 @@ export const layerWithOptions = (
                   Effect.map((thread) => thread.lineage.relationshipToParent === "subagent"),
                   Effect.orElseSucceed(() => false),
                 );
-                if (frozenCeiling !== undefined) {
-                  for (const capability of capabilities)
-                    if (
-                      !isPeerCapability(capability) ||
-                      !frozenCeiling.capabilities.includes(capability)
-                    )
-                      capabilities.delete(capability);
-                }
                 const existing = yield* mcpSessions.read(threadId);
                 if (existing !== undefined) {
                   // Reserve before async validation so release cannot revoke between validation and reservation.
@@ -1010,7 +988,6 @@ export const layerWithOptions = (
                   bareToolNames: bareT3ToolNames(bare),
                   capabilities,
                   subagent,
-                  ...(frozenAuthority === undefined ? {} : { authority: frozenAuthority }),
                 });
                 yield* mcpSessions.set({
                   ...credential.config,

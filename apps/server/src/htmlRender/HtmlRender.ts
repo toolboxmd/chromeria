@@ -1,6 +1,6 @@
+import { assertSameLink } from "../mcp/linkOrigin.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as Invocation from "../mcp/McpInvocationContext.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import { assertLiveCaller, loadCaller, unavailable } from "../mcp/threadAccess.ts";
 import { confirmNotDispatched, externalDispatch } from "../mcp/McpRequestReceipts.ts";
 import type { OrchestratorMcpFailure } from "@t3tools/contracts";
@@ -773,20 +773,18 @@ const make = Effect.gen(function* () {
           const invocation = yield* Effect.serviceOption(Invocation.McpInvocationContext);
           if (Option.isSome(invocation)) {
             const scope = yield* Invocation.requireThreadScope(invocation.value, "html_render");
-            const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-            if (Option.isSome(authority))
-              yield* authority.value.recheckInvocation(scope, "thread-resource", input.threadId);
-            else {
-              if (scope.authority !== undefined || scope.legacyPeerCeiling !== undefined)
-                return yield* unavailable();
-              const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
-              if (Option.isNone(threads)) return yield* unavailable();
-              yield* loadCaller().pipe(
-                Effect.provideService(Invocation.McpInvocationContext, scope),
-                Effect.provideService(ThreadManagement.ThreadManagementService, threads.value),
-                Effect.tap(assertLiveCaller),
-              );
-            }
+            if (scope.thread.threadId !== input.threadId) return yield* unavailable();
+            const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+            if (Option.isNone(threads)) return yield* unavailable();
+            yield* loadCaller().pipe(
+              Effect.provideService(Invocation.McpInvocationContext, scope),
+              Effect.provideService(ThreadManagement.ThreadManagementService, threads.value),
+              Effect.tap((caller) =>
+                scope.client?.linked === true && caller.caller !== undefined
+                  ? assertSameLink({ scope, caller: undefined }, caller.caller)
+                  : assertLiveCaller(caller),
+              ),
+            );
           }
         }).pipe(Effect.tapError(() => confirmNotDispatched));
         const baseReference: HtmlRenderReference = {

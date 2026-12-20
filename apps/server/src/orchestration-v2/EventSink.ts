@@ -1,8 +1,3 @@
-import * as PeerLinkEvents from "../peer/PeerLinkEvents.ts";
-import {
-  initializePeerEffectAuthority,
-  recordPeerRequestOwners,
-} from "../peer/peerEffectAuthority.ts";
 import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import {
   CommandId,
@@ -365,8 +360,6 @@ const layerBase: Layer.Layer<
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const threadViewers = yield* ThreadViewers.ThreadViewers;
-    const peerLinkEvents = yield* Effect.serviceOption(PeerLinkEvents.PeerLinkEvents);
-    yield* initializePeerEffectAuthority.pipe(Effect.orDie);
     yield* migrateLinkOrigins.pipe(Effect.orDie);
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
@@ -684,9 +677,6 @@ const layerBase: Layer.Layer<
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
         yield* projectionStore.applyStoredEvents(storedEvents);
-        yield* recordPeerRequestOwners(storedEvents.map(({ event }) => event)).pipe(
-          Effect.provideService(SqlClient.SqlClient, sql),
-        );
         // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
         return yield* runOutcomes.prepare(storedEvents);
       });
@@ -1523,8 +1513,6 @@ const layerBase: Layer.Layer<
               );
             }
             if (result.committed) {
-              if ((input.forkPlans?.length ?? 0) !== 0 && Option.isSome(peerLinkEvents))
-                yield* peerLinkEvents.value.automationChanged;
               yield* publishStoredEvents(result.storedEvents, result.outcomes);
             }
           }),

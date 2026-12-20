@@ -6,33 +6,21 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import { unavailable } from "../../threadAccess.ts";
 import { PreviewControlsToolkit } from "./tools.ts";
 import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
-import * as PeerAuthority from "../../../peer/PeerAuthority.ts";
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
-
-const recheck = Effect.fn("PreviewControlToolHandlers.recheck")(function* (
-  scope: import("../../McpInvocationContext.ts").McpThreadInvocationScope,
-) {
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-  if (Option.isSome(authority)) {
-    yield* authority.value.recheckInvocation(scope, "preview", scope.thread.threadId);
-  } else if (scope.authority !== undefined || scope.client?.linked === true)
-    return yield* new OrchestratorMcpFailure({
-      code: "capability_denied",
-      message: "Current original preview authority is unavailable.",
-    });
-});
+import * as Option from "effect/Option";
+import { externalDispatch, externalReplay } from "../../McpRequestReceipts.ts";
 
 const access = Effect.gen(function* () {
   const scope = yield* requireThreadMcpCapability("preview");
-  yield* recheck(scope);
-  return { scope, manager: yield* Preview.PreviewManager };
+  const recheck = McpToolAccess.checkPreviewAccess(scope, scope.thread.threadId);
+  yield* recheck;
+  return { scope, recheck, manager: yield* Preview.PreviewManager };
 });
 export const layer = McpToolAccess.toLayer(PreviewControlsToolkit, {
   t3_preview_list: McpToolAccess.readsAsCaller((input) =>
     Effect.gen(function* () {
-      const { scope, manager } = yield* access;
+      const { scope, recheck, manager } = yield* access;
       const result = yield* manager.list({ threadId: scope.thread.threadId });
-      yield* recheck(scope);
+      yield* recheck;
       const start = input.cursor ?? 0;
       const end = start + (input.limit ?? 20);
       const sessions = result.sessions.slice(start, end);
@@ -48,12 +36,11 @@ export const layer = McpToolAccess.toLayer(PreviewControlsToolkit, {
     "preview",
     (input) =>
       Effect.gen(function* () {
-        const { scope, manager } = yield* access;
+        const { scope, recheck, manager } = yield* access;
         const previous = yield* externalReplay();
-        yield* recheck(scope);
+        yield* recheck;
         if (Option.isSome(previous)) return {};
         const { sessions } = yield* manager.list({ threadId: scope.thread.threadId });
-        yield* recheck(scope);
         if (
           sessions.some((session) => session.tabId === input.tabId && session.runtime === "server")
         ) {
@@ -68,7 +55,7 @@ export const layer = McpToolAccess.toLayer(PreviewControlsToolkit, {
           return {};
         }
         yield* externalDispatch(
-          recheck(scope).pipe(
+          recheck.pipe(
             Effect.andThen(
               manager
                 .close({ threadId: scope.thread.threadId, tabId: input.tabId })
@@ -81,5 +68,3 @@ export const layer = McpToolAccess.toLayer(PreviewControlsToolkit, {
     "external-unknown",
   ),
 });
-import * as Option from "effect/Option";
-import { externalDispatch, externalReplay } from "../../McpRequestReceipts.ts";

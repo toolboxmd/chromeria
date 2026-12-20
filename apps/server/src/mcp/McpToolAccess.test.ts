@@ -4,6 +4,7 @@ import {
   EventId,
   MessageId,
   NodeId,
+  type OrchestrationV2LinkOrigin,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   ProjectId,
@@ -45,6 +46,8 @@ const claudeInstanceId = ProviderInstanceId.make("claude");
 const supervisedThreadId = ThreadId.make("thread:supervised");
 const planThreadId = ThreadId.make("thread:plan");
 const fullAccessThreadId = ThreadId.make("thread:full-access");
+const adoptedThreadId = ThreadId.make("thread:adopted");
+const linkedThreadId = ThreadId.make("thread:linked");
 const endedThreadId = ThreadId.make("thread:ended");
 const backgroundThreadId = ThreadId.make("thread:background");
 const oldProviderThreadId = ThreadId.make("thread:old-provider-background");
@@ -58,6 +61,7 @@ const seedThread = (
     readonly runtimeMode?: RuntimeMode;
     readonly interactionMode?: ProviderInteractionMode;
     readonly archivedAt?: DateTime.Utc | null;
+    readonly linkOrigin?: OrchestrationV2LinkOrigin;
   } = {},
 ) =>
   projections.apply({
@@ -71,6 +75,7 @@ const seedThread = (
         projectId,
       }).thread,
       archivedAt: options.archivedAt ?? null,
+      ...(options.linkOrigin === undefined ? {} : { linkOrigin: options.linkOrigin }),
     },
   });
 
@@ -205,6 +210,14 @@ const makeSeededThreadsLayer = () => {
       yield* seedThread(projections, fullAccessThreadId);
       yield* seedRun(projections, fullAccessThreadId, "running");
 
+      const linkOrigin = { sessionId: "session:box", label: "Box", access: "full-access" } as const;
+      yield* seedThread(projections, linkedThreadId, { linkOrigin });
+      yield* seedRun(projections, linkedThreadId, "running");
+      yield* seedThread(projections, adoptedThreadId, {
+        linkOrigin: { ...linkOrigin, adopted: true },
+      });
+      yield* seedRun(projections, adoptedThreadId, "running");
+
       yield* seedThread(projections, endedThreadId);
 
       yield* seedThread(projections, backgroundThreadId);
@@ -314,7 +327,7 @@ const probeHandlers: McpToolAccess.Handlers<typeof ProbeToolkit.tools> = {
   acts_on_resource: McpToolAccess.actsOnResource("preview", () => ran),
   stages_attachments: McpToolAccess.stagesAttachments(() => ran),
   inspects_attachments: McpToolAccess.readsAsCaller(() =>
-    McpToolAccess.recheckAttachmentStaging.pipe(Effect.as({ ran: "ran" })),
+    McpToolAccess.recheckResourceContext.pipe(Effect.as({ ran: "ran" })),
   ),
   writes: McpToolAccess.writes(() => ran, { linkedCallers: { refused: "drive the probe" } }),
   writes_with_capability: McpToolAccess.writesWithCapability(() => ran),
@@ -406,6 +419,8 @@ const call = (
 const supervised = threadCaller(supervisedThreadId);
 const plan = threadCaller(planThreadId);
 const fullAccess = threadCaller(fullAccessThreadId);
+const adopted = threadCaller(adoptedThreadId);
+const linkedThread = threadCaller(linkedThreadId);
 const ended = threadCaller(endedThreadId);
 const background = threadCaller(backgroundThreadId);
 const oldProviderBackground = threadCaller(oldProviderThreadId);
@@ -619,7 +634,6 @@ it.layer(probeServer())("local tool access", (it) => {
       Effect.flatMap((server) => server.callTool({ name: "writes", arguments: {} })),
       Effect.map(({ content }) =>
         expect(content.map((part) => (part.type === "text" ? part.text : "")).join("")).toContain(
-          // Fork: the refusal names the caller's authority.
           "cannot drive the probe.",
         ),
       ),
@@ -777,6 +791,16 @@ it.layer(makeLinkedProbeServer())("linked tool access", (it) => {
     ["t3_environment_link", fullAccess, { environmentId: here }, "saw environmentId"],
     ["t3_environment_unlink", fullAccess, { environmentId: box }, "saw environmentId"],
     ["t3_environment_unlink", fullAccess, { environmentId: here }, "saw environmentId"],
+    ["t3_environment_link", adopted, { environmentId: box }, "saw environmentId"],
+    ["t3_environment_unlink", adopted, { environmentId: box }, "saw environmentId"],
+    ["t3_environment_link", linkedThread, { environmentId: box }, "capability_denied"],
+    ["t3_environment_unlink", linkedThread, { environmentId: box }, "capability_denied"],
+    [
+      "t3_environment_link",
+      { ...adopted, client: fullAccessLinkedClient.client },
+      { environmentId: box },
+      "capability_denied",
+    ],
     ["t3_environment_link", supervised, { environmentId: box }, "capability_denied"],
     ["t3_environment_unlink", supervised, { environmentId: box }, "capability_denied"],
     ["t3_environment_link", linkedClient, { environmentId: box }, "capability_denied"],

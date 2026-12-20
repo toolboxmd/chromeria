@@ -106,10 +106,13 @@ import {
 } from "./DeviceToolchain.ts";
 import { requestDigest } from "../mcp/McpRequestReceipts.ts";
 import { requestNamespace, requestGeneration } from "../mcp/requestIdentity.ts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { assertSameLink } from "../mcp/linkOrigin.ts";
+import { assertTargetWithinLimits } from "../mcp/threadAccess.ts";
+import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Invocation from "../mcp/McpInvocationContext.ts";
 import { CurrentRequest, externalDispatch, externalReplay } from "../mcp/McpRequestReceipts.ts";
 import * as AttachmentStaging from "../assets/AttachmentStaging.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import {
   createAttachmentId,
   createPendingAttachmentId,
@@ -443,17 +446,42 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const digest = yield* Digest.Digest;
   const random = yield* SecureRandom.SecureRandom;
   const commandLock = yield* Semaphore.make(1);
+  const unavailableDeviceAccess = () =>
+    new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "Agent device access is unavailable for this caller.",
+    });
   const recheckDevice = Effect.fn("DeviceService.recheckDevice")(function* (
     original: Invocation.McpThreadInvocationScope,
   ) {
-    const owner = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-    if (Option.isSome(owner))
-      return yield* owner.value.recheckInvocation(original, "device", original.thread.threadId);
-    if (original.client?.linked || original.authority !== undefined)
-      return yield* new OrchestratorMcpFailure({
-        code: "capability_denied",
-        message: "Current invocation authority is unavailable.",
-      });
+    const current = yield* settings.getSettings.pipe(Effect.mapError(unavailableDeviceAccess));
+    if (!original.capabilities.has("device") || !current.enableDeviceSupport)
+      return yield* unavailableDeviceAccess();
+    const threads = yield* Effect.serviceOption(Threads.ThreadManagementService);
+    if (Option.isNone(threads)) {
+      if (original.client?.linked || !current.enableAgentDeviceAccess)
+        return yield* unavailableDeviceAccess();
+      return original;
+    }
+    const shell = yield* threads.value
+      .getThreadShell(original.thread.threadId)
+      .pipe(Effect.mapError(unavailableDeviceAccess));
+    if (
+      shell === null ||
+      shell.deletedAt !== null ||
+      shell.archivedAt !== null ||
+      !resolveProjectSettings(current, shell.projectId).settings.enableAgentDeviceAccess
+    )
+      return yield* unavailableDeviceAccess();
+    if (original.client?.linked) {
+      yield* assertSameLink({ scope: original, caller: undefined }, shell);
+      yield* assertTargetWithinLimits(Invocation.clientModeCeiling(original.client), shell);
+    } else if (
+      original.thread.voiceCall !== true &&
+      !Invocation.isLiveCallerShell(shell, original.thread.providerInstanceId)
+    ) {
+      return yield* unavailableDeviceAccess();
+    }
     return original;
   });
   const recheckAction = Effect.gen(function* () {
@@ -2595,20 +2623,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               }),
           ),
         );
-        const originalScope = yield* Invocation.requireThreadMcpCapability("device").pipe(
-          Effect.mapError(
-            () =>
-              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
-              new OrchestratorMcpFailure({
-                code: "capability_denied",
-                message: "Agent device access is unavailable for this caller.",
-              }),
-          ),
+        const scope = yield* Invocation.requireThreadMcpCapability("device").pipe(
+          Effect.mapError(unavailableDeviceAccess),
         );
-        let scope = originalScope;
-        const recheck = Effect.gen(function* () {
-          scope = yield* recheckDevice(originalScope);
-        });
+        const recheck = recheckDevice(scope).pipe(Effect.asVoid);
         yield* recheck;
         const runtime = yield* commandPreflight(input.target.hostId);
         const request = yield* CurrentRequest;

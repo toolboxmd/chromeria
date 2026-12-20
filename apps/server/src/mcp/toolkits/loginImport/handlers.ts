@@ -16,7 +16,6 @@ export const layerImport = McpToolAccess.toLayer(LoginImportToolkit, {
   ),
 });
 
-// The service refuses unless an accepted direct peer action carries a current export grant.
 export const layerExport = McpToolAccess.toLayer(LoginExportToolkit, {
   browser_login_export: McpToolAccess.readsAsCaller(
     (input) =>

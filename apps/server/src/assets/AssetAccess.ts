@@ -1,7 +1,10 @@
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import * as Settings from "../serverSettings.ts";
 import * as Digest from "effect/crypto/Digest";
 import * as Invocation from "../mcp/McpInvocationContext.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import { loadCaller, assertLiveCaller } from "../mcp/threadAccess.ts";
+import { assertSameLink } from "../mcp/linkOrigin.ts";
+import { loadCaller, assertLiveCaller, assertTargetWithinLimits } from "../mcp/threadAccess.ts";
 import { CurrentRequest } from "../mcp/McpRequestReceipts.ts";
 import type { AssetResource } from "@t3tools/contracts";
 import {
@@ -61,7 +64,6 @@ import * as ServerConfig from "../config.ts";
 import { findThemeBackground } from "../environmentTheme.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -693,21 +695,43 @@ export const acquireAttachment = Effect.fn("AssetAccess.acquireAttachment")(func
   if (request === undefined) return yield* refused();
   const threads = yield* ThreadManagement.ThreadManagementService;
   const staging = yield* Effect.serviceOption(AttachmentStaging.AttachmentStaging);
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const peers = yield* Effect.serviceOption(PeerMcpClient.PeerMcpClient);
   const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
-  if (Option.isNone(staging) || Option.isNone(authority)) return yield* refused();
+  if (Option.isNone(staging)) return yield* refused();
   const live = loadCaller().pipe(
     Effect.tap((caller) =>
-      scope.peer === undefined
-        ? assertLiveCaller(caller)
-        : authority.value.recheckInvocation(scope, "thread-resource", scope.thread.threadId),
+      scope.client?.linked === true && caller.caller !== undefined
+        ? assertSameLink({ scope, caller: undefined }, caller.caller)
+        : assertLiveCaller(caller),
     ),
     Effect.provideService(Invocation.McpInvocationContext, scope),
     Effect.provideService(ThreadManagement.ThreadManagementService, threads),
   );
   const caller = yield* live;
   const current = live.pipe(Effect.asVoid);
+  const settings = yield* Effect.serviceOption(Settings.ServerSettingsService);
+  const localAccess = Effect.fn("AssetAccess.localAccess")(function* (
+    capability: "device" | "preview",
+    threadId: ThreadId,
+  ) {
+    if (!scope.capabilities.has(capability) || Option.isNone(settings)) return yield* refused();
+    const active = yield* live;
+    const target =
+      threadId === scope.thread.threadId
+        ? active.caller
+        : yield* threads.getThreadShell(threadId).pipe(Effect.mapError(refused));
+    if (!target || target.deletedAt !== null || target.archivedAt !== null) return yield* refused();
+    yield* assertSameLink(scope.client?.linked ? { scope, caller: undefined } : active, target);
+    yield* assertTargetWithinLimits(active.limits, target);
+    const latest = yield* settings.value.getSettings.pipe(Effect.mapError(refused));
+    const project = resolveProjectSettings(latest, target.projectId).settings;
+    if (
+      capability === "preview"
+        ? !project.enableAgentBrowserAccess
+        : !project.enableAgentDeviceAccess
+    )
+      return yield* refused();
+  });
   let admitted: {
     bytes: Uint8Array;
     producer: "device" | "preview";
@@ -726,12 +750,7 @@ export const acquireAttachment = Effect.fn("AssetAccess.acquireAttachment")(func
         browser.value.readDownloadBlock === undefined
       )
         return yield* refused();
-      const authorize = current.pipe(
-        Effect.andThen(
-          authority.value.recheckInvocation(scope, "preview", resource.resource.threadId),
-        ),
-        Effect.asVoid,
-      );
+      const authorize = localAccess("preview", resource.resource.threadId);
       const read = browser.value.readDownloadBlock;
       access = {
         authorize: browser.value.inspectDownload(resource, authorize),
@@ -748,25 +767,11 @@ export const acquireAttachment = Effect.fn("AssetAccess.acquireAttachment")(func
         .get(resource.resource.environmentId)
         .pipe(Effect.mapError(refused));
       if (Option.isNone(link)) return yield* refused();
-      const envelope = yield* authority.value.prepare(
-        scope,
-        resource.resource.environmentId,
-        link.value.launchIdentity,
-        "attachment_acquire",
-        resource,
-        caller.limits,
-        undefined,
-        true,
-        true,
-      );
-      const authorize = current.pipe(
-        Effect.andThen(authority.value.checkRecord(envelope.recordId)),
-      );
       access = yield* peers.value.readNativeBrowserDownload({
         resource,
-        authority: envelope,
+        generation: link.value.launchIdentity,
         limits: caller.limits,
-        authorize,
+        authorize: current,
       });
     }
     const bytes = new Uint8Array(resource.sizeBytes);
@@ -788,10 +793,7 @@ export const acquireAttachment = Effect.fn("AssetAccess.acquireAttachment")(func
     admitted = { bytes, producer: "preview", authorize: access.authorize };
   } else if (resource.reference.environmentId === scope.environmentId) {
     const authorize = (capability: "device" | "preview") =>
-      current.pipe(
-        Effect.andThen(authority.value.recheckInvocation(scope, capability, resource.threadId)),
-        Effect.asVoid,
-      );
+      localAccess(capability, resource.threadId);
     const producer = yield* staging.value.authorizeReference(resource, authorize);
     const bytes = yield* staging.value.readReference(resource, authorize);
     admitted = {
@@ -806,31 +808,15 @@ export const acquireAttachment = Effect.fn("AssetAccess.acquireAttachment")(func
       .get(resource.reference.environmentId)
       .pipe(Effect.mapError(refused));
     if (Option.isNone(link)) return yield* refused();
-    const envelope = yield* authority.value.prepare(
-      scope,
-      resource.reference.environmentId,
-      link.value.launchIdentity,
-      "attachment_acquire",
-      resource,
-      caller.limits,
-      undefined,
-      true,
-      true,
-    );
-    const authorize = current.pipe(Effect.andThen(authority.value.checkRecord(envelope.recordId)));
     admitted = yield* peers.value.readAttachment({
       resource,
-      authority: envelope,
+      generation: link.value.launchIdentity,
       limits: caller.limits,
-      authorize,
+      authorize: current,
     });
   }
   const authorize = admitted.authorize.pipe(
-    Effect.andThen(current),
-    Effect.andThen(
-      authority.value.recheckInvocation(scope, admitted.producer, scope.thread.threadId),
-    ),
-    Effect.asVoid,
+    Effect.andThen(localAccess(admitted.producer, scope.thread.threadId)),
   );
   yield* authorize;
   const acquired = yield* staging.value.acquireReference(
@@ -860,7 +846,6 @@ export const qualifiedNativeDownloadReader = Effect.gen(function* () {
   const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
   const browser = yield* Effect.serviceOption(ServerBrowser.ServerBrowser);
   const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const peers = yield* Effect.serviceOption(PeerMcpClient.PeerMcpClient);
   return Effect.fn("AssetAccess.readQualifiedNativeDownload")(function* (
     session: EnvironmentAuth.AuthenticatedSession,
@@ -901,7 +886,6 @@ export const qualifiedNativeDownloadReader = Effect.gen(function* () {
     }
     if (
       Option.isNone(links) ||
-      Option.isNone(authority) ||
       Option.isNone(peers) ||
       peers.value.readNativeBrowserDownload === undefined
     )
@@ -914,17 +898,10 @@ export const qualifiedNativeDownloadReader = Effect.gen(function* () {
       (expectedGeneration !== undefined && link.value.launchIdentity !== expectedGeneration)
     )
       return yield* refused();
-    const envelope = yield* authority.value.prepareAttachmentRead(
-      session.sessionId,
-      resource.resource.environmentId,
-      link.value.launchIdentity,
-      resource,
-    );
-    const recheck = current.pipe(Effect.andThen(authority.value.checkRecord(envelope.recordId)));
     const admitted = yield* peers.value.readNativeBrowserDownload({
       resource,
-      authority: envelope,
-      authorize: recheck,
+      generation: link.value.launchIdentity,
+      authorize: current,
     });
     return { ...admitted, generation: link.value.launchIdentity };
   });
@@ -966,7 +943,6 @@ export const qualifiedAttachmentReader = Effect.gen(function* () {
   const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
   const staging = yield* Effect.serviceOption(AttachmentStaging.AttachmentStaging);
   const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const peers = yield* Effect.serviceOption(PeerMcpClient.PeerMcpClient);
   return Effect.fn("AssetAccess.readQualifiedAttachment")(function* (
     session: EnvironmentAuth.AuthenticatedSession,
@@ -1009,12 +985,7 @@ export const qualifiedAttachmentReader = Effect.gen(function* () {
         authorize: staging.value.authorizeReference(resource, () => current).pipe(Effect.asVoid),
       };
     }
-    if (
-      Option.isNone(links) ||
-      Option.isNone(authority) ||
-      Option.isNone(peers) ||
-      peers.value.readAttachment === undefined
-    )
+    if (Option.isNone(links) || Option.isNone(peers) || peers.value.readAttachment === undefined)
       return yield* new OrchestratorMcpFailure({
         code: "invalid_request",
         message: "Qualified attachment transport owners are unavailable.",
@@ -1027,17 +998,10 @@ export const qualifiedAttachmentReader = Effect.gen(function* () {
       (expectedGeneration !== undefined && expectedGeneration !== link.value.launchIdentity)
     )
       return yield* refused();
-    const envelope = yield* authority.value.prepareAttachmentRead(
-      session.sessionId,
-      resource.reference.environmentId,
-      link.value.launchIdentity,
-      resource,
-    );
-    const recheck = current.pipe(Effect.andThen(authority.value.checkRecord(envelope.recordId)));
     const admitted = yield* peers.value.readAttachment({
       resource,
-      authority: envelope,
-      authorize: recheck,
+      generation: link.value.launchIdentity,
+      authorize: current,
     });
     return { ...admitted, generation: link.value.launchIdentity };
   });

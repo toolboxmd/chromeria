@@ -108,9 +108,9 @@ flowchart TD
     TF["Test Server 6 flake"]
     %% TF: #259
     XM["Cross-machine control"]
-    %% XM: #164 #302
+    %% XM: #164 #302 #1440
     PGR["Remote return and onward delegation"]
-    %% PGR: #380 #1395 #1408 #1412 #1440 PR #1443
+    %% PGR: #380 #1395 #1408 #1412 #1440
     XM --> PGR
     RTL["Remote delegated task lifecycle"]
     %% RTL: #381 #1068 PR #392 PR #582 PR #641 PR #703 #1440

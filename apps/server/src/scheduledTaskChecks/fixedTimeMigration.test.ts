@@ -1,11 +1,9 @@
 import { assert, it } from "@effect/vitest";
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { ProjectId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
-import * as Authority from "../scheduledTasks/DestinationAutomationAuthority.ts";
 import { migrateLegacyCalendarSchedules } from "./fixedTimeMigration.ts";
 
 const projectId = ProjectId.make("project:719");
@@ -15,33 +13,6 @@ const weekly = {
   times: ["09:00", "17:30"],
   timeZone: "Europe/Warsaw",
   chosen: [{ requested: "09:00", offsetMinutes: -4 }],
-};
-const certificate: Authority.AutomationCertificate = {
-  version: 1,
-  id: "certificate:719",
-  audience: EnvironmentId.make("destination:719"),
-  binding: {
-    kind: "schedule",
-    resourceId: "task:wrapped",
-    projectId,
-    threadId: null,
-    definitionGeneration: "certificate:719",
-    definitionDigest: "digest:719",
-    incarnation: "incarnation:719",
-  },
-  recordIds: [],
-  graph: { records: [], legacy: [], dependencies: [] },
-  ceiling: {
-    runtimeMode: "full-access",
-    interactionMode: "default",
-    resourceScope: "environment-resources",
-    onward: true,
-    capabilities: ["orchestration"],
-  },
-  namespace: "thread:destination:719",
-  generation: "grant:719",
-  acceptedAt: 0,
-  expiresAt: null,
 };
 
 const insert = (taskId: string, schedule: string) =>
@@ -134,21 +105,10 @@ it.effect("a failed write changes no row and fails the migration", () =>
   }).pipe(Effect.provide(Sqlite.layerMemory)),
 );
 
-it.effect("an accepted automation keeps its wrapper and is still admitted after migration", () =>
+it.effect("keeps the wrapper of a previously accepted schedule during migration", () =>
   Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const authority = yield* Authority.DestinationAutomationAuthority;
-    yield* sql`CREATE TABLE IF NOT EXISTS scheduled_task_request_incarnations (task_id TEXT PRIMARY KEY,incarnation TEXT NOT NULL,active_request_id TEXT)`;
-    yield* insert("task:wrapped", "{}");
-    yield* sql`INSERT INTO scheduled_task_request_incarnations(task_id,incarnation) VALUES ('task:wrapped','incarnation:719')`;
-    yield* sql.withTransaction(
-      authority.accept(
-        Authority.ValidatedAcceptance.afterLiveCapture(certificate, []),
-        certificate.binding,
-      ),
-    );
-    const wrapped = { type: "destination-automation-v1", certificateId: certificate.id };
-    yield* sql`UPDATE scheduled_tasks SET schedule_json = ${JSON.stringify({ ...wrapped, schedule: weekly })}`;
+    const wrapped = { type: "destination-automation-v1", certificateId: "certificate:719" };
+    yield* insert("task:wrapped", JSON.stringify({ ...wrapped, schedule: weekly }));
     yield* migrateLegacyCalendarSchedules();
     const [row] = yield* rows;
     assert.deepEqual(JSON.parse(String(row!.schedule_json)), {
@@ -163,6 +123,5 @@ it.effect("an accepted automation keeps its wrapper and is still admitted after 
         chosen: [{ requested: "09:00", offsetMinutes: -4 }],
       },
     });
-    assert.equal((yield* authority.claim(certificate.id)).id, certificate.id);
-  }).pipe(Effect.provide(Layer.provideMerge(Authority.layer, Sqlite.layerMemory))),
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
 );

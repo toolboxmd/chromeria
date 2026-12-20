@@ -21,7 +21,8 @@ import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
+import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
+import { liveThreadShell } from "./McpToolAccess.testkit.ts";
 import { PreviewBrowserRootError } from "../preview/PreviewBrowserHost.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 
@@ -600,15 +601,15 @@ it.effect("refuses a command whose authority check outlasts the caller's wait", 
     let held = false;
     const broker = yield* makeBroker.pipe(
       Effect.provide(
-        Layer.mock(PeerAuthority.PeerAuthority)({
-          recheckInvocation: (invocation) =>
+        Layer.mock(Threads.ThreadManagementService)({
+          getThreadShell: (threadId) =>
             Effect.suspend(() =>
               held
                 ? Deferred.succeed(checking, undefined).pipe(
                     Effect.andThen(Deferred.await(checked)),
-                    Effect.as(invocation),
+                    Effect.as(liveThreadShell(threadId)),
                   )
-                : Effect.succeed(invocation),
+                : Effect.succeed(liveThreadShell(threadId)),
             ),
         }),
       ),
