@@ -27,6 +27,13 @@ describe("markdownToPlainText", () => {
     ["thematic breaks", "Above\n\n---\n\nBelow", "Above\n\nBelow"],
     ["tables", "| a | b |\n| - | - |\n| 1 | **2** |", "a\tb\n1\t2"],
     ["hard breaks", "line one  \nline two", "line one\nline two"],
+    ["inline HTML breaks", "**Dear Sir,**<br>Thank you.", "Dear Sir,\nThank you."],
+    ["HTML blocks", "<p>First &amp; one.</p><p>Second.</p>", "First & one.\n\nSecond."],
+    [
+      "leading code indentation",
+      "```py\n  # Configuration\nenabled = True\n```",
+      "  # Configuration\nenabled = True",
+    ],
   ])("strips %s", (_name, markdown, expected) => {
     expect(markdownToPlainText(markdown)).toBe(expected);
   });

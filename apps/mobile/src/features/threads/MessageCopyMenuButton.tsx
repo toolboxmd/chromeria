@@ -1,13 +1,14 @@
 import { markdownToPlainText } from "@t3tools/shared/markdownPlainText";
 import { msg, useGT, useMessages } from "gt-react-native";
 import { memo, useState } from "react";
-import { Pressable, type ColorValue } from "react-native";
+import { Platform, Pressable, type ColorValue } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import * as Dialog from "../../components/ui/Dialog";
 import { Menu } from "../../components/ui/Menu";
 import { useDeadlinePassed } from "../../lib/clock";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { CopyTextButton } from "./CopyTextButton";
 
 const COPY_FEEDBACK_DURATION_MS = 1200;
 
@@ -20,14 +21,37 @@ const MESSAGE_COPY_MENU_ACTIONS = [
   },
 ];
 
-/** Fork: copies a message as plain text or as its Markdown (toolboxmd/chromeria#1446). */
-export const MessageCopyMenuButton = memo(function MessageCopyMenuButton(props: {
+interface MessageCopyMenuButtonProps {
   readonly text: string;
   readonly onBeforeCopy?: () => void;
   readonly tintColor?: ColorValue;
   readonly iconSize?: number;
   readonly buttonSize?: number;
-}) {
+}
+
+/**
+ * Fork: copies a message as plain text or as its Markdown on iOS (toolboxmd/chromeria#1446).
+ * Android keeps its one-tap Markdown copy: fork features skip it.
+ */
+export const MessageCopyMenuButton = memo(function MessageCopyMenuButton(
+  props: MessageCopyMenuButtonProps,
+) {
+  const gt = useGT();
+  return Platform.OS === "ios" ? (
+    <IosMessageCopyMenu {...props} />
+  ) : (
+    <CopyTextButton
+      accessibilityLabel={gt`Copy message`}
+      text={props.text}
+      {...(props.onBeforeCopy ? { onBeforeCopy: props.onBeforeCopy } : {})}
+      {...(props.tintColor ? { tintColor: props.tintColor } : {})}
+      {...(props.iconSize ? { iconSize: props.iconSize } : {})}
+      {...(props.buttonSize ? { buttonSize: props.buttonSize } : {})}
+    />
+  );
+});
+
+function IosMessageCopyMenu(props: MessageCopyMenuButtonProps) {
   const gt = useGT();
   const m = useMessages();
   const [copiedAtMs, setCopiedAtMs] = useState<number | null>(null);
@@ -84,4 +108,4 @@ export const MessageCopyMenuButton = memo(function MessageCopyMenuButton(props: 
       </Pressable>
     </Menu>
   );
-});
+}

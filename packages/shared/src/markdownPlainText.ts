@@ -10,6 +10,31 @@ function parse(markdown: string): Root {
   return tree;
 }
 
+const ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+};
+
+// Raw HTML the chat renders: breaks and block ends become line breaks, other tags drop.
+function htmlText(html: string): string {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|h[1-6]|blockquote|pre|ul|ol|table)>\s*/gi, "\n\n")
+    .replace(/<\/(?:li|tr)>\s*/gi, "\n")
+    .replace(/<\/?[A-Za-z][^>]*>/g, "")
+    .replace(/&(#\d+|#x[\da-f]+|[a-z]+);/gi, (entity, name: string) => {
+      if (name[0] !== "#") return ENTITIES[name.toLowerCase()] ?? entity;
+      const code =
+        name[1] === "x" || name[1] === "X" ? parseInt(name.slice(2), 16) : Number(name.slice(1));
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+    });
+}
+
 const indent = (text: string, prefix: string) =>
   text.replace(/\n(?=.)/g, `\n${" ".repeat(prefix.length)}`);
 
@@ -17,8 +42,9 @@ function inline(node: Nodes): string {
   switch (node.type) {
     case "text":
     case "inlineCode":
-    case "html":
       return node.value;
+    case "html":
+      return htmlText(node.value);
     case "inlineMath":
       return `$${node.value}$`;
     case "break":
@@ -76,7 +102,9 @@ function block(node: RootContent): string {
     case "footnoteDefinition":
       return `[${node.label ?? node.identifier}] ${indent(blocks(node.children), "    ")}`;
     case "html":
-      return node.value;
+      return htmlText(node.value)
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
     case "thematicBreak":
     case "definition":
     case "yaml":
@@ -88,5 +116,8 @@ function block(node: RootContent): string {
 
 /** Markdown as the plain text a reader sees: no quote markers, emphasis, headings or link syntax. */
 export function markdownToPlainText(markdown: string): string {
-  return blocks(parse(markdown).children).trim();
+  // Only blank lines trim at the start: a leading code block keeps its indentation.
+  return blocks(parse(markdown).children)
+    .replace(/^(?:[ \t]*\n)+/, "")
+    .trimEnd();
 }

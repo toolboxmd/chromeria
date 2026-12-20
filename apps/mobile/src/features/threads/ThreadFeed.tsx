@@ -2314,6 +2314,8 @@ type AssistantMessageRowProps = {
   readonly promachos: boolean;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly showAssistantMeta: boolean;
+  /** Fork: a settled Promachos reply offers Copy under its bubble on iOS (toolboxmd/chromeria#1446). */
+  readonly showPromachosCopy: boolean;
   readonly failedRun: boolean;
   readonly markdownContentWidth: number;
   readonly markdownStyles: MarkdownStyleSet;
@@ -2396,6 +2398,17 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
         onPressPreview={props.onPressPreview}
         onPlaybackStart={props.onPlaybackStart}
       />
+      {props.showPromachosCopy && !isNoReplyNote && assistantText.trim().length > 0 ? (
+        <View className="mt-1 flex-row items-center gap-1">
+          <MessageCopyMenuButton
+            text={assistantText}
+            onBeforeCopy={props.onCancelPendingWorkRowCopy}
+            tintColor={iconSubtleColor}
+            buttonSize={props.replyActionSize.button}
+            iconSize={props.replyActionSize.icon}
+          />
+        </View>
+      ) : null}
       {showAssistantMeta ? (
         <View className="mt-1 flex-row items-center gap-1">
           {!isNoReplyNote && assistantText.trim().length > 0 ? (
@@ -3407,6 +3420,14 @@ function renderFeedEntryRow(
         promachos={props.promachos}
         attachments={attachments}
         showAssistantMeta={showAssistantMeta}
+        showPromachosCopy={
+          Platform.OS === "ios" &&
+          props.promachos &&
+          message.role === "assistant" &&
+          props.terminalAssistantMessageIds.has(message.id) &&
+          !assistantTurnStillInProgress &&
+          !message.streaming
+        }
         failedRun={Boolean(message.runId && props.failedRunIds.has(message.runId))}
         markdownContentWidth={props.markdownContentWidth}
         markdownStyles={styles}
