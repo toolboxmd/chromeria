@@ -525,7 +525,12 @@ function harness(
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getTurnStartContext: () =>
-            Effect.succeed({ ...projection, hasConversation: true, routableSubagents: [] }),
+            Effect.succeed({
+              ...projection,
+              omittedCompletedRuns: false,
+              hasConversation: true,
+              routableSubagents: [],
+            }),
           getInheritedBackgroundTurnItems: () => Effect.succeed([]),
           getRun: (_threadId, id) =>
             Effect.succeed(projection.runs.find((candidate) => candidate.id === id)),

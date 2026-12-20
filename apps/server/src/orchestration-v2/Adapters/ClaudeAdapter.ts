@@ -7239,6 +7239,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           Map<
             string,
             {
+              readonly notices: ReadonlyArray<SDKTaskNotificationMessage>;
               readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
               readonly task: OrchestrationV2PendingBackgroundTask;
               // The notice's run id, which the wake turn answering it names as its origin.runId.
@@ -12614,14 +12615,20 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const wakeStart = buffered?.messages.find(isClaudeTurnStartMessage);
           const held = heldTurnNotificationsByNativeThread.get(nativeThreadId);
           // Only a buffered turn start shows that no Monitor event or due ScheduleWakeup opened it.
+          const activeTurnId = (yield* Ref.get(activeTurn))?.providerTurnId;
           const owedNotices =
             held === undefined ||
-            held.turn === (yield* Ref.get(activeTurn)) ||
             wakeStart === undefined ||
             monitorEventWakeStarts.has(wakeStart) ||
             possibleScheduledWakeStarts.has(wakeStart)
               ? []
-              : held.turn.uncarriedNotices;
+              : Array.from(
+                  new Set(
+                    [...held.values()]
+                      .filter((entry) => entry.providerTurnId !== activeTurnId)
+                      .map((entry) => entry.notices),
+                  ),
+                ).flat();
           const notices = [
             ...owedNotices,
             ...((yield* Ref.get(wakeBuffers))
@@ -13191,6 +13198,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 heldTurnNotificationsByNativeThread.set(input.nativeThreadId, held);
               }
               held.set(notifiedTask.taskId, {
+                notices: turn.uncarriedNotices,
                 providerTurnId: turn.providerTurnId,
                 task: notifiedTask,
                 ...(message.run_id === undefined ? {} : { runId: message.run_id }),

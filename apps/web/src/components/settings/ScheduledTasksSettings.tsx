@@ -128,7 +128,6 @@ import { ManagedNotice } from "../ManagedPolicy";
 import { readEnvironmentScope } from "~/state/session";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
-import { isConfigPending } from "./scopedSettings";
 import {
   WEBHOOK_SIGNATURE_DEFAULTS,
   changeDraftProject,
@@ -2414,10 +2413,10 @@ function ScheduledTaskTemplates({
   const messages = useMessages();
   return (
     <PageEmptyTiles title={gt`Start from an example`} wide>
-      {TASK_TEMPLATES.map((template) => (
+      {SCHEDULED_TASK_TEMPLATES.map((template) => (
         <PageEmptyTile
-          key={template.title}
-          icon={<template.icon />}
+          key={template.id}
+          icon={TASK_TEMPLATE_ICONS[template.id]}
           title={messages(template.title)}
           description={messages(template.description)}
           aside={<Badge variant="secondary">{messages(template.badge)}</Badge>}
@@ -2427,7 +2426,7 @@ function ScheduledTaskTemplates({
             variant="ghost"
             onClick={() =>
               onUseTemplate({
-                ...template.draft,
+                ...templateDraft(template),
                 title: messages(template.title),
                 prompt: template.description,
               })

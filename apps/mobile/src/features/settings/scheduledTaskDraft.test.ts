@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  DEFAULT_SERVER_SETTINGS,
+  type ServerConfig,
   ProviderInstanceId,
   ProjectId,
   ScheduledTaskId,
@@ -7,6 +9,7 @@ import {
   type ScheduledTask,
 } from "@t3tools/contracts";
 import {
+  scheduledTaskDefaultModel,
   changeDraftProject,
   createDraft,
   editDraft,

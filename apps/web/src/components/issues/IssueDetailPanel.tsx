@@ -22,7 +22,7 @@ import { useOpenChangeRequestLink } from "~/lib/openPullRequestLink";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { cn } from "~/lib/utils";
 import { PULL_REQUESTS_PANEL_REF } from "~/rightPanelStore";
-import { formatRelativeTimeLabel } from "~/timestampFormat";
+import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
 import { issueComment, issueSetState, useIssueDetail } from "~/state/githubIssues";
 import { formatEnvironmentQueryError } from "~/state/query";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -170,7 +170,7 @@ export function IssueDetailPanel({
                   <T>
                     <Var>{messages(ISSUE_STATE_PRESENTATION[detail.state].label)}</Var> · opened by{" "}
                     <Var>{detail.author ?? "ghost"}</Var>{" "}
-                    <Var>{formatRelativeTimeLabel(detail.createdAt, undefined, messages)}</Var>
+                    <Var>{formatRelativeTimeLabel(detail.createdAt, messages)}</Var>
                   </T>
                 </p>
               </div>
@@ -198,7 +198,7 @@ export function IssueDetailPanel({
                   <p className="text-xs text-muted-foreground">
                     <span className="font-medium text-foreground">{comment.author ?? "ghost"}</span>{" "}
                     <a href={comment.url} target="_blank" rel="noreferrer">
-                      {formatRelativeTimeLabel(comment.createdAt, undefined, messages)}
+                      {formatRelativeTimeLabel(comment.createdAt, messages)}
                     </a>
                   </p>
                   <PullRequestMarkdown

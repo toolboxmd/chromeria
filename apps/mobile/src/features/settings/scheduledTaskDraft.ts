@@ -1,6 +1,7 @@
 import { isWebhookDedupeTemplate, scheduledTaskThreadMode } from "@t3tools/contracts";
 import { purposeScopeOfSavedIntent, type ExecutionPurposeScope } from "@t3tools/contracts";
 import type {
+  ServerConfig,
   ModelSelection,
   ProjectId,
   RuntimeMode,
