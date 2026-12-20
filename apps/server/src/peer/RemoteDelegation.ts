@@ -79,11 +79,6 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
-import {
-  REMOTE_QUESTION_MESSAGE_PREFIX,
-  remoteQuestionNotice,
-  remoteQuestionPrefix,
-} from "./remoteQuestion.ts";
 import * as DelegatedWorktreeBase from "./DelegatedWorktreeBase.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as PeerLinks from "./PeerLinks.ts";
