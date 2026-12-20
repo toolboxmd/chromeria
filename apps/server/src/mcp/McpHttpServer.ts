@@ -2729,7 +2729,14 @@ const layerPeerControl = Layer.unwrap(
             // Negotiated outside the body, which a Stop's replay compares whole.
             const typedOutcomes = request.headers[PEER_TASK_LIFECYCLE_OUTCOMES_HEADER] === "1";
             return HttpServerResponse.jsonUnsafe(
-              yield* lifecycle.value.execute(scope, input, typedOutcomes),
+              yield* lifecycle.value.execute(
+                scope,
+                input,
+                typedOutcomes,
+                request.headers[McpInvocationContext.MODE_LIMIT_HEADER] === undefined
+                  ? "v1"
+                  : "header",
+              ),
             );
           }).pipe(Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 403 })));
         }),

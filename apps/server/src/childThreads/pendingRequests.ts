@@ -11,6 +11,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
+import { PeerAuthority } from "../peer/PeerAuthority.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 
 import { clientModeCeiling, intersectModes } from "../mcp/McpInvocationContext.ts";
@@ -23,6 +24,18 @@ export const isCallerAncestor = Effect.fn("childThreads.isCallerAncestor")(funct
 ) {
   const sender =
     context.scope.client?.linked === true ? context.scope.client.senderThread : undefined;
+  if (
+    sender === undefined &&
+    context.scope.client?.linked &&
+    context.scope.authority !== undefined
+  ) {
+    // v1 clients and relays identify the original actor only through the envelope.
+    const authority = yield* Effect.serviceOption(PeerAuthority);
+    return (
+      Option.isSome(authority) &&
+      (yield* authority.value.pendingActor(context.scope, targetId)) !== undefined
+    );
+  }
   if (sender === undefined && (context.caller === undefined || context.caller.id === targetId))
     return false;
   const seen = new Set<ThreadId>();

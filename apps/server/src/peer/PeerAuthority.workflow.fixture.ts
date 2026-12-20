@@ -572,6 +572,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
       viewerSocketOwner = false,
       legacyDeviceDomain = false,
       legacyAutomationPeer = false,
+      legacyPeerHeaders = false,
       legacySettledWatch = false,
       nonRenewingPeer = false,
       captureReplyTransform,
@@ -594,6 +595,8 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
       readonly viewerSocketOwner?: boolean;
       readonly legacyDeviceDomain?: boolean;
       readonly legacyAutomationPeer?: boolean;
+      /** v1 relays and native clients sent no sender. Stops carried no mode header. */
+      readonly legacyPeerHeaders?: boolean;
       /** Peers answer the shared quiet-job watch as a destination from before it existed. */
       readonly legacySettledWatch?: boolean;
       /** Peers answer without reporting a renewed link expiry, so an expiry a test sets stays. */
@@ -1118,6 +1121,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
       const peerHttp =
         remoteSecrets ||
         legacyAutomationPeer ||
+        legacyPeerHeaders ||
         legacySettledWatch ||
         nonRenewingPeer ||
         captureReplyTransform !== undefined ||
@@ -1152,6 +1156,18 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
                         request,
                         HttpBody.text(json({ ...control, answers }), "application/json"),
                       );
+                    }
+                    if (legacyPeerHeaders) {
+                      if (request.url.endsWith("/mcp/peer-control/tasks"))
+                        return HttpClientRequest.removeHeader(
+                          request,
+                          Invocation.MODE_LIMIT_HEADER,
+                        );
+                      if (request.headers[PeerAuthority.AUTHORITY_HEADER] !== undefined)
+                        return HttpClientRequest.removeHeader(
+                          request,
+                          Invocation.SENDER_THREAD_HEADER,
+                        );
                     }
                     if (!legacyAutomationPeer) return request;
                     const header = request.headers[PeerAuthority.LINK_HEADER];

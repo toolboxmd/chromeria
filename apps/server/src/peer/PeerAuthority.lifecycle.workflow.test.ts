@@ -2311,9 +2311,9 @@ it.live(
     ),
 );
 
-it.live(
-  "lifecycle381: durable stopped-parent control denies forged intent and mode escalation and replays a lost Stop without stopping later work",
-  () =>
+it.live.each([false, true])(
+  "lifecycle381: durable stopped-parent control denies forged intent and mode escalation and replays a lost Stop without stopping later work (legacy headers %s)",
+  (legacyPeerHeaders) =>
     Effect.scoped(
       Effect.gen(function* () {
         const b = yield* makeNode(
@@ -2323,6 +2323,7 @@ it.live(
         const a = yield* makeNode(
           descriptorOf("stop-control-a", "A", { peerAuthority: 1 }),
           "disk",
+          { legacyPeerHeaders },
         );
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("stop-control-parent");

@@ -471,9 +471,9 @@ it.live(
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live(
-  "pending369: grandparent routes A-B-C without destination profiles and denies unrelated or stale actions",
-  () =>
+it.live.each([false, true])(
+  "pending369: grandparent routes A-B-C without destination profiles and denies unrelated or stale actions (v1 destination %s)",
+  (legacy) =>
     Effect.scoped(
       Effect.gen(function* () {
         const a = yield* makeNode(descriptorOf("pending369-grand-a", "A"), "disk", {
@@ -481,10 +481,15 @@ it.live(
         });
         const b = yield* makeNode(descriptorOf("pending369-grand-b", "B"), "disk", {
           attachmentRequests: true,
+          legacyPeerHeaders: legacy,
         });
-        const c = yield* makeNode(descriptorOf("pending369-grand-c", "C"), "disk", {
-          attachmentRequests: true,
-        });
+        const c = yield* makeNode(
+          descriptorOf("pending369-grand-c", "C", legacy ? { peerAuthority: 1 } : {}),
+          "disk",
+          {
+            attachmentRequests: true,
+          },
+        );
         yield* linkTo(a.links, b, "full-access");
         yield* linkTo(b.links, c, "full-access");
         const parent = ThreadId.make("pending369-grandparent");
@@ -554,7 +559,7 @@ it.live(
         const a = yield* makeNode(
           descriptorOf("pending369-human-a", "A", { peerAuthority: 1 }),
           "disk",
-          { attachmentRequests: true },
+          { attachmentRequests: true, legacyPeerHeaders: true },
         );
         const b = yield* makeNode(
           descriptorOf("pending369-human-b", "B", { peerAuthority: 1 }),

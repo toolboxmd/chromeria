@@ -378,6 +378,17 @@ it.live(
           "Evidence from B",
           "explicit-notice",
         );
+        yield* Ref.set(a.descriptor, descriptorOf(a.environmentId, "A"));
+        const replay = yield* sendNotice(
+          b,
+          childId,
+          aScope.environmentId,
+          parentId,
+          "Evidence from B",
+          "explicit-notice",
+        );
+        expect(replay.messageId).toBe(sent.messageId);
+        yield* Ref.set(a.descriptor, descriptorOf(a.environmentId, "A", { peerAuthority: 1 }));
         const records = yield* a.threads.getThreadRecords(parentId, [
           "messages",
           "runs",

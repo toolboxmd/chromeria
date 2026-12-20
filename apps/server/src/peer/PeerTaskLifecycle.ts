@@ -27,7 +27,12 @@ import { sha256 } from "@noble/hashes/sha2";
 import * as Hex from "effect/encoding/Hex";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import { readStopDescendantIds } from "../childThreads/stopDescendants.ts";
-import { clientModeCeiling, type McpInvocationScope } from "../mcp/McpInvocationContext.ts";
+import { PeerAuthority } from "./PeerAuthority.ts";
+import {
+  clientModeCeiling,
+  intersectModes,
+  type McpInvocationScope,
+} from "../mcp/McpInvocationContext.ts";
 import { assertTargetWithinLimits } from "../mcp/threadAccess.ts";
 import * as Schema from "effect/Schema";
 import * as Context from "effect/Context";
@@ -58,6 +63,7 @@ export class PeerTaskLifecycle extends Context.Service<
       scope: McpInvocationScope,
       input: PeerTaskLifecycleRequest,
       typedOutcomes?: boolean,
+      stopModes?: "header" | "v1",
     ) => Effect.Effect<PeerTaskLifecycleResult, OrchestratorMcpFailure>;
     /** Waits on many quiet jobs at once and names those with lifecycle activity since their snapshot. */
     readonly settled: (
@@ -133,6 +139,7 @@ const requestDetail = (requestId: string, items: ReadonlyArray<OrchestrationV2Tu
 };
 
 const make = Effect.gen(function* () {
+  const authority = yield* PeerAuthority;
   const threads = yield* Threads.ThreadManagementService;
   const events = yield* Events.EventStoreV2;
   const sql = yield* SqlClient.SqlClient;
@@ -309,10 +316,15 @@ const make = Effect.gen(function* () {
   });
   const authorizeStop = Effect.fn("PeerTaskLifecycle.authorizeStop")(function* (
     scope: McpInvocationScope,
-    input: PeerTaskLifecycleRequest,
+    input: Parameters<PeerAuthority["Service"]["authorizeTaskStop"]>[1],
+    stopModes: "header" | "v1",
   ) {
     const child = yield* owned(scope, input);
-    const modes = clientModeCeiling(scope.client);
+    // Old Stop requests carried neither an envelope nor a mode limit. The v1 pair owns that check.
+    const modes = intersectModes(
+      clientModeCeiling(scope.client),
+      stopModes === "v1" ? (yield* authority.authorizeTaskStop(scope, input)).ceiling : undefined,
+    );
     yield* assertTargetWithinLimits(modes, child);
     for (const id of yield* readStopDescendantIds(child.id).pipe(
       Effect.provideService(SqlClient.SqlClient, sql),
@@ -327,6 +339,7 @@ const make = Effect.gen(function* () {
     scope,
     input,
     typedOutcomes = false,
+    stopModes = "v1",
   ): Effect.Effect<PeerTaskLifecycleResult, OrchestratorMcpFailure> =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -373,7 +386,9 @@ const make = Effect.gen(function* () {
             return typedOutcomes
               ? ({ type: "pair_gone", reason: retired } as const)
               : yield* denied();
-          const authorized = yield* authorizeStop(scope, input).pipe(Effect.result);
+          const authorized = yield* authorizeStop(scope, { ...input, operation }, stopModes).pipe(
+            Effect.result,
+          );
           if (authorized._tag === "Failure") {
             const refusal = typedOutcomes ? stopRefusal(authorized.failure) : undefined;
             if (refusal !== undefined) return { type: "stop_refused", reason: refusal } as const;

@@ -324,6 +324,12 @@ const make = Effect.gen(function* () {
           message:
             "Remote secrets require the dedicated negotiated owner; generic forwarding is unsupported.",
         });
+      // Returning on a one-way v1 pair needs no onward grant or network probe.
+      const oneWayReturn =
+        toolName === "t3_thread_send" &&
+        Option.isSome(authority) &&
+        Option.isNone(yield* links.get(environmentId).pipe(Effect.mapError(unavailable)));
+      const checked = oneWayReturn ? undefined : yield* forwardingCaller(scope);
       if (
         toolName === "t3_pending_request_respond" ||
         toolName === "t3_pending_request_dismiss" ||
@@ -434,18 +440,21 @@ const make = Effect.gen(function* () {
       }
       const legacy =
         Option.isSome(authority) &&
-        ((toolName === "t3_thread_send" &&
-          Option.isNone(yield* links.get(environmentId).pipe(Effect.mapError(unavailable)))) ||
+        (oneWayReturn ||
           (yield* links.resolve(environmentId).pipe(Effect.mapError(linkStorageFailure)))
-            .capabilities.peerAuthority === 1);
+            .capabilities?.peerAuthority === 1);
       if (
-        legacy &&
+        (legacy ||
+          (typeof args.clientRequestId === "string" &&
+            checked?.caller?.delegatedFrom?.environmentId === environmentId &&
+            checked.caller.delegatedFrom.threadId === args.threadId)) &&
         toolName === "t3_thread_send" &&
         Option.isSome(authority) &&
         typeof args.threadId === "string" &&
         typeof args.message === "string"
       ) {
         const returned = yield* authority.value.returnNotice(scope, environmentId, {
+          replayOnly: !legacy,
           threadId: args.threadId as PeerReturnPair["parentThreadId"],
           text: args.message,
           ...(typeof args.mode === "string" ? { mode: args.mode } : {}),
@@ -458,7 +467,7 @@ const make = Effect.gen(function* () {
             Effect.mapError(unavailable),
           );
       }
-      const caller = yield* forwardingCaller(scope);
+      const caller = checked ?? (yield* forwardingCaller(scope));
       const limits = caller.limits;
       let sender = caller.caller;
       if (

@@ -160,9 +160,12 @@ const PendingActor = Schema.Union([
 ]);
 type PendingActor = typeof PendingActor.Type;
 /** Private service-owned markers; no MCP parameter supplies either value. */
-export const PendingRequestRelay = Context.Reference<boolean>("t3/peer/PendingRequestRelay", {
-  defaultValue: () => false,
-});
+export const PendingRequestRelay = Context.Reference<ThreadId | undefined>(
+  "t3/peer/PendingRequestRelay",
+  {
+    defaultValue: () => undefined,
+  },
+);
 export const PendingClientSession = Context.Reference<
   { readonly sessionId: string; readonly readOnly: boolean } | undefined
 >("t3/peer/PendingClientSession", { defaultValue: () => undefined });
@@ -474,7 +477,13 @@ export class PeerAuthority extends Context.Service<
     readonly returnNotice: (
       scope: Invocation.McpInvocationScope,
       environmentId: EnvironmentId,
-      input: { threadId: ThreadId; text: string; mode?: string; clientRequestId?: string },
+      input: {
+        threadId: ThreadId;
+        text: string;
+        mode?: string;
+        clientRequestId?: string;
+        replayOnly?: boolean;
+      },
     ) => Effect.Effect<typeof ReturnReceipt.Type | undefined, OrchestratorMcpFailure>;
     readonly registerPair: (
       envelope: PeerAuthorityEnvelope,
@@ -2879,7 +2888,11 @@ const make = Effect.gen(function* () {
       const record: Authority = {
         id,
         requestActorThreadId:
-          scope.client?.linked === true ? null : (scope.thread?.threadId ?? null),
+          scope.client?.linked === true
+            ? parent === undefined
+              ? ((yield* PendingRequestRelay) ?? null)
+              : null
+            : (scope.thread?.threadId ?? null),
         ...(clientSession === undefined
           ? {}
           : { requestClientSessionId: AuthSessionId.make(clientSession.sessionId) }),
@@ -4745,6 +4758,14 @@ const make = Effect.gen(function* () {
     const requestId = input.clientRequestId ?? (yield* crypto.uuidV4().pipe(Effect.orDie));
     const noticeIdentity = yield* hash({ pair, requestId });
     const id = `return:${noticeIdentity}`;
+    // A v1 notice may already have committed before the parent advertised direct delivery.
+    if (
+      input.replayOnly &&
+      (yield* sql`SELECT 1 FROM peer_control_frames WHERE id=${id} AND session_id=${record.sessionId}`.pipe(
+        Effect.mapError(unavailable),
+      )).length === 0
+    )
+      return undefined;
     const pending = {
       threadId: pair.parentThreadId,
       messageId: MessageId.make(`peer-return:${noticeIdentity}`),
