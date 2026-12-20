@@ -1075,6 +1075,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           } as never;
           const verified = yield* serverAuth.authenticateWebSocketUpgrade(request, "rpc");
           expect(verified.sessionId).toBe(bearer.sessionId);
+          expect(verified.deviceType).toBe("bot");
+          const rpc = yield* serverAuth.issueWebSocketTicket(verified, { use: "rpc" });
+          const ticketSession = yield* serverAuth.authenticateWebSocketUpgrade(
+            {
+              url: `/ws?wsTicket=${Redacted.value(rpc.ticket)}`,
+              cookies: {},
+              headers: {},
+            } as never,
+            "rpc",
+          );
+          expect(ticketSession.deviceType).toBe("bot");
           expect((yield* serverAuth.authenticateHttpRequest(request)).sessionId).toBe(
             bearer.sessionId,
           );
