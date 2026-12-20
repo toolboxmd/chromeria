@@ -27,6 +27,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   type ScheduledTask,
+  type ServerSettingsError,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -43,6 +44,7 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { CurrentTransformer } from "effect/sql/Statement";
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
@@ -57,6 +59,7 @@ import { errorFor, recoveryRun } from "../prism/recovery.testkit.ts";
 import * as History from "../prism/RecoveryHistory.ts";
 import { continuationRunFields } from "../prism/RecoveryHooks.ts";
 import * as RecoveryStore from "../prism/RecoveryStore.ts";
+import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as Harness from "../../testkit/ProviderReplayHarness.ts";
@@ -173,6 +176,12 @@ const runtime = (
     }) => ThreadLaunchService.ThreadLaunchService["Service"]["launch"];
     readonly dispatchBarrier?: DispatchBarrier;
     readonly prism?: Partial<Prism.PrismService["Service"]>;
+    readonly routing?: Layer.Layer<
+      Prism.PrismService | ProviderRegistry.ProviderRegistry,
+      Layer.Error<Database> | ServerSettingsError
+    >;
+    /** Collects registered scheduler work for the test to run instead of a background timer. */
+    readonly workers?: Map<string, Effect.Effect<void>>;
   } = {},
 ) => {
   const orchestration = Harness.layerWithRegistry(
@@ -214,10 +223,20 @@ const runtime = (
       : [Layer.succeed(ScheduledTaskSpectra, options.spectra)]),
     NodeCrypto.layer,
     NodeServices.layer,
-    Scheduler.layer,
-    // Most tasks have no Prism role, so routing is never consulted.
-    Layer.mock(Prism.PrismService)(options.prism ?? {}),
-    Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+    options.workers === undefined
+      ? Scheduler.layer
+      : Layer.succeed(Scheduler.Scheduler, {
+          register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+            Effect.gen(function* () {
+              const context = yield* Effect.context<R>();
+              options.workers!.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
+            }),
+        }),
+    options.routing ??
+      Layer.mergeAll(
+        Layer.mock(Prism.PrismService)(options.prism ?? {}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+      ),
     Registry.layerFromAdapters([adapter]),
   );
   return Layer.mergeAll(
@@ -234,12 +253,16 @@ const runtime = (
   );
 };
 
-const createThreadIn = (worktreePath: string | null, targetThreadId = threadId) =>
+const createThreadIn = (
+  worktreePath: string | null,
+  targetThreadId = threadId,
+  commandId = CommandId.make("checks:create"),
+) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     yield* orchestrator.dispatch({
       type: "thread.create",
-      commandId: CommandId.make("checks:create"),
+      commandId,
       threadId: targetThreadId,
       projectId,
       title: "Checked work",
@@ -1337,7 +1360,7 @@ it.effect(
 );
 
 it.effect(
-  "schedule_task creates a monthly command task as fixed_time, and updates keep fields left out",
+  "schedule_task defaults fresh agents to Prism and preserves command and thread bindings",
   () =>
     Effect.gen(function* () {
       const database = yield* tempDatabase;
@@ -1351,11 +1374,10 @@ it.effect(
         issuedAt: 1,
       };
       const mcp = OrchestratorMcpService.layer.pipe(
-        Layer.provide(
+        Layer.provideMerge(
           Layer.mergeAll(
             runtime(database),
             ServerSettings.layerTest(),
-            Layer.mock(ThreadManagementService.ThreadManagementService)({}),
             Layer.mock(ProjectService.ProjectService)({
               getById: (id) =>
                 Effect.succeedSome({
@@ -1454,6 +1476,84 @@ it.effect(
         );
         assert.equal(roleTask?.lastRunStatus, "never");
         assert.isUndefined(roleTask?.outcomeCheck);
+        assert.deepEqual(roleTask?.prismRole, { role: "computer-use" });
+        for (const schedule of [
+          { type: "fixed_time", timeOfDay: "09:00" },
+          { type: "interval", everyMs: 3_600_000 },
+          { type: "once", at: "2026-10-10T09:00:00Z" },
+          { type: "webhook" },
+        ] as const) {
+          const created = yield* service.scheduleTask(scope, {
+            purposeIntent: { version: 1, intent: { type: "unscoped" } },
+            clientRequestId: `fresh-${schedule.type}`,
+            projectId,
+            prompt: "Start fresh",
+            schedule,
+            bindToCurrentThread: false,
+          });
+          assert.deepInclude(created, { prismRole: { role: "worker", lane: "medium" } });
+          const commandId = OrchestratorMcpService.stableCommandId({
+            scope,
+            requestKey: `fresh-${schedule.type}`,
+            operation: "schedule-task",
+          });
+          assert.equal(
+            created.scheduledTaskId,
+            ScheduledTaskService.scheduledTaskIdForCommand(commandId),
+          );
+          assert.equal((yield* readCheckState(created.scheduledTaskId))?.lane, "medium");
+        }
+        yield* createThreadIn("/worktree");
+        const caller = {
+          ...scope,
+          thread: { threadId, providerSessionId: "schedule", providerInstanceId: instanceId },
+        };
+        const request = { purposeIntent: agentInput.purposeIntent, projectId, prompt: "Run" };
+        for (const schedule of [
+          { type: "interval", everyMs: 60_000 },
+          { type: "webhook" },
+        ] as const) {
+          const bound = yield* service.scheduleTask(caller, { ...request, schedule });
+          assert.deepInclude(bound, { boundThreadId: threadId });
+          assert.notProperty(bound, "prismRole");
+        }
+        const checked = yield* service.scheduleTask(caller, {
+          ...request,
+          schedule: agentInput.schedule,
+          bindToCurrentThread: true,
+          role: null,
+          checkCommand: "check",
+          checkReason: "done",
+        });
+        assert.isNull("outcomeCheck" in checked ? checked.outcomeCheck?.role : undefined);
+        assert.notProperty(checked, "prismRole");
+        const fresh = {
+          ...request,
+          schedule: { type: "webhook" as const },
+          bindToCurrentThread: false,
+        };
+        assert.include(
+          (yield* Effect.flip(service.scheduleTask(caller, { ...fresh, role: null, lane: "easy" })))
+            .message,
+          "lane only applies",
+        );
+        for (const restricted of [{ role: "writer" }, { role: "worker", lane: "ui" }] as const) {
+          const fixed = yield* service.scheduleTask(caller, { ...fresh, role: null });
+          const { scheduledTaskId } = fixed;
+          assert.isNull(yield* readCheckState(scheduledTaskId));
+          const routed = yield* service.updateScheduledTask(caller, {
+            scheduledTaskId,
+            ...restricted,
+          });
+          assert.deepInclude(routed, { prismRole: restricted });
+          const bound = yield* service.updateScheduledTask(caller, {
+            scheduledTaskId,
+            role: null,
+            bindToCurrentThread: true,
+          });
+          assert.deepInclude(bound, { boundThreadId: threadId });
+          assert.notProperty(bound, "prismRole");
+        }
       }).pipe(Effect.provide(mcp), Effect.scoped);
     }).pipe(Effect.scoped),
 );
@@ -1646,6 +1746,14 @@ it.effect("a direct upsert changes a command task's command and gives no other t
       assert.equal(edited.task.command?.command, "sweep --all");
       assert.equal((yield* readCheckState(task.id))?.command, "sweep --all");
 
+      for (const update of [
+        { prismRole: null },
+        { prismRole: { role: "worker" as const } },
+        { shellCommand: "echo", prismRole: null },
+      ]) {
+        const denied = yield* Effect.flip(service.upsert({ ...input, id: task.id, ...update }));
+        assert.include(denied.message, "shellCommand" in update ? "command" : "Only an agent");
+      }
       const agent = (yield* service.upsert(input)).task;
       const converted = yield* Effect.flip(
         service.upsert({ ...input, id: agent.id, shellCommand: "sweep" }),
@@ -1656,6 +1764,289 @@ it.effect("a direct upsert changes a command task's command and gives no other t
       assert.include(created.message, "Only a command task");
       assert.lengthOf((yield* service.list()).tasks, 2);
     }).pipe(Effect.provide(runtime(database)), Effect.scoped);
+  }).pipe(Effect.scoped),
+);
+
+const agentInput = {
+  purposeIntent: { version: 1, intent: { type: "unscoped" } },
+  title: "Scheduled work",
+  prompt: "Do the scheduled work",
+  enabled: true,
+  projectId,
+  workspaceStrategy: { type: "root" },
+  modelSelection: selection,
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  schedule: { type: "interval", everyMs: 3_600_000 },
+} as const;
+
+it.effect(
+  "Settings persists the role under the task ID derived from the command and preserves omitted fields",
+  () =>
+    Effect.gen(function* () {
+      const database = yield* tempDatabase;
+      yield* TestClock.setTime(Date.parse(CANONICAL));
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const commandId = CommandId.make("settings:create");
+        const prismRole = { role: "worker", lane: "easy" } as const;
+        const { task: linked } = yield* service.upsert({ ...agentInput, commandId, prismRole });
+        assert.equal(linked.id, ScheduledTaskService.scheduledTaskIdForCommand(commandId));
+        assert.deepEqual(linked.prismRole, prismRole);
+        const saved = yield* readCheckState(linked.id);
+        assert.deepEqual({ role: saved?.role, lane: saved?.lane }, prismRole);
+        const { task } = yield* service.upsert({ ...agentInput, prismRole });
+        const state = yield* readCheckState(task.id);
+        const same = yield* service.upsert({ ...task, title: "Renamed" });
+        assert.deepEqual(same.task.prismRole, prismRole);
+        assert.deepEqual(yield* readCheckState(task.id), state);
+        const edit = { ...agentInput, id: task.id };
+        assert.deepEqual((yield* service.upsert(edit)).task.prismRole, prismRole);
+        assert.include(
+          (yield* Effect.flip(
+            service.upsert({ ...edit, prismRole: { role: "planner", lane: "ui" } }),
+          )).message,
+          "lane only applies",
+        );
+        assert.deepEqual(
+          (yield* service.upsert({ ...edit, prismRole: { role: "worker" } })).task.prismRole,
+          { role: "worker", lane: "medium" },
+        );
+        yield* service.upsert({ ...edit, prismRole: { role: "writer" } });
+        assert.include(
+          (yield* Effect.flip(
+            service.upsert({ ...edit, prismRole: { role: "writer", lane: "ui" } }),
+          )).message,
+          "lane only applies to the worker role.",
+        );
+        assert.isUndefined((yield* service.upsert({ ...edit, prismRole: null })).task.prismRole);
+      }).pipe(Effect.provide(runtime(database)), Effect.scoped);
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "coalesced webhooks resolve fresh launches, release refused deliveries and replay accepted work without Prism",
+  () =>
+    Effect.gen(function* () {
+      const database = yield* tempDatabase;
+      yield* TestClock.setTime(Date.parse(CANONICAL));
+      const launches: string[] = [];
+      let picks = 0;
+      const completed = yield* Queue.unbounded<void>();
+      const workers = new Map<string, Effect.Effect<void>>();
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          if (span.name === "ScheduledTaskService.dispatchPendingWebhook") {
+            const end = span.end.bind(span);
+            span.end = (...args) => {
+              end(...args);
+              Queue.offerUnsafe(completed, undefined);
+            };
+          }
+          return span;
+        },
+      });
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        for (const scenario of ["fresh", "refused", "launch", "first-bound", "post"] as const) {
+          const isPost = scenario === "post";
+          if (isPost) yield* createThread;
+          const { task } = yield* service.upsert({
+            ...agentInput,
+            modelSelection: { instanceId, model: "creator" },
+            threadMode: scenario === "first-bound" || isPost ? "continue" : "new_thread",
+            threadId: isPost ? threadId : null,
+            prismRole: { role: "worker", lane: "medium" },
+            schedule: {
+              type: "webhook",
+              dedupe: { replayKey: "{{body}}", coalesceKey: "{{body}}", coalesceWindowSeconds: 10 },
+            },
+          });
+          const request = {
+            hookId: task.id,
+            token: task.webhook!.path.split("/").at(-1)!,
+            method: "POST",
+            path: `/api/hooks/${task.id}`,
+            query: "",
+            headers: { "content-type": "application/json" },
+            body: new TextEncoder().encode("{}"),
+            bodyText: "{}",
+          };
+          const received = yield* service.triggerWebhook(request);
+          assert.equal(received._tag, "accepted");
+          const [pending] = yield* sql<{
+            delivery_id: string;
+          }>`SELECT delivery_id FROM scheduled_task_webhook_pending WHERE task_id=${task.id}`;
+          const key = `${task.id}:webhook:${pending!.delivery_id}`;
+          const base = `scheduled-task:${key}`;
+          if (scenario !== "fresh" && scenario !== "refused") {
+            const destination = isPost ? threadId : ThreadId.make(`thread:${scenario}`);
+            if (!isPost) yield* createThreadIn(null, destination, CommandId.make(base));
+            if (scenario === "first-bound")
+              yield* sql`UPDATE scheduled_tasks SET thread_id=${destination} WHERE task_id=${task.id}`;
+            if (scenario !== "launch")
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(isPost ? base : `${base}:initial-message`),
+                messageId: MessageId.make(`scheduled-task-message:${key}`),
+                threadId: destination,
+                scheduledTaskId: task.id,
+                purposeSource: {
+                  version: 1,
+                  scope: { type: "unscoped", reason: "deliberate" },
+                  provenance: { type: "schedule", scheduledTaskId: task.id },
+                },
+                text: task.prompt,
+                attachments: [],
+                dispatchMode: { type: "queue_after_active" },
+                createdBy: "user",
+                creationSource: "web",
+              });
+            yield* sql`UPDATE scheduled_task_webhook_pending SET state='running' WHERE task_id=${task.id}`;
+          }
+          yield* TestClock.adjust("11 seconds");
+          yield* workers.get("webhook-coalescing")!;
+          yield* Queue.take(completed);
+          const current = (yield* service.list()).tasks.find((t) => t.id === task.id)!;
+          const delivery = (yield* service.listWebhookDeliveries({ id: task.id })).deliveries[0]!;
+          assert.equal(
+            delivery.outcome,
+            scenario === "refused" ? "dispatch_failed" : "accepted",
+            `${scenario}: ${current.lastRunError} / ${delivery.error}`,
+          );
+          assert.isNull(current.nextRunAt);
+          assert.equal(current.runCount, scenario === "refused" ? 0 : 1, scenario);
+          assert.lengthOf(
+            yield* sql`SELECT 1 FROM scheduled_task_webhook_pending WHERE task_id=${task.id}`,
+            0,
+            scenario,
+          );
+          assert.lengthOf(
+            yield* sql`SELECT 1 FROM scheduled_task_webhook_replay_keys WHERE task_id=${task.id}`,
+            scenario === "refused" ? 0 : 1,
+            scenario,
+          );
+          if (current.threadId !== null)
+            assert.lengthOf(yield* messagesOfThread(current.threadId), 1, scenario);
+        }
+        assert.equal(picks, 2);
+        assert.deepEqual(launches, ["picked", "fixed"]);
+      }).pipe(
+        Effect.provide(
+          runtime(database, {
+            workers,
+            prism: {
+              resolve: () =>
+                Effect.suspend(() => {
+                  picks++;
+                  const picked = { ...selection, model: "picked" };
+                  return picks === 1
+                    ? Effect.succeed({ modelSelection: picked, modelSelections: [picked] })
+                    : Effect.fail(
+                        new OrchestratorMcpFailure({
+                          code: "provider_unavailable",
+                          message: "Exhausted",
+                        }),
+                      );
+                }),
+            },
+            launch: () => (input) =>
+              Effect.sync(() => {
+                launches.push(input.modelSelection.model);
+                return {
+                  threadId: ThreadId.make("thread:launch"),
+                  projection: {} as never,
+                  resumed: false,
+                };
+              }),
+          }),
+        ),
+        Effect.withTracer(tracer),
+        Effect.scoped,
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect("only an empty unrestricted kit inherits the scheduled model", () =>
+  Effect.gen(function* () {
+    const database = yield* tempDatabase;
+    yield* TestClock.setTime(Date.parse(CANONICAL));
+    const provider = yield* buildUnavailableProviderSnapshot({
+      driverKind: "codex",
+      instanceId,
+      reason: "test",
+      checkedAt: CANONICAL,
+    });
+    const providers = Effect.succeed([
+      {
+        ...provider,
+        installed: true,
+        status: "ready" as const,
+        enabled: true,
+        availability: "available" as const,
+        models: [{ slug: "fixed", name: "Fixed", isCustom: false, capabilities: null }],
+      },
+    ]);
+    const routing = Prism.layer.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          database,
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: providers,
+            refreshInstance: () => providers,
+          }),
+          ServerSettings.layerTest({
+            prismRoles: {
+              worker: { lanes: { medium: [], ui: [] } },
+              writer: { models: [] },
+              planner: { models: [{ instanceId, model: "unavailable" }] },
+            },
+          }),
+        ),
+      ),
+    );
+    const launches: string[] = [];
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      for (const prismRole of [
+        { role: "worker", lane: "medium" },
+        { role: "worker", lane: "ui" },
+        { role: "writer" },
+        { role: "planner" },
+      ] as const) {
+        const { task } = yield* service.upsert({
+          ...agentInput,
+          modelSelection: { instanceId, model: "fixed" },
+          prismRole,
+        });
+        const run = service.runNow({ id: task.id });
+        if ("lane" in prismRole && prismRole.lane === "medium") {
+          assert.equal((yield* run).task.lastRunStatus, "succeeded");
+        } else {
+          assert.include((yield* Effect.flip(run)).message, "Prism could not start role");
+        }
+      }
+      assert.deepEqual(launches, ["fixed"]);
+    }).pipe(
+      Effect.provide(
+        runtime(database, {
+          routing,
+          launch: () => (input) =>
+            Effect.sync(() => {
+              launches.push(input.modelSelection.model);
+              return {
+                threadId: ThreadId.make("thread:fixed"),
+                projection: {} as never,
+                resumed: false,
+              };
+            }),
+        }),
+      ),
+      Effect.scoped,
+    );
   }).pipe(Effect.scoped),
 );
 
@@ -1700,6 +2091,43 @@ it.effect("a direct upsert cannot bind a restricted task to a thread", () =>
       yield* sql`UPDATE scheduled_tasks SET thread_id = ${threadId} WHERE task_id = ${id}`;
       const edited = yield* service.upsert({ ...input, threadId, title: "Edited" });
       assert.equal(edited.task.title, "Edited");
+      const cleared = yield* service.upsert({ ...input, prismRole: null });
+      assert.isUndefined(cleared.task.prismRole);
+      assert.isNull(cleared.task.outcomeCheck?.role);
+      assert.equal(cleared.task.threadId, threadId);
+      const writer = { role: "writer" } as const;
+      const denied = yield* Effect.flip(service.upsert({ ...input, prismRole: writer }));
+      assert.include(denied.message, "writer");
+      const fresh = yield* service.upsert({ ...input, unbindThread: true, prismRole: writer });
+      assert.isNull(fresh.task.threadId);
+      assert.deepEqual(fresh.task.prismRole, writer);
+      assert.equal(fresh.task.outcomeCheck?.role, "writer");
+      assert.isNull(
+        (yield* service.upsert({ ...input, threadMode: "new_thread", threadId, prismRole: writer }))
+          .task.threadId,
+      );
+      const rebound = yield* service.upsert({
+        ...input,
+        threadId,
+        threadMode: "continue",
+        prismRole: null,
+      });
+      assert.equal(rebound.task.threadId, threadId);
+      assert.isUndefined(rebound.task.prismRole);
+      const destination = ProjectId.make("project:destination");
+      yield* sql`
+        INSERT INTO projection_projects
+          (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+        VALUES (${destination}, 'Destination', '/projects/other', '[]', ${CANONICAL}, ${CANONICAL})
+      `;
+      const moved = yield* service.upsert({
+        ...input,
+        projectId: destination,
+        threadId,
+        prismRole: writer,
+      });
+      assert.isNull(moved.task.threadId);
+      assert.deepEqual(moved.task.prismRole, writer);
     }).pipe(Effect.provide(runtime(database)), Effect.scoped);
   }).pipe(Effect.scoped),
 );

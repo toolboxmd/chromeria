@@ -299,7 +299,10 @@ function resolveThreadMode(
   return stored === "new_thread" && input.threadId != null ? "continue" : stored;
 }
 
-function resolveThreadBinding(input: ScheduledTaskUpsertInput, existing: ScheduledTask | null) {
+export function resolveThreadBinding(
+  input: ScheduledTaskUpsertInput,
+  existing: ScheduledTask | null,
+) {
   const threadMode = resolveThreadMode(input, existing);
   const keptThreadId =
     input.threadId ?? (input.unbindThread === true ? null : (existing?.threadId ?? null));
@@ -1964,7 +1967,12 @@ export const layer = Layer.effect(
           });
         // Fork: decided before the task is marked running; a skip consumed the slot.
         const decision = yield* dispatchPolicy
-          .decide({ task: active, trigger, startedAt })
+          .decide({
+            task: active,
+            trigger,
+            startedAt,
+            ...(webhook === undefined ? {} : { webhookDeliveryId: webhook.deliveryId }),
+          })
           .pipe(Effect.mapError((error) => taskError(error.message, { taskId: active.id })));
         if (decision._tag === "skip") return { task: active, threadId: null };
 

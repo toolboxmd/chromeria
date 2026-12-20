@@ -138,6 +138,7 @@ it.live.each([false, true])(
           prompt: "Immutable accepted contributors",
           title: "Original",
           bindToCurrentThread: false,
+          role: null,
           schedule: { type: "interval", everyMs: 60_000 },
           clientRequestId: "automation384-r2-create",
         });
