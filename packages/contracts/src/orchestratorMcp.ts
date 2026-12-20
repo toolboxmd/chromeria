@@ -1100,10 +1100,10 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
   executionPurposeVersions: Schema.optional(Schema.Array(Schema.Literal(1))),
   peerAttachments: Schema.optional(Schema.Literal(1)),
   peerRequests: Schema.optional(Schema.Literal(1)),
+  /** Older peers use this to discover eligible login sources during an upgrade. */
+  browserExport: Schema.optional(Schema.Boolean),
   bareLaunch: Schema.optional(Schema.Boolean),
   toolAllowlist: Schema.optional(Schema.Boolean),
-  /** Whether this link's grant shares browser logins; `browser_login_export` still checks it. */
-  browserExport: Schema.optional(Schema.Boolean),
   /** The calling thread, or null when the caller is not a T3 thread. */
   parentThreadId: Schema.NullOr(ThreadId),
   inheritedProviderInstanceId: Schema.NullOr(ProviderInstanceId),

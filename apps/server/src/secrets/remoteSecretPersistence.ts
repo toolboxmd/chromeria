@@ -19,6 +19,30 @@ export const schema = Effect.gen(function* () {
     create_json TEXT NOT NULL, authority_json TEXT NOT NULL, attempt_id TEXT NOT NULL,
     pending INTEGER NOT NULL DEFAULT 0, ack_json TEXT, expires_at REAL NOT NULL)`;
 });
+
+export const initializeRoutes = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* schema;
+  yield* sql`CREATE TABLE IF NOT EXISTS remote_secret_routes (
+    generation TEXT PRIMARY KEY, environment_id TEXT NOT NULL, secret_name TEXT NOT NULL, urls_json TEXT NOT NULL
+  )`;
+  // Unlink could precede the upgrade while the destination was offline.
+  // Leave the original routes intact for rollback.
+  const columns = yield* sql<{ name: string }>`PRAGMA table_info(fork_automation_retired_links)`;
+  if (columns.length === 0) return;
+  const urls = columns.some((column) => column.name === "paired_primary_origin")
+    ? sql`CASE WHEN paired_primary_origin IS NULL THEN urls_json
+        ELSE json_insert(urls_json, '$[#]', paired_primary_origin) END`
+    : sql`urls_json`;
+  yield* sql`INSERT INTO remote_secret_routes (generation, environment_id, secret_name, urls_json)
+    SELECT generation, environment_id, secret_name, ${urls}
+    FROM fork_automation_retired_links r WHERE EXISTS (
+      SELECT 1 FROM remote_secret_obligations o
+      WHERE o.environment_id=r.environment_id AND o.generation=r.generation
+        AND o.pending=1 AND o.ack_json IS NULL
+    ) ON CONFLICT(generation) DO NOTHING`;
+});
+
 export const invalidateLink = Effect.fn("remoteSecretPersistence.invalidateLink")(function* (
   environmentId: string,
   generation: string,

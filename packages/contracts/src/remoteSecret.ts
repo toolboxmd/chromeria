@@ -1,5 +1,4 @@
 import { SecretRequestField } from "./secretRequest.ts";
-import { PeerAuthorityEnvelope } from "./peerAuthority.ts";
 import * as Schema from "effect/Schema";
 import { EnvironmentId, ProjectId, RunId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
@@ -71,12 +70,6 @@ export const RemoteSecretRetirementAck = Schema.Struct({
   ...RemoteSecretRetirement.fields,
   retired: Schema.Literal(true),
 });
-/** Private values never enter generic authority identifiers or request digests. */
-export const remoteSecretIntent = (input: RemoteSecretControl) => {
-  if (input.type !== "answer") return input;
-  const { value: _value, ...intent } = input;
-  return intent;
-};
 export const RemoteSecretDestination = Schema.Struct({
   ...RemoteSecretHandle.fields,
   environmentLabel: Schema.String,
@@ -93,7 +86,6 @@ export const RemoteSecretReceiptIdentity = Schema.Struct({
 export const RemoteSecretReceiptQuery = Schema.Struct({
   handle: RemoteSecretHandle,
   projectId: ProjectId,
-  envelope: Schema.optionalKey(PeerAuthorityEnvelope),
   request: RemoteSecretReceiptIdentity,
 });
 export type RemoteSecretReceiptQuery = typeof RemoteSecretReceiptQuery.Type;

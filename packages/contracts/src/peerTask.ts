@@ -19,8 +19,17 @@ import {
   ProviderRequestKind,
 } from "./providerPolicy.ts";
 import { UserInputQuestion } from "./providerRuntime.ts";
-import { PeerReturnPair } from "./peerAuthority.ts";
 import { ExecutionPurposeScope } from "./executionPurpose.ts";
+
+export const PeerReturnPair = Schema.Struct({
+  parentEnvironmentId: EnvironmentId,
+  parentThreadId: ThreadId,
+  taskId: NodeId,
+  childEnvironmentId: EnvironmentId,
+  childThreadId: ThreadId,
+  childRunId: Schema.NullOr(RunId),
+});
+export type PeerReturnPair = typeof PeerReturnPair.Type;
 
 /** Qualified provenance never occupies a local child/transfer lookup field. */
 export const PeerTaskResult = Schema.Struct({

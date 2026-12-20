@@ -43,7 +43,6 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.previewViewerClose]: AuthOrchestrationReadScope,
   [WS_METHODS.remoteTaskRequest]: AuthOrchestrationOperateScope,
   [WS_METHODS.remoteTaskStop]: AuthOrchestrationOperateScope,
-  [WS_METHODS.peerGrantsUpdate]: AuthAccessWriteScope,
   [WS_METHODS.serverRunStorageCleanup]: AuthSettingsWriteScope,
   // Restarts the server, as an update does.
   [WS_METHODS.serverReclaimDatabaseSpace]: AuthEnvironmentMaintainScope,
