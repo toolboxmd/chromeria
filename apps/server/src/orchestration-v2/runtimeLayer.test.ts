@@ -1,4 +1,4 @@
-import { FetchHttpClient } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
@@ -24,7 +24,8 @@ import {
   createThreadPullRequestWatchAction,
   threadPullRequestWatchInput,
 } from "../../../../packages/client-runtime/src/pullRequestLinkInput.ts";
-import { PullRequestUnavailableError, SourceControlProviderKind } from "@t3tools/contracts";
+import { PullRequestUnavailableError } from "@t3tools/contracts/pullRequest";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import * as BareProviders from "../provider/ProviderRegistry.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
@@ -35,31 +36,18 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
+import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
 import {
-  type ApplicationStoredEvent,
   CheckpointId,
   CheckpointRef,
   CommandId,
-  ComposerContextId,
   EnvironmentId,
   EventId,
-  IssueTrackerKind,
   MessageId,
   NodeId,
   RuntimeRequestId,
   TurnItemId,
-  type ModelSelection,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2Run,
-  type OrchestrationV2ShellSnapshot,
-  type OrchestrationV2RuntimeRequest,
   ProjectId,
-  type PullRequestDetail,
-  type PullRequestComment,
-  PullRequestOperationError,
-  type PullRequestWatchUntil,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -67,7 +55,23 @@ import {
   RunId,
   ScheduledTaskId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ComposerContextId } from "@t3tools/contracts/composerContext";
+import { IssueTrackerKind } from "@t3tools/contracts/issue";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Run,
+  OrchestrationV2ShellSnapshot,
+  OrchestrationV2RuntimeRequest,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  type PullRequestDetail,
+  type PullRequestComment,
+  PullRequestOperationError,
+} from "@t3tools/contracts/pullRequest";
+import type { PullRequestWatchUntil } from "@t3tools/contracts/threadPullRequest";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as DateTime from "effect/DateTime";
@@ -8308,6 +8312,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         [],
       );
     }),
+  );
   it.effect("keeps queued user selections and pauses only the limited provider", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -12434,6 +12439,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         }
       }
     }),
+  );
   it.effect.each([false, true] as const)(
     "answers an async question (multi=%s) after its provider exits and commits once",
     (multi) =>

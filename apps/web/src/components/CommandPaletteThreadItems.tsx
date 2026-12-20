@@ -120,6 +120,7 @@ function PaletteThreadPullRequestNumber({ thread }: { thread: SidebarThreadSumma
 }
 
 function useConnectedThreadSearch(query: string) {
+  const { environments } = useEnvironments();
   const { projectEnvironmentLocationById } = useEnvironmentLookups();
   const environmentIds: ReadonlyArray<EnvironmentId> = environments
     .filter((environment) => environment.connection.phase === "connected")
@@ -167,7 +168,7 @@ function useThreadActionItems(input: {
   return buildThreadActionItems(
     {
       threads,
-          delegatedUnderParent,
+      delegatedUnderParent,
       ...(projectEnvironmentLocationById.size > 1
         ? {
             environmentLabelOf: (thread: (typeof threads)[number]) =>
