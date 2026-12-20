@@ -168,20 +168,14 @@ finished there is unknown.
 
 ## Automations on another environment
 
-Save a schedule, webhook or Spectrum while its contributors are reachable. The
-receiving environment can then run that accepted work while the source sleeps,
-within the saved permissions and their known expiry. Edits and Spectrum reopens
-require fresh authorization. Both environments must support this behavior;
-older peers refuse the save.
+Once the receiving environment accepts a schedule, webhook or Spectrum, it can
+run that work even if the source sleeps or you remove the link. Webhooks keep
+the receiving environment's URL. Saving or editing work remotely and calling
+another environment still require a live link with the necessary access.
 
-Disable the automation on its receiving environment to stop new execution
-there immediately. Revoking or unlinking its source queues a disable that remains
-unconfirmed until the receiver durably acknowledges it. If the receiver cannot
-be reached, accepted local work can continue until that disable arrives or its
-known authorization expires. Relinking does not revive the old automation.
-Calling another environment still requires the original contributors online;
-local progress and returning its result are separate operations. Webhooks keep
-the receiving environment's URL.
+To prevent new runs, disable the schedule or webhook on the receiving
+environment. Removing the link does not disable it or cancel queued work.
+You can also stop or reopen a Spectrum on the receiving environment.
 
 ## Share research across environments
 

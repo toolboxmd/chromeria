@@ -1081,15 +1081,26 @@ it.live(
     Effect.scoped(
       Effect.gen(function* () {
         const { a, b, parentId } = yield* pair("rg-read");
-        const plain = yield* a.forwarding.call(
-          caller(a, parentId),
-          OrchestratorToolkit.tools.orchestrator_capabilities,
-          b.environmentId,
-          {},
-        );
+        const discover = () =>
+          a.forwarding.call(
+            caller(a, parentId),
+            OrchestratorToolkit.tools.orchestrator_capabilities,
+            b.environmentId,
+            {},
+          );
+        const plain = yield* discover();
         expect(plain.runGroupColors).toBe(1);
         expect(plain.prismColors).toBeUndefined();
         expect(plain.providers.length).toBeGreaterThan(0);
+        // PR 2 importers look for this flag when the caller omits sourceEnvironmentId.
+        expect(plain.browserExport).toBe(true);
+        yield* a.threads.dispatch({
+          type: "thread.runtime-mode.set",
+          threadId: parentId,
+          commandId: CommandId.make("rg-read-lower"),
+          runtimeMode: "auto",
+        });
+        expect((yield* discover()).browserExport).not.toBe(true);
       }),
     ).pipe(Effect.provide(services)),
 );

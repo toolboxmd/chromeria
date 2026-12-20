@@ -184,6 +184,7 @@ import {
   delegatedResultTransfers,
   latestDelegatedResultTransfer,
 } from "../childThreads/delegatedFollowups.ts";
+import { canExportBrowserLogin } from "../preview/BrowserLoginImportService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -4434,6 +4435,7 @@ const make = Effect.gen(function* () {
         executionPurposeVersions: [1],
         ...(Option.isSome(attachmentStaging) ? { peerAttachments: 1 as const } : {}),
         ...(Option.isSome(requestReceipts) ? { peerRequests: 1 as const } : {}),
+        ...(canExportBrowserLogin(scope) ? { browserExport: true } : {}),
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
         inheritedModel: inherited?.model ?? null,

@@ -447,7 +447,10 @@ export const writesEnvironment = <P, A, E, R>(
         const tool = yield* McpRouting.CurrentTool;
         if (tool?.name !== "t3_environment_link" && tool?.name !== "t3_environment_unlink") return;
         const origin = callerLinkOrigin(caller);
-        if (origin !== undefined)
+        if (
+          origin !== undefined &&
+          (origin.adopted !== true || caller.scope.client?.linked === true)
+        )
           return yield* new OrchestratorMcpFailure({
             code: "capability_denied",
             message: `This work came from ${origin.label}. Only a local caller can change this environment's links.`,

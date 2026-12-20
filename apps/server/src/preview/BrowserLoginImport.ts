@@ -21,7 +21,7 @@ import { registrableDomain } from "./CredentialFill.ts";
 import { auditReason, recordLoginImport } from "./LoginImportAudit.ts";
 import { loginRefusal } from "./ServerLoginCookies.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
-import { BrowserLoginImport } from "./BrowserLoginImportService.ts";
+import { BrowserLoginImport, canExportBrowserLogin } from "./BrowserLoginImportService.ts";
 
 const denied = (message: string) =>
   new OrchestratorMcpFailure({ code: "capability_denied", message });
@@ -184,14 +184,7 @@ const make = Effect.gen(function* () {
       hosts: input.hosts,
     };
     return yield* Effect.gen(function* () {
-      const limits = McpInvocationContext.clientModeCeiling(scope.client);
-      if (
-        scope.client?.linked !== true ||
-        scope.peer === undefined ||
-        scope.thread !== undefined ||
-        limits.runtimeMode !== "full-access" ||
-        limits.interactionMode !== "default"
-      )
+      if (!canExportBrowserLogin(scope))
         return yield* denied("Exporting browser logins requires a direct full-access peer link.");
       const login = yield* loginCookies();
       return yield* login.export(input);
