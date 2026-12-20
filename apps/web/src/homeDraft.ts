@@ -23,6 +23,7 @@ import { resolveThreadRouteTarget } from "./threadRoutes";
 /** The project whose draft the home page opens. */
 export function pickHomeProject(input: {
   projects: ReadonlyArray<EnvironmentProject>;
+  prefer?: (project: EnvironmentProject) => boolean;
   threads: ReadonlyArray<EnvironmentThreadShell>;
   connectedEnvironmentIds: ReadonlyArray<EnvironmentId>;
   primary: {
@@ -39,12 +40,13 @@ export function pickHomeProject(input: {
   const starting = phase === "available" || phase === "connecting";
   // Keep the primary's cached projects usable while it connects. If every
   // machine is offline, preserve the existing recency order.
-  const availableProject = recentProjects.find(
+  const availableProjects = recentProjects.filter(
     (project) =>
       input.connectedEnvironmentIds.includes(project.environmentId) ||
       (starting && project.environmentId === input.primary?.environmentId),
   );
-  return availableProject ?? recentProjects[0] ?? null;
+  const candidates = availableProjects.length > 0 ? availableProjects : recentProjects;
+  return (input.prefer && candidates.find(input.prefer)) ?? candidates[0] ?? null;
 }
 
 /** Whether the open page is the empty draft that the home page would open. */
