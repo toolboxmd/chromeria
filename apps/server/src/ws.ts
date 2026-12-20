@@ -3214,17 +3214,24 @@ export const layerOrchestrationDispatchWsRpc = (options: {
   OrchestrationDispatchWsRpcGroup.toLayer(
     Effect.gen(function* () {
       const { currentSession, clientAnalyticsProps: originProps } = options;
-      // CLI sessions are issued as bots even when their subject is customized.
-      const messageSender: ThreadManagementService.ThreadManagementProvenance =
-        currentSession.deviceType === "bot"
-          ? { createdBy: "agent", creationSource: "server" }
-          : {
-              createdBy: "user",
-              creationSource:
-                currentSession.deviceType === "mobile" || currentSession.deviceType === "tablet"
-                  ? "mobile"
-                  : "web",
-            };
+      const provenance = (
+        command: OrchestrationV2Command,
+      ): ThreadManagementService.ThreadManagementProvenance => {
+        if (command.type === "message.dispatch") {
+          // CLI sessions are issued as bots even with a custom subject. A phone can run either client.
+          return currentSession.deviceType === "bot"
+            ? { createdBy: "agent", creationSource: "server" }
+            : {
+                createdBy: "user",
+                creationSource: command.creationSource === "mobile" ? "mobile" : "web",
+              };
+        }
+        return {
+          createdBy: "user",
+          creationSource:
+            ("creationSource" in command ? command.creationSource : undefined) ?? "web",
+        };
+      };
       const intakeContext = yield* Effect.context<
         | ThreadManagementService.ThreadManagementService
         | ThreadLaunchService.ThreadLaunchService
@@ -3294,15 +3301,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                     : dispatchAsSessionPerson(
                         ThreadManagementService.withCreationProvenance(
                           command,
-                          command.type === "message.dispatch"
-                            ? messageSender
-                            : {
-                                createdBy: "user",
-                                creationSource:
-                                  ("creationSource" in command
-                                    ? command.creationSource
-                                    : undefined) ?? "web",
-                              },
+                          provenance(command),
                         ),
                         {
                           managesProviders:

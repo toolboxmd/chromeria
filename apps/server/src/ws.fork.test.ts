@@ -476,47 +476,54 @@ it.effect("launch RPC persists explicit purpose and keeps legacy launches unscop
 );
 
 it.effect.each([
-  ["bot", "agent", "server"],
-  ["desktop", "user", "web"],
-  ["mobile", "user", "mobile"],
-] as const)("message.dispatch stamps the %s session sender", ([deviceType, actor, source]) =>
-  Effect.gen(function* () {
-    const { rpc, projectId, modelSelection } = yield* launchFixture(deviceType);
-    yield* Effect.gen(function* () {
-      const client = yield* RpcTest.makeClient(WsRpcGroup);
-      const projections = yield* ProjectionStore.ProjectionStoreV2;
-      const threadId = ThreadId.make("thread:sender");
-      yield* client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
-        commandId: CommandId.make("command:sender"),
-        threadId,
-        projectId,
-        title: "Sender",
-        modelSelection,
-        runtimeMode: "approval-required",
-        interactionMode: "default",
-        workspaceStrategy: { type: "root" },
-        initialMessage: { text: "First prompt", attachments: [] },
-      });
-      const messageId = MessageId.make(`message:dispatch:${deviceType}`);
-      yield* client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
-        type: "message.dispatch",
-        commandId: CommandId.make(`command:dispatch:${deviceType}`),
-        threadId,
-        messageId,
-        text: "Follow up",
-        linkedSender: { environmentId: EnvironmentId.make("elsewhere"), threadId, title: "Forged" },
-        attachments: [],
-        createdBy: "user",
-        creationSource: "web",
-        dispatchMode: { type: "queue_after_active" },
-      });
-      const message = (yield* projections.getThreadProjection(threadId)).messages.find(
-        (item) => item.id === messageId,
-      );
-      assert.deepEqual([message?.createdBy, message?.creationSource], [actor, source]);
-      assert.isUndefined(message?.linkedSender);
-    }).pipe(Effect.provide(rpc));
-  }).pipe(
-    Effect.provide(Layer.mergeAll(Layer.fresh(layerConfigSources), layerDefaultServerBrowser)),
-  ),
+  ["bot", "web", "agent", "server"],
+  ["desktop", "web", "user", "web"],
+  ["mobile", "web", "user", "web"],
+  ["mobile", "mobile", "user", "mobile"],
+] as const)(
+  "message.dispatch stamps the %s session sender for %s",
+  ([deviceType, surface, actor, source]) =>
+    Effect.gen(function* () {
+      const { rpc, projectId, modelSelection } = yield* launchFixture(deviceType);
+      yield* Effect.gen(function* () {
+        const client = yield* RpcTest.makeClient(WsRpcGroup);
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make("thread:sender");
+        yield* client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
+          commandId: CommandId.make("command:sender"),
+          threadId,
+          projectId,
+          title: "Sender",
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+          initialMessage: { text: "First prompt", attachments: [] },
+        });
+        const messageId = MessageId.make(`message:dispatch:${deviceType}`);
+        yield* client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+          type: "message.dispatch",
+          commandId: CommandId.make(`command:dispatch:${deviceType}`),
+          threadId,
+          messageId,
+          text: "Follow up",
+          linkedSender: {
+            environmentId: EnvironmentId.make("elsewhere"),
+            threadId,
+            title: "Forged",
+          },
+          attachments: [],
+          createdBy: "user",
+          creationSource: surface,
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const message = (yield* projections.getThreadProjection(threadId)).messages.find(
+          (item) => item.id === messageId,
+        );
+        assert.deepEqual([message?.createdBy, message?.creationSource], [actor, source]);
+        assert.isUndefined(message?.linkedSender);
+      }).pipe(Effect.provide(rpc));
+    }).pipe(
+      Effect.provide(Layer.mergeAll(Layer.fresh(layerConfigSources), layerDefaultServerBrowser)),
+    ),
 );
