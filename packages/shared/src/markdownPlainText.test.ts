@@ -30,6 +30,13 @@ describe("markdownToPlainText", () => {
     ["inline HTML breaks", "**Dear Sir,**<br>Thank you.", "Dear Sir,\nThank you."],
     ["HTML blocks", "<p>First &amp; one.</p><p>Second.</p>", "First & one.\n\nSecond."],
     [
+      "HTML entities and break attributes",
+      '<p>Fee &pound;25.<br class="line">Ref 123 in C:\\dir.</p>',
+      "Fee £25.\nRef 123 in C:\\dir.",
+    ],
+    ["repeated breaks", "Dear Sir,<br><br><br>Thank you.", "Dear Sir,\n\n\nThank you."],
+    ["trailing code spaces", "```text\nACCOUNT01   \n```", "ACCOUNT01   "],
+    [
       "leading code indentation",
       "```py\n  # Configuration\nenabled = True\n```",
       "  # Configuration\nenabled = True",

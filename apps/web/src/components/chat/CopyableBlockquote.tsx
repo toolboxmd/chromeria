@@ -10,8 +10,9 @@ import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { reportMarkdownActionFailure } from "./markdownActionFailure";
 
-// A private-use character: rendered chat text does not carry it.
+// Private-use characters: rendered chat text does not carry them.
 const CODE_MARK = "\uE000";
+const BREAK_MARK = "\uE001";
 
 /** Fork: a blockquote that copies as plain text in one click (toolboxmd/chromeria#1446). */
 export function CopyableBlockquote({
@@ -28,7 +29,8 @@ export function CopyableBlockquote({
   const label = isCopied ? gt`Copied` : gt`Copy quote as plain text`;
 
   // Words marks no block positions, so the quote's Markdown comes from what it rendered. The
-  // selection serializer copies code unfenced, so code stands aside to stay literal.
+  // selection serializer copies code unfenced and merges blank lines, so code and line breaks
+  // stand aside to stay as written.
   const copy = () => {
     if (!ref.current) return;
     const quote = ref.current.cloneNode(true) as HTMLElement;
@@ -41,8 +43,13 @@ export function CopyableBlockquote({
       code.push((pre.textContent ?? "").replace(/\n$/, ""));
       block.replaceWith(placeholder);
     }
+    for (const br of quote.querySelectorAll("br")) br.replaceWith(BREAK_MARK);
     const text = markdownToPlainText(serializeRenderedMarkdownFragment(quote));
-    copyToClipboard(text.replace(/\uE000(\d+)\uE000/g, (_, i: string) => code[Number(i)]!));
+    copyToClipboard(
+      text
+        .replace(/\uE000(\d+)\uE000/g, (mark, i: string) => code[Number(i)] ?? mark)
+        .replaceAll(BREAK_MARK, "\n"),
+    );
   };
 
   return (

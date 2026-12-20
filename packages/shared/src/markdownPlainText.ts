@@ -1,4 +1,5 @@
 import type { Nodes, Root, RootContent } from "mdast";
+import { decodeString } from "micromark-util-decode-string";
 import { remarkGithubAlerts } from "./markdownGithubAlerts.ts";
 import { parseMarkdownWithMath } from "./markdownMath.ts";
 
@@ -10,29 +11,16 @@ function parse(markdown: string): Root {
   return tree;
 }
 
-const ENTITIES: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: " ",
-};
-
 // Raw HTML the chat renders: breaks and block ends become line breaks, other tags drop.
 function htmlText(html: string): string {
-  return html
+  const text = html
     .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<br\b[^>]*>/gi, "\n")
     .replace(/<\/(?:p|div|h[1-6]|blockquote|pre|ul|ol|table)>\s*/gi, "\n\n")
     .replace(/<\/(?:li|tr)>\s*/gi, "\n")
-    .replace(/<\/?[A-Za-z][^>]*>/g, "")
-    .replace(/&(#\d+|#x[\da-f]+|[a-z]+);/gi, (entity, name: string) => {
-      if (name[0] !== "#") return ENTITIES[name.toLowerCase()] ?? entity;
-      const code =
-        name[1] === "x" || name[1] === "X" ? parseInt(name.slice(2), 16) : Number(name.slice(1));
-      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
-    });
+    .replace(/<\/?[A-Za-z][^>]*>/g, "");
+  // HTML has no backslash escapes, so doubled backslashes come back as written.
+  return decodeString(text.replaceAll("\\", "\\\\"));
 }
 
 const indent = (text: string, prefix: string) =>
@@ -102,9 +90,7 @@ function block(node: RootContent): string {
     case "footnoteDefinition":
       return `[${node.label ?? node.identifier}] ${indent(blocks(node.children), "    ")}`;
     case "html":
-      return htmlText(node.value)
-        .replace(/\n{3,}/g, "\n\n")
-        .trim();
+      return htmlText(node.value).replace(/^\s*\n|\n\s*$/g, "");
     case "thematicBreak":
     case "definition":
     case "yaml":
@@ -116,8 +102,8 @@ function block(node: RootContent): string {
 
 /** Markdown as the plain text a reader sees: no quote markers, emphasis, headings or link syntax. */
 export function markdownToPlainText(markdown: string): string {
-  // Only blank lines trim at the start: a leading code block keeps its indentation.
+  // Only blank lines trim: code keeps its leading and trailing spaces.
   return blocks(parse(markdown).children)
     .replace(/^(?:[ \t]*\n)+/, "")
-    .trimEnd();
+    .replace(/\n+$/, "");
 }
