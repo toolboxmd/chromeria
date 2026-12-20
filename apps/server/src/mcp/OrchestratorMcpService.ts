@@ -1,3 +1,4 @@
+import { peerRequestOwner } from "./requestIdentity.ts";
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -7,7 +8,6 @@ import * as RemoteSecretRelay from "../secrets/RemoteSecretRelay.ts";
 import * as ThreadMcpConfig from "../orchestration-v2/ThreadMcpConfig.ts";
 import { toolPolicyRejection, toolAllowlistsEqual } from "@t3tools/provider-core/server/toolPolicy";
 
-import { interactiveAuthority } from "../peer/PeerAuthorityRecord.ts";
 import {
   executionPurposeOf,
   executionPurposesEqual,
@@ -3559,8 +3559,7 @@ const make = Effect.gen(function* () {
     const identity = yield* RequestReceipts.CurrentRequest;
     if (
       identity === undefined ||
-      (scope.client?.linked === true &&
-        interactiveAuthority(scope.authority)?.envelope.requestOwner === undefined)
+      (scope.client?.linked === true && peerRequestOwner(scope) === undefined)
     )
       return undefined;
     if (scheduledTasks.mutationReceipt === undefined)
@@ -5857,23 +5856,63 @@ const make = Effect.gen(function* () {
         parent?.thread.id,
       );
       if (transcript !== null) return transcript;
+      const sender =
+        parent === undefined && scope.client?.linked === true
+          ? scope.client.senderThread
+          : undefined;
+      const task =
+        sender === undefined
+          ? undefined
+          : (yield* threadManagement
+              .getThreadRecords(target.thread.id, ["subagents"])
+              .pipe(Effect.mapError(threadManagementFailure))).subagents.find(
+              (task) =>
+                task.origin === "app_owned" &&
+                task.remoteChild?.environmentId === sender.environmentId &&
+                (task.remoteChild.threadId === sender.threadId ||
+                  (task.remoteChild.threadId === undefined &&
+                    task.remoteChild.launchStarted === true &&
+                    task.remoteChild.stoppedThere !== true &&
+                    task.id === scope.taskId)),
+            );
+      // A v1 parent may have committed the notice but lost its reply before upgrading.
+      const returnKey =
+        scope.peer !== undefined && /^peer-return:[0-9a-f]{64}$/.test(key) ? key : undefined;
+      if (returnKey !== undefined && (task === undefined || task.id !== scope.taskId))
+        return yield* failure(
+          "capability_denied",
+          "The original delegated return no longer matches this task.",
+        );
+      const deliveryMessageId = returnKey === undefined ? messageId : MessageId.make(returnKey);
       const result = yield* threadManagement
         .sendToThread({
+          ...(task === undefined || sender === undefined
+            ? {}
+            : {
+                remoteDescendant: {
+                  taskId: task.id,
+                  environmentId: sender.environmentId,
+                  threadId: sender.threadId,
+                },
+              }),
           purposeIntent: input.purposeIntent,
           purposeSource,
           projectId: target.thread.projectId,
-          commandId: stableCommandId({
-            scope,
-            requestKey: key,
-            operation: "thread-send",
-          }),
+          commandId:
+            returnKey === undefined
+              ? stableCommandId({
+                  scope,
+                  requestKey: key,
+                  operation: "thread-send",
+                })
+              : CommandId.make(returnKey),
           threadId: input.threadId,
           ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
           // A linked environment's agent has no thread here; the link names it.
           ...(parent === undefined && scope.client?.senderThread !== undefined
             ? { linkedSender: scope.client.senderThread }
             : {}),
-          messageId,
+          messageId: deliveryMessageId,
           text: input.message,
           attachments: [],
           mode,
@@ -5914,7 +5953,7 @@ const make = Effect.gen(function* () {
       return {
         threadId: input.threadId,
         link: threadLinkFor(scope, input.threadId, target.thread.title),
-        messageId,
+        messageId: deliveryMessageId,
         runId: result.run.id,
         purpose: executionPurposeOf(result.run),
         warnings: executionPurposeWarnings(executionPurposeOf(result.run)),

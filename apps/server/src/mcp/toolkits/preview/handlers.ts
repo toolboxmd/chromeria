@@ -1,8 +1,8 @@
+import { peerRequestOwner } from "../../requestIdentity.ts";
 import { PreviewAutomationSelectResult, type PreviewEvaluateWorld } from "@t3tools/contracts";
 import * as PeerAuthority from "../../../peer/PeerAuthority.ts";
 import * as ServerBrowser from "../../../preview/ServerBrowser.ts";
 import { externalReplay, requestDigest } from "../../McpRequestReceipts.ts";
-import { interactiveAuthority } from "../../../peer/PeerAuthorityRecord.ts";
 import { CurrentRequest } from "../../McpRequestReceipts.ts";
 import { loadCaller } from "../../threadAccess.ts";
 import { assertSameLink, callerLinkOrigin } from "../../linkOrigin.ts";
@@ -130,7 +130,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   // A remote caller cannot use a destination-local path or private download URL.
   const result =
     scope.client?.linked === true &&
-    interactiveAuthority(scope.authority)?.envelope.requestOwner !== undefined &&
+    peerRequestOwner(scope) !== undefined &&
     typeof response === "object" &&
     response !== null &&
     "downloads" in response
@@ -1233,9 +1233,7 @@ const handlers = {
         yield* authorizePreviewTarget;
         const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
         const staging = yield* Effect.serviceOption(AttachmentStaging.AttachmentStaging);
-        const modern =
-          scope.client?.linked === true &&
-          interactiveAuthority(scope.authority)?.envelope.requestOwner !== undefined;
+        const modern = scope.client?.linked === true && peerRequestOwner(scope) !== undefined;
         const request = yield* CurrentRequest;
         if ((modern || request !== undefined) && Option.isNone(staging))
           return yield* new OrchestratorMcpFailure({

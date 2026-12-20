@@ -698,7 +698,11 @@ export const acquireAttachment = Effect.fn("AssetAccess.acquireAttachment")(func
   const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
   if (Option.isNone(staging) || Option.isNone(authority)) return yield* refused();
   const live = loadCaller().pipe(
-    Effect.tap(assertLiveCaller),
+    Effect.tap((caller) =>
+      scope.peer === undefined
+        ? assertLiveCaller(caller)
+        : authority.value.recheckInvocation(scope, "thread-resource", scope.thread.threadId),
+    ),
     Effect.provideService(Invocation.McpInvocationContext, scope),
     Effect.provideService(ThreadManagement.ThreadManagementService, threads),
   );
@@ -761,6 +765,7 @@ export const acquireAttachment = Effect.fn("AssetAccess.acquireAttachment")(func
       access = yield* peers.value.readNativeBrowserDownload({
         resource,
         authority: envelope,
+        limits: caller.limits,
         authorize,
       });
     }
@@ -813,7 +818,12 @@ export const acquireAttachment = Effect.fn("AssetAccess.acquireAttachment")(func
       true,
     );
     const authorize = current.pipe(Effect.andThen(authority.value.checkRecord(envelope.recordId)));
-    admitted = yield* peers.value.readAttachment({ resource, authority: envelope, authorize });
+    admitted = yield* peers.value.readAttachment({
+      resource,
+      authority: envelope,
+      limits: caller.limits,
+      authorize,
+    });
   }
   const authorize = admitted.authorize.pipe(
     Effect.andThen(current),

@@ -252,7 +252,9 @@ export const layerViewers = Layer.effect(
         binding.input.resource.serverEpoch !== input.resource.serverEpoch ||
         binding.input.operation !== input.operation ||
         (scope !== undefined &&
-          (binding.type !== "incoming" || scope.authority?.id !== binding.scope.authority?.id))
+          (binding.type !== "incoming" ||
+            scope.peer?.generation !== binding.scope.peer?.generation ||
+            scope.authority?.id !== binding.scope.authority?.id))
       )
         return yield* viewerRefused("The exact original browser viewer cannot be renewed.");
       const check = Effect.gen(function* () {
@@ -372,12 +374,7 @@ export const layerViewers = Layer.effect(
         );
       }),
       accept: Effect.fn("ServerBrowserStream.accept")(function* (scope, input) {
-        if (
-          Option.isNone(authority) ||
-          scope.client?.linked !== true ||
-          scope.authority === undefined ||
-          !("envelope" in scope.authority)
-        )
+        if (Option.isNone(authority) || scope.client?.linked !== true || scope.peer === undefined)
           return yield* viewerRefused(
             "Browser viewing needs its original authenticated peer authority.",
           );
@@ -389,7 +386,7 @@ export const layerViewers = Layer.effect(
         return yield* issue(AuthSessionId.make(scope.client.sessionId), {
           type: "incoming",
           input,
-          generation: scope.authority.peer.generation,
+          generation: scope.peer.generation,
           scope,
         });
       }),

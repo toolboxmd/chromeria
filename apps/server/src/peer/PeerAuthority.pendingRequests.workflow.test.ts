@@ -471,25 +471,24 @@ it.live(
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live(
-  "pending369: grandparent routes A-B-C without destination profiles and denies unrelated or stale actions",
-  () =>
+it.live.each([false, true])(
+  "pending369: grandparent routes A-B-C without destination profiles and denies unrelated or stale actions (v1 destination %s)",
+  (legacy) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("pending369-grand-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("pending369-grand-b", "B", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true },
-        );
+        const a = yield* makeNode(descriptorOf("pending369-grand-a", "A"), "disk", {
+          attachmentRequests: true,
+        });
+        const b = yield* makeNode(descriptorOf("pending369-grand-b", "B"), "disk", {
+          attachmentRequests: true,
+          legacyPeerHeaders: legacy,
+        });
         const c = yield* makeNode(
-          descriptorOf("pending369-grand-c", "C", { peerAuthority: 1 }),
+          descriptorOf("pending369-grand-c", "C", legacy ? { peerAuthority: 1 } : {}),
           "disk",
-          { attachmentRequests: true },
+          {
+            attachmentRequests: true,
+          },
         );
         yield* linkTo(a.links, b, "full-access");
         yield* linkTo(b.links, c, "full-access");
@@ -560,7 +559,7 @@ it.live(
         const a = yield* makeNode(
           descriptorOf("pending369-human-a", "A", { peerAuthority: 1 }),
           "disk",
-          { attachmentRequests: true },
+          { attachmentRequests: true, legacyPeerHeaders: true },
         );
         const b = yield* makeNode(
           descriptorOf("pending369-human-b", "B", { peerAuthority: 1 }),
@@ -688,6 +687,66 @@ it.live(
             (message) => message.text === "Which color?\nSilver",
           ),
         ).toHaveLength(1);
+        yield* Ref.set(a.descriptor, descriptorOf(a.environmentId, "A"));
+        yield* Ref.set(b.descriptor, descriptorOf(b.environmentId, "B"));
+        const c = yield* makeNode(descriptorOf("pending369-human-c", "C"), "disk", {
+          attachmentRequests: true,
+        });
+        yield* linkTo(b.links, c, "full-access");
+        yield* linkTo(c.links, a, "full-access");
+        const middle = yield* delegate(b, c, child.childId, "pending369-middle");
+        yield* activate(c, middle.childId);
+        const returned = yield* delegate(c, a, middle.childId, "pending369-return-from-c");
+        yield* activate(a, returned.childId);
+        for (const root of [back.childId, returned.childId]) {
+          const spawned = yield* nativeCall(a, root, "delegate_task", {
+            task: "Ask locally",
+            target: {
+              projectId: a.project.id,
+              providerInstanceId: instanceId,
+              model: selection.model,
+            },
+            mode: "async",
+            clientRequestId: "nested-return",
+          });
+          expect(spawned.isError, json(spawned.content)).not.toBe(true);
+          const nested = yield* decodePending369LocalTask(spawned.structuredContent);
+          if (!("childThreadId" in nested) || nested.childThreadId === null)
+            return yield* Effect.die("Missing local child");
+          yield* activate(a, nested.childThreadId);
+          const route = [
+            ...(root === back.childId
+              ? []
+              : [{ environmentId: c.environmentId, threadId: middle.childId }]),
+            { environmentId: a.environmentId, threadId: root },
+          ];
+          const nestedBase = {
+            ...base,
+            requestId: yield* seedPending369(a, nested.childThreadId),
+            requestTarget: { environmentId: a.environmentId, threadId: nested.childThreadId },
+            requestRoute: route,
+          };
+          const opened = yield* a.pendingRequests.fromTask(sessionId, {
+            ...nestedBase,
+            operation: { type: "read" },
+          });
+          if (!("kind" in opened) || opened.revision === undefined)
+            return yield* Effect.die("Missing nested request");
+          yield* a.pendingRequests.fromTask(sessionId, {
+            ...nestedBase,
+            operation: {
+              type: "respond",
+              expectedRevision: opened.revision,
+              clientRequestId: "nested-answer-" + root,
+              answers: { color: "Teal" },
+            },
+          });
+          expect(
+            (yield* a.threads.getThreadRecords(nested.childThreadId, ["messages"])).messages.filter(
+              (m) => m.text === "Which color?\nTeal",
+            ),
+          ).toHaveLength(1);
+        }
         yield* sessions.revoke({ sessionId, revokedAt: now });
         const denied = yield* a.pendingRequests.fromTask(sessionId, action).pipe(Effect.result);
         expect(denied._tag).toBe("Failure");
@@ -700,19 +759,22 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("pending369-approve-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("pending369-approve-b", "B", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true, productionKernel: true },
-        );
+        const a = yield* makeNode(descriptorOf("pending369-approve-a", "A"), "disk", {
+          attachmentRequests: true,
+        });
+        const b = yield* makeNode(descriptorOf("pending369-approve-b", "B"), "disk", {
+          attachmentRequests: true,
+          productionKernel: true,
+        });
         yield* linkTo(a.links, b, "full-access");
-        const parent = ThreadId.make("pending369-approve-parent");
-        yield* seedParent(a, parent);
+        const grand = yield* makeNode(descriptorOf("pending369-approve-root", "Root"), "disk", {
+          attachmentRequests: true,
+        });
+        yield* linkTo(grand.links, a, "full-access");
+        const root = ThreadId.make("pending369-approve-root");
+        yield* seedParent(grand, root);
+        const { childId: parent } = yield* delegate(grand, a, root, "pending369-approve-parent");
+        yield* activate(a, parent);
         const child = yield* delegate(a, b, parent, "pending369-approve-child");
         yield* activate(b, child.childId);
         const projection = yield* b.orchestrator.getThreadProjection(child.childId);
@@ -841,12 +903,18 @@ it.live(
           hasPendingApproval: true,
           childThreadId: null,
         });
-        const args = { environmentId: b.environmentId, threadId: child.childId, requestId };
-        const read = yield* nativeCall(a, parent, "t3_pending_request_read", args);
+        const requestTarget = { environmentId: b.environmentId, threadId: child.childId };
+        const args = {
+          threadId: root,
+          requestId,
+          requestTarget,
+          requestRoute: [{ environmentId: a.environmentId, threadId: parent }, requestTarget],
+        };
+        const read = yield* nativeCall(grand, root, "t3_pending_request_read", args);
         expect(read.isError, json(read.content)).not.toBe(true);
         const content = yield* decodePending369Content(read.structuredContent);
         expect(content.kind).toBe("approval");
-        const malformed = yield* nativeCall(a, parent, "t3_pending_request_respond", {
+        const malformed = yield* nativeCall(grand, root, "t3_pending_request_respond", {
           ...args,
           expectedRevision: content.revision,
           decision: "cancel",
@@ -860,12 +928,12 @@ it.live(
           clientRequestId: "native-approval",
         };
         yield* Ref.set(a.dropCommittedToolReply, "t3_pending_request_respond");
-        const lost = yield* nativeCall(a, parent, "t3_pending_request_respond", answer);
+        const lost = yield* nativeCall(grand, root, "t3_pending_request_respond", answer);
         expect(lost.isError).toBe(true);
-        const accepted = yield* nativeCall(a, parent, "t3_pending_request_respond", answer);
+        const accepted = yield* nativeCall(grand, root, "t3_pending_request_respond", answer);
         expect(accepted.isError, json(accepted.content)).not.toBe(true);
         expect(
-          (yield* nativeCall(a, parent, "t3_pending_request_respond", answer)).structuredContent,
+          (yield* nativeCall(grand, root, "t3_pending_request_respond", answer)).structuredContent,
         ).toEqual(accepted.structuredContent);
         const callbacks: Array<Adapter.ProviderAdapterRuntimeRequestResponseInput> = [];
         const sessions = Context.get(b.runtime, ProviderSessionManager.ProviderSessionManagerV2);
@@ -934,6 +1002,12 @@ it.live(
         yield* drain;
         yield* drain;
         expect(callbacks).toEqual([{ requestId, decision: "accept" }]);
+        for (const node of [a, b]) {
+          const db = Context.get(node.database, SqlClient.SqlClient);
+          expect(
+            yield* db`SELECT id FROM peer_control_frames WHERE json_extract(frame_json,'$.body.type') IN ('request-ancestry','request-actor')`,
+          ).toEqual([]);
+        }
         // Strict MCP arguments refuse the spoofed actor before the handler runs.
         const self = yield* nativeInvalidParams(b, child.childId, "t3_pending_request_respond", {
           threadId: child.childId,
@@ -1009,7 +1083,11 @@ it.live(
             },
           ],
         });
-        const stopArgs = { ...args, requestId: stoppingRequest };
+        const stopArgs = {
+          environmentId: b.environmentId,
+          threadId: child.childId,
+          requestId: stoppingRequest,
+        };
         const stopRead = yield* decodePending369Content(
           (yield* nativeCall(a, parent, "t3_pending_request_read", stopArgs)).structuredContent,
         );
@@ -1425,6 +1503,41 @@ it.live(
         yield* activate(a, local.childThreadId);
         const remote = yield* delegate(a, b, local.childThreadId, "pending369-local-pair");
         yield* activate(b, remote.childId);
+        // Old agents sent the calling root's identity, even when its local child delegated.
+        const v1 = {
+          expectedLinkIdentity: (yield* a.links
+            .get(b.environmentId)
+            .pipe(Effect.flatMap(Effect.fromOption))).launchIdentity,
+          sender: { environmentId: a.environmentId, threadId: root, title: "Root" },
+        };
+        const target = {
+          threadId: remote.childId,
+          requestId: yield* seedPending369(b, remote.childId, "v1-root"),
+        };
+        const original = yield* a.forwarding.call(
+          caller(a, root),
+          ThreadToolkit.tools.t3_pending_request_read,
+          b.environmentId,
+          target,
+          v1,
+        );
+        yield* a.forwarding.call(
+          caller(a, root),
+          ThreadToolkit.tools.t3_pending_request_respond,
+          b.environmentId,
+          {
+            ...target,
+            expectedRevision: original.revision,
+            answers: { color: "Copper" },
+            clientRequestId: "root-answer",
+          },
+          v1,
+        );
+        expect(
+          (yield* b.threads.getThreadRecords(remote.childId, ["messages"])).messages.filter(
+            (m) => m.text === "Which color?\nCopper",
+          ),
+        ).toHaveLength(1);
         const requestId = yield* seedPending369(b, remote.childId);
         const args = { environmentId: b.environmentId, threadId: remote.childId, requestId };
         const read = yield* nativeCall(a, root, "t3_pending_request_read", args);

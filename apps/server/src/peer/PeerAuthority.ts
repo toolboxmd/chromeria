@@ -160,9 +160,12 @@ const PendingActor = Schema.Union([
 ]);
 type PendingActor = typeof PendingActor.Type;
 /** Private service-owned markers; no MCP parameter supplies either value. */
-export const PendingRequestRelay = Context.Reference<boolean>("t3/peer/PendingRequestRelay", {
-  defaultValue: () => false,
-});
+export const PendingRequestRelay = Context.Reference<ThreadId | undefined>(
+  "t3/peer/PendingRequestRelay",
+  {
+    defaultValue: () => undefined,
+  },
+);
 export const PendingClientSession = Context.Reference<
   { readonly sessionId: string; readonly readOnly: boolean } | undefined
 >("t3/peer/PendingClientSession", { defaultValue: () => undefined });
@@ -204,6 +207,11 @@ export const Exchange = Schema.Struct({
 });
 export const ExchangeResult = Schema.Struct({ frames: Schema.Array(Frame), cursor: Schema.Number });
 export type Exchange = typeof Exchange.Type;
+export interface DirectReturn {
+  readonly taskId: PeerReturnPair["taskId"];
+  readonly directRequestId: string;
+  readonly acknowledge: (result: unknown) => Effect.Effect<void, OrchestratorMcpFailure>;
+}
 const ReturnReceipt = OrchestratorMcpThreadSendResult;
 const json = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeSecretOrigin = Schema.decodeUnknownEffect(RemoteSecretOrigin);
@@ -268,6 +276,7 @@ const unavailable = () =>
 export class PeerAuthority extends Context.Service<
   PeerAuthority,
   {
+    readonly linkGrant: (sessionId: string) => Effect.Effect<PeerGrant, OrchestratorMcpFailure>;
     readonly secretOrigin: (
       recordId: string,
     ) => Effect.Effect<RemoteSecretOrigin, OrchestratorMcpFailure>;
@@ -367,12 +376,12 @@ export class PeerAuthority extends Context.Service<
       effectId: string,
       threadId: ThreadId,
     ) => Effect.Effect<string | undefined, OrchestratorMcpFailure>;
-    readonly authorizeTaskStop: (
+    readonly authorizePairedStop: (
       scope: Invocation.McpInvocationScope,
       input: PeerTaskLifecycleRequest & {
         operation: Extract<PeerTaskLifecycleRequest["operation"], { type: "stop" }>;
       },
-    ) => Effect.Effect<InteractiveAuthority, OrchestratorMcpFailure>;
+    ) => Effect.Effect<InteractiveAuthority | undefined, OrchestratorMcpFailure>;
     /** Authenticates only an already committed receipt, never a new operation. */
     readonly verifyTaskReceipt: (
       scope: Invocation.McpInvocationScope,
@@ -473,8 +482,17 @@ export class PeerAuthority extends Context.Service<
     readonly returnNotice: (
       scope: Invocation.McpInvocationScope,
       environmentId: EnvironmentId,
-      input: { threadId: ThreadId; text: string; mode?: string; clientRequestId?: string },
-    ) => Effect.Effect<typeof ReturnReceipt.Type | undefined, OrchestratorMcpFailure>;
+      input: {
+        threadId: ThreadId;
+        text: string;
+        mode?: string;
+        clientRequestId?: string;
+        replayOnly?: boolean;
+      },
+    ) => Effect.Effect<
+      typeof ReturnReceipt.Type | DirectReturn | undefined,
+      OrchestratorMcpFailure
+    >;
     readonly registerPair: (
       envelope: PeerAuthorityEnvelope,
       pair: PeerReturnPair,
@@ -1089,6 +1107,15 @@ const make = Effect.gen(function* () {
       ),
     );
   });
+  const recordAnswer = Effect.fn("PeerAuthority.recordAnswer")(function* (
+    sessionId: string,
+    answer: typeof Answer.Type,
+  ) {
+    yield* sql`UPDATE peer_control_frames SET answer_json = ${json(answer.result)} WHERE id = ${answer.id} AND session_id = ${sessionId} AND answer_json IS NULL`.pipe(
+      Effect.mapError(unavailable),
+    );
+    yield* wake(`frame:${answer.id}`);
+  });
   const exchange: PeerAuthority["Service"]["exchange"] = Effect.fn("PeerAuthority.exchange")(
     function* (scope, input, transport = "poll") {
       if (input.answers.length > 32) return yield* denied("Too many peer control answers.");
@@ -1103,10 +1130,7 @@ const make = Effect.gen(function* () {
           yield* wake(`frame:${answer.id}`);
           continue;
         }
-        yield* sql`UPDATE peer_control_frames SET answer_json = ${json(answer.result)} WHERE id = ${answer.id} AND session_id = ${sessionId} AND answer_json IS NULL`.pipe(
-          Effect.mapError(unavailable),
-        );
-        yield* wake(`frame:${answer.id}`);
+        yield* recordAnswer(sessionId, answer);
       }
       const skipTransientDelivery = input.wait === false && input.answers.length > 0;
       if (!skipTransientDelivery && transport === "poll" && mailbox !== undefined) {
@@ -2878,7 +2902,11 @@ const make = Effect.gen(function* () {
       const record: Authority = {
         id,
         requestActorThreadId:
-          scope.client?.linked === true ? null : (scope.thread?.threadId ?? null),
+          scope.client?.linked === true
+            ? parent === undefined
+              ? ((yield* PendingRequestRelay) ?? null)
+              : null
+            : (scope.thread?.threadId ?? null),
         ...(clientSession === undefined
           ? {}
           : { requestClientSessionId: AuthSessionId.make(clientSession.sessionId) }),
@@ -2990,9 +3018,48 @@ const make = Effect.gen(function* () {
     yield* withFreshVerificationCache(validate(record));
     return envelope;
   });
+  const linkedResource = Effect.fn("PeerAuthority.linkedResource")(function* (
+    scope: Invocation.McpInvocationScope,
+    threadId: ThreadId,
+    capability: "device" | "preview" | "thread-resource",
+    writing = true,
+  ) {
+    if (scope.client?.linked !== true || (writing && scope.client.access === "read-only"))
+      return yield* denied("An authenticated peer is required.");
+    const current = yield* grant(scope.client.sessionId);
+    const target = yield* loadResource({ type: "thread", threadId });
+    if (target.type !== "thread" || target.thread.archivedAt !== null)
+      return yield* denied("The destination context is no longer available.");
+    if (
+      (scope.client.access !== "full-access" || current.resourceScope === "created-work") &&
+      target.thread.linkOrigin?.sessionId !== scope.client.sessionId
+    )
+      return yield* denied("The destination is outside this link's resource scope.");
+    if (
+      writing &&
+      exceededDispatchModeLimit(Invocation.clientModeCeiling(scope.client), target.thread) !==
+        undefined
+    )
+      return yield* denied("The resource action exceeds the destination mode.");
+    if (
+      capability !== "thread-resource" &&
+      (!current[capability] ||
+        !(yield* currentCapabilities([capability], target.thread.projectId)).includes(capability))
+    )
+      return yield* denied("The link no longer permits this resource.");
+  });
   const recheckAttachmentRead: PeerAuthority["Service"]["recheckAttachmentRead"] = Effect.fn(
     "PeerAuthority.recheckAttachmentRead",
   )(function* (scope, resource, capability) {
+    const source = resource._tag === "peer-attachment" ? resource : resource.resource;
+    if (
+      scope.authority === undefined &&
+      scope.peer !== undefined &&
+      (resource._tag === "peer-attachment"
+        ? resource.reference.environmentId
+        : resource.resource.environmentId) === here
+    )
+      return yield* linkedResource(scope, source.threadId, capability);
     if (
       scope.client?.linked !== true ||
       scope.authority === undefined ||
@@ -3080,6 +3147,17 @@ const make = Effect.gen(function* () {
     input: DeviceViewerOpenInput | PreviewViewerOpenInput,
   ) {
     const capability = input.resource.type;
+    if (
+      scope.authority === undefined &&
+      scope.peer !== undefined &&
+      input.resource.environmentId === here
+    )
+      return yield* linkedResource(
+        scope,
+        input.resource.threadId,
+        capability,
+        input.operation === "control",
+      );
     if (
       scope.client?.linked !== true ||
       scope.authority === undefined ||
@@ -3204,6 +3282,20 @@ const make = Effect.gen(function* () {
   const authorizeBrowserExport: PeerAuthority["Service"]["authorizeBrowserExport"] = Effect.fn(
     "PeerAuthority.authorizeBrowserExport",
   )(function* (scope) {
+    if (
+      scope.client?.linked === true &&
+      scope.peer !== undefined &&
+      scope.authority === undefined
+    ) {
+      if (
+        scope.client.access !== "full-access" ||
+        !(yield* grant(scope.client.sessionId)).browserExport
+      )
+        return yield* denied(
+          "grant_off: This environment does not share browser logins with this link.",
+        );
+      return;
+    }
     if (scope.client?.linked !== true || scope.authority === undefined)
       return yield* denied("Exporting browser logins needs an accepted peer action.");
     const record = yield* readInteractive(scope.authority.id);
@@ -4680,6 +4772,44 @@ const make = Effect.gen(function* () {
     const requestId = input.clientRequestId ?? (yield* crypto.uuidV4().pipe(Effect.orDie));
     const noticeIdentity = yield* hash({ pair, requestId });
     const id = `return:${noticeIdentity}`;
+    const frame: Frame = {
+      id,
+      body: {
+        type: "return",
+        pair,
+        senderRunId,
+        requestId,
+        text: input.text,
+        mode: input.mode ?? "auto",
+      },
+    };
+    if (input.replayOnly) {
+      const [stored] = yield* sql<{
+        frame_json: string;
+        answer_json: string | null;
+      }>`SELECT frame_json,answer_json FROM peer_control_frames WHERE id=${id} AND session_id=${record.sessionId}`.pipe(
+        Effect.mapError(unavailable),
+      );
+      if (stored === undefined) return undefined;
+      if (stored.frame_json !== json(frame))
+        return yield* denied("The control request identity was reused with changed input.");
+      // A missing acknowledgment can also mean the parent committed before disconnecting.
+      if (stored.answer_json === null) {
+        const sessionId = record.sessionId;
+        const directRequestId = `peer-return:${noticeIdentity}`;
+        return {
+          taskId: pair.taskId,
+          directRequestId,
+          acknowledge: Effect.fn("PeerAuthority.acknowledgeDirectReturn")(function* (
+            result: unknown,
+          ) {
+            const receipt = yield* decodeReceipt(result).pipe(Effect.mapError(unavailable));
+            if (receipt.messageId !== directRequestId) return yield* unavailable();
+            yield* recordAnswer(sessionId, { id, result: { ok: true, value: receipt } });
+          }),
+        };
+      }
+    }
     const pending = {
       threadId: pair.parentThreadId,
       messageId: MessageId.make(`peer-return:${noticeIdentity}`),
@@ -4688,21 +4818,7 @@ const make = Effect.gen(function* () {
       status: "queued",
       delivery: "pending",
     };
-    const value = yield* ask(
-      record.sessionId,
-      {
-        id,
-        body: {
-          type: "return",
-          pair,
-          senderRunId,
-          requestId,
-          text: input.text,
-          mode: input.mode ?? "auto",
-        },
-      },
-      pending,
-    );
+    const value = yield* ask(record.sessionId, frame, pending);
     return yield* decodeReceipt(value).pipe(Effect.mapError(unavailable));
   });
   const verifyTask: (
@@ -5044,6 +5160,12 @@ const make = Effect.gen(function* () {
           ? scope.legacyPeerCeiling
           : Invocation.clientModeCeiling(scope.client);
       const binding = yield* bindingEffect;
+      if (scope.peer !== undefined && scope.client?.linked === true && record === undefined) {
+        const current = yield* grant(scope.client.sessionId);
+        if (scope.client.access !== "full-access" || current.resourceScope === "created-work")
+          yield* checkCreated(scope.client.sessionId, binding);
+        return Invocation.clientModeCeiling(scope.client);
+      }
       if (scope.client === undefined && scope.thread !== undefined) {
         if (migrated !== undefined) yield* checkCreated(migrated.sessionId, binding);
         return record === undefined
@@ -5094,6 +5216,16 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     lifetime: { type: "run" } | { type: "watch"; ceiling: Invocation.ClientModes },
   ) {
+    if (
+      scope.client?.linked === true &&
+      scope.peer !== undefined &&
+      scope.authority === undefined
+    ) {
+      if (intent !== "thread-resource" && !scope.capabilities.has(intent))
+        return yield* denied("The caller lacks the requested capability.");
+      yield* linkedResource(scope, threadId, intent);
+      return scope;
+    }
     // The incoming action remains the owner even when its selected destination
     // thread has a different creation/run authority.
     const record =
@@ -5318,14 +5450,14 @@ const make = Effect.gen(function* () {
         validate(record, undefined, undefined, "interactive"),
       ).pipe(Effect.asVoid),
     ),
-    authorizeTaskStop: Effect.fn("PeerAuthority.authorizeTaskStop")(function* (scope, input) {
-      yield* verifyTask(scope, input);
+    authorizePairedStop: Effect.fn("PeerAuthority.authorizePairedStop")(function* (scope, input) {
       const rows = yield* sql<{
         record_id: string;
       }>`SELECT record_id FROM peer_return_pairs WHERE task_id=${input.pair.taskId}`.pipe(
         Effect.mapError(unavailable),
       );
-      if (!rows[0]) return yield* denied("Unknown stop pair.");
+      if (rows[0] === undefined) return undefined;
+      yield* verifyTask(scope, input);
       const original = yield* readInteractive(rows[0].record_id);
       const control = {
         pair: input.pair,
@@ -5412,6 +5544,7 @@ const make = Effect.gen(function* () {
     prepare,
     accept,
     checkPayload,
+    linkGrant: grant,
     secretOrigin: Effect.fn("PeerAuthority.secretOrigin")(function* (recordId) {
       const record = yield* readInteractive(recordId);
       if (record.sessionId !== null)

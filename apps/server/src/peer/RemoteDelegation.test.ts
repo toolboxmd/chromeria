@@ -135,6 +135,12 @@ interface TimelineEntry {
   readonly type: "assistant_message" | "error";
 }
 
+interface StopRequest {
+  readonly requestId: string;
+  readonly typed: boolean;
+  readonly modeLimit: string | undefined;
+}
+
 /** The thread the box launches for the task, which the test finishes. */
 interface BoxThread {
   /** Replaces the timeline built from the reply refs below. */
@@ -185,10 +191,7 @@ interface BoxThread {
   readonly releaseRead: Deferred.Deferred<void>;
   /** The box answers lifecycle requests that ask for typed outcomes with them. */
   readonly typedOutcomes: Ref.Ref<boolean>;
-  /** Each Stop request the box received, by request id, and whether it asked for typed outcomes. */
-  readonly stopRequests: Ref.Ref<
-    ReadonlyArray<{ readonly requestId: string; readonly typed: boolean }>
-  >;
+  readonly stopRequests: Ref.Ref<ReadonlyArray<StopRequest>>;
   /** The box refuses Stops, keeping the thread running. */
   readonly refuseStop: Ref.Ref<"runtime_mode" | "interaction_mode" | "policy" | null>;
   /** While set, a Stop request waits: completed once one arrives, released by `releaseStop`. */
@@ -242,9 +245,7 @@ const makeBoxThread = Effect.gen(function* () {
     readStarted: yield* Deferred.make<void>(),
     releaseRead: yield* Deferred.make<void>(),
     typedOutcomes: yield* Ref.make(true),
-    stopRequests: yield* Ref.make<
-      ReadonlyArray<{ readonly requestId: string; readonly typed: boolean }>
-    >([]),
+    stopRequests: yield* Ref.make<ReadonlyArray<StopRequest>>([]),
     refuseStop: yield* Ref.make<"runtime_mode" | "interaction_mode" | "policy" | null>(null),
     holdStop: yield* Ref.make(false),
     stopStarted: yield* Deferred.make<void>(),
@@ -654,7 +655,11 @@ const boxToolkitLayer = (
             request.headers["x-t3-lifecycle-outcomes"] === "1";
           yield* Ref.update(thread.stopRequests, (seen) => [
             ...seen,
-            { requestId: operation.requestId, typed },
+            {
+              requestId: operation.requestId,
+              typed,
+              modeLimit: request.headers[McpInvocationContext.MODE_LIMIT_HEADER],
+            },
           ]);
           if (yield* Ref.get(thread.holdStop)) {
             yield* Deferred.succeed(thread.stopStarted, undefined);
@@ -3667,6 +3672,7 @@ it.effect.each(["cancel", "parent Stop"] as const)(
           expect(yield* committedWakes(after, taskId)).toBe(0);
         }
         expect(new Set(yield* Ref.get(thread.launchIds)).size).toBe(1);
+        expect((yield* Ref.get(thread.stopRequests))[0]?.modeLimit).toBe("full-access/default");
         expect(yield* Ref.get(thread.stops)).toEqual(["thread.stop", "delegated-tasks"]);
         expect(yield* after.projections.getOpenRemoteDelegatedTasks).toContainEqual({
           parentThreadId,
@@ -3955,6 +3961,7 @@ it.effect("a stop the box refuses remains unconfirmed without a destination effe
           Stream.runHead,
         );
       expect(Option.isSome(settled)).toBe(true);
+      expect((yield* Ref.get(thread.stopRequests))[0]?.modeLimit).toBe("approval-required/default");
       expect(yield* Ref.get(thread.stops)).toEqual([]);
       expect(yield* a.projections.getOpenRemoteDelegatedTasks).toContainEqual({
         parentThreadId,
@@ -4951,7 +4958,11 @@ it.effect(
         expect(refused.remoteChild?.cancelIntent).toBeUndefined();
         expect(refused.completionDelivery).toBeUndefined();
         expect(yield* Ref.get(thread.stopRequests)).toEqual([
-          { requestId: refused.remoteChild!.stop!.requestId, typed: true },
+          {
+            requestId: refused.remoteChild!.stop!.requestId,
+            typed: true,
+            modeLimit: "full-access/default",
+          },
         ]);
         // Its real result still wakes the parent, once.
         yield* finishThere(thread, "Done there anyway.");

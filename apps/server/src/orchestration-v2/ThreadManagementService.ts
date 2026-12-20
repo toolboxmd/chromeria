@@ -208,7 +208,7 @@ export interface ThreadManagementSendInput {
     readonly taskId: NodeId;
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
-    readonly runId: RunId;
+    readonly runId?: RunId;
   };
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;

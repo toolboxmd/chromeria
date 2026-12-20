@@ -1,6 +1,6 @@
+import { peerRequestOwner } from "../../requestIdentity.ts";
 import { graphemePrefixByCodePoints } from "@t3tools/shared/graphemes";
 
-import { interactiveAuthority } from "../../../peer/PeerAuthorityRecord.ts";
 import {
   type McpServerConfig,
   type McpServerProjectOverride,
@@ -324,8 +324,7 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
           const identity = yield* CurrentRequest;
           const negotiated =
             identity !== undefined &&
-            (scope.client?.linked !== true ||
-              interactiveAuthority(scope.authority)?.envelope.requestOwner !== undefined);
+            (scope.client?.linked !== true || peerRequestOwner(scope) !== undefined);
           if (!negotiated)
             return preferences(
               yield* settings.updateSettings(patch).pipe(Effect.mapError(unavailable)),

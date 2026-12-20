@@ -120,13 +120,8 @@ const decodeAutomationDisableAck = Schema.decodeUnknownEffect(
 const decodeSecretDenial = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ message: Schema.String.check(Schema.isMaxLength(512)) })),
 );
-const decodeAutomationSupport = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.Struct({ version: Schema.Literal(1) })),
-);
-
-const decodeSecretEnvelope = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(PeerAuthorityEnvelope),
-);
+const secretRetirementFailure = () =>
+  new OrchestratorMcpFailure({ code: "orchestration_error", message: "Secret retirement failed." });
 const decodeSecretOrigin = Schema.decodeUnknownEffect(Schema.fromJsonString(RemoteSecretOrigin));
 const decodeSecretRetirementAck = Schema.decodeUnknownEffect(
   Schema.fromJsonString(RemoteSecretRetirementAck),
@@ -168,7 +163,11 @@ export class PeerMcpClient extends Context.Service<
     readonly remoteSecret?: (
       environmentId: EnvironmentId,
       generation: string,
-      input?: { readonly authority: PeerAuthorityEnvelope; readonly body: RemoteSecretControl },
+      input?: {
+        readonly authority?: PeerAuthorityEnvelope;
+        readonly origin?: RemoteSecretOrigin;
+        readonly body: RemoteSecretControl;
+      },
     ) => Effect.Effect<RemoteSecretResult | undefined, OrchestratorMcpFailure>;
     /** Server-private access. The destination ticket never crosses the source client boundary. */
     readonly closeDeviceViewer?: (input: {
@@ -198,6 +197,7 @@ export class PeerMcpClient extends Context.Service<
     readonly readNativeBrowserDownload?: (input: {
       readonly resource: NativeBrowserDownloadAssetResource;
       readonly authority: PeerAuthorityEnvelope;
+      readonly limits?: PeerCallLimits;
       readonly authorize: Effect.Effect<void, OrchestratorMcpFailure>;
     }) => Effect.Effect<
       {
@@ -209,6 +209,7 @@ export class PeerMcpClient extends Context.Service<
     readonly readAttachment?: (input: {
       readonly resource: PeerAttachmentAssetResource;
       readonly authority: PeerAuthorityEnvelope;
+      readonly limits?: PeerCallLimits;
       readonly authorize: Effect.Effect<void, OrchestratorMcpFailure>;
     }) => Effect.Effect<
       {
@@ -235,6 +236,7 @@ export class PeerMcpClient extends Context.Service<
       readonly sizeBytes: number;
     }) => Effect.Effect<void, OrchestratorMcpFailure>;
     readonly start: Effect.Effect<void, never, Scope.Scope>;
+    readonly drainSecretRetirements?: Effect.Effect<void, OrchestratorMcpFailure>;
     readonly drainAutomationDisables?: Effect.Effect<void, OrchestratorMcpFailure>;
     readonly requirePendingRequests?: (
       environmentId: EnvironmentId,
@@ -270,6 +272,10 @@ export class PeerMcpClient extends Context.Service<
       /** The calling Promachos thread here, when it answers a request there. */
       readonly promachosThreadId?: ThreadId;
       readonly authority?: PeerAuthorityEnvelope;
+      readonly sourceEnvironmentId?: EnvironmentId;
+      readonly secretOrigin?: RemoteSecretOrigin | undefined;
+      readonly requestOwner?: PeerAuthorityEnvelope["requestOwner"];
+      readonly taskId?: import("@t3tools/contracts").NodeId | undefined;
       /** Reports this tool's HTTP handoff and decoded final refusal, excluding negotiation. */
       readonly onDispatch?: (stage: PeerDispatchStage) => void;
     }) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
@@ -399,6 +405,7 @@ const responseJson = (contentType: string | undefined, text: string) =>
     : text;
 
 const make = Effect.gen(function* () {
+  const runtimeThreads = yield* Effect.serviceOption(Threads.ThreadManagementService);
   const secretSql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const links = yield* PeerLinks.PeerLinks;
   const httpClient = yield* HttpClient.HttpClient;
@@ -498,7 +505,7 @@ const make = Effect.gen(function* () {
       if (initialized.status === 409 && limitHeader[PeerAuthority.LINK_HEADER] !== undefined)
         return yield* new OrchestratorMcpFailure({
           code: "capability_denied",
-          message: "The destination does not support peer authority v1; no action was forwarded.",
+          message: "The destination does not support peer authority v1.",
         });
       if (initialized.status !== 200 || sessionId === undefined) {
         const refusal = decodeFailure(yield* initialized.text);
@@ -518,14 +525,6 @@ const make = Effect.gen(function* () {
               : `The linked environment refused to start an MCP session (HTTP ${initialized.status}).`,
         });
       }
-      if (
-        limitHeader[PeerAuthority.LINK_HEADER] !== undefined &&
-        initialized.headers[PeerAuthority.AUTHORITY_HEADER] !== "1"
-      )
-        return yield* new OrchestratorMcpFailure({
-          code: "capability_denied",
-          message: "The destination does not support peer authority v1; no action was forwarded.",
-        });
       yield* recordLinkExpiry(link, initialized.headers);
       const notified = yield* post(
         url,
@@ -730,26 +729,6 @@ const make = Effect.gen(function* () {
     yield* RemoteSecretPersistence.reconcileObligations.pipe(
       Effect.provideService(SqlClient.SqlClient, sql),
     );
-    if (Option.isSome(authority)) {
-      const active = yield* sql<{
-        request_id: string;
-        authority_json: string;
-      }>`SELECT request_id,authority_json FROM remote_secret_obligations WHERE pending=0 AND ack_json IS NULL`;
-      for (const row of active) {
-        const envelope = yield* decodeSecretEnvelope(row.authority_json);
-        yield* authority.value
-          .checkInteractiveRecord(envelope.recordId)
-          .pipe(
-            Effect.catch((error) =>
-              error.code === "capability_denied"
-                ? sql`UPDATE remote_secret_obligations SET pending=1 WHERE request_id=${row.request_id} AND ack_json IS NULL`.pipe(
-                    Effect.asVoid,
-                  )
-                : Effect.void,
-            ),
-          );
-      }
-    }
     const pending = yield* sql<{
       request_id: string;
       environment_id: EnvironmentId;
@@ -788,7 +767,7 @@ const make = Effect.gen(function* () {
   });
   const deliverAutomationDisableBatch = Effect.gen(function* () {
     if (Option.isNone(authority)) return false;
-    const secretPending = yield* deliverSecretRetirements.pipe(Effect.orElseSucceed(() => true));
+
     const batch = yield* authority.value.pendingAutomationDisables;
     yield* Effect.forEach(
       batch,
@@ -829,7 +808,7 @@ const make = Effect.gen(function* () {
         }).pipe(Effect.timeout("10 seconds"), Effect.ignoreCause({ log: true })),
       { concurrency: 4, discard: true },
     );
-    return batch.length !== 0 || secretPending;
+    return batch.length !== 0;
   });
   const drainAutomationDisables = deliverAutomationDisableBatch.pipe(Effect.asVoid);
   const disableWakeups = yield* Queue.sliding<void>(1);
@@ -837,7 +816,14 @@ const make = Effect.gen(function* () {
     Effect.andThen(
       Effect.forever(
         Effect.gen(function* () {
-          if (yield* deliverAutomationDisableBatch) {
+          const [secrets, disables] = yield* Effect.all(
+            [
+              deliverSecretRetirements.pipe(Effect.orElseSucceed(() => true)),
+              deliverAutomationDisableBatch,
+            ],
+            { concurrency: 2 },
+          );
+          if (secrets || disables) {
             yield* Effect.sleep("2 seconds");
             return;
           }
@@ -866,6 +852,7 @@ const make = Effect.gen(function* () {
   const reconnect = Effect.fn("PeerMcpClient.reconnect")(function* (id: EnvironmentId) {
     if (Option.isNone(environment) || Option.isNone(authority)) return;
     const resolved = yield* links.resolve(id).pipe(Effect.mapError(fromLinkError));
+    if (resolved.capabilities.peerAuthority !== 1) return;
     const self = yield* environment.value.getEnvironmentId;
     const peerHeader = {
       environmentId: self,
@@ -932,44 +919,18 @@ const make = Effect.gen(function* () {
         });
       }
       const peerHeader = {
-        environmentId: input.authority?.environmentId,
+        environmentId: input.authority?.environmentId ?? input.sourceEnvironmentId,
         generation: resolved.link.launchIdentity,
         automationVersion: 1,
       };
       const limitHeader: Record<string, string> = {
         [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
-        ...(input.authority === undefined
+        ...(peerHeader.environmentId === undefined
           ? {}
           : {
               [PeerAuthority.LINK_HEADER]: json(peerHeader),
             }),
       };
-      if (["schedule_task", "update_scheduled_task", "start_spectrum"].includes(input.tool)) {
-        const support = yield* httpClient.execute(
-          HttpClientRequest.get(`${resolved.url}/mcp/peer-control/automation`).pipe(
-            HttpClientRequest.setHeaders({
-              authorization: `Bearer ${resolved.token}`,
-              ...limitHeader,
-            }),
-          ),
-        );
-        if (support.status !== 200)
-          return yield* new OrchestratorMcpFailure({
-            code: "capability_denied",
-            message:
-              "The destination does not support destination automation authority v1; no definition was accepted.",
-          });
-        yield* decodeAutomationSupport(yield* support.text).pipe(
-          Effect.mapError(
-            () =>
-              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
-              new OrchestratorMcpFailure({
-                code: "capability_denied",
-                message: "The destination automation authority protocol is unsupported.",
-              }),
-          ),
-        );
-      }
       const senderHeader =
         input.sender === undefined
           ? {}
@@ -1007,6 +968,15 @@ const make = Effect.gen(function* () {
             {
               ...limitHeader,
               ...senderHeader,
+              ...(input.secretOrigin === undefined
+                ? {}
+                : { [McpInvocationContext.SECRET_ORIGIN_HEADER]: json(input.secretOrigin) }),
+              ...(input.requestOwner === undefined
+                ? {}
+                : { [McpInvocationContext.REQUEST_OWNER_HEADER]: json(input.requestOwner) }),
+              ...(input.taskId === undefined
+                ? {}
+                : { [McpInvocationContext.TASK_ID_HEADER]: input.taskId }),
               ...(input.questionCursor === undefined
                 ? {}
                 : { [McpInvocationContext.QUESTION_CURSOR_HEADER]: input.questionCursor }),
@@ -1215,10 +1185,38 @@ const make = Effect.gen(function* () {
         });
       const self = yield* environment.value.getEnvironmentId;
       const peer = { environmentId: self, generation: resolved.link.launchIdentity };
-      // Stop validates the durable source obligation over this same authenticated
-      // channel, including a first control operation after source restart.
-      if (input !== undefined && "operation" in input && input.operation.type === "stop")
-        yield* ensureChannel(resolved, self);
+      let modeLimit: string | undefined;
+      if (input !== undefined && "operation" in input && input.operation.type === "stop") {
+        const threads = Option.orElse(
+          yield* Effect.serviceOption(Threads.ThreadManagementService),
+          () => runtimeThreads,
+        );
+        if (Option.isNone(threads))
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "The parent task is unavailable.",
+          });
+        const { pair, operation } = input;
+        const parent = yield* threads.value.getThreadRecords(pair.parentThreadId, ["subagents"], {
+          subagentIds: [pair.taskId],
+        });
+        const remote = parent.subagents.find(
+          (t) => t.id === pair.taskId && t.origin === "app_owned",
+        )?.remoteChild;
+        if (
+          remote?.threadId !== pair.childThreadId ||
+          remote.environmentId !== environmentId ||
+          remote.launch?.linkIdentity !== generation ||
+          remote.stop?.requestId !== operation.requestId ||
+          remote.stop.reason !== operation.reason
+        )
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "The parent has no matching Stop.",
+          });
+        modeLimit = `${parent.thread.runtimeMode}/${parent.thread.interactionMode}`;
+        if (resolved.capabilities.peerAuthority === 1) yield* ensureChannel(resolved, self);
+      }
       const request =
         input === undefined
           ? HttpClientRequest.get(
@@ -1235,6 +1233,9 @@ const make = Effect.gen(function* () {
         request.pipe(
           HttpClientRequest.setHeaders({
             authorization: `Bearer ${resolved.token}`,
+            ...(modeLimit === undefined
+              ? {}
+              : { [McpInvocationContext.MODE_LIMIT_HEADER]: modeLimit }),
             ...(input !== undefined &&
             "operation" in input &&
             typedOutcomes.get(outcomesKey(environmentId, resolved.link.launchIdentity)) === true
@@ -1529,6 +1530,15 @@ const make = Effect.gen(function* () {
       }
       return decoded;
     });
+  const resourceHeaders = (
+    resolved: PeerLinks.ResolvedPeerLink,
+    envelope: PeerAuthorityEnvelope,
+  ): Record<string, string> =>
+    resolved.capabilities.peerAuthority === 1
+      ? { [PeerAuthority.AUTHORITY_HEADER]: json(envelope) }
+      : envelope.requestOwner === undefined
+        ? {}
+        : { [McpInvocationContext.REQUEST_OWNER_HEADER]: json(envelope.requestOwner) };
   const openViewer = Effect.fn("PeerMcpClient.openViewer")(
     function* (input: {
       request: DeviceViewerOpenInput | PreviewViewerOpenInput;
@@ -1570,7 +1580,8 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-      yield* ensureChannel(resolved, input.authority.environmentId);
+      if (resolved.capabilities.peerAuthority === 1)
+        yield* ensureChannel(resolved, input.authority.environmentId);
       const response = yield* httpClient.execute(
         HttpClientRequest.post(endpoint).pipe(
           HttpClientRequest.setHeaders({
@@ -1579,7 +1590,7 @@ const make = Effect.gen(function* () {
               environmentId: input.authority.environmentId,
               generation: input.authority.generation,
             }),
-            [PeerAuthority.AUTHORITY_HEADER]: json(input.authority),
+            ...resourceHeaders(resolved, input.authority),
           }),
           HttpClientRequest.setBody(HttpBody.text(json(input.request), "application/json")),
         ),
@@ -1715,7 +1726,8 @@ const make = Effect.gen(function* () {
               }),
           ),
         );
-        yield* ensureChannel(resolved, input.authority.environmentId);
+        if (resolved.capabilities.peerAuthority === 1)
+          yield* ensureChannel(resolved, input.authority.environmentId);
         const response = yield* httpClient.execute(
           HttpClientRequest.post(endpoint).pipe(
             HttpClientRequest.setHeaders({
@@ -1725,7 +1737,7 @@ const make = Effect.gen(function* () {
                 environmentId: input.authority.environmentId,
                 generation: input.request.generation,
               }),
-              [PeerAuthority.AUTHORITY_HEADER]: json(input.authority),
+              ...resourceHeaders(resolved, input.authority),
             }),
             HttpClientRequest.setBody(HttpBody.text(json(input.request), "application/json")),
           ),
@@ -1798,7 +1810,12 @@ const make = Effect.gen(function* () {
               environmentId: input.authority.environmentId,
               generation: input.authority.generation,
             }),
-            [PeerAuthority.AUTHORITY_HEADER]: json(input.authority),
+            ...resourceHeaders(current, input.authority),
+            ...(input.limits === undefined
+              ? {}
+              : {
+                  [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
+                }),
             ...(offset === undefined
               ? { "t3-attachment-check-only": "1" }
               : { "t3-download-offset": String(offset) }),
@@ -1844,7 +1861,8 @@ const make = Effect.gen(function* () {
           ),
         ),
       );
-      yield* ensureChannel(resolved, input.authority.environmentId);
+      if (resolved.capabilities.peerAuthority === 1)
+        yield* ensureChannel(resolved, input.authority.environmentId);
       const authorize = request().pipe(
         Effect.asVoid,
         Effect.mapError(mapFailure),
@@ -1935,7 +1953,8 @@ const make = Effect.gen(function* () {
           ),
         ),
       );
-      yield* ensureChannel(resolved, input.authority.environmentId);
+      if (resolved.capabilities.peerAuthority === 1)
+        yield* ensureChannel(resolved, input.authority.environmentId);
       yield* input.authorize;
       const response = yield* httpClient.execute(
         HttpClientRequest.post(endpoint).pipe(
@@ -1945,7 +1964,12 @@ const make = Effect.gen(function* () {
               environmentId: input.authority.environmentId,
               generation: input.authority.generation,
             }),
-            [PeerAuthority.AUTHORITY_HEADER]: json(input.authority),
+            ...resourceHeaders(resolved, input.authority),
+            ...(input.limits === undefined
+              ? {}
+              : {
+                  [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
+                }),
           }),
           HttpClientRequest.setBody(HttpBody.text(json(input.resource), "application/json")),
         ),
@@ -2013,7 +2037,12 @@ const make = Effect.gen(function* () {
                 environmentId: input.authority.environmentId,
                 generation: input.authority.generation,
               }),
-              [PeerAuthority.AUTHORITY_HEADER]: json(input.authority),
+              ...resourceHeaders(current, input.authority),
+              ...(input.limits === undefined
+                ? {}
+                : {
+                    [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
+                  }),
               "t3-attachment-check-only": "1",
             }),
             HttpClientRequest.setBody(HttpBody.text(json(input.resource), "application/json")),
@@ -2113,8 +2142,7 @@ const make = Effect.gen(function* () {
             message: "The secret request link generation changed.",
           });
         const self = yield* environment.value.getEnvironmentId;
-        // Intake is independent of the first POST, so reverse validation can complete while it is open.
-        yield* ensureChannel(resolved, self);
+        if (input?.authority !== undefined) yield* ensureChannel(resolved, self);
         const request =
           input === undefined
             ? HttpClientRequest.get(`${resolved.url}/mcp/peer-control/secrets`)
@@ -2130,9 +2158,18 @@ const make = Effect.gen(function* () {
                 generation,
                 automationVersion: 1,
               }),
-              ...(input === undefined
+              ...(input?.authority === undefined
                 ? {}
                 : { [PeerAuthority.AUTHORITY_HEADER]: json(input.authority) }),
+              ...(input?.origin === undefined
+                ? {}
+                : {
+                    [McpInvocationContext.SECRET_ORIGIN_HEADER]: json(input.origin),
+                    [McpInvocationContext.REQUEST_OWNER_HEADER]: json({
+                      namespace: input.origin.namespace,
+                      generation: input.origin.generation,
+                    }),
+                  }),
             }),
           ),
         );
@@ -2211,6 +2248,10 @@ const make = Effect.gen(function* () {
     readNativeBrowserDownload,
     call,
     start,
+    drainSecretRetirements: deliverSecretRetirements.pipe(
+      Effect.asVoid,
+      Effect.mapError(secretRetirementFailure),
+    ),
     drainAutomationDisables,
     requirePendingRequests: Effect.fn("PeerMcpClient.requirePendingRequests")(
       (environmentId, generation) =>
