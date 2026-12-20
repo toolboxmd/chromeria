@@ -1,7 +1,7 @@
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import type * as SqlClient from "effect/sql/SqlClient";
+import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 const SETTLED_TOOL_OUTPUT_RETENTION_DAYS = 14;
@@ -233,3 +233,166 @@ export const runBoundedIncrementalVacuum = Effect.fnUntraced(function* (
   if (pages <= 0) return;
   yield* sql.unsafe(`PRAGMA incremental_vacuum(${pages})`);
 });
+
+// Migration 136 removed the per-child parent index. Keep one key per distinct parent instead.
+// Install the triggers before the paged backfill so a concurrent insert or reparent cannot escape it.
+const ensureParents = Effect.fn("ProjectionMaintenance.ensureParents")(function* (
+  sql: SqlClient.SqlClient,
+  betweenPages: Effect.Effect<void>,
+) {
+  yield* sql`CREATE TABLE IF NOT EXISTS fork_node_parents (id TEXT PRIMARY KEY) WITHOUT ROWID`;
+  yield* sql`CREATE TABLE IF NOT EXISTS fork_node_scan (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1), through_rowid INTEGER
+  )`;
+  yield* sql`INSERT OR IGNORE INTO fork_node_scan VALUES(1,0)`;
+  const [scan] = yield* sql<{
+    through_rowid: number | null;
+  }>`SELECT through_rowid FROM fork_node_scan`;
+  if (scan!.through_rowid === null) return;
+  for (const [name, event] of [
+    ["insert", "INSERT"],
+    ["update", "UPDATE OF parent_node_id"],
+  ] as const) {
+    yield* sql`CREATE TRIGGER IF NOT EXISTS ${sql("fork_node_parent_" + name)}
+      AFTER ${sql.literal(event)} ON orchestration_v2_projection_nodes
+      WHEN NEW.parent_node_id IS NOT NULL ${name === "update" ? sql`AND NEW.parent_node_id IS NOT OLD.parent_node_id` : sql``}
+      BEGIN
+        INSERT INTO fork_node_parents VALUES (NEW.parent_node_id) ON CONFLICT DO NOTHING;
+      END`;
+  }
+  let after = scan!.through_rowid;
+  for (;;) {
+    const next = yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const [end] = yield* sql<{ id: number | null }>`
+        SELECT max(rowid) AS id FROM (
+          SELECT rowid FROM orchestration_v2_projection_nodes WHERE rowid > ${after}
+          ORDER BY rowid LIMIT 500
+        )`;
+        const through = end!.id;
+        if (through !== null) {
+          yield* sql`INSERT OR IGNORE INTO fork_node_parents
+          SELECT DISTINCT parent_node_id FROM orchestration_v2_projection_nodes
+          WHERE rowid > ${after} AND rowid <= ${through} AND parent_node_id IS NOT NULL`;
+        }
+        yield* sql`UPDATE fork_node_scan SET through_rowid=${through}`;
+        return through;
+      }),
+    );
+    if (next === null) return;
+    after = next;
+    yield* betweenPages;
+  }
+});
+
+function nodePruning(sql: SqlClient.SqlClient, now: DateTime.Utc) {
+  const cutoff = DateTime.formatIso(DateTime.subtract(now, { days: 30 }));
+  const settled = sql`deleted_at IS NULL AND json_valid(payload_json)
+      AND json_type(payload_json, '$.settledAt') = 'text'
+      AND json_extract(payload_json, '$.settledAt') < ${cutoff}
+      AND julianday(json_extract(payload_json, '$.settledAt')) < julianday(${cutoff})
+      AND json_extract(payload_json, '$.settledOverride') IS NOT 'active'`;
+  const terminal = sql`kind IN ('tool_call', 'assistant_message', 'reasoning')
+      AND status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')`;
+
+  // The feed can recover a missing leaf's attempt only for an unambiguous terminal run.
+  const unreferenced = sql`NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents
+      WHERE parent_node_id = node.node_id)
+    AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads
+      WHERE owner_node_id = node.node_id)
+    AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs
+      WHERE run_id = node.run_id AND status IN ('preparing','queued','starting','running','waiting'))
+    AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts
+      WHERE run_id = node.run_id LIMIT 1 OFFSET 1)
+    AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts
+      WHERE run_id = node.run_id AND (status NOT IN ('completed','failed','interrupted','cancelled')
+        OR root_node_id <> node.root_node_id))`;
+  return { settled, terminal, unreferenced };
+}
+
+// Doctor normally considers only already-free pages. Before the first parent scan, an
+// eligible candidate is enough to schedule a pass. Deletion always checks the complete set.
+export const hasNodePruningWork = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const tables = yield* sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type='table'
+    AND name IN ('orchestration_v2_projection_nodes','fork_node_parents')`;
+  if (!tables.some((row) => row.name === "orchestration_v2_projection_nodes")) return false;
+  const { settled, terminal, unreferenced } = nodePruning(sql, yield* DateTime.now);
+  const knownParent = tables.some((row) => row.name === "fork_node_parents");
+  const rows = yield* sql`
+    SELECT 1 FROM (SELECT thread_id FROM orchestration_v2_projection_threads WHERE ${settled}) AS old
+    CROSS JOIN orchestration_v2_projection_nodes AS node ON node.thread_id = old.thread_id
+    WHERE ${terminal} AND ${unreferenced}
+      ${knownParent ? sql`AND NOT EXISTS (SELECT 1 FROM fork_node_parents WHERE id=node.node_id)` : sql``}
+    LIMIT 1
+  `;
+  return rows.length > 0;
+});
+
+export const pruneSettledLeafNodes = Effect.fn("ProjectionMaintenance.pruneSettledLeafNodes")(
+  function* (
+    sql: SqlClient.SqlClient,
+    now: DateTime.Utc,
+    betweenPages: Effect.Effect<void>,
+    offline: boolean,
+  ) {
+    yield* ensureParents(sql, betweenPages);
+    // A null rowid means the thread is finished. Doctor also visits newly settled threads
+    // behind a saved cursor, before VACUUM can renumber the rows.
+    yield* sql`CREATE TABLE IF NOT EXISTS fork_node_cursor (
+      singleton INTEGER PRIMARY KEY CHECK(singleton = 1), thread_id TEXT NOT NULL, after_rowid INTEGER
+    )`;
+    const [saved] = offline
+      ? []
+      : yield* sql<{ thread_id: string; after_rowid: number | null }>`
+          SELECT thread_id, after_rowid FROM fork_node_cursor`;
+    const { settled, terminal, unreferenced } = nodePruning(sql, now);
+    let thread = saved?.thread_id ?? "";
+    let after: number | null = saved ? saved.after_rowid : 0;
+    let total = 0;
+    for (;;) {
+      const [next] = yield* sql<{ thread_id: string }>`
+        SELECT thread_id FROM orchestration_v2_projection_threads
+        WHERE thread_id ${after === null ? sql`>` : sql`>=`} ${thread} AND ${settled}
+        ORDER BY thread_id LIMIT 1
+      `.pipe(NodeSqliteClient.readOnly);
+      if (!next) break;
+      if (next.thread_id !== thread) after = 0;
+      thread = next.thread_id;
+      const page = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          // Match migration 083's expression index. Native child threads also have runless work.
+          const rows = yield* sql<{ id: number }>`
+            SELECT rowid AS id FROM orchestration_v2_projection_nodes
+              INDEXED BY orchestration_v2_projection_nodes_settled_leaf_idx
+            WHERE thread_id = ${thread} AND (${terminal} AND run_id IS NOT NULL) = 1 AND rowid > ${after}
+            UNION ALL
+            SELECT rowid AS id FROM orchestration_v2_projection_nodes
+              INDEXED BY orchestration_v2_projection_nodes_thread_run_idx
+            WHERE thread_id = ${thread} AND run_id IS NULL AND rowid > ${after}
+            ORDER BY id LIMIT ${COMPACT_BATCH_SIZE}
+          `;
+          if (rows.length === 0) return { last: null, count: 0 };
+          const ids = rows.map((row) => row.id);
+          const deleted = yield* sql`
+            DELETE FROM orchestration_v2_projection_nodes AS node
+            WHERE ${sql.in("rowid", ids)} AND ${terminal}
+              AND EXISTS (SELECT 1 FROM orchestration_v2_projection_threads
+                WHERE thread_id = ${thread} AND ${settled})
+              AND NOT EXISTS (SELECT 1 FROM fork_node_parents WHERE id = node.node_id)
+              AND ${unreferenced}
+            RETURNING 1
+          `;
+          const last = rows.length === COMPACT_BATCH_SIZE ? ids.at(-1)! : null;
+          yield* sql`INSERT OR REPLACE INTO fork_node_cursor VALUES (1, ${thread}, ${last})`;
+          return { last, count: deleted.length };
+        }),
+      );
+      total += page.count;
+      after = page.last;
+      yield* betweenPages;
+    }
+    yield* sql`DELETE FROM fork_node_cursor`;
+    return total;
+  },
+);

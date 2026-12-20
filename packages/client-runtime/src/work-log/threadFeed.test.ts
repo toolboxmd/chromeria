@@ -1199,6 +1199,25 @@ describe("buildThreadFeed", () => {
         entry.type === "activity-group" ? entry.activities[0]?.attemptId : null,
       ),
     ).toEqual(["attempt-1", "attempt-2"]);
+    const missingLeaf = [
+      projected(firstCommand, 0),
+      projected({ ...secondCommand, nodeId: NodeId.make("pruned") }, 1),
+    ];
+    expect(buildThreadFeed(missingLeaf, { attempts })).toHaveLength(2);
+    for (const status of [
+      "completed",
+      "failed",
+      "interrupted",
+      "cancelled",
+      "pending",
+      "running",
+      "superseded",
+    ] as const) {
+      const feed = buildThreadFeed(missingLeaf, { attempts: [{ ...attempts[0]!, status }] });
+      expect(feed, status).toHaveLength(
+        ["pending", "running", "superseded"].includes(status) ? 2 : 1,
+      );
+    }
   });
 
   it("retains inherited and synthetic rows with their original projected identity", () => {
