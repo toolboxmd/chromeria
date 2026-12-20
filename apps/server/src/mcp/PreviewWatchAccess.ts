@@ -8,6 +8,7 @@ import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Invocation from "./McpInvocationContext.ts";
+import { assertSameLink } from "./linkOrigin.ts";
 import { checkOutsideGrant } from "./outsideGrant.ts";
 
 const denied = () =>
@@ -45,7 +46,14 @@ export const authorizeWatchRead = Effect.fn("PreviewWatchAccess.authorizeWatchRe
       return yield* denied();
   }
   const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-  if (Option.isSome(authority))
+  if (scope.peer !== undefined && scope.client?.linked) {
+    if (
+      Option.isNone(authority) ||
+      !(yield* authority.value.linkGrant(scope.client.sessionId)).preview
+    )
+      return yield* denied();
+    yield* assertSameLink({ scope, caller: undefined }, thread);
+  } else if (Option.isSome(authority))
     yield* authority.value.checkTarget(scope, { type: "thread", threadId: input.threadId });
   else if (scope.authority !== undefined || scope.client?.linked === true) return yield* denied();
 });

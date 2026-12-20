@@ -391,9 +391,16 @@ const remoteTarget = (input: { readonly environmentId?: EnvironmentId | undefine
 export const layer = McpToolAccess.toLayer(ProjectToolkit, {
   t3_thread_launch: McpToolAccess.startsThreads(
     (input) => input,
-    (input, { runtimeMode, interactionMode, linkOrigin }) =>
+    (input, { runtimeMode, interactionMode, linkOrigin: origin }) =>
       Effect.gen(function* () {
         const { scope, target } = yield* remoteTarget(input);
+        const linkOrigin =
+          origin !== undefined &&
+          scope.client?.linked &&
+          input.delegatedFrom !== undefined &&
+          scope.taskId !== undefined
+            ? { ...origin, taskId: scope.taskId }
+            : origin;
         if (target !== undefined) {
           if (input.delegatedFrom !== undefined) {
             return yield* new OrchestratorMcpFailure({

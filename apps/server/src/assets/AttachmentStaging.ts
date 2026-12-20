@@ -235,6 +235,7 @@ const make = Effect.gen(function* () {
     manifest: string;
     digest: string | null;
     expected_digest: string | null;
+    link_session_id: string | null;
     consumer: string | null;
     target: string | null;
     claimed_id: string | null;
@@ -247,6 +248,8 @@ const make = Effect.gen(function* () {
   const columns = new Set(
     (yield* sql<{ name: string }>`PRAGMA table_info(attachment_staging)`).map((row) => row.name),
   );
+  if (!columns.has("link_session_id"))
+    yield* sql`ALTER TABLE attachment_staging ADD COLUMN link_session_id TEXT`.pipe(Effect.orDie);
   if (!columns.has("discard_receipt"))
     yield* sql`ALTER TABLE attachment_staging ADD COLUMN discard_receipt TEXT`.pipe(Effect.orDie);
   if (!columns.has("discard_cleanup"))
@@ -473,7 +476,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         yield* authorize;
         // Current authority is checked outside SQL, even for accepted references.
-        if (scope.authority !== undefined) {
+        if (scope.authority !== undefined || scope.peer !== undefined) {
           if (Option.isNone(authority) || scope.thread === undefined)
             return yield* unavailable(undefined);
           yield* authority.value.checkTarget(scope, {
@@ -598,13 +601,16 @@ const make = Effect.gen(function* () {
       const id = createPendingAttachmentId(
         input.type === "file" ? attachmentFileExtension(input.name) : undefined,
       );
-      yield* sql`INSERT INTO attachment_staging (id,request_id,owner,generation,manifest,expected_digest)
-        VALUES (${id},${requestId},${owner(scope)},${requestGeneration(scope)},${manifest(input)},${digest ?? null}) ON CONFLICT DO NOTHING`;
+      const sessionId =
+        scope.client?.linked === true && scope.peer !== undefined ? scope.client.sessionId : null;
+      yield* sql`INSERT INTO attachment_staging (id,request_id,owner,generation,manifest,expected_digest,link_session_id)
+        VALUES (${id},${requestId},${owner(scope)},${requestGeneration(scope)},${manifest(input)},${digest ?? null},${sessionId}) ON CONFLICT DO NOTHING`;
       const rows = yield* sql<Row>`SELECT * FROM attachment_staging WHERE request_id=${requestId}`;
       const row = rows[0];
       if (
         !owned(scope, row) ||
         row!.manifest !== manifest(input) ||
+        (row!.link_session_id !== null && row!.link_session_id !== sessionId) ||
         row!.expected_digest !== (digest ?? null)
       )
         return yield* denied();
@@ -834,7 +840,7 @@ const make = Effect.gen(function* () {
     prepare,
     publishReference: Effect.fn("AttachmentStaging.publishReference")(
       function* (scope, attachment, producer) {
-        if (scope.authority !== undefined) {
+        if (scope.authority !== undefined || scope.peer !== undefined) {
           if (Option.isNone(authority) || scope.thread === undefined)
             return yield* unavailable(undefined);
           yield* authority.value.checkTarget(scope, {
@@ -910,6 +916,10 @@ const make = Effect.gen(function* () {
       const row = yield* read(id);
       if (row === undefined || row.owner !== expectedOwner || row.consumer === "discarded")
         return yield* denied();
+      if (row.link_session_id !== null) {
+        if (Option.isNone(authority)) return yield* denied();
+        yield* authority.value.linkGrant(row.link_session_id);
+      }
       const owners = yield* sql<{
         record_id: string;
       }>`SELECT record_id FROM attachment_staging_authority WHERE attachment_id=${id}`.pipe(

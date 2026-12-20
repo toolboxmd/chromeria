@@ -99,6 +99,9 @@ export const LINK_EXPIRES_AT_HEADER = "t3-link-expires-at";
  * it. Read only from a linked client.
  */
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
+export const SECRET_ORIGIN_HEADER = "t3-secret-origin";
+export const REQUEST_OWNER_HEADER = "t3-request-owner";
+export const TASK_ID_HEADER = "t3-task-id";
 
 /** A header because older peers reject unknown tool arguments. */
 export const QUESTION_CURSOR_HEADER = "t3-question-cursor";
@@ -199,6 +202,16 @@ export const intersectModes = (
  * preview, worktree handoff) need `thread`.
  */
 export interface McpInvocationScope {
+  readonly secretOrigin?: import("@t3tools/contracts/remoteSecret").RemoteSecretOrigin;
+  readonly peer?: {
+    readonly environmentId: EnvironmentId;
+    readonly generation: string;
+    readonly credentialIdentity: string;
+    readonly restricted?: boolean;
+  };
+  readonly requestOwner?: { readonly namespace: string; readonly generation: string };
+  readonly requestGeneration?: string;
+  readonly taskId?: import("@t3tools/contracts/baseSchemas").NodeId;
   readonly questionCursor?: string | undefined;
   readonly bareToolNames?: ReadonlyArray<string>;
   /** Frozen migration ceiling for pre-protocol linked work, without invented remote provenance. */

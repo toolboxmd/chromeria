@@ -1,5 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- opaque continuation IDs and page provenance use Node crypto.
-import { interactiveAuthority } from "../peer/PeerAuthorityRecord.ts";
+import { peerRequestOwner } from "../mcp/requestIdentity.ts";
 import { requestNamespace, requestGeneration } from "../mcp/requestIdentity.ts";
 import * as NodeCrypto from "node:crypto";
 import { DEFAULT_BROWSER_PROFILE_ID } from "@t3tools/contracts/browserProfile";
@@ -164,8 +164,7 @@ const make = Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
       for (const [id, entry] of retained) if (entry.expiresAt <= now) remove(id);
       const identity =
-        scope.client?.linked === true &&
-        interactiveAuthority(scope.authority)?.envelope.requestOwner !== undefined
+        scope.client?.linked === true && peerRequestOwner(scope) !== undefined
           ? ["peer", requestNamespace(scope), requestGeneration(scope)]
           : ["credential", scope.requestNamespace, scope.thread.providerSessionId];
       const owner = [

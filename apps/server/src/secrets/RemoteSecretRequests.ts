@@ -1,11 +1,10 @@
 import * as PeerLinkEvents from "../peer/PeerLinkEvents.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as PubSub from "effect/PubSub";
-import { PeerGrant } from "@t3tools/contracts/peerAuthority";
+
 import * as MutationReceipts from "../scheduledTasks/mutationReceipts.ts";
 import type { McpScheduledMutationReceipt } from "@t3tools/contracts/mcpRequest";
-import { PeerAuthorityEnvelope } from "@t3tools/contracts/peerAuthority";
-import type { RemoteSecretReceiptQuery } from "@t3tools/contracts/remoteSecret";
+import { RemoteSecretOrigin, type RemoteSecretReceiptQuery } from "@t3tools/contracts/remoteSecret";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
@@ -31,7 +30,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
+import { clientModeCeiling, type McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import {
   canonicalRequest,
   requestDigest,
@@ -61,10 +60,7 @@ const unavailable = () =>
 const decodeConsumer = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ request: RemoteSecretReceiptIdentity })),
 );
-const decodeEnvelope = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.Struct({ envelope: PeerAuthorityEnvelope })),
-);
-const decodeGrant = Schema.decodeUnknownEffect(Schema.fromJsonString(PeerGrant));
+const decodeOrigin = Schema.decodeUnknownEffect(Schema.fromJsonString(RemoteSecretOrigin));
 const nameFor = (row: { request_id: string; attempt_id: string | null }) =>
   `secret-remote-${row.request_id}-${row.attempt_id}`;
 interface Row {
@@ -142,16 +138,19 @@ const make = Effect.gen(function* () {
             Option.isSome(linkEvents) ? linkEvents.value.automationChanged : Effect.void,
           ),
         );
-  const owned = (scope: McpInvocationScope, row: Row) => {
-    const record = interactiveAuthority(scope.authority);
-    return (
-      record !== undefined &&
-      scope.client?.linked === true &&
-      record.peer.environmentId === row.environment_id &&
-      record.peer.generation === row.generation
-    );
-  };
-  const eligible = Effect.fn("RemoteSecretRequests.eligible")(function* (row: Row) {
+  const owned = (scope: McpInvocationScope, row: Row) =>
+    scope.client?.linked === true &&
+    scope.client.sessionId === row.session_id &&
+    scope.peer?.environmentId === row.environment_id &&
+    scope.peer.generation === row.generation;
+  const requireLink = Effect.fn("RemoteSecretRequests.requireLink")(function* (row: Row) {
+    const grant = yield* authority.linkGrant(row.session_id);
+    if (grant.resourceScope !== "environment-resources") return yield* missingResourceGrant();
+  });
+  const eligible = Effect.fn("RemoteSecretRequests.eligible")(function* (
+    scope: McpInvocationScope,
+    row: Row,
+  ) {
     if (row.expires_at <= (yield* Clock.currentTimeMillis)) {
       yield* sql`UPDATE remote_secret_requests SET status='retired' WHERE request_id=${row.request_id} AND status NOT IN ('consumed','declined','retired')`.pipe(
         Effect.mapError(unavailable),
@@ -159,18 +158,21 @@ const make = Effect.gen(function* () {
       yield* remove(row);
       return yield* denied();
     }
-    yield* authority
-      .checkInteractiveRecord(row.source_record_id)
-      .pipe(
-        Effect.tapError((error) =>
-          error.code === "capability_denied"
-            ? sql`UPDATE remote_secret_requests SET status='retired' WHERE request_id=${row.request_id} AND status NOT IN ('consumed','declined','retired')`.pipe(
-                Effect.mapError(unavailable),
-                Effect.andThen(remove(row)),
-              )
-            : Effect.void,
-        ),
-      );
+    // A v1 answer still carries the original source's live-user check during rollout.
+    const check =
+      scope.authority !== undefined && row.source_record_id !== ""
+        ? authority.checkInteractiveRecord(row.source_record_id)
+        : requireLink(row);
+    yield* check.pipe(
+      Effect.tapError((error) =>
+        error.code === "capability_denied"
+          ? sql`UPDATE remote_secret_requests SET status='retired' WHERE request_id=${row.request_id} AND status NOT IN ('consumed','declined','retired')`.pipe(
+              Effect.mapError(unavailable),
+              Effect.andThen(remove(row)),
+            )
+          : Effect.void,
+      ),
+    );
   });
   const result = (row: Row): RemoteSecretResult => ({
     handle: { environmentId: here, requestId: row.request_id },
@@ -180,29 +182,41 @@ const make = Effect.gen(function* () {
     "RemoteSecretRequests.control",
   )(function* (scope, input) {
     const record = interactiveAuthority(scope.authority);
-    if (record === undefined || record.sessionId === null || scope.client?.linked !== true)
+    const peer = scope.peer;
+    if (scope.client?.linked !== true || peer === undefined) return yield* denied();
+    if (record !== undefined)
+      yield* authority.checkPayload(record, "remote_secret", remoteSecretIntent(input));
+    const sessionId = scope.client.sessionId;
+    const limits = record?.ceiling ?? clientModeCeiling(scope.client);
+    if (
+      limits.runtimeMode !== "full-access" ||
+      limits.interactionMode !== "default" ||
+      !scope.capabilities.has("orchestration")
+    )
       return yield* denied();
-    yield* authority.checkPayload(record, "remote_secret", remoteSecretIntent(input));
     if (input.type === "create") {
-      if (record.ceiling.resourceScope !== "environment-resources")
-        return yield* missingResourceGrant();
-      yield* authority.checkTarget(scope, { type: "environment" });
       if (
-        record.ceiling.runtimeMode !== "full-access" ||
-        record.ceiling.interactionMode !== "default" ||
-        !record.ceiling.capabilities.includes("orchestration")
+        (record?.ceiling.resourceScope ?? (yield* authority.linkGrant(sessionId)).resourceScope) !==
+        "environment-resources"
       )
-        return yield* denied();
+        return yield* missingResourceGrant();
       const projects =
         yield* sql`SELECT 1 FROM projection_projects WHERE project_id=${input.projectId} AND deleted_at IS NULL`.pipe(
           Effect.mapError(unavailable),
         );
       if (projects.length !== 1) return yield* denied();
-      const origin = yield* authority.secretOrigin(record.id);
+      const origin =
+        record === undefined ? scope.secretOrigin : yield* authority.secretOrigin(record.id);
+      if (
+        origin === undefined ||
+        origin.namespace !== requestNamespace(scope) ||
+        (record === undefined && origin.generation !== scope.requestOwner?.generation)
+      )
+        return yield* denied();
       const inputDigest = requestDigest(input);
       const keyDigest = requestDigest(input.key);
       const existing =
-        (yield* sql<Row>`SELECT * FROM remote_secret_requests WHERE environment_id=${record.peer.environmentId} AND generation=${record.peer.generation} AND namespace=${origin.namespace} AND key_digest=${keyDigest}`.pipe(
+        (yield* sql<Row>`SELECT * FROM remote_secret_requests WHERE environment_id=${peer.environmentId} AND generation=${peer.generation} AND namespace=${origin.namespace} AND key_digest=${keyDigest}`.pipe(
           Effect.mapError(unavailable),
         ))[0];
       if (existing !== undefined) {
@@ -213,15 +227,9 @@ const make = Effect.gen(function* () {
           return yield* denied();
         return result(existing);
       }
-      const channel = (yield* sql<{
-        credential_identity: string | null;
-      }>`SELECT credential_identity FROM peer_authority_sessions WHERE session_id=${record.sessionId}`.pipe(
-        Effect.mapError(unavailable),
-      ))[0];
-      if (channel?.credential_identity == null) return yield* denied();
       const id = `rsr_${Hex.encode(yield* crypto.randomBytes(16).pipe(Effect.mapError(unavailable)))}`;
       const expiry = (yield* Clock.currentTimeMillis) + 24 * 60 * 60 * 1000;
-      yield* sql`INSERT INTO remote_secret_requests (request_id,environment_id,generation,namespace,origin_json,source_record_id,session_id,credential_identity,key_digest,input_digest,project_id,family,status,expires_at) VALUES (${id},${record.peer.environmentId},${record.peer.generation},${origin.namespace},${canonicalRequest(origin)},${record.id},${record.sessionId},${channel.credential_identity},${keyDigest},${inputDigest},${input.projectId},${input.family},'pending',${expiry})`.pipe(
+      yield* sql`INSERT INTO remote_secret_requests (request_id,environment_id,generation,namespace,origin_json,source_record_id,session_id,credential_identity,key_digest,input_digest,project_id,family,status,expires_at) VALUES (${id},${peer.environmentId},${peer.generation},${origin.namespace},${canonicalRequest(origin)},${record?.id ?? ""},${sessionId},${peer.credentialIdentity},${keyDigest},${inputDigest},${input.projectId},${input.family},'pending',${expiry})`.pipe(
         Effect.mapError(unavailable),
       );
       const created = yield* read(id);
@@ -233,11 +241,17 @@ const make = Effect.gen(function* () {
     if (row === undefined || !owned(scope, row)) return yield* denied();
     if (input.type === "status") {
       if (requestNamespace(scope) !== row.namespace) return yield* denied();
-      yield* eligible(row);
+      yield* eligible(scope, row);
       return result(row);
     }
-    yield* authority.secretClient(record.id);
-    yield* eligible(row);
+    if (record !== undefined) yield* authority.secretClient(record.id);
+    else if (
+      scope.secretOrigin !== undefined ||
+      scope.requestOwner !== undefined ||
+      scope.client.senderThread !== undefined
+    )
+      return yield* denied();
+    yield* eligible(scope, row);
     if (input.answer === "decline") {
       const changed =
         yield* sql`UPDATE remote_secret_requests SET status='declined' WHERE request_id=${row.request_id} AND status='pending' RETURNING request_id`.pipe(
@@ -268,7 +282,7 @@ const make = Effect.gen(function* () {
       if (row.status !== "pending" && row.status !== "saving") return yield* denied();
       yield* store.create(nameFor(attempt), bytes).pipe(Effect.mapError(unavailable));
     }
-    yield* eligible(attempt);
+    yield* eligible(scope, attempt);
     yield* sql`UPDATE remote_secret_requests SET status='saved' WHERE request_id=${row.request_id} AND status='saving' AND attempt_id=${input.attemptId}`.pipe(
       Effect.mapError(unavailable),
     );
@@ -287,16 +301,17 @@ const make = Effect.gen(function* () {
     const record = interactiveAuthority(scope.authority);
     if (
       row === undefined ||
-      record === undefined ||
       !owned(scope, row) ||
       row.namespace !== requestNamespace(scope) ||
       row.project_id !== projectId ||
       row.family !== "schedule.webhook-signature"
     )
       return yield* denied();
-    const currentOrigin = yield* authority.secretOrigin(record.id);
+    const currentOrigin =
+      record === undefined ? scope.secretOrigin : yield* authority.secretOrigin(record.id);
+    if (currentOrigin === undefined) return yield* denied();
     if (canonicalRequest(currentOrigin) !== row.origin_json) return yield* denied();
-    yield* eligible(row);
+    yield* eligible(scope, row);
     const identity = canonicalRequest({
       request,
       namespace: row.namespace,
@@ -325,14 +340,7 @@ const make = Effect.gen(function* () {
       // Compare the complete verified operation, not a caller-chosen reservation token.
       const consumer = yield* decodeConsumer(row.consumer_json).pipe(Effect.mapError(unavailable));
       if (canonicalRequest(consumer.request) !== canonicalRequest(request)) return yield* denied();
-      const admitted =
-        yield* sql`SELECT 1 FROM peer_authority_sessions p JOIN auth_sessions a ON a.session_id=p.session_id
-      WHERE p.session_id=${row.session_id} AND p.generation=${row.generation} AND a.revoked_at IS NULL
-      AND round(unixepoch(a.expires_at,'subsec')*1000)>${yield* Clock.currentTimeMillis}
-      AND json_extract(p.grant_json,'$.resourceScope')='environment-resources'`.pipe(
-          Effect.mapError(unavailable),
-        );
-      if (admitted.length !== 1) return yield* denied();
+      yield* requireLink(row);
       const value = yield* store.get(nameFor(row)).pipe(Effect.mapError(unavailable));
       if (Option.isNone(value)) return yield* unavailable();
       const changed =
@@ -495,10 +503,13 @@ const make = Effect.gen(function* () {
         row === undefined ||
         row.session_id !== scope.client.sessionId ||
         row.project_id !== query.projectId ||
-        query.envelope.environmentId !== row.environment_id ||
-        query.envelope.generation !== row.generation ||
-        query.envelope.requestOwner?.namespace !== row.namespace ||
-        query.envelope.requestOwner.generation !== query.request.generation
+        !owned(scope, row) ||
+        row.consumer_json === null ||
+        (query.envelope !== undefined &&
+          (query.envelope.environmentId !== row.environment_id ||
+            query.envelope.generation !== row.generation ||
+            query.envelope.requestOwner?.namespace !== row.namespace ||
+            query.envelope.requestOwner.generation !== query.request.generation))
       )
         return yield* denied();
       // No fresh action, source validation, capture or reservation is possible on this route.
@@ -507,40 +518,20 @@ const make = Effect.gen(function* () {
       );
       if (Option.isNone(acceptance)) return Option.none();
       const { resource, receipt } = acceptance.value;
-      const recordId = `in:${row.session_id}:${query.envelope.recordId}`;
+      const consumer = yield* decodeConsumer(row.consumer_json).pipe(Effect.mapError(unavailable));
+      const origin = yield* decodeOrigin(row.origin_json).pipe(Effect.mapError(unavailable));
       if (
         resource.owner !== row.namespace ||
         resource.projectId !== query.projectId ||
-        resource.authorityRecordId !== recordId ||
-        row.status !== "consumed"
+        row.status !== "consumed" ||
+        origin.generation !== query.request.generation ||
+        canonicalRequest(consumer.request) !== canonicalRequest(query.request) ||
+        (resource.authorityRecordId !== undefined
+          ? resource.authorityRecordId !== `in:${row.session_id}:${query.envelope?.recordId}`
+          : resource.linkSessionId !== row.session_id)
       )
         return yield* denied();
-      const original = (yield* sql<{
-        record_json: string;
-      }>`SELECT record_json FROM peer_authority_records WHERE id=${recordId}`.pipe(
-        Effect.mapError(unavailable),
-      ))[0];
-      if (original === undefined) return yield* denied();
-      const saved = yield* decodeEnvelope(original.record_json).pipe(Effect.mapError(unavailable));
-      if (canonicalRequest(saved.envelope) !== canonicalRequest(query.envelope))
-        return yield* denied();
-      const current = (yield* sql<{
-        generation: string;
-        grant_json: string;
-        revoked_at: string | null;
-        expires_at: string;
-      }>`SELECT p.generation,p.grant_json,a.revoked_at,a.expires_at FROM peer_authority_sessions p JOIN auth_sessions a ON a.session_id=p.session_id WHERE p.session_id=${row.session_id}`.pipe(
-        Effect.mapError(unavailable),
-      ))[0];
-      if (
-        current === undefined ||
-        current.generation !== row.generation ||
-        current.revoked_at !== null ||
-        Date.parse(current.expires_at) <= (yield* Clock.currentTimeMillis)
-      )
-        return yield* denied();
-      const grant = yield* decodeGrant(current.grant_json).pipe(Effect.mapError(unavailable));
-      if (grant.resourceScope !== "environment-resources") return yield* denied();
+      yield* requireLink(row);
       return Option.some(receipt);
     }),
   });

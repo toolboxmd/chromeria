@@ -2222,6 +2222,11 @@ it.effect.each([
       Layer.provideMerge(schedulerDeps),
     );
     const mcp = OrchestratorMcp.layer.pipe(
+      Layer.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-launch-mcp-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
       Layer.provide(Layer.mock(BareLaunch.BareLaunch)({})),
       Layer.provideMerge(
         Layer.mergeAll(
@@ -2272,18 +2277,18 @@ it.effect.each([
       assert.deepStrictEqual(edited.task.linkOrigin, origin);
       assert.strictEqual(edited.task.threadMode, threadMode);
       const foreign = { ...scope, client: { ...scope.client!, sessionId: "another-peer" } };
-      assert.strictEqual(
-        (yield* tools
-          .updateScheduledTask(foreign, { scheduledTaskId: stored.id, prompt: "Foreign" })
-          .pipe(Effect.flip)).code,
-        "capability_denied",
-      );
-      assert.strictEqual(
-        (yield* tools
-          .deleteScheduledTask(foreign, { scheduledTaskId: stored.id })
-          .pipe(Effect.flip)).code,
-        "capability_denied",
-      );
+      const update = tools.updateScheduledTask(foreign, {
+        scheduledTaskId: stored.id,
+        prompt: "Foreign",
+      });
+      const remove = tools.deleteScheduledTask(foreign, { scheduledTaskId: stored.id });
+      if (access === "full-access") {
+        yield* update;
+        assert.strictEqual((yield* tasks.list()).tasks[0]!.prompt, "Foreign");
+      } else {
+        assert.strictEqual((yield* update.pipe(Effect.flip)).code, "capability_denied");
+        assert.strictEqual((yield* remove.pipe(Effect.flip)).code, "capability_denied");
+      }
       const persistedServices = yield* Effect.context<Layer.Success<typeof schedulerDeps>>();
       // A fresh service reads durable origin, rather than relying on the creating request's context.
       yield* Effect.gen(function* () {
@@ -2329,43 +2334,48 @@ it.effect.each([
         },
       };
       const context = { scope: childScope, caller: shell, limits: shell };
-      assert.strictEqual(
-        (yield* assertSameLink(context, { linkOrigin: undefined }).pipe(Effect.flip)).code,
-        "capability_denied",
-      );
-      assert.strictEqual(
-        (yield* assertNotLinked(context, "change projects").pipe(Effect.flip)).code,
-        "capability_denied",
-      );
-      const denial = yield* Effect.gen(function* () {
-        const forwarding = yield* PeerForwarding.PeerForwarding;
-        return yield* forwarding.call(
-          childScope,
-          OrchestratorToolkit.tools.t3_thread_list,
-          EnvironmentId.make("third-machine"),
-          {},
+      if (access === "full-access") {
+        yield* assertSameLink(context, { linkOrigin: undefined });
+        yield* assertNotLinked(context, "change projects");
+      } else {
+        assert.strictEqual(
+          (yield* assertSameLink(context, { linkOrigin: undefined }).pipe(Effect.flip)).code,
+          "capability_denied",
         );
-      }).pipe(
-        Effect.provide(
-          PeerForwarding.layer.pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                Layer.succeedContext(persistedServices),
-                Layer.mock(PeerLinks.PeerLinks)({
-                  get: () => Effect.die("Must not use onward links"),
-                }),
-                Layer.mock(PeerMcpClient.PeerMcpClient)({
-                  call: () => Effect.die("Must not reach another peer"),
-                }),
+        assert.strictEqual(
+          (yield* assertNotLinked(context, "change projects").pipe(Effect.flip)).code,
+          "capability_denied",
+        );
+        const denial = yield* Effect.gen(function* () {
+          const forwarding = yield* PeerForwarding.PeerForwarding;
+          return yield* forwarding.call(
+            childScope,
+            OrchestratorToolkit.tools.t3_thread_list,
+            EnvironmentId.make("third-machine"),
+            {},
+          );
+        }).pipe(
+          Effect.provide(
+            PeerForwarding.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeedContext(persistedServices),
+                  Layer.mock(PeerLinks.PeerLinks)({
+                    get: () => Effect.die("Must not use onward links"),
+                  }),
+                  Layer.mock(PeerMcpClient.PeerMcpClient)({
+                    call: () => Effect.die("Must not reach another peer"),
+                  }),
+                ),
               ),
             ),
           ),
-        ),
-        Effect.provideService(Invocation.McpInvocationContext, childScope),
-        Effect.flip,
-      );
-      if (denial._tag !== "OrchestratorMcpFailure") return yield* Effect.die(denial);
-      assert.strictEqual(denial.code, "capability_denied");
+          Effect.provideService(Invocation.McpInvocationContext, childScope),
+          Effect.flip,
+        );
+        if (denial._tag !== "OrchestratorMcpFailure") return yield* Effect.die(denial);
+        assert.strictEqual(denial.code, "capability_denied");
+      }
       const userThread = yield* (yield* ThreadLaunch.ThreadLaunchService).launch(
         launchInput({ command: "user-thread", thread: "user-thread" }),
       );
@@ -2377,6 +2387,8 @@ it.effect.each([
       });
       if (access === "full-access") {
         assert.strictEqual((yield* rebind).task.threadId, userThread.threadId);
+        yield* remove;
+        assert.isEmpty((yield* tasks.list()).tasks);
         return;
       }
       const rebound = yield* rebind.pipe(Effect.flip);
@@ -2541,6 +2553,11 @@ it.effect.each([
       });
       const mcp = OrchestratorMcpService.layer.pipe(
         Layer.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-launch-mcp-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+        Layer.provide(
           Layer.mergeAll(
             h.layer,
             h.bareLayer,
@@ -2683,6 +2700,11 @@ it.effect.each(["full-access", "approval-required"] as const)(
         ],
       });
       const mcp = OrchestratorMcpService.layer.pipe(
+        Layer.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-launch-mcp-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
         Layer.provide(
           Layer.mergeAll(
             h.layer,

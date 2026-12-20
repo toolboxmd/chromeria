@@ -1,4 +1,4 @@
-import { interactiveAuthority } from "../../../peer/PeerAuthorityRecord.ts";
+import { peerRequestOwner } from "../../requestIdentity.ts";
 import {
   updateAgentLinkPurpose,
   linkReceipts,
@@ -521,8 +521,7 @@ const make = Effect.gen(function* () {
   const negotiatedRequest = Effect.gen(function* () {
     const request = yield* CurrentRequest;
     const scope = yield* McpInvocationContext.McpInvocationContext;
-    return scope.client?.linked === true &&
-      interactiveAuthority(scope.authority)?.envelope.requestOwner === undefined
+    return scope.client?.linked === true && peerRequestOwner(scope) === undefined
       ? undefined
       : request;
   });
@@ -622,7 +621,9 @@ const make = Effect.gen(function* () {
   const setWatching = Effect.fnUntraced(function* (
     input: PullRequestTargetInput & {
       readonly until?: PullRequestWatchUntil | undefined;
-      readonly purposeIntent?: import("@t3tools/contracts/executionPurpose").SavedPurposeIntent | undefined;
+      readonly purposeIntent?:
+        | import("@t3tools/contracts/executionPurpose").SavedPurposeIntent
+        | undefined;
     },
     watching: boolean,
   ) {

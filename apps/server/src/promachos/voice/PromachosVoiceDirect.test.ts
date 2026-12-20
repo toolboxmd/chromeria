@@ -2129,6 +2129,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
               id === remoteEnvId
                 ? Effect.succeed({
                     link: peerLinkRecord,
+                    capabilities: { peerAuthority: 1 },
                     token: "peer-token",
                     accessToken: "peer-token",
                   } as never)

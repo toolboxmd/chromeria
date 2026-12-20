@@ -1,4 +1,4 @@
-import { interactiveAuthority } from "../peer/PeerAuthorityRecord.ts";
+import { peerRequestOwner } from "./requestIdentity.ts";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PreviewTabId } from "@t3tools/contracts/preview";
 import {
@@ -201,8 +201,7 @@ const selectorDiagnosticsFromInput = (
 };
 
 const peerOwnerKey = (scope: McpInvocationContext.McpThreadInvocationScope): string | undefined =>
-  scope.client?.linked === true &&
-  interactiveAuthority(scope.authority)?.envelope.requestOwner !== undefined
+  scope.client?.linked === true && peerRequestOwner(scope) !== undefined
     ? `peer:${requestDigest([scope.environmentId, requestNamespace(scope), requestGeneration(scope)])}`
     : undefined;
 
@@ -627,10 +626,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   const invoke = Effect.fn("PreviewAutomationBroker.invoke")(function* <A = unknown>(
     input: Parameters<PreviewAutomationBroker["Service"]["invoke"]>[0],
   ): Effect.fn.Return<A, PreviewAutomationError | OrchestratorMcpFailure> {
-    if (
-      input.scope.client?.linked === true &&
-      interactiveAuthority(input.scope.authority)?.envelope.requestOwner === undefined
-    )
+    if (input.scope.client?.linked === true && peerRequestOwner(input.scope) === undefined)
       return yield* new OrchestratorMcpFailure({
         code: "invalid_request",
         message:

@@ -247,6 +247,7 @@ it.live(
           }
         }
         expect(sessions.size).toBe(1);
+        yield* Ref.set(b.descriptor, descriptorOf(b.environmentId, "B"));
         const pngInput = {
           ...route,
           target,
@@ -3944,6 +3945,7 @@ it.live(
           thread_id: string;
         }>`SELECT thread_id FROM orchestration_v2_projection_threads WHERE project_id=${b.project.id}`;
         expect(before, json(lost)).toHaveLength(1);
+        yield* Ref.set(b.descriptor, descriptorOf(b.environmentId, "B"));
         const acceptedId = ThreadId.make(before[0]!.thread_id);
         const first = yield* b.threads.getThreadRecords(acceptedId, ["messages", "runs"]);
         expect(first.messages.filter((message) => message.role === "user")).toHaveLength(1);
@@ -5065,6 +5067,7 @@ it.live(
         expect(external.effects.filter((effect) => effect === "click")).toHaveLength(1);
         const sourceDb = Context.get(a.database, SqlClient.SqlClient);
         const destinationDb = Context.get(b.database, SqlClient.SqlClient);
+        yield* Ref.set(b.descriptor, descriptorOf(b.environmentId, "B"));
         const receiptsBeforeRead = [
           yield* sourceDb`SELECT id,state FROM mcp_request_receipts ORDER BY id`,
           yield* destinationDb`SELECT id,state FROM mcp_request_receipts ORDER BY id`,
@@ -5523,6 +5526,7 @@ it.live(
             destinationBrowser: true,
           },
         );
+        yield* Ref.set(b.descriptor, descriptorOf(b.environmentId, "B"));
         const grant = (yield* b.authority.grants)[0]!;
         yield* b.authority.setGrant({ ...grant, preview: true });
         const opened = yield* nativeCall(a, parent, "preview_open", {

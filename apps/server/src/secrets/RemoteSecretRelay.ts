@@ -1,7 +1,7 @@
 import type { McpScheduledMutationReceipt } from "@t3tools/contracts/mcpRequest";
 import { OrchestratorMcpScheduleTaskInput } from "@t3tools/contracts/orchestratorMcp";
 import { RemoteSecretReceiptQuery } from "@t3tools/contracts/remoteSecret";
-import { requestNamespace } from "../mcp/requestIdentity.ts";
+import { requestGeneration, requestNamespace } from "../mcp/requestIdentity.ts";
 import { requestInputDigest } from "../mcp/McpRequestReceipts.ts";
 import { AuthSessionId, type EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
@@ -96,7 +96,8 @@ const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
     generation: string,
     input?: {
-      authority: import("@t3tools/contracts/peerAuthority").PeerAuthorityEnvelope;
+      authority?: import("@t3tools/contracts/peerAuthority").PeerAuthorityEnvelope;
+      origin?: import("@t3tools/contracts/remoteSecret").RemoteSecretOrigin;
       body: RemoteSecretControl;
     },
   ) =>
@@ -143,20 +144,46 @@ const make = Effect.gen(function* () {
         const link = yield* links.get(destination).pipe(Effect.mapError(unavailable));
         if (Option.isNone(link) || scope.thread === undefined) return yield* denied();
         yield* control(destination, link.value.launchIdentity);
-        const envelope = yield* authority.prepare(
-          scope,
-          destination,
-          link.value.launchIdentity,
-          "remote_secret",
-          remoteSecretIntent(input),
-          limits,
-          undefined,
-          false,
-          true,
-        );
-        const origin = yield* authority.secretOrigin(envelope.recordId);
+        const legacy =
+          (yield* links.resolve(destination).pipe(Effect.mapError(unavailable))).capabilities
+            .peerAuthority === 1;
+        const envelope = legacy
+          ? yield* authority.prepare(
+              scope,
+              destination,
+              link.value.launchIdentity,
+              "remote_secret",
+              remoteSecretIntent(input),
+              limits,
+              undefined,
+              false,
+              true,
+            )
+          : undefined;
+        let origin: import("@t3tools/contracts/remoteSecret").RemoteSecretOrigin;
+        if (envelope !== undefined) origin = yield* authority.secretOrigin(envelope.recordId);
+        else {
+          const [current] = yield* sql<{
+            run_id: import("@t3tools/contracts/baseSchemas").RunId;
+          }>`SELECT r.run_id FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
+            WHERE r.thread_id=${scope.thread.threadId} AND r.status IN ('preparing','starting','running') AND t.deleted_at IS NULL AND t.archived_at IS NULL ORDER BY r.ordinal DESC LIMIT 1`.pipe(
+            Effect.mapError(unavailable),
+          );
+          if (
+            current === undefined ||
+            limits.runtimeMode !== "full-access" ||
+            limits.interactionMode !== "default"
+          )
+            return yield* denied();
+          origin = {
+            threadId: scope.thread.threadId,
+            runId: current.run_id,
+            namespace: requestNamespace(scope),
+            generation: `${requestGeneration(scope)}:${link.value.launchIdentity}`,
+          };
+        }
         const reply = yield* control(destination, link.value.launchIdentity, {
-          authority: envelope,
+          ...(envelope === undefined ? { origin } : { authority: envelope }),
           body: input,
         });
         if (reply === undefined || reply.handle.environmentId !== destination)
@@ -174,7 +201,7 @@ const make = Effect.gen(function* () {
           const attemptId = Hex.encode(
             yield* crypto.randomBytes(16).pipe(Effect.mapError(unavailable)),
           );
-          yield* sql`INSERT INTO remote_secret_obligations (request_id,environment_id,generation,thread_id,run_id,turn_item_id,origin_json,create_json,authority_json,attempt_id,expires_at) VALUES (${reply.handle.requestId},${destination},${link.value.launchIdentity},${scope.thread.threadId},${origin.runId},${turnItemId},${canonicalRequest(origin)},${canonicalRequest(input)},${canonicalRequest(envelope)},${attemptId},${(yield* Clock.currentTimeMillis) + 24 * 60 * 60 * 1000})`.pipe(
+          yield* sql`INSERT INTO remote_secret_obligations (request_id,environment_id,generation,thread_id,run_id,turn_item_id,origin_json,create_json,authority_json,attempt_id,expires_at) VALUES (${reply.handle.requestId},${destination},${link.value.launchIdentity},${scope.thread.threadId},${origin.runId},${turnItemId},${canonicalRequest(origin)},${canonicalRequest(input)},${canonicalRequest(envelope ?? null)},${attemptId},${(yield* Clock.currentTimeMillis) + 24 * 60 * 60 * 1000})`.pipe(
             Effect.mapError(unavailable),
           );
         }
@@ -208,7 +235,10 @@ const make = Effect.gen(function* () {
         body,
       );
       const reply = yield* control(row.environment_id, row.generation, {
-        authority: envelope,
+        ...((yield* links.resolve(row.environment_id).pipe(Effect.mapError(unavailable)))
+          .capabilities.peerAuthority === 1
+          ? { authority: envelope }
+          : {}),
         body,
       });
       if (

@@ -14920,26 +14920,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
         if (recorded.length > 0) return;
       } else if (prior[0] !== undefined) {
-        let acceptedAttachment = false;
-        if (
+        const acceptedAttachment =
           prior[0].thread_id === null &&
           remote.threadId !== undefined &&
-          remote.launchStarted === true
-        ) {
-          // Forwarding registers the authenticated original launch receipt's pair
-          // before attachment. A projection's new child id alone is not proof.
-          const tables =
-            yield* forkSql`SELECT name FROM sqlite_master WHERE type='table' AND name IN ('peer_return_pairs','peer_authority_records')`.pipe(
-              mapDispatchError(command),
-            );
-          if (tables.length === 2) {
-            const pair =
-              yield* forkSql`SELECT pair.task_id FROM peer_return_pairs AS pair JOIN peer_authority_records AS owner ON owner.id=pair.record_id WHERE pair.task_id=${task.id} AND json_extract(pair.pair_json,'$.parentThreadId')=${command.parentThreadId} AND json_extract(pair.pair_json,'$.parentEnvironmentId')=json_extract(owner.record_json,'$.envelope.environmentId') AND json_extract(pair.pair_json,'$.childEnvironmentId')=${remote.environmentId} AND json_extract(pair.pair_json,'$.childThreadId')=${remote.threadId} AND json_extract(owner.record_json,'$.sessionId') IS NULL AND json_extract(owner.record_json,'$.localThreadId')=${command.parentThreadId} AND json_extract(owner.record_json,'$.tool')='t3_thread_launch' AND json_extract(owner.record_json,'$.peer.environmentId')=${remote.environmentId} AND json_extract(owner.record_json,'$.peer.generation')=${prior[0].generation}`.pipe(
-                mapDispatchError(command),
-              );
-            acceptedAttachment = pair.length === 1;
-          }
-        }
+          remote.launchStarted === true &&
+          (yield* forkSql<{
+            thread_id: string;
+          }>`SELECT json_extract(payload_json,'$.remoteChild.threadId') AS thread_id
+           FROM ${threadEvents} AND stream_id=${command.parentThreadId} AND event_type='subagent.updated'
+           AND json_extract(payload_json,'$.id')=${task.id} AND json_extract(payload_json,'$.remoteChild.threadId') IS NOT NULL
+           ORDER BY sequence LIMIT 1`.pipe(mapDispatchError(command)))[0]?.thread_id ===
+            remote.threadId;
         if (
           prior[0].reason !== (command.stop.reason ?? null) ||
           prior[0].environment_id !== remote.environmentId ||

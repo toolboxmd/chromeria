@@ -38,7 +38,8 @@ const unavailable = () =>
  */
 const initiatingThread = (scope: McpInvocationContext.McpInvocationScope) => {
   const sender = scope.client?.senderThread;
-  const peer = interactiveAuthority(scope.authority)?.peer.environmentId;
+  const peer =
+    scope.peer?.environmentId ?? interactiveAuthority(scope.authority)?.peer.environmentId;
   return sender !== undefined && peer !== undefined && sender.environmentId === peer
     ? sender.threadId
     : null;
@@ -197,7 +198,10 @@ const make = Effect.gen(function* () {
     const entry = {
       side: "export" as const,
       environmentId: scope.environmentId,
-      peerEnvironmentId: interactiveAuthority(scope.authority)?.peer.environmentId ?? null,
+      peerEnvironmentId:
+        scope.peer?.environmentId ??
+        interactiveAuthority(scope.authority)?.peer.environmentId ??
+        null,
       threadId: initiatingThread(scope),
       profileId: input.profileId,
       sourceProfileId: input.profileId,

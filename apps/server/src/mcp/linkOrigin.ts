@@ -37,7 +37,10 @@ export const callerLinkOrigin = (
         : inherited?.sessionId === id
           ? inherited.access
           : record?.ceiling.runtimeMode;
-    return record?.ceiling.resourceScope === "created-work" && access === "full-access"
+    return (record?.ceiling.resourceScope === "created-work" ||
+      record?.ceiling.onward === false ||
+      caller.scope.peer?.restricted) &&
+      access === "full-access"
       ? undefined
       : access;
   };
@@ -55,6 +58,7 @@ export const callerLinkOrigin = (
       sessionId: wire.sessionId,
       label: wire.peer.environmentId,
       access: accessFor(wire.sessionId),
+      requestGeneration: wire.envelope.requestOwner?.generation ?? wire.peer.generation,
     };
   // A thread its user here adopted acts as this environment's own.
   const threadOrigin =
@@ -66,6 +70,12 @@ export const callerLinkOrigin = (
           sessionId: caller.scope.client.sessionId,
           label: caller.scope.client.label,
           access: accessFor(caller.scope.client.sessionId),
+          ...(caller.scope.peer === undefined
+            ? {}
+            : {
+                requestGeneration:
+                  caller.scope.requestOwner?.generation ?? caller.scope.peer.generation,
+              }),
         }
       : undefined)
   );
@@ -106,13 +116,10 @@ export const assertSameLink = Effect.fn("linkOrigin.assertSameLink")(function* <
     return;
   }
   const origin = callerLinkOrigin(caller);
-  // Standalone legacy consumers have no durable modern authority service.
-  // A modern record must never fall back to one copied linkOrigin.
   if (
-    caller.scope.authority === undefined &&
-    (origin === undefined ||
-      (!("schedule" in target) && directFullAccessPeer(caller)) ||
-      target.linkOrigin?.sessionId === origin.sessionId)
+    origin === undefined ||
+    !linkOriginIsFenced(origin) ||
+    target.linkOrigin?.sessionId === origin.sessionId
   )
     return;
   return yield* new OrchestratorMcpFailure({
@@ -188,7 +195,7 @@ export const assertNotLinked = (
         return;
     } else if (
       caller.scope.authority === undefined &&
-      (origin === undefined || directFullAccessPeer(caller))
+      (origin === undefined || !linkOriginIsFenced(origin))
     )
       return;
     return yield* new OrchestratorMcpFailure({

@@ -1,3 +1,4 @@
+import * as AuthSessions from "./persistence/AuthSessions.ts";
 import * as RemoteSecretRequests from "./secrets/RemoteSecretRequests.ts";
 import * as RemoteSecretRelay from "./secrets/RemoteSecretRelay.ts";
 import * as BrowserCookieMirror from "./preview/BrowserCookieMirror.ts";
@@ -1608,7 +1609,11 @@ export const layerApplication = Layer.unwrap(
     const layerServerWithRemote = layerServerApplication.pipe(
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       // The authenticated transport requires the runtime's real lifecycle dependencies.
-      Layer.provide(PendingRequestService.layer),
+      Layer.provide(
+        PendingRequestService.layer.pipe(
+          Layer.provide(AuthSessions.layer.pipe(Layer.provide(layerPersistence))),
+        ),
+      ),
       Layer.provide(PeerTaskLifecycle.layer),
       // Fork: places agents' unnamed worktree delegations on linked machines.
       Layer.provide(DelegationPlacement.layer),

@@ -1,5 +1,5 @@
+import { peerRequestOwner } from "./requestIdentity.ts";
 import { latestPrRemoval } from "../orchestration-v2/selectedPrRemoval.ts";
-import { interactiveAuthority } from "../peer/PeerAuthorityRecord.ts";
 import * as SqlError from "effect/sql/SqlError";
 import { CommandId } from "@t3tools/contracts/baseSchemas";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
@@ -565,8 +565,7 @@ export const ownedSqlMutation = Effect.fn("McpRequestReceipts.ownedSqlMutation")
   if (
     identity === undefined ||
     Option.isNone(scope) ||
-    (scope.value.client?.linked === true &&
-      interactiveAuthority(scope.value.authority)?.envelope.requestOwner === undefined)
+    (scope.value.client?.linked === true && peerRequestOwner(scope.value) === undefined)
   )
     return yield* perform;
   const receipts = yield* Effect.serviceOption(McpRequestReceipts);

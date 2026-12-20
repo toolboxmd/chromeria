@@ -10,36 +10,71 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { PeerAuthority } from "../peer/PeerAuthority.ts";
+import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 
 import { clientModeCeiling, intersectModes } from "../mcp/McpInvocationContext.ts";
 import { readThread, unavailable, type Caller } from "../mcp/threadAccess.ts";
 
-/** Verified subagent ancestry uses local edges and authenticated delegation pairs. */
+// Only native subagent edges connect a local descendant to the returned remote job.
+export const pendingRoot = Effect.fn("childThreads.pendingRoot")(function* (
+  threads: Caller["threads"],
+  targetId: ThreadId,
+  callerId?: ThreadId,
+) {
+  const seen = new Set<ThreadId>();
+  let id = targetId;
+  while (!seen.has(id) && seen.size < 256) {
+    seen.add(id);
+    const shell = yield* threads.getThreadShell(id);
+    if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) return;
+    if (
+      shell.id === callerId ||
+      shell.lineage.relationshipToParent !== "subagent" ||
+      shell.lineage.parentThreadId === null
+    )
+      return shell;
+    id = shell.lineage.parentThreadId;
+  }
+}, Effect.mapError(unavailable));
+
 export const isCallerAncestor = Effect.fn("childThreads.isCallerAncestor")(function* (
   context: Caller,
   targetId: ThreadId,
 ) {
-  const authority = yield* Effect.serviceOption(PeerAuthority);
-  if (Option.isSome(authority))
-    return (yield* authority.value.pendingActor(context.scope, targetId)) !== undefined;
-  if (context.caller === undefined || context.caller.id === targetId) return false;
-  const seen = new Set<ThreadId>();
-  let id = targetId;
-  while (!seen.has(id)) {
-    seen.add(id);
-    const shell = yield* context.threads.getThreadShell(id).pipe(Effect.mapError(unavailable));
+  const client = context.scope.client;
+  const sender = client?.linked ? client.senderThread : undefined;
+  const local = sender === undefined ? context.caller?.id : undefined;
+  if (local === targetId) return false;
+  const root = yield* pendingRoot(context.threads, targetId, local);
+  if (root === undefined) return false;
+  if (root.id === local) return true;
+  const parent = root.delegatedFrom;
+  if (client?.linked) {
     if (
-      shell === null ||
-      shell.lineage.relationshipToParent !== "subagent" ||
-      shell.lineage.parentThreadId === null
+      sender !== undefined &&
+      root.linkOrigin?.sessionId === client.sessionId &&
+      parent?.environmentId === sender.environmentId &&
+      parent.threadId === sender.threadId
     )
-      return false;
-    if (shell.lineage.parentThreadId === context.caller.id) return true;
-    id = shell.lineage.parentThreadId;
+      return true;
+    // v1 clients omitted the sender, or named an ancestor above the delegating thread.
+    if (context.scope.authority === undefined) return false;
+    const authority = yield* Effect.serviceOption(PeerAuthority);
+    return (
+      Option.isSome(authority) &&
+      (yield* authority.value.pendingActor(context.scope, targetId)) !== undefined
+    );
   }
-  return false;
+  if (local === undefined || parent === undefined) return false;
+  const { subagents } = yield* context.threads
+    .getThreadRecords(local, ["subagents"], { delegationEdgesOnly: true })
+    .pipe(Effect.mapError(unavailable));
+  return subagents.some(
+    (t) =>
+      t.remoteChild?.environmentId === parent.environmentId &&
+      t.remoteChild.threadId === parent.threadId,
+  );
 });
 
 /**
@@ -193,4 +228,42 @@ export const readPendingRequest = Effect.fn("childThreads.readPendingRequest")(f
     answerer,
     ...("revision" in snapshot ? { revision: snapshot.revision } : {}),
   };
+});
+
+// Resolve only real native subagent edges below this root. No foreign local shell.
+export const pendingSubtree = Effect.fn("PendingRequestService.subtree")(function* (
+  threads: Caller["threads"],
+  root: ThreadId,
+) {
+  const queue = [root];
+  const seen = new Set<ThreadId>();
+  const tasks: Array<import("@t3tools/contracts/orchestrationV2").OrchestrationV2Subagent> = [];
+  for (const id of queue) {
+    if (seen.has(id)) continue;
+    if (seen.size >= 256) return yield* unavailable();
+    seen.add(id);
+    const records = yield* threads
+      .getThreadRecords(id, ["subagents"], { delegationEdgesOnly: true })
+      .pipe(Effect.mapError(unavailable));
+    if (records.thread.deletedAt !== null || records.thread.archivedAt !== null) continue;
+    for (const task of records.subagents) {
+      if (
+        task.origin !== "app_owned" ||
+        task.completionDelivery?.state === "disposed" ||
+        ["cancelled", "interrupted"].includes(task.status)
+      )
+        continue;
+      if (task.childThreadId !== null) {
+        const child = yield* threads
+          .getThreadShell(task.childThreadId)
+          .pipe(Effect.mapError(unavailable));
+        if (
+          child?.lineage.relationshipToParent === "subagent" &&
+          child.lineage.parentThreadId === id
+        )
+          queue.push(task.childThreadId);
+      } else if (task.remoteChild?.threadId !== undefined) tasks.push(task);
+    }
+  }
+  return { seen, tasks };
 });

@@ -137,7 +137,7 @@ it.live(
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-const pair = (id: string) =>
+const pair = (id: string, legacy = true) =>
   Effect.gen(function* () {
     const options = {
       remoteSecrets: true,
@@ -145,7 +145,11 @@ const pair = (id: string) =>
       attachmentRequests: true,
       ownerWorkspace: yield* automationWorkspace,
     };
-    const b = yield* makeNode(descriptorOf(`${id}-b`, "B", { peerAuthority: 1 }), "disk", options);
+    const b = yield* makeNode(
+      descriptorOf(`${id}-b`, "B", legacy ? { peerAuthority: 1 } : {}),
+      "disk",
+      options,
+    );
     const a = yield* makeNode(descriptorOf(`${id}-a`, "A", { peerAuthority: 1 }), "disk", options);
     yield* linkTo(a.links, b, "full-access");
     const link = Option.getOrThrow(yield* a.links.get(b.environmentId));
@@ -266,7 +270,7 @@ it.live.each([false, true])(
   (loseReply) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { a, b, parent } = yield* pair("secret385-private");
+        const { a, b, parent } = yield* pair("secret385-private", false);
         const reply = yield* nativeCall(a, parent, "request_secret", {
           environmentId: b.environmentId,
           projectId: b.project.id,
@@ -677,9 +681,9 @@ it.live(
           yield* sql`SELECT request_id FROM remote_secret_requests WHERE status='saved'`,
         ).toHaveLength(1);
         yield* endRun(setup.a, setup.parent, "secret385-retirement-run-ended");
-        if (setup.peers.drainAutomationDisables === undefined)
+        if (setup.peers.drainSecretRetirements === undefined)
           return yield* Effect.die("Missing native retirement drain");
-        yield* setup.peers.drainAutomationDisables;
+        yield* setup.peers.drainSecretRetirements;
         expect(
           yield* sql`SELECT request_id FROM remote_secret_requests WHERE request_id=${saved.handle.requestId} AND status='retired'`,
         ).toHaveLength(1);
@@ -723,9 +727,9 @@ it.live(
           ),
         ).pipe(Layer.provide(FetchHttpClient.layer));
         const unavailable = yield* a.reconstructAutomationWith(unavailableTransport);
-        if (unavailable.peers.drainAutomationDisables === undefined)
+        if (unavailable.peers.drainSecretRetirements === undefined)
           return yield* Effect.die("Missing reconstructed native retirement owner");
-        yield* unavailable.peers.drainAutomationDisables;
+        yield* unavailable.peers.drainSecretRetirements;
         expect(
           yield* source`SELECT request_id FROM remote_secret_obligations WHERE pending=1 AND ack_json IS NULL`,
         ).toHaveLength(1);
@@ -753,9 +757,9 @@ it.live(
         });
         const current = yield* saveRequest({ ...setup, link: nextLink }, "new-generation");
         const restarted = yield* a.reconstructAutomation;
-        if (restarted.peers.drainAutomationDisables === undefined)
+        if (restarted.peers.drainSecretRetirements === undefined)
           return yield* Effect.die("Missing restarted retirement owner");
-        yield* restarted.peers.drainAutomationDisables;
+        yield* restarted.peers.drainSecretRetirements;
         expect(
           yield* source`SELECT request_id FROM remote_secret_obligations WHERE request_id=${old.handle.requestId} AND ack_json IS NOT NULL`,
         ).toHaveLength(1);
@@ -1055,9 +1059,9 @@ it.live.each(["grant", "link-expiry"] as const)(
         } else {
           const source = Context.get(setup.a.database, SqlClient.SqlClient);
           yield* source`UPDATE peer_environment_links SET expires_at='2000-01-01T00:00:00.000Z'`;
-          if (setup.peers.drainAutomationDisables === undefined)
+          if (setup.peers.drainSecretRetirements === undefined)
             return yield* Effect.die("Missing native drain");
-          yield* setup.peers.drainAutomationDisables;
+          yield* setup.peers.drainSecretRetirements;
           expect(
             yield* source`SELECT request_id FROM remote_secret_obligations WHERE ack_json IS NOT NULL`,
           ).toHaveLength(1);
@@ -1108,9 +1112,9 @@ it.live.each(["grant", "source-exit"] as const)(
         yield* Deferred.succeed(setup.b.releaseSecretPublication, undefined);
         expect((yield* Fiber.join(answer)).exit?._tag).toBe("Failure");
         expect((yield* Fiber.join(consumer)).isError).toBe(true);
-        if (setup.peers.drainAutomationDisables === undefined)
+        if (setup.peers.drainSecretRetirements === undefined)
           return yield* Effect.die("Missing recovery owner");
-        yield* setup.peers.drainAutomationDisables;
+        yield* setup.peers.drainSecretRetirements;
         yield* Option.getOrThrow(
           Context.getOption(setup.b.secretOwners, RemoteSecretRequests.RemoteSecretRequests),
         ).reconcile;
@@ -1224,9 +1228,9 @@ it.live(
         expect((yield* nativeCall(setup.a, setup.parent, "schedule_task", input)).isError).toBe(
           true,
         );
-        if (setup.peers.drainAutomationDisables === undefined)
+        if (setup.peers.drainSecretRetirements === undefined)
           return yield* Effect.die("Missing native drain");
-        yield* setup.peers.drainAutomationDisables;
+        yield* setup.peers.drainSecretRetirements;
         expect(
           yield* sql`SELECT request_id FROM remote_secret_requests WHERE status='retired'`,
         ).toHaveLength(1);
@@ -1769,9 +1773,9 @@ it.live.each(["timeout", "aborted"] as const)(
           expect(
             yield* source`SELECT request_id FROM remote_secret_obligations WHERE pending=1 AND ack_json IS NULL`,
           ).toHaveLength(1);
-          if (setup.peers.drainAutomationDisables === undefined)
+          if (setup.peers.drainSecretRetirements === undefined)
             return yield* Effect.die("Missing native retirement drain");
-          yield* setup.peers.drainAutomationDisables;
+          yield* setup.peers.drainSecretRetirements;
           expect(
             yield* source`SELECT request_id FROM remote_secret_obligations WHERE pending=1 AND ack_json IS NOT NULL`,
           ).toHaveLength(1);
