@@ -1,0 +1,33 @@
+import { describe, expect, it } from "vite-plus/test";
+import { markdownToPlainText } from "./markdownPlainText.ts";
+
+describe("markdownToPlainText", () => {
+  it.each([
+    ["quote markers", "> Dear Sir,\n>\n> Thank you.", "Dear Sir,\n\nThank you."],
+    ["nested quotes", "> outer\n>\n> > inner\n> > more", "outer\n\ninner\nmore"],
+    ["emphasis", "**bold**, *italic*, _also_ and ~~gone~~", "bold, italic, also and gone"],
+    ["headings", "# Title\n\n## Sub\n\nBody", "Title\n\nSub\n\nBody"],
+    ["inline code", "Run `vp i` now", "Run vp i now"],
+    [
+      "links",
+      "See [the docs](https://example.com) or <https://t3.codes>",
+      "See the docs or https://t3.codes",
+    ],
+    ["escapes", "1\\. not a list \\*literal\\*", "1. not a list *literal*"],
+    ["images", "![a cat](cat.png)", "a cat"],
+    ["fenced code", "```ts\nconst a = 1;\n```", "const a = 1;"],
+    [
+      "unordered lists",
+      "- one\n- **two**\n  - nested\n- three",
+      "- one\n- two\n  - nested\n- three",
+    ],
+    ["ordered lists", "3. first\n4. second", "3. first\n4. second"],
+    ["task lists", "- [x] done\n- [ ] open", "- [x] done\n- [ ] open"],
+    ["alerts", "> [!NOTE]\n> Remember this.", "Remember this."],
+    ["thematic breaks", "Above\n\n---\n\nBelow", "Above\n\nBelow"],
+    ["tables", "| a | b |\n| - | - |\n| 1 | **2** |", "a\tb\n1\t2"],
+    ["hard breaks", "line one  \nline two", "line one\nline two"],
+  ])("strips %s", (_name, markdown, expected) => {
+    expect(markdownToPlainText(markdown)).toBe(expected);
+  });
+});

@@ -262,6 +262,7 @@ import {
   type MediaVideoPreviewSource,
 } from "../../lib/videoPreviewSource";
 import { CopyTextButton } from "./CopyTextButton";
+import { MessageCopyMenuButton } from "./MessageCopyMenuButton";
 import { Menu } from "../../components/ui/Menu";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 import { useBarInset, useContentTopInset } from "../../components/ui/useBarInset";
@@ -2399,8 +2400,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
         <View className="mt-1 flex-row items-center gap-1">
           {!isNoReplyNote && assistantText.trim().length > 0 ? (
             <>
-              <CopyTextButton
-                accessibilityLabel={m(msg("Copy message"))}
+              <MessageCopyMenuButton
                 text={assistantText}
                 onBeforeCopy={props.onCancelPendingWorkRowCopy}
                 tintColor={iconSubtleColor}
@@ -2745,8 +2745,7 @@ function renderFeedEntryRow(
         </MarkdownImageAvailableWidthContext>
         {entry.text.trim().length > 0 ? (
           <View className="mt-1 flex-row items-center gap-1">
-            <CopyTextButton
-              accessibilityLabel={m(msg("Copy message"))}
+            <MessageCopyMenuButton
               text={entry.text}
               onBeforeCopy={props.onCancelPendingWorkRowCopy}
               tintColor={iconSubtleColor}

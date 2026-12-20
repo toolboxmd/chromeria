@@ -12876,6 +12876,7 @@
   ],
   "22061afc7cad5f74": "Address of the page your browser opened",
   "8aecbd38f1facf71": "Approve access in your browser. It then opens a page that may not load: copy that page's address and paste it here.",
+  "014e7a5886cba21f": "Copy as plain text",
   "4740c38b2edd194d": "Read only. These subagents cannot take messages.",
   "5a0125dd9241cdec": "Loading…",
   "292cccd1075abd6e": "The provider has no record of which subagents this call started.",
