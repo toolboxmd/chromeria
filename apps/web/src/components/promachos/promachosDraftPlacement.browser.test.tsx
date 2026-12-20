@@ -127,7 +127,11 @@ it("opens Code outside the home in the most recent available project", () => {
     connectedEnvironmentIds: [local],
   };
   expect(pickCodeLanding(input, refs)).toBe(recent);
+  expect(pickCodeLanding({ ...input, projects: [home, archived, offline] }, refs)).toBe(home);
   expect(pickCodeLanding({ ...input, connectedEnvironmentIds: [] }, refs)).toBe(offline);
   expect(pickCodeLanding({ ...input, projects: [archived] }, refs)).toBeNull();
   expect(pickCodeLanding({ ...input, projects: [home] }, refs)).toBe(home);
+  expect(pickCodeLanding({ ...input, projects: [home], connectedEnvironmentIds: [] }, refs)).toBe(
+    home,
+  );
 });

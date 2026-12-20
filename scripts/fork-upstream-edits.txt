@@ -398,6 +398,7 @@ apps/server/src/cli/browser.test.ts
 apps/server/src/cli/browser.ts
 apps/web/src/authBootstrap.test.ts
 apps/web/src/routes/__root.tsx
+apps/web/src/homeDraft.ts
 apps/web/src/routes/_chat.index.tsx
 apps/web/src/routes/_chat.tsx
 apps/web/src/routes/pair.tsx
