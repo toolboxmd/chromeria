@@ -1,6 +1,8 @@
 import {
   DEFAULT_PRISM_LANE,
   PRISM_ROLE_LABELS,
+  type PrismLane,
+  type PrismRole,
   type ScheduledTaskPrismRole,
   isEveryWeekday,
   type ScheduledTask,
@@ -38,6 +40,43 @@ export function prismRoleLabel(prismRole: ScheduledTaskPrismRole, resolve: M = m
   if (prismRole.role !== "worker") return resolve(msg`Prism · ${{ role }}`);
   const lane = resolve(workerLanes[prismRole.lane ?? DEFAULT_PRISM_LANE]);
   return resolve(msg`Prism · ${{ role }} (${{ lane }})`);
+}
+
+export const prismLaneLabel = (lane: PrismLane, resolve: M = mSource) => resolve(workerLanes[lane]);
+
+/** What a new fresh-thread agent task runs with on a server that offers Prism roles. */
+export const DEFAULT_SCHEDULED_TASK_PRISM_ROLE: ScheduledTaskPrismRole = {
+  role: "worker",
+  lane: DEFAULT_PRISM_LANE,
+};
+
+/** Only the worker has lanes: picking it keeps or defaults one, picking another role drops it. */
+export const withPrismRole = (
+  current: ScheduledTaskPrismRole | null,
+  role: PrismRole,
+): ScheduledTaskPrismRole =>
+  role === "worker" ? { role, lane: current?.lane ?? DEFAULT_PRISM_LANE } : { role };
+
+/**
+ * The `prismRole` a Settings save sends, spread into the upsert. Omitted, the server keeps the
+ * stored role. A bound run uses its thread's model, so a new or newly bound thread clears the
+ * role, which also lifts a Writer or Worker UI role the server refuses on a bound thread. An
+ * already bound task keeps a role it gained before binding.
+ */
+export function scheduledTaskPrismRoleField(input: {
+  readonly offersPrismRoles: boolean;
+  readonly commandTask: boolean;
+  readonly creating: boolean;
+  /** Null while unbound. */
+  readonly threadId: string | null;
+  readonly savedThreadId: string | null;
+  readonly prismRole: ScheduledTaskPrismRole | null;
+}): { readonly prismRole?: ScheduledTaskPrismRole | null } {
+  if (!input.offersPrismRoles || input.commandTask) return {};
+  if (input.threadId === null) return { prismRole: input.prismRole };
+  if (input.creating || input.threadId !== input.savedThreadId || input.prismRole === null)
+    return { prismRole: null };
+  return {};
 }
 
 const WEEKDAYS = [

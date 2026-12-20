@@ -14,6 +14,8 @@ import {
   outcomeCheckLabel,
   prismRoleLabel,
   scheduledTaskFrequency,
+  scheduledTaskPrismRoleField,
+  withPrismRole,
   scheduledTaskFrequencyGroups,
   scheduledTaskRunsStale,
   scheduledTaskRunViews,
@@ -26,6 +28,43 @@ describe("fork schedule labels", () => {
     expect(prismRoleLabel({ role: "worker" })).toBe("Prism · Worker (Medium)");
     expect(prismRoleLabel({ role: "worker", lane: "ui" })).toBe("Prism · Worker (UI)");
     expect(prismRoleLabel({ role: "computer-use" })).toBe("Prism · Computer use");
+  });
+
+  it("keeps a lane only on the worker when the role changes", () => {
+    expect(withPrismRole(null, "worker")).toEqual({ role: "worker", lane: "medium" });
+    expect(withPrismRole({ role: "worker", lane: "hard" }, "writer")).toEqual({ role: "writer" });
+    expect(withPrismRole({ role: "worker", lane: "ui" }, "worker")).toEqual({
+      role: "worker",
+      lane: "ui",
+    });
+  });
+
+  it("sends a Settings save's Prism role only where the server should change it", () => {
+    const writer = { role: "writer" } as const;
+    const base = {
+      offersPrismRoles: true,
+      commandTask: false,
+      creating: false,
+      threadId: null,
+      savedThreadId: null,
+      prismRole: writer,
+    };
+    const cases = [
+      [{ creating: true }, { prismRole: writer }],
+      [{ creating: true, prismRole: null }, { prismRole: null }],
+      [{ creating: true, threadId: "t1" }, { prismRole: null }],
+      // Binding an unbound Writer task, with or without Fixed model, lifts the role.
+      [{ threadId: "t1" }, { prismRole: null }],
+      [{ threadId: "t1", prismRole: null }, { prismRole: null }],
+      [{ threadId: "t2", savedThreadId: "t1" }, { prismRole: null }],
+      // A task bound after its first run keeps its role.
+      [{ threadId: "t1", savedThreadId: "t1" }, {}],
+      [{ threadId: "t1", savedThreadId: "t1", prismRole: null }, { prismRole: null }],
+      [{ commandTask: true }, {}],
+      [{ offersPrismRoles: false, creating: true }, {}],
+    ] as const;
+    for (const [overrides, expected] of cases)
+      expect(scheduledTaskPrismRoleField({ ...base, ...overrides })).toEqual(expected);
   });
 
   it("show a one-shot's instant in the viewer's zone", () => {

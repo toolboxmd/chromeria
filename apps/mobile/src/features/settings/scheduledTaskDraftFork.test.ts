@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { scheduleDraftForTask, scheduleFromDraft } from "./scheduledTaskDraft";
+import {
+  createDraft,
+  hasScheduledTaskDraftChanges,
+  scheduleDraftForTask,
+  scheduleFromDraft,
+} from "./scheduledTaskDraft";
 
 /** Fork: the mobile editor never edits or converts a fork schedule. */
 describe("fork scheduled triggers", () => {
@@ -22,5 +27,18 @@ describe("fork scheduled triggers", () => {
     expect(scheduleFromDraft({ ...draft, timeOfDay: "07:30", intervalMinutes: "5" })).toEqual(
       schedule,
     );
+  });
+});
+
+describe("Prism role drafts", () => {
+  it("starts new tasks on Worker (Medium) and counts a role or lane change as an edit", () => {
+    const draft = createDraft(null, null);
+    expect(draft.prismRole).toEqual({ role: "worker", lane: "medium" });
+    const changed = (prismRole: typeof draft.prismRole) =>
+      hasScheduledTaskDraftChanges(draft, { ...draft, prismRole });
+    expect(changed({ role: "worker", lane: "medium" })).toBe(false);
+    expect(changed({ role: "worker", lane: "hard" })).toBe(true);
+    expect(changed({ role: "planner" })).toBe(true);
+    expect(changed(null)).toBe(true);
   });
 });

@@ -1,27 +1,38 @@
 import { useAtomValue } from "@effect/atom-react";
 import { connectionStatusTitle } from "@t3tools/client-runtime/connection";
 import {
+  DEFAULT_SCHEDULED_TASK_PRISM_ROLE,
   forkScheduleLabel,
   forkTaskSummary,
+  prismLaneLabel,
+  prismRoleLabel,
+  withPrismRole,
   scheduledTaskEntryKey,
   scheduledTaskSections,
   uniqueMachineLabels,
 } from "@t3tools/client-runtime/scheduled-task-fork";
 import {
   type EnvironmentId,
+  PRISM_ROLE_LABELS,
+  PrismLane,
+  PrismRole,
   type ProjectId,
   resolveEnvironmentMachineKind,
   type ScheduledTask,
   type ScheduledTaskForkSchedule,
+  type ScheduledTaskPrismRole,
 } from "@t3tools/contracts";
+import type { MenuAction } from "@react-native-menu/menu";
+import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { msg, T, useGT, useMessages, Var } from "gt-react-native";
-import { Fragment, type ReactNode, useState } from "react";
+import { type ComponentType, Fragment, type ReactNode, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 
 import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSymbol";
 import { AppText } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
+import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import type { MessageResolver } from "../../i18n/messages";
 import type { EnvironmentPresentation } from "../../state/environments";
 import { formatEnvironmentQueryError } from "../../state/query";
@@ -31,8 +42,8 @@ import { ScheduledTaskRuns } from "./ScheduledTaskRuns";
 
 /**
  * Fork: the mobile scheduled task screens' view of
- * one-shot triggers, fixed_time's fork fields, outcome checks and command tasks.
- * They are read-only here.
+ * one-shot triggers, fixed_time's fork fields, outcome checks and command tasks, which are
+ * read-only here, and a fresh thread's Prism role, which is edited here.
  */
 export { forkScheduleLabel };
 export { useAbandonReport } from "./spectrumReportAction";
@@ -40,11 +51,122 @@ export { useAbandonReport } from "./spectrumReportAction";
 /** A fork task's one-line state: its check verdict or its command's last result. */
 export function ForkTaskSummaryText({ task }: { readonly task: ScheduledTask }) {
   const messages = useMessages();
-  const summary = forkTaskSummary(task, messages);
-  return summary === null ? null : (
+  const parts = [
+    task.prismRole !== undefined && task.command === undefined
+      ? prismRoleLabel(task.prismRole, messages)
+      : null,
+    forkTaskSummary(task, messages),
+  ].filter((part) => part !== null);
+  return parts.length === 0 ? null : (
     <Text className="text-sm text-foreground-muted" numberOfLines={2}>
-      {summary}
+      {parts.join(" · ")}
     </Text>
+  );
+}
+
+// A product name, so it stays English.
+const PRISM = "Prism";
+const isPrismRole = Schema.is(PrismRole);
+const isPrismLane = Schema.is(PrismLane);
+
+/** Restricted kits never fall back to the environment's default model. */
+const fallsBackWhenEmpty = (prismRole: ScheduledTaskPrismRole) =>
+  prismRole.role !== "writer" && !(prismRole.role === "worker" && prismRole.lane === "ui");
+
+/**
+ * A fresh-thread task's choice between a Prism role, which picks each run's model, and the fixed
+ * model row below it. Switching back to Prism restores the last role chosen.
+ */
+export function PrismModelRows({
+  prismRole,
+  disabled,
+  onChange,
+  SelectRow,
+}: {
+  readonly prismRole: ScheduledTaskPrismRole | null;
+  readonly disabled: boolean;
+  readonly onChange: (prismRole: ScheduledTaskPrismRole | null) => void;
+  readonly SelectRow: ComponentType<{
+    readonly label: string;
+    readonly value: string;
+    readonly actions: MenuAction[];
+    readonly onSelect: (id: string) => void;
+    readonly borderTop?: boolean;
+  }>;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const [lastPrismRole, setLastPrismRole] = useState(
+    prismRole ?? DEFAULT_SCHEDULED_TASK_PRISM_ROLE,
+  );
+  const choose = (next: ScheduledTaskPrismRole) => {
+    setLastPrismRole(next);
+    onChange(next);
+  };
+  const lane = prismRole?.lane ?? "medium";
+  return (
+    <>
+      <View className="border-t border-border-subtle px-4 py-3">
+        <SegmentedControl
+          variant="card"
+          options={[
+            { value: "prism", label: PRISM },
+            { value: "fixed", label: gt`Fixed model` },
+          ]}
+          selected={prismRole === null ? "fixed" : "prism"}
+          onSelect={(choice) => {
+            if (disabled) return;
+            if (choice === "prism" && prismRole === null) onChange(lastPrismRole);
+            if (choice === "fixed" && prismRole !== null) onChange(null);
+          }}
+        />
+      </View>
+      {prismRole === null ? null : (
+        <>
+          <SelectRow
+            label={gt`Prism role`}
+            borderTop
+            value={PRISM_ROLE_LABELS[prismRole.role]}
+            actions={
+              disabled
+                ? []
+                : PrismRole.literals.map((role) => ({
+                    id: role,
+                    title: PRISM_ROLE_LABELS[role],
+                    state: role === prismRole.role ? "on" : undefined,
+                  }))
+            }
+            onSelect={(role) => {
+              if (isPrismRole(role)) choose(withPrismRole(prismRole, role));
+            }}
+          />
+          {prismRole.role === "worker" ? (
+            <SelectRow
+              label={gt`Worker lane`}
+              borderTop
+              value={prismLaneLabel(lane, messages)}
+              actions={
+                disabled
+                  ? []
+                  : PrismLane.literals.map((option) => ({
+                      id: option,
+                      title: prismLaneLabel(option, messages),
+                      state: option === lane ? "on" : undefined,
+                    }))
+              }
+              onSelect={(option) => {
+                if (isPrismLane(option)) choose({ role: "worker", lane: option });
+              }}
+            />
+          ) : null}
+          <Text className="px-4 pb-3 text-sm text-foreground-muted">
+            {fallsBackWhenEmpty(prismRole)
+              ? gt`Prism picks each run's model from this role's kit, or the environment's default model while the kit is empty.`
+              : gt`Prism picks each run's model from this role's kit. Runs fail while the kit is empty.`}
+          </Text>
+        </>
+      )}
+    </>
   );
 }
 
