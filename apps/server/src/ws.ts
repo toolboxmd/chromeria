@@ -3214,6 +3214,24 @@ export const layerOrchestrationDispatchWsRpc = (options: {
   OrchestrationDispatchWsRpcGroup.toLayer(
     Effect.gen(function* () {
       const { currentSession, clientAnalyticsProps: originProps } = options;
+      const provenance = (
+        command: OrchestrationV2Command,
+      ): ThreadManagementService.ThreadManagementProvenance => {
+        if (command.type === "message.dispatch") {
+          // CLI sessions are issued as bots even with a custom subject. A phone can run either client.
+          return currentSession.deviceType === "bot"
+            ? { createdBy: "agent", creationSource: "server" }
+            : {
+                createdBy: "user",
+                creationSource: command.creationSource === "mobile" ? "mobile" : "web",
+              };
+        }
+        return {
+          createdBy: "user",
+          creationSource:
+            ("creationSource" in command ? command.creationSource : undefined) ?? "web",
+        };
+      };
       const intakeContext = yield* Effect.context<
         | ThreadManagementService.ThreadManagementService
         | ThreadLaunchService.ThreadLaunchService
@@ -3281,12 +3299,10 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                   (command.type === "prepared-run.retry"
                     ? threadLaunch.retryPreparation(command)
                     : dispatchAsSessionPerson(
-                        ThreadManagementService.withCreationProvenance(command, {
-                          createdBy: "user",
-                          creationSource:
-                            ("creationSource" in command ? command.creationSource : undefined) ??
-                            "web",
-                        }),
+                        ThreadManagementService.withCreationProvenance(
+                          command,
+                          provenance(command),
+                        ),
                         {
                           managesProviders:
                             currentSession.scopes.includes(AuthProvidersManageScope),

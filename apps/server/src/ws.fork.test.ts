@@ -5,6 +5,7 @@ import {
   AuthProvidersManageScope,
   AuthSessionId,
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
@@ -17,6 +18,7 @@ import {
   TurnItemId,
   WS_METHODS,
   WsRpcGroup,
+  type AuthClientMetadataDeviceType,
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -84,12 +86,14 @@ const makeTestWsRpcLayer = (
   id: string,
   browser: ServerBrowser.ServerBrowser["Service"],
   scopes: ReadonlyArray<AuthEnvironmentScope>,
+  deviceType: AuthClientMetadataDeviceType = "desktop",
 ) =>
   layerWsRpc(
     {
       sessionId: AuthSessionId.make(id),
       subject: id,
-      method: "browser-session-cookie",
+      method: deviceType === "bot" ? "bearer-access-token" : "browser-session-cookie",
+      deviceType,
       scopes: [...scopes],
     },
     {},
@@ -330,7 +334,7 @@ it.effect(
     ),
 );
 
-it.effect("launch RPC persists explicit purpose and keeps legacy launches unscoped", () =>
+const launchFixture = (deviceType: AuthClientMetadataDeviceType) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const database = Layer.succeed(SqlClient.SqlClient, sql);
@@ -414,7 +418,14 @@ it.effect("launch RPC persists explicit purpose and keeps legacy launches unscop
       "launch-purpose-test",
       yield* ServerBrowser.ServerBrowser,
       scopes,
+      deviceType,
     ).pipe(Layer.provideMerge(services), Layer.merge(RpcAuthorization.layer(scopes)));
+    return { rpc, projectId, modelSelection };
+  });
+
+it.effect("launch RPC persists explicit purpose and keeps legacy launches unscoped", () =>
+  Effect.gen(function* () {
+    const { rpc, projectId, modelSelection } = yield* launchFixture("desktop");
     yield* Effect.gen(function* () {
       const client = yield* RpcTest.makeClient(WsRpcGroup);
       const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -462,4 +473,57 @@ it.effect("launch RPC persists explicit purpose and keeps legacy launches unscop
   }).pipe(
     Effect.provide(Layer.mergeAll(Layer.fresh(layerConfigSources), layerDefaultServerBrowser)),
   ),
+);
+
+it.effect.each([
+  ["bot", "web", "agent", "server"],
+  ["desktop", "web", "user", "web"],
+  ["mobile", "web", "user", "web"],
+  ["mobile", "mobile", "user", "mobile"],
+] as const)(
+  "message.dispatch stamps the %s session sender for %s",
+  ([deviceType, surface, actor, source]) =>
+    Effect.gen(function* () {
+      const { rpc, projectId, modelSelection } = yield* launchFixture(deviceType);
+      yield* Effect.gen(function* () {
+        const client = yield* RpcTest.makeClient(WsRpcGroup);
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make("thread:sender");
+        yield* client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
+          commandId: CommandId.make("command:sender"),
+          threadId,
+          projectId,
+          title: "Sender",
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+          initialMessage: { text: "First prompt", attachments: [] },
+        });
+        const messageId = MessageId.make(`message:dispatch:${deviceType}`);
+        yield* client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+          type: "message.dispatch",
+          commandId: CommandId.make(`command:dispatch:${deviceType}`),
+          threadId,
+          messageId,
+          text: "Follow up",
+          linkedSender: {
+            environmentId: EnvironmentId.make("elsewhere"),
+            threadId,
+            title: "Forged",
+          },
+          attachments: [],
+          createdBy: "user",
+          creationSource: surface,
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const message = (yield* projections.getThreadProjection(threadId)).messages.find(
+          (item) => item.id === messageId,
+        );
+        assert.deepEqual([message?.createdBy, message?.creationSource], [actor, source]);
+        assert.isUndefined(message?.linkedSender);
+      }).pipe(Effect.provide(rpc));
+    }).pipe(
+      Effect.provide(Layer.mergeAll(Layer.fresh(layerConfigSources), layerDefaultServerBrowser)),
+    ),
 );
