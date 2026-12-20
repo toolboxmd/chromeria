@@ -16,8 +16,6 @@ export type SeenReleases = Map<string, { version: string; installAt: number; att
 
 export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (seen: SeenReleases) {
   const settings = yield* Settings.ServerSettingsService;
-  // Fork: provider work here or on another server never defers an automatic update; it runs
-  // like the Update button (toolboxmd/chromeria#638).
   const isEligible = settings.getSettings.pipe(
     Effect.map((current) => current.autoUpdateProviders && current.enableProviderUpdateChecks),
     Effect.orElseSucceed(() => false),
@@ -75,8 +73,8 @@ export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (seen: Seen
       .pipe(Effect.ignore);
     // A dropped update puts back the state it replaced, so only a finished attempt counts.
     const after = (yield* registry.getProviders).find((p) => p.instanceId === instanceId);
-    release.installAt = now + DAY_MS;
     if (after?.updateState?.finishedAt !== finishedAt) {
+      release.installAt = now + DAY_MS;
       release.attempts += 1;
     } else {
       skippedInstallations.add(installation);

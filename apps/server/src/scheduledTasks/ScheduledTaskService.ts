@@ -1776,6 +1776,17 @@ export const layer = Layer.effect(
       return result.success.code === 0 ? "passed" : "skipped";
     });
 
+    // A launch commits thread creation before dispatching its first message.
+    const webhookReceipt = (commandId: string) => sql<{ aggregate_id: ThreadId }>`
+      SELECT r.aggregate_id FROM orchestration_command_receipts r
+      WHERE r.command_id = ${commandId} AND r.status = 'accepted'
+        AND (r.command_type != 'thread.create' OR EXISTS (
+          SELECT 1 FROM orchestration_command_receipts initial
+          WHERE initial.command_id = ${`${commandId}:initial-message`}
+            AND initial.aggregate_id = r.aggregate_id AND initial.status = 'accepted'
+        ))
+    `;
+
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
       task: ScheduledTask,
       trigger: "scheduled" | "manual" | "webhook",
@@ -2043,10 +2054,9 @@ export const layer = Layer.effect(
         // failure cannot strand an immediate delivery's replay key without a retry window.
         const [receipt] =
           webhook !== undefined && dispatch._tag === "Failure"
-            ? yield* sql<{ aggregate_id: ThreadId }>`
-                SELECT aggregate_id FROM orchestration_command_receipts
-                WHERE command_id = ${commandId} AND status = 'accepted'
-              `.pipe(Effect.onError(() => Ref.set(webhook.dispatched, true)))
+            ? yield* webhookReceipt(commandId).pipe(
+                Effect.onError(() => Ref.set(webhook.dispatched, true)),
+              )
             : [];
         const result =
           receipt === undefined
@@ -4305,11 +4315,9 @@ export const layer = Layer.effect(
               // Finish its bookkeeping before parsing or dispatching the pending request again.
               if (entry.state === "running") {
                 const fireKey = `${taskId}:webhook:${entry.delivery_id}`;
-                const [receipt] = yield* sql<{ aggregate_id: ThreadId }>`
-                  SELECT aggregate_id FROM orchestration_command_receipts
-                  WHERE command_id = ${`scheduled-task:${fireKey}`} AND status = 'accepted'
-                    AND (command_type != 'thread.create' OR EXISTS (SELECT 1 FROM orchestration_command_receipts initial WHERE initial.command_id = ${`scheduled-task:${fireKey}:initial-message`} AND initial.status = 'accepted'))
-                `.pipe(NodeSqliteClient.readOnly);
+                const [receipt] = yield* webhookReceipt(`scheduled-task:${fireKey}`).pipe(
+                  NodeSqliteClient.readOnly,
+                );
                 if (receipt !== undefined) {
                   const threadId = receipt.aggregate_id;
                   const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
