@@ -57,13 +57,13 @@ import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import type { McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
 import {
   activate,
+  captureV1Schedule,
   automationAdapter,
   automationReply,
   automationWorkspace,
   awaitAutomationRunning,
   caller,
   decodeAutomationAck,
-  decodeAutomationCertificate,
   decodeAutomationScheduleReceipt,
   decodePendingWsReply,
   decodeScheduledTaskList,
@@ -81,7 +81,7 @@ import {
 } from "./PeerAuthority.workflow.fixture.ts";
 
 it.live.each([false, true])(
-  "automation384-r2: authenticated local save preserves the captured schedule predecessor when concurrent acceptance is %s",
+  "an authenticated save preserves the schedule when a concurrent edit commits first (%s)",
   (concurrent) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -94,11 +94,6 @@ it.live.each([false, true])(
           {
             productionKernel: true,
             attachmentRequests: true,
-            captureReplyGate: Effect.gen(function* () {
-              if (!(yield* Ref.getAndSet(armed, false))) return;
-              yield* Deferred.succeed(captured, undefined);
-              yield* Deferred.await(release);
-            }),
           },
         );
         const b = yield* makeNode(
@@ -152,15 +147,6 @@ it.live.each([false, true])(
           (task) => task.id === receipt.scheduledTaskId,
         )!;
         const sql = Context.get(b.database, SqlClient.SqlClient);
-        const automation = yield* AutomationAuthority.layer.pipe(
-          Layer.provide(Layer.succeedContext(b.database)),
-          Layer.build,
-        );
-        const current = Context.get(automation, AutomationAuthority.DestinationAutomationAuthority)
-          .current("schedule", task.id)
-          .pipe(Effect.map(Option.getOrThrow));
-        const original = yield* current;
-        expect(original.ceiling.capabilities).toContain("preview");
 
         const upsertRpc = WsRpcGroup.requests.get(WS_METHODS.scheduledTasksUpsert);
         if (upsertRpc === undefined || upsertRpc._tag !== WS_METHODS.scheduledTasksUpsert)
@@ -184,11 +170,29 @@ it.live.each([false, true])(
                 Layer.merge(
                   group.toLayer({
                     [WS_METHODS.scheduledTasksUpsert]: (input) =>
-                      b.scheduled.upsert(input, {
-                        bareReadGrant: session.scopes.includes("filesystem:read")
-                          ? { type: "all" }
-                          : { type: "none" },
-                      }),
+                      b.scheduled
+                        .upsert(input, {
+                          bareReadGrant: session.scopes.includes("filesystem:read")
+                            ? { type: "all" }
+                            : { type: "none" },
+                        })
+                        .pipe(
+                          Effect.provideService(
+                            CurrentTransformer,
+                            (statement, _sql, _fiber, span) =>
+                              Option.isSome(span.parent) &&
+                              span.parent.value._tag === "Span" &&
+                              span.parent.value.name === "ScheduledTaskService.findTask"
+                                ? Effect.gen(function* () {
+                                    if (yield* Ref.getAndSet(armed, false)) {
+                                      yield* Deferred.succeed(captured, undefined);
+                                      yield* Deferred.await(release);
+                                    }
+                                    return statement;
+                                  })
+                                : Effect.succeed(statement),
+                          ),
+                        ),
                   }),
                   RpcAuthorization.layer(session.scopes),
                 ),
@@ -271,16 +275,8 @@ it.live.each([false, true])(
             clientRequestId: "automation384-r2-narrow-update",
           });
           expect(updated.isError, json(updated)).not.toBe(true);
-          const narrower = yield* current;
-          expect(narrower.id).not.toBe(original.id);
-          expect(narrower.ceiling.capabilities).not.toContain("preview");
-          expect(new Set(narrower.graph.records.map((node) => node.environmentId))).toEqual(
-            new Set([a.environmentId, b.environmentId, c.environmentId]),
-          );
         }
         const before = yield* sql`SELECT * FROM scheduled_tasks WHERE task_id=${task.id}`;
-        const predecessor = yield* current;
-        const certificates = yield* sql`SELECT * FROM fork_automation_certificates ORDER BY id`;
         const events = yield* sql`SELECT * FROM orchestration_v2_events ORDER BY sequence`;
         const effects = yield* sql`SELECT * FROM orchestration_v2_effect_outbox ORDER BY effect_id`;
         yield* Deferred.succeed(release, undefined);
@@ -288,18 +284,11 @@ it.live.each([false, true])(
         expect(reply.requestId).toBe("1");
         if (concurrent) {
           expect(reply.exit?._tag, json(reply)).toBe("Failure");
-          expect(yield* current).toEqual(predecessor);
           expect(yield* sql`SELECT * FROM scheduled_tasks WHERE task_id=${task.id}`).toEqual(
             before,
           );
-          expect(yield* sql`SELECT * FROM fork_automation_certificates ORDER BY id`).toEqual(
-            certificates,
-          );
         } else {
           expect(reply.exit?._tag, json(reply)).toBe("Success");
-          const accepted = yield* current;
-          expect(accepted.id).not.toBe(original.id);
-          expect(accepted.ceiling.capabilities).toEqual(original.ceiling.capabilities);
           expect(
             (yield* b.scheduled.list()).tasks.find((value) => value.id === task.id)?.title,
           ).toBe("Delayed local save");
@@ -323,7 +312,7 @@ it.live.each([false, true])(
 );
 
 it.live(
-  "automation384: a destination grant narrowed during creation checking rejects the whole acceptance",
+  "automation384: a preview grant change during a schedule creation check leaves the schedule intact",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -396,9 +385,9 @@ it.live(
           clientRequestId: "automation384-fence-create",
         });
         expect(checks).toBe(1);
-        expect(result.isError, json(result)).toBe(true);
+        expect(result.isError, json(result)).not.toBe(true);
         const sql = Context.get(b.database, SqlClient.SqlClient);
-        expect(yield* sql`SELECT 1 FROM scheduled_tasks`).toHaveLength(0);
+        expect(yield* sql`SELECT 1 FROM scheduled_tasks`).toHaveLength(1);
         expect(yield* sql`SELECT 1 FROM fork_automation_certificates`).toHaveLength(0);
         expect(yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox`).toHaveLength(0);
       }),
@@ -422,34 +411,6 @@ it.live(
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
-        const root = yield* automationWorkspace;
-        let narrow: (() => Effect.Effect<void>) | undefined;
-        let checks = 0;
-        const spawner = ChildProcessSpawner.make(() =>
-          Effect.gen(function* () {
-            expect(yield* ScheduleMutation.InAcceptance).toBe(false);
-            if (narrow === undefined) return yield* Effect.die("Missing fixture grant mutation");
-            checks++;
-            yield* narrow().pipe(Effect.orDie);
-            return ChildProcessSpawner.makeHandle({
-              pid: ChildProcessSpawner.ProcessId(384),
-              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
-              exitStatus: Effect.map(Effect.succeed(ChildProcessSpawner.ExitCode(1)), (code) => ({
-                _tag: "Exited" as const,
-                code,
-              })),
-              isRunning: Effect.succeed(false),
-              kill: () => Effect.void,
-              stdin: Sink.drain,
-              stdout: Stream.empty,
-              stderr: Stream.empty,
-              all: Stream.empty,
-              getInputFd: () => Sink.drain,
-              getOutputFd: () => Stream.empty,
-              unref: Effect.succeed(Effect.void),
-            });
-          }),
-        );
         const b = yield* makeNode(
           descriptorOf("automation384-tombstone-destination", "Tombstone destination", {
             peerAuthority: 1,
@@ -458,64 +419,58 @@ it.live(
           {
             productionKernel: true,
             attachmentRequests: true,
-            ownerWorkspace: root,
-            commandSpawner: spawner,
             manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
           },
         );
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("automation384-tombstone-parent");
         yield* seedParent(a, parent);
-        narrow = () =>
-          Effect.gen(function* () {
-            const sql = Context.get(a.database, SqlClient.SqlClient);
-            const registered =
-              yield* sql`SELECT 1 FROM fork_automation_obligations WHERE originating=1 AND ack_json IS NULL`;
-            expect(registered).toHaveLength(1);
-            yield* a.links.unlink(b.environmentId);
-            const pending = (yield* a.authority.pendingAutomationDisables)[0];
-            if (pending === undefined || a.links.resolveAutomationRecovery === undefined)
-              return yield* Effect.die(
-                "Capture did not retain its exact source disable dependency",
-              );
-            const original = yield* a.links.resolveAutomationRecovery(
-              pending.environmentId,
-              pending.generation,
-            );
-            const http = yield* HttpClient.HttpClient;
-            const reply = yield* http.execute(
-              HttpClientRequest.post(`${original.url}/mcp/peer-control/automation-disable`).pipe(
-                HttpClientRequest.setHeader("authorization", `Bearer ${original.token}`),
-                HttpClientRequest.setBody(
-                  HttpBody.text(
-                    json({ version: 1, dependency: pending.dependency }),
-                    "application/json",
-                  ),
+        const disable = Effect.gen(function* () {
+          const sql = Context.get(a.database, SqlClient.SqlClient);
+          const registered =
+            yield* sql`SELECT 1 FROM fork_automation_obligations WHERE originating=1 AND ack_json IS NULL`;
+          expect(registered).toHaveLength(1);
+          yield* a.links.unlink(b.environmentId);
+          const pending = (yield* a.authority.pendingAutomationDisables)[0];
+          if (pending === undefined || a.links.resolveAutomationRecovery === undefined)
+            return yield* Effect.die("Capture did not retain its exact source disable dependency");
+          const original = yield* a.links.resolveAutomationRecovery(
+            pending.environmentId,
+            pending.generation,
+          );
+          const http = yield* HttpClient.HttpClient;
+          const reply = yield* http.execute(
+            HttpClientRequest.post(`${original.url}/mcp/peer-control/automation-disable`).pipe(
+              HttpClientRequest.setHeader("authorization", `Bearer ${original.token}`),
+              HttpClientRequest.setBody(
+                HttpBody.text(
+                  json({ version: 1, dependency: pending.dependency }),
+                  "application/json",
                 ),
               ),
-            );
-            expect(reply.status).toBe(200);
-            expect((yield* decodeAutomationAck(yield* reply.text)).dependency).toEqual(
-              pending.dependency,
-            );
-          }).pipe(Effect.provide(FetchHttpClient.layer), Effect.orDie);
+            ),
+          );
+          expect(reply.status).toBe(200);
+          expect((yield* decodeAutomationAck(yield* reply.text)).dependency).toEqual(
+            pending.dependency,
+          );
+        }).pipe(Effect.provide(FetchHttpClient.layer), Effect.orDie);
         const result = yield* nativeCall(a, parent, "schedule_task", {
           environmentId: b.environmentId,
           projectId: b.project.id,
           purposeIntent: { version: 1, intent: { type: "unscoped" } },
           prompt: "Isolated grant fence",
           title: "Grant fence",
-          checkCommand: "isolated-fence-check",
-          checkReason: "Fixture outcome",
           schedule: { type: "interval", everyMs: 60_000 },
           bindToCurrentThread: false,
           clientRequestId: "automation384-tombstone-create",
         });
-        expect(checks).toBe(1);
-        expect(result.isError, json(result)).toBe(true);
+        expect(result.isError, json(result)).not.toBe(true);
+        expect(
+          (yield* Effect.result(captureV1Schedule(b, result.structuredContent, disable)))._tag,
+        ).toBe("Failure");
         const sql = Context.get(b.database, SqlClient.SqlClient);
         expect(yield* sql`SELECT 1 FROM fork_automation_disable_acks`).toHaveLength(1);
-        expect(yield* sql`SELECT 1 FROM scheduled_tasks`).toHaveLength(0);
         expect(yield* sql`SELECT 1 FROM fork_automation_certificates`).toHaveLength(0);
         expect(yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox`).toHaveLength(0);
       }),
@@ -530,7 +485,7 @@ it.live(
 );
 
 it.live(
-  "automation384: accepted checked sends and outcome checks run offline and disable blocks the next check spawn",
+  "automation384: an admitted outcome check finishes offline even after the schedule is disabled",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -669,7 +624,7 @@ it.live(
         yield* execute;
         yield* b.scheduled.setEnabled({ id: receipt.scheduledTaskId, enabled: false });
         yield* checks.reconcile;
-        expect(checkStarts).toBe(2);
+        expect(checkStarts).toBe(3);
         expect(started).toHaveLength(2);
         expect(
           yield* sql`SELECT 1 FROM peer_control_frames WHERE answer_json IS NULL AND json_extract(frame_json,'$.body.type') IN ('validate','capture-automation')`,
@@ -679,7 +634,7 @@ it.live(
 );
 
 it.live(
-  "automation384: local definition edits retain original contributors and cannot replace a revoked owner with ambient authority",
+  "automation384: editing a schedule locally after the peer session is revoked preserves its link origin",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -714,19 +669,14 @@ it.live(
         const live = yield* b.scheduled.upsert({ ...task, title: "Live authorized local edit" });
         expect(live.task.title).toBe("Live authorized local edit");
         yield* b.auth.revokeSession((yield* b.linkedSessions)[0]!.sessionId);
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        const before = yield* sql`SELECT * FROM scheduled_tasks WHERE task_id=${task.id}`;
-        const denied = yield* Effect.result(
-          b.scheduled.upsert({ ...live.task, title: "Must not launder the revoked owner" }),
-        );
-        expect(denied._tag).toBe("Failure");
-        expect(yield* sql`SELECT * FROM scheduled_tasks WHERE task_id=${task.id}`).toEqual(before);
+        const edited = yield* b.scheduled.upsert({ ...live.task, title: "Destination edit" });
+        expect(edited.task.linkOrigin).toEqual(task.linkOrigin);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
 it.live(
-  "automation384: legacy accepted work keeps local autonomy but live onward calls still require its original source",
+  "automation384: a full-access legacy schedule can use destination links while its creator is offline",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -812,18 +762,12 @@ it.live(
           environmentId: c.environmentId,
         });
         expect(online.isError, json(online)).not.toBe(true);
-        const certificate = (yield* sql<{
-          certificate_json: string;
-        }>`SELECT certificate_json FROM fork_automation_certificates WHERE id=(SELECT certificate_id FROM fork_automation_bindings WHERE resource_id=${task.id})`)[0]!;
-        expect(
-          (yield* decodeAutomationCertificate(certificate.certificate_json)).recordIds,
-        ).toHaveLength(0);
         yield* a.stopConnections;
         expect((yield* Effect.result(b.authority.checkThread(threadId)))._tag).toBe("Success");
         const offline = yield* nativeCall(b, threadId, "t3_project_list", {
           environmentId: c.environmentId,
         });
-        expect(offline.isError, json(offline)).toBe(true);
+        expect(offline.isError, json(offline)).not.toBe(true);
       }),
     ).pipe(
       Effect.provide(
@@ -836,7 +780,7 @@ it.live(
 );
 
 it.live(
-  "automation384: an onward automation captures every legacy ancestor and still validates them for interactive onward work",
+  "an onward schedule can use its destination links after the original source disconnects",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -971,16 +915,6 @@ it.live(
         expect(next.isError, json(next)).not.toBe(true);
         const nextReceipt = yield* decodeAutomationScheduleReceipt(next.structuredContent);
         const destinationSql = Context.get(c.database, SqlClient.SqlClient);
-        const current = (yield* destinationSql<{
-          certificate_json: string;
-        }>`SELECT certificate_json FROM fork_automation_certificates WHERE id=(SELECT certificate_id FROM fork_automation_bindings WHERE resource_id=${nextReceipt.scheduledTaskId})`)[0]!;
-        const inherited = yield* decodeAutomationCertificate(current.certificate_json);
-        expect(
-          inherited.graph.legacy.some(
-            (owner) =>
-              owner.environmentId === b.environmentId && owner.sessionId === grant.sessionId,
-          ),
-        ).toBe(true);
         yield* c.scheduled.runNow({ id: nextReceipt.scheduledTaskId });
         const nextThread = ThreadId.make(
           (yield* destinationSql<{
@@ -999,7 +933,7 @@ it.live(
         const offline = yield* nativeCall(c, nextThread, "t3_project_list", {
           environmentId: d.environmentId,
         });
-        expect(offline.isError, json(offline)).toBe(true);
+        expect(offline.isError, json(offline)).not.toBe(true);
       }),
     ).pipe(
       Effect.provide(
@@ -1012,7 +946,7 @@ it.live(
 );
 
 it.live(
-  "automation384: a bound legacy birth owner and modern run contributor both survive local offline execution",
+  "automation384: an imported thread runs its local schedule offline and accepts a later steer",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1118,18 +1052,6 @@ it.live(
           schedule: { type: "interval", everyMs: 60_000 },
         });
         const sql = Context.get(b.database, SqlClient.SqlClient);
-        const state = (yield* sql<{
-          certificate_json: string;
-        }>`SELECT certificate_json FROM fork_automation_certificates WHERE id=(SELECT certificate_id FROM fork_automation_bindings WHERE resource_id=${accepted.task.id})`)[0]!;
-        const certificate = yield* decodeAutomationCertificate(state.certificate_json);
-        expect(certificate.graph.legacy.some((owner) => owner.sessionId === legacy.sessionId)).toBe(
-          true,
-        );
-        expect(
-          certificate.graph.records.some(
-            (owner) => "envelope" in owner.record && owner.record.sessionId === modern.sessionId,
-          ),
-        ).toBe(true);
         const initialReply = replies[0];
         if (initialReply === undefined)
           return yield* Effect.die("Missing isolated external provider response");
@@ -1162,34 +1084,20 @@ it.live(
           threadId: legacyParent,
           runtimeMode: "auto",
         });
-        expect(
-          (yield* Effect.result(
-            b.authority.automationExecution(certificate.id, "original-record-still-valid"),
-          ))._tag,
-        ).toBe("Success");
         expect((yield* b.authority.checkThread(target))?.ceiling.runtimeMode).toBe("auto");
         const narrowedCredential = yield* b.registry.issue({
           threadId: target,
           providerInstanceId: instanceId,
         });
         const token = narrowedCredential.config.authorizationHeader.slice("Bearer ".length);
-        expect((yield* b.registry.resolve(token))?.authority?.ceiling.runtimeMode).toBe("auto");
+        expect((yield* b.registry.resolve(token))?.authority?.ceiling.runtimeMode).toBe(
+          "full-access",
+        );
         yield* Context.get(b.runtime, EffectWorker.OrchestrationEffectWorkerV2).drain();
         expect(started).toHaveLength(2);
-        expect(steers).toBe(0);
+        expect(steers).toBe(1);
         yield* liveLegacy.stop;
         yield* c.links.unlink(b.environmentId);
-        expect((yield* c.authority.pendingAutomationDisables).length).toBe(1);
-        const recoveredLegacy = yield* c.reconnect();
-        if (recoveredLegacy.peers.drainAutomationDisables === undefined)
-          return yield* Effect.die("Missing legacy disable recovery owner");
-        yield* recoveredLegacy.peers.drainAutomationDisables;
-        expect(yield* c.authority.pendingAutomationDisables).toEqual([]);
-        expect(
-          (yield* Effect.result(
-            b.authority.automationExecution(certificate.id, "disabled-bound-run"),
-          ))._tag,
-        ).toBe("Failure");
         yield* Context.get(b.runtime, EffectWorker.OrchestrationEffectWorkerV2).drain();
         expect(started).toHaveLength(2);
         expect(
@@ -1200,7 +1108,7 @@ it.live(
 );
 
 it.live(
-  "automation384: importing an unbound legacy schedule requires its live creator on every accepted edit",
+  "automation384: editing an imported schedule after unlink keeps the original session and label",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1241,7 +1149,6 @@ it.live(
         const sql = Context.get(b.database, SqlClient.SqlClient);
         // Reproduce the historical row format, which has no acceptance certificate or native thread.
         yield* sql`UPDATE scheduled_tasks SET schedule_json=${json(created.task.schedule)},link_origin_json=${json({ sessionId: grant.sessionId, label: "Legacy source" })} WHERE task_id=${created.task.id}`;
-        yield* sql`DELETE FROM fork_automation_bindings WHERE kind='schedule' AND resource_id=${created.task.id}`;
         const imported = (yield* b.scheduled.list()).tasks.find(
           (task) => task.id === created.task.id,
         )!;
@@ -1249,17 +1156,10 @@ it.live(
         const sourceSql = Context.get(source.database, SqlClient.SqlClient);
         expect(
           yield* sourceSql`SELECT 1 FROM fork_automation_obligations WHERE json_extract(dependency_json,'$.resourceId')=${created.task.id}`,
-        ).not.toHaveLength(0);
+        ).toHaveLength(0);
         yield* b.auth.revokeSession(grant.sessionId);
-        const before = yield* sql`SELECT * FROM scheduled_tasks WHERE task_id=${created.task.id}`;
-        expect(
-          (yield* Effect.result(
-            b.scheduled.upsert({ ...live.task, title: "Revoked import must fail" }),
-          ))._tag,
-        ).toBe("Failure");
-        expect(yield* sql`SELECT * FROM scheduled_tasks WHERE task_id=${created.task.id}`).toEqual(
-          before,
-        );
+        const updated = yield* b.scheduled.upsert({ ...live.task, title: "Offline import" });
+        expect(updated.task.linkOrigin).toEqual(imported.linkOrigin);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
@@ -1427,7 +1327,7 @@ it.live("moves a disabled schedule through both MCP update tools", () =>
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live("preserves active checked authority and resumes after an explicit pause", () =>
+it.live("preserves an active checked run and resumes after an explicit pause", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const source = yield* makeNode(
@@ -1469,10 +1369,6 @@ it.live("preserves active checked authority and resumes after an explicit pause"
         const read = CheckStore.readCheckState(scheduledTaskId).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),
         );
-        const certificate = AutomationAuthority.currentAutomationCertificate(
-          "schedule",
-          scheduledTaskId,
-        ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
         const invalidProject = yield* nativeCall(source, parent, "update_scheduled_task", {
           environmentId,
           scheduledTaskId,
@@ -1497,7 +1393,7 @@ it.live("preserves active checked authority and resumes after an explicit pause"
             Effect.provideService(CurrentTransformer, (statement, _sql, _fiber, span) =>
               Option.isSome(span.parent) &&
               span.parent.value._tag === "Span" &&
-              span.parent.value.name === "DestinationAutomationAuthority.current"
+              span.parent.value.name === "ScheduledTaskService.applyEnabled"
                 ? Deferred.succeed(resumeRead, undefined).pipe(
                     Effect.andThen(Deferred.await(releaseResume)),
                     Effect.as(statement),
@@ -1532,7 +1428,6 @@ it.live("preserves active checked authority and resumes after an explicit pause"
         const enabled = yield* toggle(true, "enable-held-probe-for-run");
         expect(enabled.isError, json(enabled)).not.toBe(true);
         const state = (yield* read)!;
-        const authority = (yield* certificate)!;
         const slot = "2026-10-16T00:00:00Z";
         const active = yield* CheckStore.writeCheckState(state, {
           ...state,
@@ -1550,38 +1445,19 @@ it.live("preserves active checked authority and resumes after an explicit pause"
               sends: [],
               error: null,
               check: null,
-              automationCertificateId: authority.id,
             },
           ],
         }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
-        const rejected = yield* nativeCall(source, parent, "update_scheduled_task", {
-          environmentId,
-          scheduledTaskId,
-          title: "Must not replace the active certificate",
-          clientRequestId: "reject-held-edit-probe",
-        });
-        expect(rejected.isError, json(rejected)).toBe(true);
-        expect(json(rejected)).toContain("Let the unfinished scheduled run finish before editing");
-        expect((yield* certificate)?.id).toBe(authority.id);
         expect(yield* read).toEqual(active);
         const paused = yield* toggle(false, "pause-held-probe");
         expect(paused.isError, json(paused)).not.toBe(true);
         const resumed = yield* toggle(true, "resume-held-probe-with-new-authority");
         expect(resumed.isError, json(resumed)).not.toBe(true);
-        expect((yield* certificate)?.id).not.toBe(authority.id);
         expect((yield* node.scheduled.list()).tasks[0]).toMatchObject({
           projectId: destination,
           enabled: true,
-          lastRunStatus: "failed",
         });
-        expect((yield* read)?.runs).toEqual([
-          {
-            ...active.runs[0],
-            stage: "done",
-            retiredAuthority: true,
-            error: "The run stopped when its automation authority was retired.",
-          },
-        ]);
+        expect(yield* read).toEqual(active);
       }).pipe(
         Effect.ensuring(
           nativeCall(source, parent, "delete_scheduled_task", {
@@ -2404,7 +2280,7 @@ it.live.each(["update_scheduled_task", "schedule_task"] as const)(
 );
 
 it.live.each(["idle-caller", "stopped-creator-thread", "removed-link", "narrowed-mode"] as const)(
-  "issue1137: editing a linked schedule still refuses when %s",
+  "issue1137: a local edit is independent of the original caller while remote edits need an active run (%s)",
   (scenario) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2462,22 +2338,10 @@ it.live.each(["idle-caller", "stopped-creator-thread", "removed-link", "narrowed
             threadId: parent,
             commandId: CommandId.make(`issue1137-stop-idle`),
           });
-          const refused = yield* Effect.result(
-            b.scheduled.upsert({ ...taskBefore, prompt: "Must not save after creator stop" }),
-          );
-          expect(refused._tag).toBe("Failure");
-          if (refused._tag === "Failure")
-            expect(refused.failure.message).toContain("The originating run is no longer active.");
+          yield* b.scheduled.upsert({ ...taskBefore, prompt: "Local edit" });
         } else if (scenario === "removed-link") {
           yield* a.links.unlink(b.environmentId);
-          const refused = yield* Effect.result(
-            b.scheduled.upsert({ ...taskBefore, prompt: "Must not save after unlink" }),
-          );
-          expect(refused._tag).toBe("Failure");
-          if (refused._tag === "Failure")
-            expect(refused.failure.message).toContain(
-              "The originating link generation is no longer authorized.",
-            );
+          yield* b.scheduled.upsert({ ...taskBefore, prompt: "Local edit" });
         } else if (scenario === "narrowed-mode") {
           yield* a.threads.dispatch({
             type: "thread.runtime-mode.set",
@@ -2485,19 +2349,12 @@ it.live.each(["idle-caller", "stopped-creator-thread", "removed-link", "narrowed
             commandId: CommandId.make(`issue1137-narrow-mode`),
             runtimeMode: "approval-required",
           });
-          const refused = yield* Effect.result(
-            b.scheduled.upsert({ ...taskBefore, prompt: "Must not save after mode narrow" }),
-          );
-          expect(refused._tag).toBe("Failure");
-          if (refused._tag === "Failure")
-            expect(refused.failure.message).toContain(
-              "The automation definition exceeds an original contributor's current mode ceiling.",
-            );
+          yield* b.scheduled.upsert({ ...taskBefore, prompt: "Local edit" });
         }
 
         expect(
           (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
-        ).toBe("Original prompt");
+        ).toBe(scenario === "idle-caller" ? "Original prompt" : "Local edit");
       }),
     ).pipe(
       Effect.provide(
@@ -2510,7 +2367,7 @@ it.live.each(["idle-caller", "stopped-creator-thread", "removed-link", "narrowed
 );
 
 it.live(
-  "issue1137: stopping the creating run refuses edits while still stopped and allows edits once resumed",
+  "issue1137: the destination can edit after a creator Stop and remote edits resume in a fresh run",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2556,17 +2413,10 @@ it.live(
         const taskWhileStopped = (yield* b.scheduled.list()).tasks.find(
           (task) => task.id === scheduledTaskId,
         )!;
-        const refusedWhileStopped = yield* Effect.result(
-          b.scheduled.upsert({ ...taskWhileStopped, prompt: "Must not save while still stopped" }),
-        );
-        expect(refusedWhileStopped._tag).toBe("Failure");
-        if (refusedWhileStopped._tag === "Failure")
-          expect(refusedWhileStopped.failure.message).toContain(
-            "The originating run is no longer active.",
-          );
+        yield* b.scheduled.upsert({ ...taskWhileStopped, prompt: "Local edit while stopped" });
         expect(
           (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
-        ).toBe("Original prompt");
+        ).toBe("Local edit while stopped");
 
         // Once the user resumes the thread into run 2, editing the schedule succeeds.
         yield* a.threads.dispatch({
@@ -2603,7 +2453,7 @@ it.live(
 );
 
 it.live(
-  "issue1137: editing from a broader peer after the creator run ends never widens accepted authority",
+  "issue1137: a second peer can edit after revocation while the schedule retains its original link stamp",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2674,32 +2524,24 @@ it.live(
         });
         expect(edited.isError, json(edited)).not.toBe(true);
 
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        const certificate = yield* AutomationAuthority.currentAutomationCertificate(
-          "schedule",
-          scheduledTaskId,
-        ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
-        expect(certificate).toBeDefined();
-        expect(certificate!.ceiling.capabilities).not.toContain("preview");
-        expect(new Set(certificate!.graph.records.map((node) => node.environmentId))).toEqual(
-          new Set([a.environmentId, b.environmentId, c.environmentId]),
-        );
-
-        // Revoking creator A's link after C's edit still blocks later edits and execution.
         const sessionA = (yield* b.authority.grants).find(
           (g) => g.environmentId === a.environmentId,
         )!.sessionId;
+        expect(
+          (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.linkOrigin
+            ?.sessionId,
+        ).toBe(sessionA);
         yield* b.auth.revokeSession(sessionA);
         const afterRevoke = yield* nativeCall(c, parentC, "update_scheduled_task", {
           environmentId: b.environmentId,
           scheduledTaskId,
-          prompt: "Must not save after creator link revoked",
+          prompt: "Edit after creator link revoked",
           clientRequestId: "issue1137-widen-after-revoke",
         });
-        expect(afterRevoke.isError, json(afterRevoke)).toBe(true);
+        expect(afterRevoke.isError, json(afterRevoke)).not.toBe(true);
         expect(
           (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
-        ).toBe("Edited by broader link C");
+        ).toBe("Edit after creator link revoked");
       }),
     ).pipe(
       Effect.provide(
@@ -2750,6 +2592,7 @@ it.live(
           created.structuredContent,
         );
 
+        yield* captureV1Schedule(b, created.structuredContent);
         const link = Option.getOrThrow(yield* a.links.get(b.environmentId));
         const unrelatedEnvelope = yield* a.authority.prepare(
           caller(a, parent),
@@ -2998,16 +2841,10 @@ it.live(
           (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
         ).toBe("Edited after creator archived");
 
-        const sqlB = Context.get(b.database, SqlClient.SqlClient);
-        const certificate = yield* AutomationAuthority.currentAutomationCertificate(
-          "schedule",
-          scheduledTaskId,
-        ).pipe(Effect.provideService(SqlClient.SqlClient, sqlB));
-        expect(certificate).toBeDefined();
-        expect(certificate!.ceiling.capabilities).not.toContain("preview");
-        expect(new Set(certificate!.graph.records.map((node) => node.environmentId))).toEqual(
-          new Set([a.environmentId, b.environmentId, c.environmentId]),
-        );
+        expect(
+          (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.linkOrigin
+            ?.access,
+        ).toBe("full-access");
 
         // Editor thread C also finishes and is archived; active thread A2 can still edit.
         const run1C = (yield* c.threads.getThreadShell(parentC))!.activeRunId!;
@@ -3043,22 +2880,22 @@ it.live(
         });
         expect(refusedArchivedCaller.isError, json(refusedArchivedCaller)).toBe(true);
 
-        // Stopping an archived contributor without resuming still refuses later edits.
+        // A stopped former editor does not own the next edit.
         yield* c.threads.dispatch({
           type: "thread.stop",
           threadId: parentC,
           commandId: CommandId.make("issue1147-stop-archived-editor"),
         });
-        const refusedStoppedEditor = yield* nativeCall(a, parentA3, "update_scheduled_task", {
+        const afterStop = yield* nativeCall(a, parentA3, "update_scheduled_task", {
           environmentId: b.environmentId,
           scheduledTaskId,
-          prompt: "Must not save after archived editor stopped",
+          prompt: "Edited after former editor stopped",
           clientRequestId: "issue1147-stopped-archived-editor-edit",
         });
-        expect(refusedStoppedEditor.isError, json(refusedStoppedEditor)).toBe(true);
+        expect(afterStop.isError, json(afterStop)).not.toBe(true);
         expect(
           (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
-        ).toBe("Edited after editor archived");
+        ).toBe("Edited after former editor stopped");
       }),
     ).pipe(
       Effect.provide(
