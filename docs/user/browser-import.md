@@ -29,13 +29,13 @@ keeps the ones it earns itself.
 
 An agent on another linked environment can copy your session for a site from the environment that holds your logins, such as the one your desktop mirrors Chrome into. It copies one snapshot of that site's cookies into a browser profile on its own machine, then opens the site with that profile. If the site is still logged out, the agent signs in from your [rbw vault](#agent-sign-in-from-an-rbw-vault) instead.
 
-To allow it, open **Settings > Connections** on the environment that holds your logins, turn on **Share browser logins** for the linked environment whose agents may copy them, then save the link permissions. It is off by default and separate from **Browser access**: letting an environment drive this browser does not let it copy your sessions. Turning it off stops copies that have not started yet.
+**Full access** now allows an agent to copy sessions over a direct link, even if **Share browser logins** was off before the upgrade. The agent must run with Full access outside plan mode. To stop future copies, revoke the link in **Settings → Sharing & access**. If the machine still needs a link, pair it again below Full access.
 
 - The agent names the site's hosts, at most 8, such as `admin.shopify.com`. It receives cookies the browser would send to those hosts and nothing else. A copy fails as a whole if those hosts hold more than 256 cookies or 64 KiB.
 - The receiving profile keeps cookies on a parent domain, such as `.shopify.com`, that the copy lacks, because they can belong to other sites.
 - Google sign-in is bound to each machine. Sign in on each machine separately.
 - Partitioned cookies belong to another site's embeds and stay behind.
-- Work that another environment started cannot copy sessions. Its parent runs a computer-use agent on the machine with your logins instead.
+- Only a local agent can request a copy. A thread another environment started cannot request one unless you moved the thread here and adopted it.
 - Incognito profiles and profile ids the receiving environment does not know are refused.
 
 Each copy appends a line to `login-imports.jsonl` in the `userdata` directory of both environments. The line records the time, environments, thread, profiles, hosts, counts and outcome, never a cookie name or value. The agent sees only counts.
@@ -70,7 +70,7 @@ The vault must be unlocked; Chromeria never prompts for your master password. A 
 
 - **Matching sites**: A fill happens only on an https page in the same registrable domain as one of the item's URIs, as Bitwarden matches by default. For example, `www.shopify.com` covers `admin.shopify.com`, but not `evilshopify.com`. Public suffixes such as `github.io` or `co.uk` never widen a match: `a.github.io` does not cover `b.github.io`. IP addresses and single-word hosts such as `localhost` match only exactly. Inside an iframe, the iframe's own origin must match.
 - **Tabs**: Fills run only in the server's own browser tabs, not in tabs the desktop app hosts.
-- **Linked environments**: Agents started from another linked environment, including runs of schedules it created here, can fill from this vault while that link has **Browser access** and **Use credential vault** on in **Settings > Connections**. **Use credential vault** turns on and off with **Browser access**, including for links made before it existed. Turn it off on its own to let a link's agents drive this browser without your logins. Turning it off stops later fills.
+- **Linked environments** can use a configured vault over a Full access link, even if **Use credential vault** was off before the upgrade. This includes threads and schedules the link started here. Direct calls require Full access outside plan mode. **Agent browser access** still controls browser tools for each environment or project.
 - **Finishing the sign-in**: The agent keeps reading the page while it signs in, so it sees what the site asks after the password, such as a passkey error, a "Try another way" link or a one-time code step, and finishes the sign-in in the same tab. Password fields stay masked in its snapshots and screenshots, and the fill's result never contains the value.
 - **Masked values**: While a tab where the agent filled a password or one-time code, or a popup it opened, stays open, browser tools show `[filled credential]` wherever their text results would contain the whole value.
 - **Audit**: Each fill that passes the permission checks appends a line to `credential-fills.jsonl` in the `userdata` directory. The line records the time, environment, thread, the links a linked agent acted for, item, field, the vault site that matched and the outcome, but never the value or anything from the page.

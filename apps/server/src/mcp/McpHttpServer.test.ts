@@ -1380,11 +1380,12 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
         { disableListenLog: true, disableLogger: true },
       ).pipe(Layer.build);
       const httpClient = yield* HttpClient.HttpClient;
-      const initialize = (authorization?: string) =>
+      const initialize = (authorization?: string, metadata: Record<string, string> = {}) =>
         httpClient.post("/mcp", {
           headers: {
             accept: "application/json, text/event-stream",
             ...(authorization === undefined ? {} : { authorization }),
+            ...metadata,
           },
           body: HttpBody.text(
             `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcp-header-test","version":"1.0.0"}}}`,
@@ -1400,6 +1401,34 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
           const response = yield* initialize(`${scheme} ${token}`);
           expect.soft(response.status, `${kind} ${scheme}`).toBe(200);
         }
+      }
+      const linked = yield* auth.issueMcpClientSession({
+        label: "Linked environment",
+        access: "full-access",
+        peerLink: true,
+        client: { deviceType: "bot" },
+      });
+      const link = { environmentId: "another-environment", generation: "generation" };
+      const peerHeaders = {
+        "t3-peer-link": JSON.stringify({ ...link, automationVersion: 1 }),
+        "t3-request-owner": JSON.stringify({ namespace: "source", generation: "local:generation" }),
+        "t3-sender-thread": "another-environment/source/title",
+        "t3-task-id": "task",
+        // An older peer can still attach an envelope. Only plain metadata is used.
+        "t3-peer-authority": "ignored",
+      };
+      for (const token of [providerToken, oauth.token]) {
+        expect((yield* initialize(`Bearer ${token}`, peerHeaders)).status).toBe(403);
+      }
+      const bearer = `Bearer ${linked.token}`;
+      expect((yield* initialize(bearer, peerHeaders)).status).toBe(200);
+      for (const invalid of [
+        { "t3-peer-link": "not-json" },
+        { "t3-peer-link": JSON.stringify({ ...link, generation: "" }) },
+        { "t3-sender-thread": "different-environment/source/title" },
+        { "t3-request-owner": JSON.stringify({ namespace: "source", generation: "local:old" }) },
+      ]) {
+        expect((yield* initialize(bearer, { ...peerHeaders, ...invalid })).status).toBe(403);
       }
       messages.length = 0;
       for (const [authorization, reason] of [

@@ -1,5 +1,5 @@
 import * as Redacted from "effect/Redacted";
-import { layerFixtureHostServices } from "./PeerAuthority.workflow.fixture.ts";
+import { layerFixtureHostServices } from "./PeerWorkflow.fixture.ts";
 import { clientHandlers as pendingRequestClientHandlers } from "../childThreads/PendingRequestIngress.ts";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -38,7 +38,6 @@ import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Adapter from "@t3tools/provider-core/server/ProviderAdapter";
-import * as PeerAuthority from "./PeerAuthority.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import { descriptorOf, linkTo } from "./PeerLinks.testkit.ts";
 import { layerLoopbackServerTest } from "../testUtils/loopbackHttpServer.ts";
@@ -57,25 +56,24 @@ import {
   instanceId,
   json,
   makeNode,
-  narrowConsent,
   nativeCall,
   nativeInvalidParams,
   seedParent,
   seedPending369,
   selection,
   typed383Pair,
-} from "./PeerAuthority.workflow.fixture.ts";
+} from "./PeerWorkflow.fixture.ts";
 
 it.live.each(["question", "approval"] as const)(
   "pending369 notice: peer observation carries %s content into one parent notice",
   (kind) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(descriptorOf("notice-a", "A", { peerAuthority: 1 }), "disk", {
+        const a = yield* makeNode(descriptorOf("notice-a", "A"), "disk", {
           attachmentRequests: true,
           productionKernel: true,
         });
-        const b = yield* makeNode(descriptorOf("notice-b", "B", { peerAuthority: 1 }), "disk", {
+        const b = yield* makeNode(descriptorOf("notice-b", "B"), "disk", {
           attachmentRequests: true,
           productionKernel: true,
         });
@@ -279,11 +277,11 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(descriptorOf("pending369-a", "A", { peerAuthority: 1 }), "disk", {
+        const a = yield* makeNode(descriptorOf("pending369-a", "A"), "disk", {
           attachmentRequests: true,
           productionKernel: true,
         });
-        const b = yield* makeNode(descriptorOf("pending369-b", "B", { peerAuthority: 1 }), "disk", {
+        const b = yield* makeNode(descriptorOf("pending369-b", "B"), "disk", {
           attachmentRequests: true,
           productionKernel: true,
         });
@@ -450,8 +448,8 @@ it.live(
           threadId: parent,
           runtimeMode: "full-access",
         });
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.auth.revokeSession(grant.sessionId);
+        const session = (yield* b.linkedSessions)[0]!;
+        yield* b.auth.revokeSession(session.sessionId);
         expect(
           (yield* nativeCall(a, parent, "t3_pending_request_read", protectedArgs)).isError,
         ).toBe(true);
@@ -471,9 +469,9 @@ it.live(
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live.each([false, true])(
-  "pending369: grandparent routes A-B-C without destination profiles and denies unrelated or stale actions (v1 destination %s)",
-  (legacy) =>
+it.live(
+  "pending369: grandparent routes A-B-C without destination profiles and denies unrelated or stale actions",
+  () =>
     Effect.scoped(
       Effect.gen(function* () {
         const a = yield* makeNode(descriptorOf("pending369-grand-a", "A"), "disk", {
@@ -481,27 +479,14 @@ it.live.each([false, true])(
         });
         const b = yield* makeNode(descriptorOf("pending369-grand-b", "B"), "disk", {
           attachmentRequests: true,
-          legacyPeerHeaders: legacy,
         });
-        const c = yield* makeNode(
-          descriptorOf("pending369-grand-c", "C", legacy ? { peerAuthority: 1 } : {}),
-          "disk",
-          {
-            attachmentRequests: true,
-          },
-        );
+        const c = yield* makeNode(descriptorOf("pending369-grand-c", "C"), "disk", {
+          attachmentRequests: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         yield* linkTo(b.links, c, "full-access");
         const parent = ThreadId.make("pending369-grandparent");
         yield* seedParent(a, parent);
-        yield* a.forwarding.call(
-          caller(a, parent),
-          ProjectToolkit.tools.t3_project_list,
-          b.environmentId,
-          {},
-        );
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, onward: true });
         const ab = yield* delegate(a, b, parent, "pending369-ab");
         yield* activate(b, ab.childId);
         const bc = yield* delegate(b, c, ab.childId, "pending369-bc");
@@ -556,16 +541,12 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("pending369-human-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true, legacyPeerHeaders: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("pending369-human-b", "B", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true },
-        );
+        const a = yield* makeNode(descriptorOf("pending369-human-a", "A"), "disk", {
+          attachmentRequests: true,
+        });
+        const b = yield* makeNode(descriptorOf("pending369-human-b", "B"), "disk", {
+          attachmentRequests: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("pending369-human-parent");
         yield* seedParent(a, parent);
@@ -575,8 +556,6 @@ it.live(
           b.environmentId,
           {},
         );
-        const initialGrant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...initialGrant, onward: true });
         const child = yield* delegate(a, b, parent, "pending369-human-child");
         yield* activate(b, child.childId);
         const requestId = yield* seedPending369(b, child.childId);
@@ -644,8 +623,6 @@ it.live(
           ),
         ).toHaveLength(1);
         yield* linkTo(b.links, a, "full-access");
-        const sourceGrant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...sourceGrant, onward: true });
         const back = yield* delegate(
           b,
           a,
@@ -687,8 +664,6 @@ it.live(
             (message) => message.text === "Which color?\nSilver",
           ),
         ).toHaveLength(1);
-        yield* Ref.set(a.descriptor, descriptorOf(a.environmentId, "A"));
-        yield* Ref.set(b.descriptor, descriptorOf(b.environmentId, "B"));
         const c = yield* makeNode(descriptorOf("pending369-human-c", "C"), "disk", {
           attachmentRequests: true,
         });
@@ -994,7 +969,6 @@ it.live(
                   : Effect.void,
             }),
           ),
-          Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.runtime)),
           Layer.build,
         );
@@ -1002,12 +976,6 @@ it.live(
         yield* drain;
         yield* drain;
         expect(callbacks).toEqual([{ requestId, decision: "accept" }]);
-        for (const node of [a, b]) {
-          const db = Context.get(node.database, SqlClient.SqlClient);
-          expect(
-            yield* db`SELECT id FROM peer_control_frames WHERE json_extract(frame_json,'$.body.type') IN ('request-ancestry','request-actor')`,
-          ).toEqual([]);
-        }
         // Strict MCP arguments refuse the spoofed actor before the handler runs.
         const self = yield* nativeInvalidParams(b, child.childId, "t3_pending_request_respond", {
           threadId: child.childId,
@@ -1121,16 +1089,12 @@ it.live(
 it.live("pending369: asynchronous answer and dismiss race in the native serialized owner", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const a = yield* makeNode(
-        descriptorOf("pending369-race-a", "A", { peerAuthority: 1 }),
-        "disk",
-        { attachmentRequests: true },
-      );
-      const b = yield* makeNode(
-        descriptorOf("pending369-race-b", "B", { peerAuthority: 1 }),
-        "disk",
-        { attachmentRequests: true },
-      );
+      const a = yield* makeNode(descriptorOf("pending369-race-a", "A"), "disk", {
+        attachmentRequests: true,
+      });
+      const b = yield* makeNode(descriptorOf("pending369-race-b", "B"), "disk", {
+        attachmentRequests: true,
+      });
       yield* linkTo(a.links, b, "full-access");
       const parent = ThreadId.make("pending369-race-parent");
       yield* seedParent(a, parent);
@@ -1186,16 +1150,14 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("pending369-ws-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true, productionKernel: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("pending369-ws-b", "B", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true, productionKernel: true },
-        );
+        const a = yield* makeNode(descriptorOf("pending369-ws-a", "A"), "disk", {
+          attachmentRequests: true,
+          productionKernel: true,
+        });
+        const b = yield* makeNode(descriptorOf("pending369-ws-b", "B"), "disk", {
+          attachmentRequests: true,
+          productionKernel: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("pending369-ws-parent");
         yield* seedParent(a, parent);
@@ -1391,16 +1353,14 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("pending369-intake-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true, productionKernel: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("pending369-intake-b", "B", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true, productionKernel: true },
-        );
+        const a = yield* makeNode(descriptorOf("pending369-intake-a", "A"), "disk", {
+          attachmentRequests: true,
+          productionKernel: true,
+        });
+        const b = yield* makeNode(descriptorOf("pending369-intake-b", "B"), "disk", {
+          attachmentRequests: true,
+          productionKernel: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("pending369-intake-parent");
         yield* seedParent(a, parent);
@@ -1469,16 +1429,12 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("pending369-local-a", "A", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("pending369-local-b", "B", { peerAuthority: 1 }),
-          "disk",
-          { attachmentRequests: true },
-        );
+        const a = yield* makeNode(descriptorOf("pending369-local-a", "A"), "disk", {
+          attachmentRequests: true,
+        });
+        const b = yield* makeNode(descriptorOf("pending369-local-b", "B"), "disk", {
+          attachmentRequests: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         const root = ThreadId.make("pending369-local-root");
         yield* seedParent(a, root);
@@ -1503,41 +1459,6 @@ it.live(
         yield* activate(a, local.childThreadId);
         const remote = yield* delegate(a, b, local.childThreadId, "pending369-local-pair");
         yield* activate(b, remote.childId);
-        // Old agents sent the calling root's identity, even when its local child delegated.
-        const v1 = {
-          expectedLinkIdentity: (yield* a.links
-            .get(b.environmentId)
-            .pipe(Effect.flatMap(Effect.fromOption))).launchIdentity,
-          sender: { environmentId: a.environmentId, threadId: root, title: "Root" },
-        };
-        const target = {
-          threadId: remote.childId,
-          requestId: yield* seedPending369(b, remote.childId, "v1-root"),
-        };
-        const original = yield* a.forwarding.call(
-          caller(a, root),
-          ThreadToolkit.tools.t3_pending_request_read,
-          b.environmentId,
-          target,
-          v1,
-        );
-        yield* a.forwarding.call(
-          caller(a, root),
-          ThreadToolkit.tools.t3_pending_request_respond,
-          b.environmentId,
-          {
-            ...target,
-            expectedRevision: original.revision,
-            answers: { color: "Copper" },
-            clientRequestId: "root-answer",
-          },
-          v1,
-        );
-        expect(
-          (yield* b.threads.getThreadRecords(remote.childId, ["messages"])).messages.filter(
-            (m) => m.text === "Which color?\nCopper",
-          ),
-        ).toHaveLength(1);
         const requestId = yield* seedPending369(b, remote.childId);
         const args = { environmentId: b.environmentId, threadId: remote.childId, requestId };
         const read = yield* nativeCall(a, root, "t3_pending_request_read", args);
@@ -1562,11 +1483,11 @@ it.live(
 it.live("pending369 R1: read content and revision describe one snapshot", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const a = yield* makeNode(descriptorOf("r1-read-a", "A", { peerAuthority: 1 }), "disk", {
+      const a = yield* makeNode(descriptorOf("r1-read-a", "A"), "disk", {
         attachmentRequests: true,
         productionKernel: true,
       });
-      const b = yield* makeNode(descriptorOf("r1-read-b", "B", { peerAuthority: 1 }), "disk", {
+      const b = yield* makeNode(descriptorOf("r1-read-b", "B"), "disk", {
         attachmentRequests: true,
         productionKernel: true,
       });
@@ -1658,11 +1579,11 @@ it.live("pending369 R1: read content and revision describe one snapshot", () =>
 it.live("pending369 R1: advertised empty live option retains local-equivalent response", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const a = yield* makeNode(descriptorOf("r1-empty-a", "A", { peerAuthority: 1 }), "disk", {
+      const a = yield* makeNode(descriptorOf("r1-empty-a", "A"), "disk", {
         attachmentRequests: true,
         productionKernel: true,
       });
-      const b = yield* makeNode(descriptorOf("r1-empty-b", "B", { peerAuthority: 1 }), "disk", {
+      const b = yield* makeNode(descriptorOf("r1-empty-b", "B"), "disk", {
         attachmentRequests: true,
         productionKernel: true,
       });
@@ -1816,11 +1737,11 @@ it.live("pending369 R1: advertised empty live option retains local-equivalent re
 it.live("pending584: a remote answer may leave an optional choice-only question blank", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const a = yield* makeNode(descriptorOf("p584-a", "A", { peerAuthority: 1 }), "disk", {
+      const a = yield* makeNode(descriptorOf("p584-a", "A"), "disk", {
         attachmentRequests: true,
         productionKernel: true,
       });
-      const b = yield* makeNode(descriptorOf("p584-b", "B", { peerAuthority: 1 }), "disk", {
+      const b = yield* makeNode(descriptorOf("p584-b", "B"), "disk", {
         attachmentRequests: true,
         productionKernel: true,
       });
@@ -1920,72 +1841,15 @@ it.live("pending584: a remote answer may leave an optional choice-only question 
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live("review383-read-capture: readonly capture rechecks after external readiness", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const { a, b, parent, route, open } = yield* typed383Pair("review383-read-capture");
-      const opened = yield* open("read-capture-open");
-      expect(opened.isError, json(opened)).not.toBe(true);
-      const { target } = yield* decodeTyped383Open(opened.structuredContent);
-      const held = yield* Deferred.make<void>();
-      const release = yield* Deferred.make<void>();
-      yield* Ref.set(b.deviceProcessHook, (call) =>
-        call.args[1] === "click"
-          ? Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release)))
-          : Effect.void,
-      );
-      const running = yield* nativeCall(a, parent, "device_execute", {
-        ...route,
-        target,
-        command: { type: "click", ref: "@e1" },
-        clientRequestId: "held-click",
-      }).pipe(Effect.forkChild);
-      yield* Deferred.await(held);
-      yield* Effect.gen(function* () {
-        const input = { ...route, hostId: "local", deviceId: "fixture-device382" };
-        const lawful = yield* nativeCall(a, parent, "device_screenshot", input);
-        expect(lawful.isError, json(lawful)).not.toBe(true);
-        const before = yield* Ref.get(b.deviceScreenshotCalls);
-        const grant = (yield* b.authority.grants)[0]!;
-        const armed = yield* Ref.make(true);
-        yield* Ref.set(
-          b.deviceReadinessHook,
-          Effect.gen(function* () {
-            if (!(yield* Ref.getAndSet(armed, false))) return;
-            yield* b.authority.setGrant({ ...grant, device: false }).pipe(Effect.orDie);
-          }),
-        );
-        const revoked = yield* nativeCall(a, parent, "device_screenshot", input);
-        expect(yield* Ref.get(armed)).toBe(false);
-        expect((yield* b.authority.grants)[0]!.device).toBe(false);
-        expect(revoked.isError, "revoked read must deny before capture").toBe(true);
-        expect(yield* Ref.get(b.deviceScreenshotCalls)).toBe(before);
-      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
-      yield* Fiber.join(running);
-    }),
-  ).pipe(
-    Effect.provide(
-      Layer.mergeAll(
-        Layer.merge(NodeServices.layer, layerFixtureHostServices),
-        FetchHttpClient.layer,
-      ),
-    ),
-  ),
-);
-
 it.live("review383-local-auto: keyed local opening preserves existing capability policy", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const n = yield* makeNode(
-        descriptorOf("review383-local", "local", { peerAuthority: 1 }),
-        "disk",
-        {
-          productionKernel: true,
-          attachmentRequests: true,
-          preferencesOwner: true,
-          deviceOwner: true,
-        },
-      );
+      const n = yield* makeNode(descriptorOf("review383-local", "local"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+        preferencesOwner: true,
+        deviceOwner: true,
+      });
       const parent = ThreadId.make("review383-local-parent");
       yield* seedParent(n, parent);
       const args = { deviceId: "fixture-device382", platform: "android" };
@@ -2084,92 +1948,6 @@ it.live(
     ),
 );
 
-it.live.each(["android", "ios"] as const)(
-  "typed383-shutdown: %s readiness-time grant retirement denies shutdown outside stopped-device recovery",
-  (platform) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { a, b, parent, route } = yield* typed383Pair(`typed383-shutdown-${platform}`);
-        yield* Ref.set(b.deviceHubPlatform, platform);
-        yield* Ref.update(b.deviceCapabilities, (c) => ({
-          ...c,
-          device: { ...c.device, platform, kind: platform === "ios" ? "simulator" : "emulator" },
-        }));
-        const open = (key: string) =>
-          nativeCall(a, parent, "device_open", {
-            ...route,
-            deviceId: "fixture-device382",
-            platform,
-            clientRequestId: key,
-          });
-        const close = (key: string) =>
-          nativeCall(a, parent, "device_close", {
-            ...route,
-            hostId: "local",
-            deviceId: "fixture-device382",
-            shutdown: true,
-            clientRequestId: key,
-          });
-        const firstOpen = yield* open("lawful-open");
-        expect(firstOpen.isError, json(firstOpen)).not.toBe(true);
-        const lawful = yield* close("lawful-close");
-        expect(lawful.isError, json(lawful)).not.toBe(true);
-        expect(yield* Ref.get(b.deviceShutdownCalls)).toBe(1);
-        const nextOpen = yield* open("revoked-open");
-        expect(nextOpen.isError, json(nextOpen)).not.toBe(true);
-        const grant = (yield* b.authority.grants)[0]!;
-        const armed = yield* Ref.make(true);
-        yield* Ref.set(
-          b.deviceViewerCurrentHook,
-          Effect.gen(function* () {
-            if (!(yield* Ref.getAndSet(armed, false))) return;
-            yield* b.authority.setGrant({ ...grant, device: false }).pipe(Effect.orDie);
-            // A refusal caught by the iOS already-stopped fallback must not become success.
-            yield* Ref.set(b.deviceHubBooted, false);
-          }),
-        );
-        const revoked = yield* close("revoked-close");
-        expect(yield* Ref.get(armed)).toBe(false);
-        expect((yield* b.authority.grants)[0]!.device).toBe(false);
-        expect(
-          yield* Ref.get(b.deviceShutdownCalls),
-          "no new shutdown after observed grant retirement",
-        ).toBe(1);
-        expect(
-          revoked.isError,
-          "retired grant must deny shutdown even when the hub reports stopped",
-        ).toBe(true);
-        expect(json(revoked)).toContain("outcome_unknown");
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        const unknown = yield* sql`SELECT id FROM mcp_request_receipts WHERE state='started'`;
-        expect(unknown.length).toBeGreaterThan(0);
-        yield* b.authority.setGrant({ ...grant, device: true });
-        expect(json(yield* close("revoked-close"))).toContain("outcome_unknown");
-        expect(yield* Ref.get(b.deviceShutdownCalls)).toBe(1);
-        yield* Ref.set(b.deviceHubBooted, true);
-        const later = yield* open("later-open");
-        expect(later.isError, json(later)).not.toBe(true);
-        const { target } = yield* decodeTyped383Open(later.structuredContent);
-        expect(json(yield* close("revoked-close"))).toContain("outcome_unknown");
-        expect(yield* Ref.get(b.deviceShutdownCalls)).toBe(1);
-        const click = yield* nativeCall(a, parent, "device_execute", {
-          ...route,
-          target,
-          command: { type: "click", ref: "@e1" },
-          clientRequestId: "later-click",
-        });
-        expect(click.isError, json(click)).not.toBe(true);
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.merge(NodeServices.layer, layerFixtureHostServices),
-          FetchHttpClient.layer,
-        ),
-      ),
-    ),
-);
-
 it.live.each(["split", "consolidated"] as const)(
   "pending532: %s source role and destination policy compose with native ancestry and concurrent answers",
   (surface) =>
@@ -2189,11 +1967,11 @@ it.live.each(["split", "consolidated"] as const)(
             surface === "split" ? "t3_pending_request_respond" : "t3_pending_request",
             { ...input, ...(surface === "split" ? {} : { action: "respond" }) },
           );
-        const a = yield* makeNode(descriptorOf("pending532-a", "A", { peerAuthority: 1 }), "disk", {
+        const a = yield* makeNode(descriptorOf("pending532-a", "A"), "disk", {
           attachmentRequests: true,
           productionKernel: true,
         });
-        const b = yield* makeNode(descriptorOf("pending532-b", "B", { peerAuthority: 1 }), "disk", {
+        const b = yield* makeNode(descriptorOf("pending532-b", "B"), "disk", {
           attachmentRequests: true,
           productionKernel: true,
         });
@@ -2204,7 +1982,6 @@ it.live.each(["split", "consolidated"] as const)(
         yield* seedParent(a, promachos, undefined, "promachos");
         yield* seedParent(a, worker);
         yield* seedParent(b, target);
-        yield* narrowConsent(a, promachos, b);
         const requestId = yield* seedPending369(b, target);
         const args = {
           environmentId: b.environmentId,
@@ -2212,11 +1989,6 @@ it.live.each(["split", "consolidated"] as const)(
           requestId,
           requestTarget: { environmentId: b.environmentId, threadId: target },
         };
-        // A full runtime mode does not widen a created-work resource grant.
-        expect((yield* readRequest(promachos, args)).isError).toBe(true);
-        const grant = (yield* b.authority.grants)[0];
-        if (grant === undefined) return yield* Effect.die("Missing fixture grant");
-        yield* b.authority.setGrant({ ...grant, resourceScope: "environment-resources" });
         expect((yield* readRequest(worker, args)).isError).toBe(true);
         const read = yield* readRequest(promachos, args);
         expect(read.isError, json(read)).not.toBe(true);

@@ -62,7 +62,6 @@ import {
   WS_METHODS,
   SourceControlProviderError,
   SourceControlProviderKind,
-  uniformPeerGrant,
 } from "@t3tools/contracts";
 import * as PendingRequests from "../childThreads/PendingRequestService.ts";
 import * as AttachmentStaging from "../assets/AttachmentStaging.ts";
@@ -96,7 +95,6 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as SpectrumLaunch from "../spectrum/LaunchService.ts";
 import * as SpectrumMcp from "../spectrum/mcpToolkit.ts";
 import * as SpectrumStore from "../spectrum/store.ts";
-import * as AutomationAuthority from "../scheduledTasks/DestinationAutomationAuthority.ts";
 import * as CheckStore from "../scheduledTaskChecks/store.ts";
 import * as Prism from "../prism/PrismService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
@@ -158,8 +156,6 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as Adapter from "@t3tools/provider-core/server/ProviderAdapter";
-import * as PeerAuthority from "./PeerAuthority.ts";
-import * as PeerNoticeDelivery from "./PeerNoticeDelivery.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -275,10 +271,6 @@ export const decodeScheduledTaskList = Schema.decodeUnknownEffect(
   OrchestratorToolkit.tools.list_scheduled_tasks.successSchema,
 );
 
-export const decodeScheduledTaskCreation = Schema.decodeUnknownEffect(
-  OrchestratorToolkit.tools.schedule_task.successSchema,
-);
-
 export const adapter = {
   instanceId,
   driver,
@@ -286,24 +278,6 @@ export const adapter = {
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: () => Effect.die("The isolated workflow never starts a provider process"),
 } as Adapter.ProviderAdapter["Service"];
-
-const decodeFixturePeerSession = Schema.decodeUnknownSync(
-  Schema.fromJsonString(PeerAuthority.PeerSession),
-);
-
-const decodeFixtureControl = Schema.decodeUnknownSync(
-  Schema.fromJsonString(PeerAuthority.Exchange),
-);
-
-const decodeFixtureCaptureGraph = Schema.decodeUnknownSync(AutomationAuthority.AcceptedGraph);
-
-export const decodeFixtureDisable = Schema.decodeUnknownSync(
-  Schema.fromJsonString(AutomationAuthority.AutomationDisable),
-);
-
-export const decodeFixtureDependency = Schema.decodeUnknownSync(
-  Schema.fromJsonString(AutomationAuthority.AutomationDependency),
-);
 
 export const decodeManualRun = Schema.decodeUnknownEffect(
   ThreadToolkit.tools.run_scheduled_task_now.successSchema,
@@ -315,14 +289,6 @@ export const decodeAutomationScheduleReceipt = Schema.decodeUnknownEffect(
 
 export const decodeAutomationSpectrumResult = Schema.decodeUnknownEffect(
   SpectrumMcp.StartSpectrumResult,
-);
-
-export const decodeAutomationAck = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(AutomationAuthority.AutomationDisableAck),
-);
-
-export const decodeAutomationCertificate = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(AutomationAuthority.AutomationCertificate),
 );
 
 export const automationAdapter = (
@@ -338,7 +304,7 @@ export const automationAdapter = (
   driver,
   getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
-  openSession: Effect.fn("PeerAuthority.openSession")(function* (input) {
+  openSession: Effect.fn("PeerWorkflow.openSession")(function* (input) {
     opened.push(input);
     const events = yield* Queue.unbounded<Adapter.ProviderAdapterEvent>();
     const now = yield* DateTime.now;
@@ -383,7 +349,7 @@ export const automationAdapter = (
           updatedAt: now,
         }),
       resumeThread: (thread) => Effect.succeed(thread.providerThread),
-      startTurn: Effect.fn("PeerAuthority.startTurn")(function* (turn) {
+      startTurn: Effect.fn("PeerWorkflow.startTurn")(function* (turn) {
         started.push(turn);
         const now = yield* DateTime.now;
         yield* Queue.offer(events, {
@@ -421,7 +387,7 @@ export const automationAdapter = (
   }),
 });
 
-export const automationReply = Effect.fn("PeerAuthority.automationReply")(function* (
+export const automationReply = Effect.fn("PeerWorkflow.automationReply")(function* (
   turn: Adapter.ProviderAdapterTurnInput,
   events: Queue.Queue<Adapter.ProviderAdapterEvent>,
   text: string,
@@ -542,20 +508,7 @@ export const layerFixtureHostServices = Layer.mergeAll(
   }),
 );
 
-const withoutLinkExpiry = (response: HttpClientResponse.HttpClientResponse) =>
-  Option.match(HttpClientResponse.toWeb(response), {
-    onNone: () => response,
-    onSome: (web) => {
-      const headers = new Headers(web.headers);
-      headers.delete(Invocation.LINK_EXPIRES_AT_HEADER);
-      return HttpClientResponse.fromWeb(
-        response.request,
-        new Response(web.body, { status: web.status, statusText: web.statusText, headers }),
-      );
-    },
-  });
-
-export const makeNode = Effect.fn("PeerAuthority.makeNode")(
+export const makeNode = Effect.fn("PeerWorkflow.makeNode")(
   function* (
     descriptor: ExecutionEnvironmentDescriptor,
     storage: "memory" | "disk" = "memory",
@@ -571,12 +524,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
       previewControlsOwner = false,
       viewerSocketOwner = false,
       legacyDeviceDomain = false,
-      legacyAutomationPeer = false,
-      legacyPeerHeaders = false,
       legacySettledWatch = false,
-      nonRenewingPeer = false,
-      captureReplyTransform,
-      captureReplyGate,
       htmlImageReadGate,
       commandSpawner,
       ownerWorkspace,
@@ -594,18 +542,9 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
       readonly previewControlsOwner?: boolean;
       readonly viewerSocketOwner?: boolean;
       readonly legacyDeviceDomain?: boolean;
-      readonly legacyAutomationPeer?: boolean;
-      /** v1 relays and native clients sent no sender. Stops carried no mode header. */
-      readonly legacyPeerHeaders?: boolean;
       /** Peers answer the shared quiet-job watch as a destination from before it existed. */
       readonly legacySettledWatch?: boolean;
-      /** Peers answer without reporting a renewed link expiry, so an expiry a test sets stays. */
-      readonly nonRenewingPeer?: boolean;
-      readonly captureReplyGate?: Effect.Effect<void>;
       readonly htmlImageReadGate?: Effect.Effect<void>;
-      readonly captureReplyTransform?: (
-        graph: AutomationAuthority.AcceptedGraph,
-      ) => AutomationAuthority.AcceptedGraph;
       readonly commandSpawner?: ChildProcessSpawner.ChildProcessSpawner["Service"];
       readonly ownerWorkspace?: string;
       readonly providerAdapter?: Adapter.ProviderAdapter["Service"];
@@ -635,7 +574,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
     const connectionScopes = graphConnections.get(graphScope) ?? new Set<Scope.Closeable>();
     graphConnections.set(graphScope, connectionScopes);
     const databaseConfig = yield* Config.layerTest(process.cwd(), {
-      prefix: `peer-authority-storage-${descriptor.label}-`,
+      prefix: `peer-workflow-storage-${descriptor.label}-`,
     }).pipe(Layer.fresh, Layer.build);
     const databaseLayer =
       storage === "disk"
@@ -668,7 +607,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
       getDescriptor: Effect.succeed(descriptor),
     });
     const nodeConfigContext = yield* Config.layerTest(process.cwd(), {
-      prefix: `peer-authority-${descriptor.label}-`,
+      prefix: `peer-workflow-${descriptor.label}-`,
     }).pipe(Layer.fresh, Layer.build);
     const nodeConfig = Layer.succeedContext(nodeConfigContext);
     const signerLayer = AssetSigner.layer.pipe(
@@ -757,13 +696,11 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         Layer.provide(Layer.mock(GitManager.GitManager)({})),
         Layer.provide(actualGit),
       );
-      const automationInfrastructure = (database: Context.Context<SqlClient.SqlClient>) =>
-        PeerAuthority.layer.pipe(
-          Layer.provideMerge(PeerLinks.layer),
+      const linkInfrastructure = (database: Context.Context<SqlClient.SqlClient>) =>
+        PeerLinks.layer.pipe(
           Layer.provideMerge(PeerLinkEvents.layer),
           Layer.provideMerge(AssetSigner.layer),
           Layer.provideMerge(Secrets.layer),
-          Layer.provide(ProjectionStore.layer),
           Layer.provide(Layer.merge(SecretResolver.layer.pipe(Layer.provide(settings)), settings)),
           Layer.provide(Layer.succeedContext(database)),
           Layer.provide(environment),
@@ -771,11 +708,11 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
           Layer.provide(nodeConfig),
           Layer.fresh,
         );
-      const authorityInfrastructure = yield* automationInfrastructure(database).pipe(Layer.build);
-      const reconstructAutomationWith = Effect.fn("PeerAuthority.reconstructAutomationWith")(
+      const linkServices = yield* linkInfrastructure(database).pipe(Layer.build);
+      const reconstructAutomationWith = Effect.fn("PeerWorkflow.reconstructAutomationWith")(
         function* (httpLayer: Layer.Layer<HttpClient.HttpClient>) {
           const reopened = yield* reopenDatabase;
-          const infrastructure = yield* automationInfrastructure(reopened).pipe(Layer.build);
+          const infrastructure = yield* linkInfrastructure(reopened).pipe(Layer.build);
           const client = yield* PeerMcpClient.layer.pipe(
             Layer.provide(Layer.succeedContext(reopened)),
             Layer.provide(Layer.succeedContext(infrastructure)),
@@ -786,11 +723,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
             Layer.build,
           );
           return {
-            authority: Context.get(infrastructure, PeerAuthority.PeerAuthority),
-            links: Context.get(infrastructure, PeerLinks.PeerLinks),
             peers: Context.get(client, PeerMcpClient.PeerMcpClient),
-            linkEvents: Context.get(infrastructure, PeerLinkEvents.PeerLinkEvents),
-            sql: Context.get(reopened, SqlClient.SqlClient),
           };
         },
       );
@@ -818,7 +751,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         .pipe(
           Effect.provide(
             Layer.mergeAll(
-              Layer.succeedContext(authorityInfrastructure),
+              Layer.succeedContext(linkServices),
               environment,
               Layer.succeedContext(serverContext),
             ),
@@ -858,7 +791,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
           }),
         ),
         Layer.provide(Layer.succeed(McpSessionRegistry.McpSessionRegistry, registry)),
-        Layer.provide(Layer.succeedContext(authorityInfrastructure)),
+        Layer.provide(Layer.succeedContext(linkServices)),
         Layer.provide(McpProviderSessions.layer),
         Layer.provide(
           ownerWorkspace === undefined
@@ -906,7 +839,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
       > = yield* productionKernel
         ? production.pipe(Layer.fresh, Layer.build)
         : Runtime.layerWithRegistry(
-            { name: `peer-authority-${descriptor.label}` },
+            { name: `peer-workflow-${descriptor.label}` },
             Adapters.layerFromAdapters([providerAdapter]),
             { databaseLayer: db, runEffectWorker: false, runContinuationWorker: false },
           ).pipe(Layer.fresh, Layer.build);
@@ -953,24 +886,8 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
             folderForThread: () => Effect.succeedNone,
             isScratchProject: () => Effect.succeed(false),
           });
-      const noticeFailure = yield* Deferred.make<unknown>();
-      const noticeDelivery = Layer.effect(
-        PeerNoticeDelivery.PeerNoticeDelivery,
-        Effect.gen(function* () {
-          const delivery = yield* PeerNoticeDelivery.PeerNoticeDelivery;
-          return {
-            deliver: Effect.fn("PeerNoticeDelivery.PeerNoticeDelivery.deliver")(
-              (...args: Parameters<typeof delivery.deliver>) =>
-                delivery
-                  .deliver(...args)
-                  .pipe(Effect.tapError((error) => Deferred.succeed(noticeFailure, error))),
-            ),
-          };
-        }),
-      ).pipe(Layer.provide(PeerNoticeDelivery.layer));
       const baseServices = yield* Layer.mergeAll(
-        noticeDelivery,
-        Layer.succeedContext(authorityInfrastructure),
+        Layer.succeedContext(linkServices),
         RepositoryIdentity.layer,
       ).pipe(
         Layer.provide(Layer.succeedContext(runtime)),
@@ -1019,7 +936,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         PeerMcpClient.PeerMcpClient,
         Effect.gen(function* () {
           const peers = yield* PeerMcpClient.PeerMcpClient;
-          const heldLaunch = Effect.fn("PeerAuthorityFixture.heldLaunch")(function* (
+          const heldLaunch = Effect.fn("PeerWorkflow.heldLaunch")(function* (
             input: Parameters<typeof peers.call>[0],
           ) {
             if (input.tool !== "t3_thread_launch" || !(yield* Ref.get(holdLaunchRequests))) return;
@@ -1072,7 +989,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
           return {
             ...peers,
             call,
-            settledTasks: Effect.fn("PeerAuthorityFixture.settledTasks")(function* (
+            settledTasks: Effect.fn("PeerWorkflow.settledTasks")(function* (
               ...args: Parameters<NonNullable<typeof peers.settledTasks>>
             ) {
               yield* Queue.offer(
@@ -1081,7 +998,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
               );
               return yield* peers.settledTasks!(...args);
             }),
-            taskLifecycle: Effect.fn("PeerAuthorityFixture.taskLifecycle")(function* (
+            taskLifecycle: Effect.fn("PeerWorkflow.taskLifecycle")(function* (
               ...args: Parameters<NonNullable<typeof peers.taskLifecycle>>
             ) {
               const operation = args[2].operation;
@@ -1115,107 +1032,21 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
           };
         }),
       ).pipe(Layer.provide(PeerMcpClient.layer));
-      const secretControlReplyGate = yield* Ref.make<
-        (ids: ReadonlyArray<string>) => Effect.Effect<void>
-      >(() => Effect.void);
-      const peerHttp =
-        remoteSecrets ||
-        legacyAutomationPeer ||
-        legacyPeerHeaders ||
-        legacySettledWatch ||
-        nonRenewingPeer ||
-        captureReplyTransform !== undefined ||
-        captureReplyGate !== undefined
-          ? Layer.effect(
-              HttpClient.HttpClient,
-              Effect.map(HttpClient.HttpClient, (client) =>
-                HttpClient.transform(
-                  HttpClient.mapRequest(client, (request) => {
-                    if (
-                      captureReplyTransform !== undefined &&
-                      request.url.endsWith("/mcp/peer-control") &&
-                      request.body._tag === "Uint8Array"
-                    ) {
-                      const control = decodeFixtureControl(
-                        new TextDecoder().decode(request.body.body),
-                      );
-                      const answers = control.answers.map((answer) =>
-                        answer.id.startsWith("capture:") && answer.result.ok
-                          ? {
-                              ...answer,
-                              result: {
-                                ok: true,
-                                value: captureReplyTransform(
-                                  decodeFixtureCaptureGraph(answer.result.value),
-                                ),
-                              },
-                            }
-                          : answer,
-                      );
-                      request = HttpClientRequest.setBody(
-                        request,
-                        HttpBody.text(json({ ...control, answers }), "application/json"),
-                      );
-                    }
-                    if (legacyPeerHeaders) {
-                      if (request.url.endsWith("/mcp/peer-control/tasks"))
-                        return HttpClientRequest.removeHeader(
-                          request,
-                          Invocation.MODE_LIMIT_HEADER,
-                        );
-                      if (request.headers[PeerAuthority.AUTHORITY_HEADER] !== undefined)
-                        return HttpClientRequest.removeHeader(
-                          request,
-                          Invocation.SENDER_THREAD_HEADER,
-                        );
-                    }
-                    if (!legacyAutomationPeer) return request;
-                    const header = request.headers[PeerAuthority.LINK_HEADER];
-                    if (header === undefined) return request;
-                    const { automationVersion: _version, ...legacy } =
-                      decodeFixturePeerSession(header);
-                    return HttpClientRequest.setHeader(
-                      request,
-                      PeerAuthority.LINK_HEADER,
-                      json(legacy),
-                    );
-                  }),
-                  (sent, request) => {
-                    const effect = nonRenewingPeer ? Effect.map(sent, withoutLinkExpiry) : sent;
-                    if (
-                      legacySettledWatch &&
-                      request.url.endsWith("/mcp/peer-control/tasks/settled")
-                    )
-                      return Effect.succeed(
-                        HttpClientResponse.fromWeb(request, new Response(null, { status: 404 })),
-                      );
-                    if (
-                      !request.url.endsWith("/mcp/peer-control") ||
-                      request.body._tag !== "Uint8Array"
-                    )
-                      return effect;
-                    const control = decodeFixtureControl(
-                      new TextDecoder().decode(request.body.body),
-                    );
-                    return Effect.flatMap(Ref.get(secretControlReplyGate), (gate) =>
-                      gate(control.answers.map((answer) => answer.id)),
-                    ).pipe(
-                      Effect.andThen(
-                        captureReplyGate !== undefined &&
-                          control.answers.some(
-                            (answer) => answer.id.startsWith("capture:") && answer.result.ok,
-                          )
-                          ? captureReplyGate
-                          : Effect.void,
-                      ),
-                      Effect.andThen(effect),
-                    );
-                  },
-                ),
-              ),
-            ).pipe(Layer.provide(FetchHttpClient.layer))
-          : FetchHttpClient.layer;
-      const connect = Effect.fn("PeerAuthority.connect")(function* () {
+      const peerHttp = legacySettledWatch
+        ? Layer.effect(
+            HttpClient.HttpClient,
+            Effect.map(HttpClient.HttpClient, (client) =>
+              HttpClient.transform(client, (sent, request) => {
+                if (request.url.endsWith("/mcp/peer-control/tasks/settled"))
+                  return Effect.succeed(
+                    HttpClientResponse.fromWeb(request, new Response(null, { status: 404 })),
+                  );
+                return sent;
+              }),
+            ),
+          ).pipe(Layer.provide(FetchHttpClient.layer))
+        : FetchHttpClient.layer;
+      const connect = Effect.fn("PeerWorkflow.connect")(function* () {
         const lifetime = yield* Scope.make();
         connectionScopes.add(lifetime);
         yield* Effect.addFinalizer(() =>
@@ -1225,6 +1056,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         );
         const services = yield* RemoteDelegation.layer.pipe(
           Layer.provideMerge(PeerForwarding.layer),
+          Layer.provide(AuthSessions.layer.pipe(Layer.provide(db))),
           Layer.provideMerge(faultablePeers),
           Layer.provideMerge(Layer.succeedContext(baseServices)),
           Layer.provideMerge(Layer.succeedContext(requestContext)),
@@ -1257,8 +1089,6 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
       const secretRequestClock = yield* Ref.make<Clock.Clock | undefined>(undefined);
       const secretRequestAbort = yield* Ref.make<Deferred.Deferred<void> | undefined>(undefined);
       const secretRequestExits = yield* Queue.unbounded<void>();
-      const secretValidationClock = yield* Ref.make<Clock.Clock | undefined>(undefined);
-      const secretValidationErrors = yield* Queue.unbounded<{ id: string; code: string }>();
       const secretRemovals = yield* Queue.unbounded<{ name: string; failed: boolean }>();
       const secretCleanupName = yield* Ref.make<string | undefined>(undefined);
       const secretCleanupClock = yield* Ref.make<Clock.Clock | undefined>(undefined);
@@ -1273,27 +1103,6 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         monotonicTimeNanosUnsafe: () => cleanupClock().monotonicTimeNanosUnsafe(),
         sleep: (duration) => Effect.suspend(() => cleanupClock().sleep(duration)),
       };
-      const secretAuthority = Layer.effect(
-        PeerAuthority.PeerAuthority,
-        Effect.gen(function* () {
-          const actual = yield* PeerAuthority.PeerAuthority;
-          return {
-            ...actual,
-            checkInteractiveRecord: Effect.fn("PeerAuthority.checkInteractiveRecord")(function* (
-              id: string,
-            ) {
-              const clock = yield* Ref.get(secretValidationClock);
-              return yield* actual.checkInteractiveRecord(id).pipe(
-                (effect) =>
-                  clock === undefined ? effect : Effect.provideService(effect, Clock.Clock, clock),
-                Effect.tapError((error) =>
-                  Queue.offer(secretValidationErrors, { id, code: error.code }),
-                ),
-              );
-            }),
-          };
-        }),
-      ).pipe(Layer.provide(Layer.succeedContext(baseServices)));
       const secretOwnerScope = yield* Scope.make();
       yield* Effect.addFinalizer(() => Scope.close(secretOwnerScope, Exit.void));
       const faultSecretStore = Layer.succeed(Secrets.ServerSecretStore, {
@@ -1323,7 +1132,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
             ),
           ),
         ),
-        remove: Effect.fn("PeerAuthority.remove")(
+        remove: Effect.fn("PeerWorkflow.remove")(
           function* (name) {
             if (
               name.startsWith("secret-remote-") &&
@@ -1349,7 +1158,6 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         ? yield* Layer.mergeAll(RemoteSecretRequests.layer, RemoteSecretRelay.layer).pipe(
             Layer.provide(Layer.succeed(Clock.Clock, secretOwnerClock)),
             Layer.provide(faultSecretStore),
-            Layer.provide(secretAuthority),
             Layer.provide(Layer.succeedContext(services)),
             Layer.provide(Layer.succeedContext(baseServices)),
             Layer.provide(Layer.succeedContext(runtime)),
@@ -1451,7 +1259,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
       // Holds a keyed manual send to an existing thread before native acceptance.
       const scheduledThreads = Layer.succeed(Threads.ThreadManagementService, {
         ...actualThreads,
-        sendToThread: Effect.fn("PeerAuthority.sendToThread")(function* (input) {
+        sendToThread: Effect.fn("PeerWorkflow.sendToThread")(function* (input) {
           if (
             input.commandId.startsWith("scheduled-task:manual:") &&
             (yield* Ref.get(holdManualSend))
@@ -1482,7 +1290,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
               const actual = yield* SecretRequests.SecretRequests;
               return {
                 ...actual,
-                consume: Effect.fn("PeerAuthority.consume")(function* (
+                consume: Effect.fn("PeerWorkflow.consume")(function* (
                   input: Parameters<typeof actual.consume>[0],
                 ) {
                   const rows = yield* Context.get(
@@ -1605,10 +1413,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
       });
       const handoff = ownerWorkspace === undefined ? Layer.empty : yield* buildHandoff;
       const browser = yield* BrowserBroker.make.pipe(
-        Effect.provideService(
-          PeerAuthority.PeerAuthority,
-          Context.get(baseServices, PeerAuthority.PeerAuthority),
-        ),
+        Effect.provide(Layer.merge(settings, Layer.succeedContext(runtime))),
       );
       const previewBrowser = Layer.succeed(PreviewBrowser.PreviewBrowser, {
         installed: Effect.succeedNone,
@@ -1796,7 +1601,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
           },
         };
         const runner = ProcessRunner.ProcessRunner.of({
-          run: Effect.fn("PeerAuthority.run")(function* (input) {
+          run: Effect.fn("PeerWorkflow.run")(function* (input) {
             yield* assertStarted;
             const observed = yield* Effect.serviceOption(Invocation.McpInvocationContext);
             if (Option.isSome(observed) && observed.value.thread !== undefined)
@@ -1921,7 +1726,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
             })),
           ),
           platformAvailability: (platform) => Effect.succeed({ platform, available: true }),
-          ensureReady: Effect.fn("PeerAuthority.ensureReady")(
+          ensureReady: Effect.fn("PeerWorkflow.ensureReady")(
             function* () {
               yield* yield* Ref.get(deviceReadinessHook);
               // A direct native UI setup call has no MCP request identity.
@@ -2135,7 +1940,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
           const actual = yield* OrchestratorService.OrchestratorMcpService;
           return {
             ...actual,
-            requestSecret: Effect.fn("PeerAuthority.requestSecret")(function* (
+            requestSecret: Effect.fn("PeerWorkflow.requestSecret")(function* (
               ...args: Parameters<typeof actual.requestSecret>
             ) {
               const clock = yield* Ref.get(secretRequestClock);
@@ -2406,6 +2211,13 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         ),
         Layer.build,
       );
+      const routeServices = Context.mergeAll(
+        lifecycleContext,
+        lifecycle,
+        pendingRequests,
+        secretOwners,
+        nativeBrowser ?? Context.empty(),
+      );
       const peer = yield* servePeer(descriptor, tools, {
         additionalRoutes: httpRoutesFor(schedules),
         ...(attachmentRequests
@@ -2415,13 +2227,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         settings: Context.get(settingsContext, Settings.ServerSettingsService),
         registry,
         secretStore: Context.get(services, Secrets.ServerSecretStore),
-        authorityServices: Context.mergeAll(
-          lifecycleContext,
-          lifecycle,
-          pendingRequests,
-          secretOwners,
-          nativeBrowser ?? Context.empty(),
-        ),
+        services: routeServices,
       }).pipe(Effect.provide(Layer.succeedContext(serverContext)));
       let nativeViewerRpcUrl: string | undefined;
       const nativeCommandOutputFinalized = yield* Queue.unbounded<ThreadId>();
@@ -2511,76 +2317,64 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
       const rebuildScheduler = Scope.close(scheduleScope, Exit.void).pipe(
         Effect.andThen(scheduleLayer.pipe(Layer.fresh, Layer.build)),
       );
-      const restartSchedulerTransportWith = Effect.fn(
-        "PeerAuthority.restartSchedulerTransportWith",
-      )(function* (durableRequests: boolean) {
-        const rebuilt = yield* rebuildScheduler;
-        const requests = durableRequests
-          ? yield* RequestRuntime.layer.pipe(
-              Layer.provide(db),
-              Layer.provide(nodeConfig),
-              Layer.provide(Layer.succeedContext(baseServices)),
-              Layer.fresh,
-              Layer.build,
-            )
-          : Context.empty();
-        const http = yield* sourceHttp.pipe(Layer.fresh, Layer.build);
-        const renewed = yield* McpSessionRegistry.__testing
-          .make()
-          .pipe(
-            Effect.provideService(
-              PeerAuthority.PeerAuthority,
-              Context.get(baseServices, PeerAuthority.PeerAuthority),
-            ),
-            Effect.provide(Layer.merge(environment, Layer.succeedContext(http))),
-          );
-        const nativeServices = durableRequests
-          ? services
-          : Context.omit(
-              RequestReceipts.McpRequestReceipts,
-              AttachmentStaging.AttachmentStaging,
-            )(services);
-        const currentAuthority = Context.mergeAll(
-          lifecycleContext,
-          lifecycle,
-          pendingRequests,
-          nativeBrowser ?? Context.empty(),
-          secretOwners,
-        );
-        const authorityServices = durableRequests
-          ? currentAuthority
-          : Context.omit(
-              RequestReceipts.McpRequestReceipts,
-              AttachmentStaging.AttachmentStaging,
-            )(currentAuthority);
-        const restarted = yield* servePeer(
-          descriptor,
-          toolsFor(rebuilt, requests, nativeServices),
-          {
-            ...(attachmentRequests
-              ? { serverConfig: Context.get(nodeConfigContext, Config.ServerConfig) }
-              : {}),
-            database: db,
-            additionalRoutes: httpRoutesFor(rebuilt, requests, nativeServices),
-            settings: Context.get(settingsContext, Settings.ServerSettingsService),
+      const restartSchedulerTransportWith = Effect.fn("PeerWorkflow.restartSchedulerTransportWith")(
+        function* (durableRequests: boolean) {
+          const rebuilt = yield* rebuildScheduler;
+          const requests = durableRequests
+            ? yield* RequestRuntime.layer.pipe(
+                Layer.provide(db),
+                Layer.provide(nodeConfig),
+                Layer.provide(Layer.succeedContext(baseServices)),
+                Layer.fresh,
+                Layer.build,
+              )
+            : Context.empty();
+          const http = yield* sourceHttp.pipe(Layer.fresh, Layer.build);
+          const renewed = yield* McpSessionRegistry.__testing
+            .make()
+            .pipe(Effect.provide(Layer.merge(environment, Layer.succeedContext(http))));
+          const nativeServices = durableRequests
+            ? services
+            : Context.omit(
+                RequestReceipts.McpRequestReceipts,
+                AttachmentStaging.AttachmentStaging,
+              )(services);
+
+          const peerServices = durableRequests
+            ? routeServices
+            : Context.omit(
+                RequestReceipts.McpRequestReceipts,
+                AttachmentStaging.AttachmentStaging,
+              )(routeServices);
+          const restarted = yield* servePeer(
+            descriptor,
+            toolsFor(rebuilt, requests, nativeServices),
+            {
+              ...(attachmentRequests
+                ? { serverConfig: Context.get(nodeConfigContext, Config.ServerConfig) }
+                : {}),
+              database: db,
+              additionalRoutes: httpRoutesFor(rebuilt, requests, nativeServices),
+              settings: Context.get(settingsContext, Settings.ServerSettingsService),
+              registry: renewed,
+              secretStore: Context.get(services, Secrets.ServerSecretStore),
+              services: peerServices,
+            },
+          ).pipe(Effect.provide(Layer.succeedContext(http)));
+          return {
+            ...restarted,
             registry: renewed,
-            secretStore: Context.get(services, Secrets.ServerSecretStore),
-            authorityServices,
-          },
-        ).pipe(Effect.provide(Layer.succeedContext(http)));
-        return {
-          ...restarted,
-          registry: renewed,
-          scheduled: Context.get(rebuilt, ScheduledTasks.ScheduledTaskService),
-          requestContext: requests,
-        };
-      }, Effect.provide(hostServices));
+            scheduled: Context.get(rebuilt, ScheduledTasks.ScheduledTaskService),
+            requestContext: requests,
+          };
+        },
+        Effect.provide(hostServices),
+      );
       const restartSchedulerTransport = restartSchedulerTransportWith(attachmentRequests);
       const launchValidation = yield* layerLaunchCatalog.pipe(Layer.build);
       return {
         ...peer,
         pendingRequests: Context.get(pendingRequests, PendingRequests.PendingRequests),
-        noticeFailure,
         holdLaunchReply,
         holdLaunchRequests,
         legacyRunGroupPeer,
@@ -2615,9 +2409,6 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         secretRequestClock,
         secretRequestAbort,
         secretRequestExits,
-        secretValidationClock,
-        secretValidationErrors,
-        secretControlReplyGate,
         secretRemovals,
         secretCleanupName,
         secretCleanupClock,
@@ -2627,7 +2418,6 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         releaseSecretPublication,
         rebuildSecretOwner: RemoteSecretRequests.layer.pipe(
           Layer.provide(faultSecretStore),
-          Layer.provide(secretAuthority),
           Layer.provide(Layer.succeedContext(baseServices)),
           Layer.provide(db),
           Layer.provide(environment),
@@ -2726,7 +2516,6 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         sink: Context.get(runtime, EventSink.EventSinkV2),
         projections: Context.get(runtime, ProjectionStore.ProjectionStoreV2),
         links: Context.get(services, PeerLinks.PeerLinks),
-        authority: Context.get(services, PeerAuthority.PeerAuthority),
         forwarding: Context.get(services, PeerForwarding.PeerForwarding),
         remote: Context.get(services, RemoteDelegation.RemoteDelegation),
       };
@@ -2737,17 +2526,6 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
 
 export type Node = Effect.Success<ReturnType<typeof makeNode>>;
 
-export const traceAutomationValidation = Effect.fn("PeerAuthority.traceAutomationValidation")(
-  function* (node: Node) {
-    const sql = Context.get(node.database, SqlClient.SqlClient);
-    yield* sql`CREATE TABLE fixture_automation_validation_attempts (frame_type TEXT NOT NULL)`;
-    yield* sql`CREATE TRIGGER fixture_automation_validation_trace AFTER INSERT ON peer_control_frames
-    WHEN json_extract(NEW.frame_json,'$.body.type') IN ('validate','capture-automation','capture-legacy-automation')
-    BEGIN INSERT INTO fixture_automation_validation_attempts VALUES (json_extract(NEW.frame_json,'$.body.type')); END`;
-    return sql`SELECT * FROM fixture_automation_validation_attempts`;
-  },
-);
-
 export const automationWorkspace = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const root = yield* fs.makeTempDirectoryScoped({ prefix: "automation384-workspace-" });
@@ -2757,7 +2535,7 @@ export const automationWorkspace = Effect.gen(function* () {
       Effect.provide(ProcessRunner.layer),
     );
   expect((yield* git(["init", "--quiet", "--initial-branch=main"])).code).toBe(0);
-  yield* fs.writeFileString(`${root}/README.md`, "Isolated native authority fixture");
+  yield* fs.writeFileString(`${root}/README.md`, "Isolated peer fixture");
   expect((yield* git(["add", "README.md"])).code).toBe(0);
   expect(
     (yield* git([
@@ -2776,7 +2554,7 @@ export const automationWorkspace = Effect.gen(function* () {
   return root;
 });
 
-export const finishAutomationRun = Effect.fn("PeerAuthority.finishAutomationRun")(function* (
+export const finishAutomationRun = Effect.fn("PeerWorkflow.finishAutomationRun")(function* (
   node: Node,
   threadId: ThreadId,
   runId?: RunId,
@@ -2800,26 +2578,27 @@ export const finishAutomationRun = Effect.fn("PeerAuthority.finishAutomationRun"
   return yield* milestone(["completed", "failed", "cancelled", "interrupted"]);
 });
 
-export const awaitAutomationPrepared = Effect.fn("PeerAuthority.awaitAutomationPrepared")(
-  function* (node: Node, threadId: ThreadId) {
-    const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.at(-1);
-    if (run?.status === "preparing")
-      yield* node.threads
-        .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
-        .pipe(
-          Stream.filter(
-            (stored) =>
-              stored.event.type === "run.updated" &&
-              stored.event.payload.id === run.id &&
-              stored.event.payload.status !== "preparing",
-          ),
-          Stream.runHead,
-          Effect.flatMap(Effect.fromOption),
-        );
-  },
-);
+export const awaitAutomationPrepared = Effect.fn("PeerWorkflow.awaitAutomationPrepared")(function* (
+  node: Node,
+  threadId: ThreadId,
+) {
+  const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.at(-1);
+  if (run?.status === "preparing")
+    yield* node.threads
+      .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
+      .pipe(
+        Stream.filter(
+          (stored) =>
+            stored.event.type === "run.updated" &&
+            stored.event.payload.id === run.id &&
+            stored.event.payload.status !== "preparing",
+        ),
+        Stream.runHead,
+        Effect.flatMap(Effect.fromOption),
+      );
+});
 
-export const awaitAutomationRunning = Effect.fn("PeerAuthority.awaitAutomationRunning")(function* (
+export const awaitAutomationRunning = Effect.fn("PeerWorkflow.awaitAutomationRunning")(function* (
   node: Node,
   threadId: ThreadId,
 ) {
@@ -2838,7 +2617,7 @@ export const awaitAutomationRunning = Effect.fn("PeerAuthority.awaitAutomationRu
     );
 });
 
-export const drainAutomationRun = Effect.fn("PeerAuthority.drainAutomationRun")(function* (
+export const drainAutomationRun = Effect.fn("PeerWorkflow.drainAutomationRun")(function* (
   node: Node,
   threadId: ThreadId,
   run: { readonly id: RunId; readonly status: string },
@@ -2871,7 +2650,7 @@ export const decodeTyped383Open = Schema.decodeUnknownEffect(
   }),
 );
 
-export const typed383Digest = Effect.fn("PeerAuthority.typed383Digest")(function* (
+export const typed383Digest = Effect.fn("PeerWorkflow.typed383Digest")(function* (
   bytes: Uint8Array,
 ) {
   const digester = yield* Digest.Digest;
@@ -2893,7 +2672,7 @@ export const decodeTyped383Artifact = Schema.decodeUnknownEffect(
   }),
 );
 
-export const assertTyped383SourceIdle = Effect.fn("PeerAuthority.assertTyped383SourceIdle")(
+export const assertTyped383SourceIdle = Effect.fn("PeerWorkflow.assertTyped383SourceIdle")(
   function* (source: Node) {
     expect(yield* Ref.get(source.deviceHostStarts)).toBe(0);
     expect(yield* Ref.get(source.deviceAgentStarts)).toBe(0);
@@ -2904,7 +2683,7 @@ export const assertTyped383SourceIdle = Effect.fn("PeerAuthority.assertTyped383S
   },
 );
 
-export const typed383Pair = Effect.fn("PeerAuthority.typed383Pair")(function* (
+export const typed383Pair = Effect.fn("PeerWorkflow.typed383Pair")(function* (
   id: string,
   legacyDeviceDomain = false,
   sourcePreferencesOwner = false,
@@ -2917,7 +2696,7 @@ export const typed383Pair = Effect.fn("PeerAuthority.typed383Pair")(function* (
         readonly destinationBrowser?: boolean;
       } = false,
 ) {
-  const a = yield* makeNode(descriptorOf(`${id}-a`, "A", { peerAuthority: 1 }), "disk", {
+  const a = yield* makeNode(descriptorOf(`${id}-a`, "A"), "disk", {
     productionKernel: true,
     attachmentRequests: true,
     preferencesOwner: sourcePreferencesOwner,
@@ -2927,7 +2706,7 @@ export const typed383Pair = Effect.fn("PeerAuthority.typed383Pair")(function* (
       typeof viewerOwner !== "boolean" && viewerOwner.destinationBrowser === true,
   });
   yield* Effect.addFinalizer(() => assertTyped383SourceIdle(a));
-  const b = yield* makeNode(descriptorOf(`${id}-b`, "B", { peerAuthority: 1 }), "disk", {
+  const b = yield* makeNode(descriptorOf(`${id}-b`, "B"), "disk", {
     productionKernel: true,
     attachmentRequests: true,
     preferencesOwner: true,
@@ -2951,8 +2730,6 @@ export const typed383Pair = Effect.fn("PeerAuthority.typed383Pair")(function* (
   expect(launched.isError, json(launched)).not.toBe(true);
   const child = (yield* decodeLaunchReceipt(launched.structuredContent)).threadId;
   yield* activate(b, child);
-  const grant = (yield* b.authority.grants)[0]!;
-  yield* b.authority.setGrant({ ...grant, device: true });
   const route = { environmentId: b.environmentId, contextThreadId: child };
   const open = (key: string) =>
     nativeCall(a, parent, "device_open", {
@@ -2961,7 +2738,7 @@ export const typed383Pair = Effect.fn("PeerAuthority.typed383Pair")(function* (
       platform: "android",
       clientRequestId: key,
     });
-  const footprint = Effect.fn("PeerAuthority.footprint")(function* () {
+  const footprint = Effect.fn("PeerWorkflow.footprint")(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const file = yield* agentDeviceConfigPath(b.config.stateDir, LOCAL_DEVICE_HOST_ID, path);
@@ -3012,33 +2789,12 @@ export const drainStops = (node: Node) =>
             ),
           }),
         ),
-        Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, node.authority)),
         Layer.provide(Layer.succeedContext(node.runtime)),
       ),
     ),
   );
 
-export const restoreAuthority = Effect.fn("PeerAuthority.restoreAuthority")(function* (node: Node) {
-  const reopened = yield* node.reopenDatabase;
-  return yield* PeerAuthority.PeerAuthority.pipe(
-    Effect.provide(
-      PeerAuthority.layer.pipe(
-        Layer.provide(Layer.succeed(PeerLinks.PeerLinks, node.links)),
-        Layer.provide(Layer.succeedContext(node.runtime)),
-        Layer.provide(Layer.succeedContext(reopened)),
-        Layer.provide(
-          Layer.succeed(Environment.ServerEnvironment, {
-            getEnvironmentId: Effect.succeed(node.environmentId),
-            getDescriptor: Ref.get(node.descriptor),
-          }),
-        ),
-        Layer.fresh,
-      ),
-    ),
-  );
-});
-
-export const activate = Effect.fn("PeerAuthority.activate")(function* (
+export const activate = Effect.fn("PeerWorkflow.activate")(function* (
   node: Node,
   threadId: ThreadId,
 ) {
@@ -3108,7 +2864,7 @@ export const activate = Effect.fn("PeerAuthority.activate")(function* (
   return run.id;
 });
 
-export const seedParent = Effect.fn("PeerAuthority.seedParent")(function* (
+export const seedParent = Effect.fn("PeerWorkflow.seedParent")(function* (
   node: Node,
   threadId: ThreadId,
   linkOrigin?: OrchestrationV2LinkOrigin,
@@ -3196,7 +2952,7 @@ export const decodeLaunchReceipt = Schema.decodeUnknownEffect(
   ProjectToolkit.tools.t3_thread_launch.successSchema,
 );
 
-export const nativeRpcCall = Effect.fn("PeerAuthority.nativeRpcCall")(function* (
+export const nativeRpcCall = Effect.fn("PeerWorkflow.nativeRpcCall")(function* (
   node: Node,
   threadId: ThreadId,
   tool: string,
@@ -3259,22 +3015,6 @@ export const nativeCall = (...input: Parameters<typeof nativeRpcCall>) =>
     Effect.map((reply) => reply.result),
   );
 
-/** Enrolls `source` at `destination` and turns every grant off, since a full-access link starts with all on. */
-export const narrowConsent = Effect.fn("PeerAuthority.narrowConsent")(function* (
-  source: Node,
-  parent: ThreadId,
-  destination: Node,
-) {
-  yield* nativeCall(source, parent, "t3_project_list", {
-    environmentId: destination.environmentId,
-  });
-  const grant = (yield* destination.authority.grants).find(
-    (entry) => entry.environmentId === source.environmentId,
-  );
-  if (grant === undefined) return yield* Effect.die("Missing enrolled peer grant");
-  yield* destination.authority.setGrant({ ...grant, ...uniformPeerGrant(false) });
-});
-
 const decodeNativeInvalidParams = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -3296,7 +3036,7 @@ export const decodeSend = Schema.decodeUnknownEffect(
   OrchestratorToolkit.tools.t3_thread_send.successSchema,
 );
 
-export const sendNotice = Effect.fn("PeerAuthority.sendNotice")(function* (
+export const sendNotice = Effect.fn("PeerWorkflow.sendNotice")(function* (
   node: Node,
   threadId: ThreadId,
   environmentId: Node["environmentId"],
@@ -3352,7 +3092,7 @@ export const attachedChild = (node: Node, parentThreadId: ThreadId, taskId: Node
       ),
     );
 
-export const delegate = Effect.fn("PeerAuthority.delegate")(function* (
+export const delegate = Effect.fn("PeerWorkflow.delegate")(function* (
   source: Node,
   destination: Node,
   parentId: ThreadId,
@@ -3372,7 +3112,7 @@ export const delegate = Effect.fn("PeerAuthority.delegate")(function* (
   return { taskId, childId: yield* attachedChild(source, parentId, taskId) };
 });
 
-export const activeProvider = Effect.fn("PeerAuthority.activeProvider")(function* (
+export const activeProvider = Effect.fn("PeerWorkflow.activeProvider")(function* (
   node: Node,
   target: ThreadId,
   capabilities: Adapter.ProviderAdapterSessionRuntime["providerSession"]["capabilities"] = CodexProviderCapabilities,
@@ -3433,7 +3173,7 @@ export const activeProvider = Effect.fn("PeerAuthority.activeProvider")(function
   return run;
 });
 
-export const finishLifecycleRun = Effect.fn("PeerAuthority.finishLifecycleRun")(function* (
+export const finishLifecycleRun = Effect.fn("PeerWorkflow.finishLifecycleRun")(function* (
   node: Node,
   childId: ThreadId,
   label: string,
@@ -3529,7 +3269,7 @@ export const decodePending369LocalTask = Schema.decodeUnknownEffect(
   OrchestratorToolkit.tools.delegate_task.successSchema,
 );
 
-export const seedPending369 = Effect.fn("PeerAuthority.seedPending369")(function* (
+export const seedPending369 = Effect.fn("PeerWorkflow.seedPending369")(function* (
   node: Node,
   threadId: ThreadId,
   suffix = "question",
@@ -3784,18 +3524,18 @@ export const makeNativePromiseBridge = Effect.gen(function* () {
     });
 });
 
-export const idleResource383Pair = Effect.fn("PeerAuthority.idleResource383Pair")(function* (
+export const idleResource383Pair = Effect.fn("PeerWorkflow.idleResource383Pair")(function* (
   id: string,
   destinationInstance = ProviderInstanceId.make("idle-resource-destination-provider"),
 ) {
-  const a = yield* makeNode(descriptorOf(`${id}-a`, "A", { peerAuthority: 1 }), "disk", {
+  const a = yield* makeNode(descriptorOf(`${id}-a`, "A"), "disk", {
     productionKernel: true,
     attachmentRequests: true,
     deviceOwner: true,
     previewControlsOwner: true,
   });
   yield* Effect.addFinalizer(() => assertTyped383SourceIdle(a));
-  const b = yield* makeNode(descriptorOf(`${id}-b`, "B", { peerAuthority: 1 }), "disk", {
+  const b = yield* makeNode(descriptorOf(`${id}-b`, "B"), "disk", {
     productionKernel: true,
     attachmentRequests: true,
     preferencesOwner: true,
@@ -3824,18 +3564,6 @@ export const idleResource383Pair = Effect.fn("PeerAuthority.idleResource383Pair"
     createdBy: "user",
     creationSource: "web",
   });
-  const enrolled = yield* nativeCall(a, parent, "orchestrator_capabilities", {
-    environmentId: b.environmentId,
-  });
-  expect(enrolled.isError, json(enrolled)).not.toBe(true);
-  const grant = (yield* b.authority.grants)[0]!;
-  yield* b.authority.setGrant({
-    ...grant,
-    resourceScope: "environment-resources",
-    preview: true,
-    device: true,
-    onward: false,
-  });
   const caps = new Set(["orchestration", "preview", "device"] as const);
   const credential = yield* a.registry.issue({
     threadId: parent,
@@ -3851,10 +3579,10 @@ export const idleResource383Pair = Effect.fn("PeerAuthority.idleResource383Pair"
     expect(yield* b.registry.scopeForThread(child)).toBeUndefined();
   });
   yield* assertIdle;
-  return { a, b, parent, child, grant, caps, credential, route, call, assertIdle };
+  return { a, b, parent, child, caps, credential, route, call, assertIdle };
 });
 
-export const backgroundRoster383 = Effect.fn("PeerAuthority.backgroundRoster383")(function* (
+export const backgroundRoster383 = Effect.fn("PeerWorkflow.backgroundRoster383")(function* (
   node: Effect.Success<ReturnType<typeof makeNode>>,
   threadId: ThreadId,
   pending: boolean,
@@ -3906,10 +3634,10 @@ export const backgroundRoster383 = Effect.fn("PeerAuthority.backgroundRoster383"
   }
 });
 
-export const localBackground383 = Effect.fn("PeerAuthority.localBackground383")(function* (
+export const localBackground383 = Effect.fn("PeerWorkflow.localBackground383")(function* (
   id: string,
 ) {
-  const node = yield* makeNode(descriptorOf(id, "local", { peerAuthority: 1 }), "disk", {
+  const node = yield* makeNode(descriptorOf(id, "local"), "disk", {
     productionKernel: true,
     attachmentRequests: true,
     preferencesOwner: true,
@@ -3930,7 +3658,7 @@ export const localBackground383 = Effect.fn("PeerAuthority.localBackground383")(
   return { node, threadId, caps, credential, call };
 });
 
-export const stageInput383 = Effect.fn("PeerAuthority.stageInput383")(function* (
+export const stageInput383 = Effect.fn("PeerWorkflow.stageInput383")(function* (
   call: (name: string, input: Record<string, unknown>) => ReturnType<typeof nativeCall>,
   origin: string,
   name: string,
@@ -3973,61 +3701,3 @@ const decodeStagedInspection = Schema.decodeUnknownEffect(
     }),
   }),
 );
-
-const decodeV1Record = Schema.decodeEffect(Schema.fromJsonString(PeerAuthority.Authority));
-
-// A pre-upgrade destination captured a certificate at save time. Exercise the v1
-// exchange explicitly so disable recovery still runs against real obligations.
-export const captureV1Schedule = Effect.fn("fixture.captureV1Schedule")(function* (
-  node: Node,
-  content: unknown,
-  beforeCommit: Effect.Effect<void> = Effect.void,
-) {
-  const { scheduledTaskId: id } = yield* decodeAutomationScheduleReceipt(content);
-  const sql = Context.get(node.database, SqlClient.SqlClient);
-  const [row] = yield* sql<{
-    record_json: string;
-    incarnation: string;
-  }>`SELECT record_json,i.incarnation FROM peer_authority_records r JOIN scheduled_task_request_incarnations i ON i.task_id=${id} JOIN scheduled_mutation_receipts m ON m.task_id=i.task_id AND json_extract(m.resource_json,'$.authorityRecordId')=r.id LIMIT 1`;
-  if (!row) return yield* Effect.die("Missing v1 schedule request");
-  const record = yield* decodeV1Record(row.record_json);
-  if (!("envelope" in record) || !record.sessionId) return yield* Effect.die("Missing v1 envelope");
-  const binding = {
-    kind: "schedule",
-    resourceId: id,
-    projectId: node.project.id,
-    threadId: null,
-    definitionGeneration: id,
-    definitionDigest: record.envelope.digest,
-    incarnation: row.incarnation,
-  } as const;
-  // Capture preceded the first insert. Even an unstamped row is an existing target for a restricted link.
-  const hidden = `pending:${id}`;
-  yield* sql`UPDATE scheduled_tasks SET task_id=${hidden} WHERE task_id=${id}`;
-  const accepted = yield* node.authority
-    .captureAutomation(
-      {
-        environmentId: node.environmentId,
-        thread: undefined,
-        client: { linked: true, access: "full-access", sessionId: record.sessionId, label: "v1" },
-        authority: record,
-        issuedAt: 0,
-        capabilities: new Set(["orchestration"]),
-        requestNamespace: id,
-      },
-      binding,
-      { nativeCommandId: id },
-      record.ceiling,
-    )
-    .pipe(
-      Effect.ensuring(
-        sql`UPDATE scheduled_tasks SET task_id=${id} WHERE task_id=${hidden}`.pipe(Effect.orDie),
-      ),
-    );
-  if (!accepted) return yield* Effect.die("Missing v1 acceptance");
-  const admission = yield* node.authority.automationAdmission(accepted, binding, id);
-  yield* beforeCommit;
-  yield* admission.commit;
-  yield* sql`UPDATE scheduled_tasks SET schedule_json=json_object('type','destination-automation-v1','certificateId',${accepted.certificate.id},'schedule',json(schedule_json)) WHERE task_id=${id}`;
-  return admission.record;
-});

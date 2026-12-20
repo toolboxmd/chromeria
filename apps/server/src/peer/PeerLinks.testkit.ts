@@ -1,10 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import type * as SqlClient from "effect/sql/SqlClient";
-import * as PeerAuthority from "./PeerAuthority.ts";
-import * as PeerNoticeDelivery from "./PeerNoticeDelivery.ts";
-import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { ProviderInstanceId, ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import * as Providers from "../provider/ProviderRegistry.ts";
 import * as Adapters from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -90,14 +86,9 @@ interface ServePeerOptions<RoutesE, RoutesR> {
   readonly settings?: ServerSettings.ServerSettingsService["Service"];
   readonly serverConfig?: ServerConfig.ServerConfig["Service"];
   readonly registry?: McpSessionRegistry.McpSessionRegistryShape;
-  readonly controlStreamUnavailable?: boolean;
   readonly database?: Layer.Layer<SqlClient.SqlClient>;
   readonly secretStore?: ServerSecretStore.ServerSecretStore["Service"];
-  readonly authorityServices?: Context.Context<PeerAuthority.PeerAuthority | PeerLinks.PeerLinks>;
-  readonly authority?: {
-    readonly projections: ProjectionStore.ProjectionStoreV2["Service"];
-    readonly threads?: ThreadManagement.ThreadManagementService["Service"];
-  };
+  readonly services?: Context.Context<PeerLinks.PeerLinks>;
   readonly scopeForThread?: McpSessionRegistry.McpSessionRegistryShape["scopeForThread"];
 }
 
@@ -159,35 +150,6 @@ export const servePeer = <E, R, RoutesE = never, RoutesR = never>(
       Layer.fresh,
       Layer.build,
     );
-    const authorityContext =
-      options?.authorityServices ??
-      (options?.authority === undefined
-        ? undefined
-        : yield* Layer.mergeAll(
-            PeerAuthority.layer,
-            ...(options.authority.threads === undefined
-              ? []
-              : [
-                  PeerNoticeDelivery.layer.pipe(
-                    Layer.provide(
-                      Layer.succeed(
-                        ThreadManagement.ThreadManagementService,
-                        options.authority.threads,
-                      ),
-                    ),
-                  ),
-                ]),
-          ).pipe(
-            Layer.provideMerge(PeerLinks.layer),
-            Layer.provide(
-              Layer.succeed(ProjectionStore.ProjectionStoreV2, options.authority.projections),
-            ),
-            Layer.provide(Layer.succeedContext(authContext)),
-            Layer.provide(layerEnvironment),
-            Layer.provide(FetchHttpClient.layer),
-            Layer.fresh,
-            Layer.build,
-          ));
     const layerRecordBearers = HttpRouter.middleware(
       (httpEffect) =>
         Effect.gen(function* () {
@@ -197,11 +159,6 @@ export const servePeer = <E, R, RoutesE = never, RoutesR = never>(
             if (transport !== "supported")
               return HttpServerResponse.empty({ status: transport === "unsupported" ? 404 : 503 });
           }
-          if (
-            options?.controlStreamUnavailable === true &&
-            request.url === "/mcp/peer-control/stream"
-          )
-            return HttpServerResponse.empty({ status: 404 });
           if (request.url.startsWith("/.well-known/t3/environment")) {
             yield* Ref.update(probes, (count) => count + 1);
             if (yield* Ref.get(asleep)) {
@@ -245,7 +202,7 @@ export const servePeer = <E, R, RoutesE = never, RoutesR = never>(
       ),
     ).pipe(
       Layer.provide(layerRecordBearers),
-      Layer.provide(Layer.succeedContext(authorityContext ?? Context.empty())),
+      Layer.provide(Layer.succeedContext(options?.services ?? Context.empty())),
       Layer.provide(layerEnvironment),
       Layer.provide(Layer.succeedContext(authContext)),
     );
@@ -253,7 +210,7 @@ export const servePeer = <E, R, RoutesE = never, RoutesR = never>(
     // environment that links to it in the same test.
     yield* HttpRouter.serve(layerRoutes, { disableListenLog: true, disableLogger: true }).pipe(
       Layer.provide(Layer.succeedContext(authContext)),
-      Layer.provide(Layer.succeedContext(authorityContext ?? Context.empty())),
+      Layer.provide(Layer.succeedContext(options?.services ?? Context.empty())),
       Layer.fresh,
       Layer.build,
     );
@@ -269,15 +226,10 @@ export const servePeer = <E, R, RoutesE = never, RoutesR = never>(
         Ref.set(savedPreviewTransport, mode),
       auth,
       settings: Context.get(authContext, ServerSettings.ServerSettingsService),
-      authorityContext,
-      peerAuthority:
-        authorityContext === undefined
-          ? undefined
-          : Context.get(authorityContext, PeerAuthority.PeerAuthority),
       peerLinks:
-        authorityContext === undefined
+        options?.services === undefined
           ? undefined
-          : Context.get(authorityContext, PeerLinks.PeerLinks),
+          : Context.get(options.services, PeerLinks.PeerLinks),
       baseDir: Context.get(authContext, ServerConfig.ServerConfig).baseDir,
       descriptor,
       bearers,

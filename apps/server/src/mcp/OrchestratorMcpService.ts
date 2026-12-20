@@ -14,16 +14,16 @@ import {
   purposeIntentsEqual,
   type ExecutionPurpose,
 } from "@t3tools/contracts";
-import { executionPurposeWarnings } from "@t3tools/contracts";
+import { executionPurposeWarnings, type McpScheduledMutationReceipt } from "@t3tools/contracts";
 import * as ScheduleMutation from "../scheduledTasks/mutationReceipts.ts";
-import { requestNamespace } from "./requestIdentity.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
+import { requestNamespace, requestGeneration } from "./requestIdentity.ts";
+import { exceededDispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import type { BareReadGrant } from "../orchestration-v2/bareReadGrant.ts";
 import * as BareRuntime from "@t3tools/provider-core/server/bareLaunch";
 import * as AttachmentStaging from "../assets/AttachmentStaging.ts";
 import * as RequestReceipts from "./McpRequestReceipts.ts";
 import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
-import { callerLinkOrigin, assertSameLink } from "./linkOrigin.ts";
+import { callerLinkOrigin, assertSameLink, fencingLinkOrigin } from "./linkOrigin.ts";
 import { SpectrumMcpInterrupt } from "../spectrum/mcpInterrupt.ts";
 import { SpectrumMcpSend } from "../spectrum/mcpSend.ts";
 import * as Prism from "../prism/PrismService.ts";
@@ -184,6 +184,7 @@ import {
   delegatedResultTransfers,
   latestDelegatedResultTransfer,
 } from "../childThreads/delegatedFollowups.ts";
+import { canExportBrowserLogin } from "../preview/BrowserLoginImportService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -194,7 +195,6 @@ import {
   applyRuntimeModeCeiling,
   clientModeCeiling,
   isLiveCallerShell,
-  intersectModes,
   type McpInvocationScope,
   type McpThreadInvocationScope,
   requireThreadScope,
@@ -1703,7 +1703,6 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const threadMcpConfig = yield* Effect.serviceOption(ThreadMcpConfig.ThreadMcpConfig);
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
-  const peerAuthority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const attachmentStaging = yield* Effect.serviceOption(AttachmentStaging.AttachmentStaging);
   const digest = yield* Digest.Digest;
   const requestReceipts = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
@@ -1833,13 +1832,7 @@ const make = Effect.gen(function* () {
     if (scope.thread === undefined) {
       return {
         parent: undefined,
-        limits: applyRuntimeModeCeiling(
-          intersectModes(
-            clientModeCeiling(scope.client),
-            scope.authority?.ceiling ?? scope.legacyPeerCeiling,
-          ),
-          scope.runtimeModeCeiling,
-        ),
+        limits: applyRuntimeModeCeiling(clientModeCeiling(scope.client), scope.runtimeModeCeiling),
       } as const;
     }
     const parent = yield* loadCallerRecords(scope.thread.threadId, fields);
@@ -1853,10 +1846,7 @@ const make = Effect.gen(function* () {
     }
     return {
       parent,
-      limits: applyRuntimeModeCeiling(
-        intersectModes(parent.thread, scope.authority?.ceiling ?? scope.legacyPeerCeiling),
-        scope.runtimeModeCeiling,
-      ),
+      limits: applyRuntimeModeCeiling(parent.thread, scope.runtimeModeCeiling),
     } as const;
   });
 
@@ -1872,12 +1862,9 @@ const make = Effect.gen(function* () {
       yield* resolveRuntimeMode(ceiling.runtimeMode, thread.runtimeMode);
       yield* resolveInteractionMode(ceiling.interactionMode, thread.interactionMode);
     }
-    const ceiling = scope.authority?.ceiling ?? scope.legacyPeerCeiling;
-    const bounded =
-      ceiling === undefined ? thread : { ...thread, ...intersectModes(thread, ceiling) };
     return scope.runtimeModeCeiling === undefined
-      ? bounded
-      : { ...bounded, ...applyRuntimeModeCeiling(bounded, scope.runtimeModeCeiling) };
+      ? thread
+      : { ...thread, ...applyRuntimeModeCeiling(thread, scope.runtimeModeCeiling) };
   });
 
   const loadThreadCaller = Effect.fn("OrchestratorMcpService.loadThreadCaller")(function* (
@@ -3575,19 +3562,31 @@ const make = Effect.gen(function* () {
           ),
         )
       : scheduledTasks.mutationReceipt(request);
-  const scheduleReplay = (
+  const scheduleReplay = Effect.fn("OrchestratorMcpService.scheduleReplay")(function* (
     scope: McpInvocationScope,
     request: RequestReceipts.RequestIdentity,
     projectId?: ProjectId,
-  ) =>
-    Option.isSome(peerAuthority)
-      ? peerAuthority.value.historicalScheduleReceipt(scope, request, projectId)
-      : Effect.fail(
-          failure(
-            "capability_denied",
-            "Historical scheduler authority is unavailable; automatic replay is unsupported.",
-          ),
-        );
+  ) {
+    if (scheduledTasks.mutationAcceptance === undefined)
+      return yield* failure("capability_denied", "Historical scheduler receipts are unavailable.");
+    const accepted = yield* scheduledTasks.mutationAcceptance(request);
+    if (Option.isNone(accepted)) return Option.none<McpScheduledMutationReceipt>();
+    const { resource, receipt } = accepted.value;
+    const { parent, limits } = yield* loadCaller(scope, ["runs"]);
+    const fence = fencingLinkOrigin({ scope, caller: parent?.thread });
+    if (
+      resource.owner !== requestNamespace(scope) ||
+      request.generation !== requestGeneration(scope) ||
+      (projectId !== undefined && projectId !== resource.projectId) ||
+      (fence !== undefined && fence.sessionId !== resource.linkSessionId) ||
+      resource.runModes.some((mode) => exceededDispatchModeLimit(limits, mode) !== undefined)
+    )
+      return yield* failure(
+        "capability_denied",
+        "The schedule receipt is outside the caller's ownership, project or mode limits.",
+      );
+    return Option.some(receipt);
+  });
   const scheduleRecheck = Effect.fn("OrchestratorMcpService.scheduleRecheck")(function* (
     scope: McpInvocationScope,
     taskId?: ScheduledTask["id"],
@@ -4423,10 +4422,7 @@ const make = Effect.gen(function* () {
         executionPurposeVersions: [1],
         ...(Option.isSome(attachmentStaging) ? { peerAttachments: 1 as const } : {}),
         ...(Option.isSome(requestReceipts) ? { peerRequests: 1 as const } : {}),
-        // Fork: tells a linked environment where to import logins from; export checks again.
-        ...(Option.isSome(peerAuthority) && scope.client?.linked === true
-          ? { browserExport: yield* peerAuthority.value.browserExportGranted(scope) }
-          : {}),
+        ...(canExportBrowserLogin(scope) ? { browserExport: true } : {}),
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
         inheritedModel: inherited?.model ?? null,
@@ -5251,10 +5247,6 @@ const make = Effect.gen(function* () {
                 parent.thread.interactionMode,
                 request.interactionMode,
               );
-              if (Option.isSome(peerAuthority)) {
-                const inherited = yield* peerAuthority.value.forThread(parent.thread.id);
-                if (inherited !== undefined) yield* peerAuthority.value.bind(inherited, threadId);
-              }
               yield* assertTargetEnabledForProject(parent, commandId, target);
               const title = threadTitle({
                 parentTitle: parent.thread.title,
