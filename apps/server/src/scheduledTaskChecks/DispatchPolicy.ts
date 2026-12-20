@@ -46,6 +46,7 @@ export interface ScheduledTaskDispatchPolicyShape {
     readonly trigger: "scheduled" | "manual" | "webhook";
     readonly startedAt: DateTime.DateTime;
     readonly manualRequestId?: string;
+    readonly webhookDeliveryId?: string;
   }) => Effect.Effect<ScheduledTaskDispatchDecision, ScheduledTaskDispatchRefused>;
 }
 

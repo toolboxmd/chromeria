@@ -2047,7 +2047,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "https://github.com/toolboxmd/chromeria/issues/920",
     "https://github.com/toolboxmd/chromeria/issues/951",
     "https://github.com/toolboxmd/chromeria/issues/955",
-    "https://github.com/toolboxmd/chromeria/issues/959"
+    "https://github.com/toolboxmd/chromeria/issues/959",
+    "https://github.com/toolboxmd/chromeria/issues/1439"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/fork/v2...feat/174-scheduled-tasks-v2"],
   "newFiles": [

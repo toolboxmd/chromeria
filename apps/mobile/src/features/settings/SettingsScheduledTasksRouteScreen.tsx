@@ -46,6 +46,7 @@ import {
   cannotInheritWebhookSettings,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
 import { scheduledTaskWorktreeBaseRef } from "@t3tools/client-runtime/scheduled-task-worktree";
+import { scheduledTaskPrismRoleField } from "@t3tools/client-runtime/scheduled-task-fork";
 import {
   nextLocalHour,
   scheduleTimeZoneLabel,
@@ -838,6 +839,10 @@ function TaskForm({
     draft.task?.schedule.type === "once";
   const offersThreadModes = config?.environment.capabilities.scheduledTaskThreadModes === true;
   const offersGateScripts = config?.environment.capabilities.scheduledTaskGateScripts === true;
+  // Chromeria (toolboxmd fork): only a fresh agent thread runs through a Prism role.
+  const offersPrismRole = config?.environment.capabilities.scheduledTaskPrismRoles === true;
+  const choosesPrismRole =
+    offersPrismRole && draft.threadId === null && draft.task?.command === undefined;
   const save = async () => {
     const current = readEditor();
     if (!current || current.environmentId !== environmentId) return;
@@ -948,6 +953,14 @@ function TaskForm({
       interactionMode: draft.task?.interactionMode ?? "default",
       ...(offersGateScripts ? { gateScript: draft.gateScript.trim() || null } : {}),
       creationSource: draft.task?.creationSource ?? "mobile",
+      ...scheduledTaskPrismRoleField({
+        offersPrismRoles: offersPrismRole,
+        commandTask: draft.task?.command !== undefined,
+        creating: draft.task === null,
+        threadId: draft.threadId,
+        savedThreadId: draft.task?.threadId ?? null,
+        prismRole: draft.prismRole,
+      }),
     };
     submissionPending.current = true;
     setSaving(true);
@@ -956,6 +969,17 @@ function TaskForm({
     if (result._tag === "Failure") {
       submissionPending.current = false;
       failure(gt`Could not save task`, result);
+      return;
+    }
+    // Chromeria (toolboxmd fork): servers before Prism roles drop the field and save the rest.
+    if (input.prismRole != null && result.value.task.prismRole === undefined) {
+      Dialog.alert(
+        gt`Prism role not saved`,
+        gt`This environment runs an older Chromeria, so the task uses a fixed model. Update it to run tasks through Prism.`,
+      );
+      // A retry would create a second task.
+      if (draft.task === null) onSaved();
+      else submissionPending.current = false;
       return;
     }
     onSaved();
@@ -1070,24 +1094,34 @@ function TaskForm({
               });
             }}
           />
-          <PickerRow
-            label={gt`Model`}
-            borderTop
-            value={
-              modelOptions.find(
-                (option) =>
-                  option.selection.instanceId === shownSelection?.instanceId &&
-                  option.selection.model === shownSelection?.model,
-              )?.label ??
-              shownSelection?.model ??
-              (modelOptions.length ? gt`Choose model` : gt`No models available`)
-            }
-            onPress={() => navigation.navigate("SettingsScheduledTaskModel")}
-            // The saved selection only seeds new threads; bound runs ignore it.
-            disabled={
-              saving || dictationPending || environmentUnavailable || draft.threadId !== null
-            }
-          />
+          {choosesPrismRole ? (
+            <ScheduledTaskFork.PrismModelRows
+              prismRole={draft.prismRole}
+              disabled={saving || dictationPending || environmentUnavailable}
+              onChange={(prismRole) => setDraft((current) => ({ ...current, prismRole }))}
+              SelectRow={SelectRow}
+            />
+          ) : null}
+          {choosesPrismRole && draft.prismRole !== null ? null : (
+            <PickerRow
+              label={gt`Model`}
+              borderTop
+              value={
+                modelOptions.find(
+                  (option) =>
+                    option.selection.instanceId === shownSelection?.instanceId &&
+                    option.selection.model === shownSelection?.model,
+                )?.label ??
+                shownSelection?.model ??
+                (modelOptions.length ? gt`Choose model` : gt`No models available`)
+              }
+              onPress={() => navigation.navigate("SettingsScheduledTaskModel")}
+              // The saved selection only seeds new threads; bound runs ignore it.
+              disabled={
+                saving || dictationPending || environmentUnavailable || draft.threadId !== null
+              }
+            />
+          )}
         </SettingsSection>
 
         {offersThreadModes || draft.threadMode !== "new_thread" ? (

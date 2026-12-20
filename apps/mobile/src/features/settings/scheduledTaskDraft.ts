@@ -11,6 +11,7 @@ import type {
   ScheduledTaskUpsertSchedule,
   ScheduledTaskWebhookSignature,
   ScheduledTaskForkSchedule,
+  ScheduledTaskPrismRole,
   ThreadId,
 } from "@t3tools/contracts";
 
@@ -25,6 +26,7 @@ import {
   type WebhookDedupeDraft,
   type WebhookFilterDraft,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
+import { DEFAULT_SCHEDULED_TASK_PRISM_ROLE } from "@t3tools/client-runtime/scheduled-task-fork";
 import {
   resolveProjectSettings,
   type LegacyProjectSettingsFields,
@@ -224,6 +226,8 @@ export type ScheduledTaskDraft = {
   readonly runtimeMode: RuntimeMode;
   readonly sendMode: ScheduledTaskSendMode;
   readonly gateScript: string;
+  /** Chromeria (toolboxmd fork): the Prism role a fresh thread runs with; null pins the model. */
+  readonly prismRole: ScheduledTaskPrismRole | null;
 };
 
 function draftSignature(draft: ScheduledTaskDraft): string {
@@ -257,6 +261,8 @@ function draftSignature(draft: ScheduledTaskDraft): string {
     draft.runtimeMode,
     draft.sendMode,
     draft.gateScript,
+    draft.prismRole?.role,
+    draft.prismRole?.lane,
   ]);
 }
 
@@ -337,6 +343,7 @@ export function createDraft(
     runtimeMode: "full-access",
     sendMode: "queue",
     gateScript: "",
+    prismRole: DEFAULT_SCHEDULED_TASK_PRISM_ROLE,
   };
 }
 
@@ -357,5 +364,6 @@ export function editDraft(task: ScheduledTask): ScheduledTaskDraft {
     runtimeMode: task.runtimeMode,
     sendMode: task.sendMode,
     gateScript: task.gateScript ?? "",
+    prismRole: task.prismRole ?? null,
   };
 }
