@@ -706,6 +706,10 @@
       "types": "./src/markdownClipboard.ts",
       "import": "./src/markdownClipboard.ts"
     },
+    "./markdownPlainText": {
+      "types": "./src/markdownPlainText.ts",
+      "import": "./src/markdownPlainText.ts"
+    },
     "./markdownLinks": {
       "types": "./src/markdownLinks.ts",
       "import": "./src/markdownLinks.ts"

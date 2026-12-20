@@ -10487,6 +10487,7 @@
   ],
   "9bbecec926c3b695": "Reintentar",
   "de5331276861cb54": "Copiar mensaje",
+  "adbc79728e399f1e": "Copiar como texto sin formato",
   "4e61e6a74e395adc": [
     [
       "count",
@@ -12478,6 +12479,7 @@
   "32906eedaf3f26c6": ["Detener ", ["name"]],
   "933754876d6ccd32": "Detener",
   "b7fc3c8b11777d62": ["Abrir ", ["name"]],
+  "5c8cbf5fb7113613": "Copiar cita como texto sin formato",
   "cc58d74d2f63d6fc": "Ver dispositivo",
   "f9e08a2beb1ea60a": "Ver navegador",
   "c85769280573010d": ["Iniciar ", ["name"]],

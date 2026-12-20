@@ -11480,6 +11480,7 @@
   ],
   "9bbecec926c3b695": "Ponów",
   "de5331276861cb54": "Kopiuj wiadomość",
+  "adbc79728e399f1e": "Kopiuj jako zwykły tekst",
   "4e61e6a74e395adc": [
     [
       "count",
@@ -13545,6 +13546,7 @@
   "32906eedaf3f26c6": ["Zatrzymaj ", ["name"]],
   "933754876d6ccd32": "Zatrzymaj",
   "b7fc3c8b11777d62": ["Otwórz ", ["name"]],
+  "5c8cbf5fb7113613": "Kopiuj cytat jako zwykły tekst",
   "cc58d74d2f63d6fc": "View device",
   "f9e08a2beb1ea60a": "View browser",
   "c85769280573010d": ["Uruchom ", ["name"]],

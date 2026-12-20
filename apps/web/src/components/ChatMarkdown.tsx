@@ -237,6 +237,7 @@ import {
 } from "@t3tools/shared/markdownStreamBlocks";
 import { MarkdownMermaidCodeBlock } from "./chat/MarkdownMermaidCodeBlock";
 import { MarkdownTable } from "./chat/MarkdownTable";
+import { CopyableBlockquote } from "./chat/CopyableBlockquote";
 import { MarkdownDetails } from "./chat/MarkdownDetails";
 import {
   authoredImageSizeStyle,
@@ -1502,7 +1503,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const alertKind = String((props as Record<string, unknown>)["data-alert"] ?? "");
     const alert = GITHUB_ALERT_PRESENTATIONS[alertKind];
     if (!alert) {
-      return <blockquote {...props}>{children}</blockquote>;
+      return <CopyableBlockquote {...props}>{children}</CopyableBlockquote>;
     }
     return (
       <div
@@ -2457,7 +2458,8 @@ function markdownIslandOptions(state: ChatMarkdownComponentState): MarkdownIslan
         case "table":
           return true;
         case "blockquote":
-          return GITHUB_ALERT_PRESENTATIONS[String(node.properties.dataAlert ?? "")] !== undefined;
+          // Fork: every quote carries its plain-text copy button (toolboxmd/chromeria#1446).
+          return true;
         case "div":
           return artifactTemplateFromHastProperties(node.properties) !== null;
         case "input":
