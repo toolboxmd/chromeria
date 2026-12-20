@@ -190,7 +190,8 @@ export function createBrowserPcmCapture(
             muteTimeout = undefined;
           });
         }
-        source = context.createMediaStreamSource(captured); source.connect(node);
+        source = context.createMediaStreamSource(captured);
+        source.connect(node);
         // The processor emits silence, keeping the graph active without microphone playback.
         node.connect(context.destination);
         await Promise.race([context.resume(), cancelled.promise]);

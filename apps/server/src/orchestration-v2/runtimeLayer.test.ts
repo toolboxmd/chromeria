@@ -8237,6 +8237,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         [],
       );
     }),
+  );
   it.effect("keeps queued user selections and pauses only the limited provider", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -12356,6 +12357,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         }
       }
     }),
+  );
   it.effect.each([false, true] as const)(
     "answers an async question (multi=%s) after its provider exits and commits once",
     (multi) =>

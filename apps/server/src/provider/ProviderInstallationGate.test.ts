@@ -161,7 +161,7 @@ it.effect("releases the gate on drain timeout and never times out a started inst
     const sessionScope = yield* Scope.make();
     const requestIdleRelease = yield* Deferred.make<void>();
     const sessionClosed = yield* Deferred.make<void>();
-    yield* gate.execute(INSTANCE_ID, Effect.void, {
+    yield* gate.execute(INSTANCE_ID, Effect.void, undefined, undefined, undefined, {
       scope: sessionScope,
       requestIdleRelease,
       closed: sessionClosed,
@@ -191,6 +191,7 @@ it.effect("releases the gate on drain timeout and never times out a started inst
     yield* TestClock.adjust("1 minute");
     assert.strictEqual(yield* Fiber.join(install), "installed");
   }).pipe(Effect.provide(ProviderInstallationGate.layer)),
+);
 it.effect("publishes and bounds marker waits without learning the wait as startup time", () =>
   Effect.gen(function* () {
     let installing = true;

@@ -268,17 +268,28 @@ export const withCheckpointRestoreReservation = withReservation("restore");
 /** Waits out overlapping restores; turn startups never wait on each other. */
 export const withTurnStartReservation = withReservation("turn-start");
 
-function withWorkspacePermits<A,E,R>(cwd:string, permits:number, use:(prepare:Semaphore.Semaphore)=>Effect.Effect<A,E,R>){
-  return withCanonicalKey(cwd, key=>withCanonicalPermits(key, permits, use));
+function withWorkspacePermits<A, E, R>(
+  cwd: string,
+  permits: number,
+  use: (prepare: Semaphore.Semaphore) => Effect.Effect<A, E, R>,
+) {
+  return withCanonicalKey(cwd, (key) => withCanonicalPermits(key, permits, use));
 }
 
-export const withTurnStartLeases = <A,E,R>(roots:ReadonlyArray<string>, use:(prepare?:Semaphore.Semaphore)=>Effect.Effect<A,E,R>) =>
-  Effect.forEach(roots, root=>withCanonicalKey(root,Effect.succeed)).pipe(
-    Effect.flatMap(keys=>{
+export const withTurnStartLeases = <A, E, R>(
+  roots: ReadonlyArray<string>,
+  use: (prepare?: Semaphore.Semaphore) => Effect.Effect<A, E, R>,
+) =>
+  Effect.forEach(roots, (root) => withCanonicalKey(root, Effect.succeed)).pipe(
+    Effect.flatMap((keys) => {
       const sorted = [...new Set(keys)].sort();
-      const acquire = (index:number, primary?:Semaphore.Semaphore):Effect.Effect<A,E,R>=>{
-        const key=sorted[index];
-        return key===undefined ? use(primary) : withCanonicalPermits(key,1,prepare=>acquire(index+1,key===keys[0]?prepare:primary));
+      const acquire = (index: number, primary?: Semaphore.Semaphore): Effect.Effect<A, E, R> => {
+        const key = sorted[index];
+        return key === undefined
+          ? use(primary)
+          : withCanonicalPermits(key, 1, (prepare) =>
+              acquire(index + 1, key === keys[0] ? prepare : primary),
+            );
       };
       return acquire(0);
     }),
