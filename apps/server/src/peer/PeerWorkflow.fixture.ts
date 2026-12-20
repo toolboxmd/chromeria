@@ -811,7 +811,10 @@ export const makeNode = Effect.fn("PeerWorkflow.makeNode")(
         ),
         Layer.provide(Layer.mock(ProviderCatalog.ProviderRegistry)({})),
         Layer.provide(
-          Layer.mock(GitWorkflow.GitWorkflowService)({ currentBranch: () => Effect.succeed(null) }),
+          Layer.mock(GitWorkflow.GitWorkflowService)({
+            repositoryRoot: () => Effect.succeed(null),
+            currentBranch: () => Effect.succeed(null),
+          }),
         ),
         Layer.provide(
           Layer.mock(SourceProviders.SourceControlProviderRegistry)({
@@ -1225,6 +1228,7 @@ export const makeNode = Effect.fn("PeerWorkflow.makeNode")(
         Layer.mock(Terminals.TerminalManager)({ close: () => Effect.void }),
         ownerWorkspace === undefined
           ? Layer.mock(GitWorkflow.GitWorkflowService)({
+              repositoryRoot: () => Effect.succeed(null),
               currentBranch: () => Effect.succeed(null),
             })
           : handoffGit.pipe(Layer.provide(nodeConfig)),

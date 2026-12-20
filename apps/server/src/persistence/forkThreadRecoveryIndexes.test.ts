@@ -3,7 +3,7 @@ import { assert, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
-import { checkMigrations, runMigrations } from "./Migrations.ts";
+import { checkMigrations, migrationManifest, runMigrations } from "./Migrations.ts";
 
 const database = NodeSqliteClient.layer({ filename: ":memory:" });
 const deployed = Effect.gen(function* () {
@@ -17,9 +17,10 @@ it.effect("upgrades the deployed fork without skipping upstream 162", () =>
     yield* deployed;
     yield* ensureThreadRecoveryIndexes;
     assert.equal((yield* checkMigrations()).latest, 161);
-    const expected: Array<[number, string]> = [
+    const expected: Array<readonly [number, string]> = [
       [162, "LegacyCommandReceiptsIndex"],
       [163, "ThreadMessageCjkSearch"],
+      ...migrationManifest.filter(([id]) => id > 163),
     ];
     assert.deepStrictEqual(yield* runMigrations(), expected);
     const rows = yield* sql<{
@@ -27,7 +28,7 @@ it.effect("upgrades the deployed fork without skipping upstream 162", () =>
       name: string;
     }>`SELECT migration_id AS id,name FROM effect_sql_migrations WHERE migration_id>=162 ORDER BY migration_id`;
     assert.deepStrictEqual(
-      rows.map(({ id, name }) => [id, name]),
+      rows.map(({ id, name }) => [id, name] as const),
       expected,
     );
     yield* ensureThreadRecoveryIndexes;

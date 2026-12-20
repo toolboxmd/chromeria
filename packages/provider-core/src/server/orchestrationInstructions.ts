@@ -1,11 +1,11 @@
+import type { ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
+import type { McpToolExposureMode } from "./mcpSession.ts";
+import { AGENT_FEEDBACK_INSTRUCTIONS } from "./runtimeInstructions.ts";
 import {
   PRISM_DELEGATE_ROLES,
   PRISM_ROLE_DESCRIPTIONS,
   PrismRunGroupRole,
 } from "@t3tools/contracts/prism";
-import type { ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
-import type { McpToolExposureMode } from "./mcpSession.ts";
-import { AGENT_FEEDBACK_INSTRUCTIONS } from "./runtimeInstructions.ts";
 
 const PRISM_DELEGATE_ROLE_GUIDE = PRISM_DELEGATE_ROLES.map(
   (role) => `- ${role}: ${PRISM_ROLE_DESCRIPTIONS[role]}`,
@@ -178,13 +178,12 @@ function isT3RuntimeBlock(text: string): boolean {
   );
   if (rest === null) return false;
   const feedback = FEEDBACK_LINES.find((line) => rest.startsWith(line)) ?? "";
-  return (
-    skipSection(
-      rest.slice(feedback.length).trimStart(),
-      "<workspace_folders>",
-      "</workspace_folders>",
-    ) === ""
+  const tools = skipSection(
+    rest.slice(feedback.length).trimStart(),
+    "<workspace_folders>",
+    "</workspace_folders>",
   );
+  return tools !== null && skipSection(tools, "<t3_code_tool_use>", "</t3_code_tool_use>") === "";
 }
 
 /** Whether text opens like T3's prompt envelope, before its end has been seen. */

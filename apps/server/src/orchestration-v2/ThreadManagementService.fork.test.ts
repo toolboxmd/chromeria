@@ -198,14 +198,16 @@ it.effect.each(["completed", "retry", "usage-limit", "declined", "native-decline
       // The run ended, but a task it delegated still runs and will wake the thread.
       let runs = [run(runId, 1, "completed", 1), run(monitorRunId, 99, "completed", 99)];
       const messages = [
-        { runId, role: "user", text: "Original user request" },
+        { id: MessageId.make("original"), runId, role: "user", text: "Original user request" },
         {
+          id: MessageId.make("follow-up"),
           runId: wakeRunId,
           role: "user",
           text: "Ordinary delegated follow-up",
           delegatedCompletion: { parentRunId: runId },
         },
         {
+          id: MessageId.make("monitor"),
           runId: monitorRunId,
           role: "user",
           notification: { source: { kind: "monitor" }, outcome: "updated" },
@@ -220,6 +222,7 @@ it.effect.each(["completed", "retry", "usage-limit", "declined", "native-decline
         Layer.provide(
           Layer.mock(Orchestrator.OrchestratorV2)({
             getThreadEventSequence: () => Effect.succeed(0),
+            recoveredQuestionPending: () => Effect.succeed(false),
             restartContinuationPending: (run) =>
               Effect.succeed(kind === "native-declined" && run.id === wakeRunId && pendingRecovery),
             awaitRestartContinuation: () =>
@@ -482,7 +485,7 @@ it.effect.each(["restart", "prism"] as const)(
 it.effect.each([
   { status: "completed" as const, followUp: "failed-outcome-check", settles: false },
   { status: "completed" as const, followUp: "passed-outcome-check", settles: true },
-])("settleAfterRun handles $status with $followUp follow-up", ({ status, followUp, settles }) =>
+])("closeAfterRun handles $status with $followUp follow-up", ({ status, followUp, settles }) =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:settle-after-run");
     const threadId = ThreadId.make("thread:thread-management:settle-after-run");
@@ -560,8 +563,9 @@ it.effect.each([
                   ),
                 }) as unknown as OrchestrationV2ThreadProjection,
             ),
-          dispatch: (command) =>
+          closeThreadIfUnchanged: ({ action: _action, ...input }) =>
             Effect.gen(function* () {
+              const command = { ...input, type: "thread.settle" as const };
               if (followUp !== "none" && !pendingCheck && !raced) {
                 raced = true;
                 rejectedCommandId = command.commandId;
@@ -580,7 +584,7 @@ it.effect.each([
                 });
               }
               dispatched.push(command.type);
-              return { sequence: 1, storedEvents: [] } as never;
+              return "applied" as const;
             }),
         }),
       ),
@@ -593,7 +597,8 @@ it.effect.each([
     const checking = yield* Deferred.make<void>();
     const outcome = yield* Deferred.make<boolean>();
     const fiber = yield* service
-      .settleAfterRun({
+      .closeAfterRun({
+        action: "settle",
         projectId,
         threadId,
         runId,
