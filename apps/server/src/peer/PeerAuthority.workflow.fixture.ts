@@ -3956,3 +3956,61 @@ const decodeStagedInspection = Schema.decodeUnknownEffect(
     }),
   }),
 );
+
+const decodeV1Record = Schema.decodeEffect(Schema.fromJsonString(PeerAuthority.Authority));
+
+// A pre-upgrade destination captured a certificate at save time. Exercise the v1
+// exchange explicitly so disable recovery still runs against real obligations.
+export const captureV1Schedule = Effect.fn("fixture.captureV1Schedule")(function* (
+  node: Node,
+  content: unknown,
+  beforeCommit: Effect.Effect<void> = Effect.void,
+) {
+  const { scheduledTaskId: id } = yield* decodeAutomationScheduleReceipt(content);
+  const sql = Context.get(node.database, SqlClient.SqlClient);
+  const [row] = yield* sql<{
+    record_json: string;
+    incarnation: string;
+  }>`SELECT record_json,i.incarnation FROM peer_authority_records r JOIN scheduled_task_request_incarnations i ON i.task_id=${id} JOIN scheduled_mutation_receipts m ON m.task_id=i.task_id AND json_extract(m.resource_json,'$.authorityRecordId')=r.id LIMIT 1`;
+  if (!row) return yield* Effect.die("Missing v1 schedule request");
+  const record = yield* decodeV1Record(row.record_json);
+  if (!("envelope" in record) || !record.sessionId) return yield* Effect.die("Missing v1 envelope");
+  const binding = {
+    kind: "schedule",
+    resourceId: id,
+    projectId: node.project.id,
+    threadId: null,
+    definitionGeneration: id,
+    definitionDigest: record.envelope.digest,
+    incarnation: row.incarnation,
+  } as const;
+  // Capture preceded the first insert. Even an unstamped row is an existing target for a restricted link.
+  const hidden = `pending:${id}`;
+  yield* sql`UPDATE scheduled_tasks SET task_id=${hidden} WHERE task_id=${id}`;
+  const accepted = yield* node.authority
+    .captureAutomation(
+      {
+        environmentId: node.environmentId,
+        thread: undefined,
+        client: { linked: true, access: "full-access", sessionId: record.sessionId, label: "v1" },
+        authority: record,
+        issuedAt: 0,
+        capabilities: new Set(["orchestration"]),
+        requestNamespace: id,
+      },
+      binding,
+      { nativeCommandId: id },
+      record.ceiling,
+    )
+    .pipe(
+      Effect.ensuring(
+        sql`UPDATE scheduled_tasks SET task_id=${id} WHERE task_id=${hidden}`.pipe(Effect.orDie),
+      ),
+    );
+  if (!accepted) return yield* Effect.die("Missing v1 acceptance");
+  const admission = yield* node.authority.automationAdmission(accepted, binding, id);
+  yield* beforeCommit;
+  yield* admission.commit;
+  yield* sql`UPDATE scheduled_tasks SET schedule_json=json_object('type','destination-automation-v1','certificateId',${accepted.certificate.id},'schedule',json(schedule_json)) WHERE task_id=${id}`;
+  return admission.record;
+});

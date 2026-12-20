@@ -10,12 +10,10 @@ import { ForkCommandInterceptor } from "../fork/ForkCommandInterceptor.ts";
 import { ForkDispatchPlans } from "../fork/ForkDispatchPlans.ts";
 import { spectrumLaunchAdmission } from "../spectrum/launchAdmission.ts";
 import * as SpectrumRounds from "../spectrum/RoundService.ts";
-import * as AutomationAuthority from "../scheduledTasks/DestinationAutomationAuthority.ts";
 import * as SpectrumController from "../spectrum/Controller.ts";
 import * as SpectrumTranscript from "../spectrum/TranscriptService.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as FileSystem from "effect/FileSystem";
-import { PeerDispatchAuthority } from "./peerEffectAuthority.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -28,14 +26,12 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Adapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as PeerAuthority from "./PeerAuthority.ts";
-import * as PeerMcpClient from "./PeerMcpClient.ts";
 import { descriptorOf, linkTo } from "./PeerLinks.testkit.ts";
 import * as Receipts from "../orchestration-v2/CommandReceiptStore.ts";
 import {
   activate,
   automationAdapter,
   automationReply,
-  decodeAutomationAck,
   decodeAutomationScheduleReceipt,
   decodeAutomationSpectrumResult,
   delegate,
@@ -49,7 +45,7 @@ import {
 } from "./PeerAuthority.workflow.fixture.ts";
 
 it.live(
-  "automation384: public Spectrum reopen captures fresh authority and revoked birth contributors leave its generation unchanged",
+  "automation384: the destination can reopen a Spectrum after the initiating link is revoked",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -107,8 +103,6 @@ it.live(
                 Context.get(commandContext, ForkCommandInterceptor),
               ),
             );
-        const original = yield* read;
-        expect(original.automationCertificateId).toBeDefined();
         const reportsContext = yield* SpectrumReports.layer.pipe(
           Layer.provide(Layer.succeedContext(b.runtime)),
           Layer.provide(Layer.succeedContext(b.database)),
@@ -138,48 +132,21 @@ it.live(
         const reopened = yield* read;
         expect(reopened.status).toBe("active");
         expect(reopened.generation).toBe(stopped.generation + 1);
-        expect(reopened.automationCertificateId).toBeDefined();
-        expect(reopened.automationCertificateId).not.toBe(original.automationCertificateId);
-        const births = yield* sql<{
-          record_id: string;
-        }>`SELECT record_id FROM peer_thread_authority WHERE thread_id=${result.threadId}`;
-        expect(births).toHaveLength(1);
-        expect((yield* Effect.result(b.authority.checkRecord(births[0]!.record_id)))._tag).toBe(
-          "Success",
-        );
-        expect(
-          (yield* Effect.result(
-            b.authority.automationExecution(
-              original.automationCertificateId!,
-              "retired-spectrum-must-not-execute",
-            ),
-          ))._tag,
-        ).toBe("Failure");
         const retained = yield* stop("automation384-spectrum-second");
-        const footprint = yield* sql`SELECT sequence FROM orchestration_events`;
-        const effects = yield* sql`SELECT effect_id,status FROM orchestration_v2_effect_outbox`;
         yield* b.auth.revokeSession(incoming.sessionId);
-        expect(
-          (yield* Effect.result(
-            dispatch({
-              type: "thread.unsettle",
-              threadId: result.threadId,
-              reason: "user",
-              commandId: CommandId.make("automation384-spectrum-denied-reopen"),
-            }),
-          ))._tag,
-        ).toBe("Failure");
-        expect(yield* read).toEqual(retained);
-        expect(yield* sql`SELECT sequence FROM orchestration_events`).toEqual(footprint);
-        expect(yield* sql`SELECT effect_id,status FROM orchestration_v2_effect_outbox`).toEqual(
-          effects,
-        );
+        yield* dispatch({
+          type: "thread.unsettle",
+          threadId: result.threadId,
+          reason: "user",
+          commandId: CommandId.make("automation384-spectrum-local-reopen"),
+        });
+        expect((yield* read).generation).toBe(retained.generation + 1);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
 it.live.each(["council", "free"] as const)(
-  "automation384: %s round and lost native acceptance replay stay local while new revoked work is refused",
+  "automation384: %s round and lost native acceptance replay stay local after link revocation",
   (mode) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -281,7 +248,6 @@ it.live.each(["council", "free"] as const)(
             Effect.provide(Layer.succeedContext(b.database)),
           ),
         );
-        expect(reopened.automationCertificateId).not.toBe(before.automationCertificateId);
         expect(reopened.generation).toBe(before.generation + 1);
         yield* a.stopConnections;
         const makeRounds = SpectrumRounds.layer.pipe(
@@ -295,16 +261,11 @@ it.live.each(["council", "free"] as const)(
         const rounds = Context.get(yield* makeRounds, SpectrumRounds.SpectrumRoundService);
         const prepared = yield* rounds.prepare(result.threadId);
         const pending = prepared.outbox.find((command) => command.type === "message.dispatch");
-        if (pending?.type !== "message.dispatch" || prepared.automationCertificateId === undefined)
+        if (pending?.type !== "message.dispatch")
           return yield* Effect.die("Missing accepted round command");
-        const owner = yield* b.authority.automationExecution(
-          prepared.automationCertificateId,
-          pending.commandId,
-        );
         const accepted = yield* b.threads
           .dispatch(pending)
           .pipe(
-            Effect.provideService(PeerDispatchAuthority, owner.id),
             Effect.provideService(ForkDispatchPlans, [
               spectrumLaunchAdmission(result.threadId, prepared.generation, pending),
             ]),
@@ -335,15 +296,14 @@ it.live.each(["council", "free"] as const)(
         expect(
           yield* sql`SELECT command_id FROM orchestration_command_receipts WHERE command_id=${pending.commandId} AND status='accepted'`,
         ).toHaveLength(1);
-        expect((yield* Effect.result(b.authority.checkRecord(owner.id)))._tag).toBe("Failure");
         const next = recovered.outbox.find((command) => command.type === "message.dispatch");
         if (next !== undefined) {
           expect(
             (yield* Effect.result(reconstructed.dispatch(result.threadId, next.commandId)))._tag,
-          ).toBe("Failure");
+          ).toBe("Success");
           expect(
             yield* sql`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE command_id=${next.commandId}`,
-          ).toHaveLength(0);
+          ).toHaveLength(1);
         }
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
@@ -507,13 +467,13 @@ it.live.each(["council", "free"] as const)(
 
 it.live.each(
   (["council", "free"] as const).flatMap((mode) =>
-    (["offline", "revoked", "narrowed", "expired", "tombstone"] as const).map((reason) => ({
+    (["offline", "revoked", "narrowed", "expired", "unlinked"] as const).map((reason) => ({
       mode,
       reason,
     })),
   ),
 )(
-  "automation384-r2-lifecycle: completed peer $mode members allow live follow-ups and refuse $reason original contributors",
+  "automation384-r2-lifecycle: completed peer $mode members accept follow-ups when the original link is $reason",
   ({ mode, reason }) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -688,18 +648,6 @@ it.live.each(
           ).toBe("completed");
         }
         expect(yield* sql`SELECT * FROM peer_thread_authority ORDER BY thread_id`).toEqual(births);
-        expect(
-          (yield* Effect.result(
-            b.authority.automationExecution(
-              settled.automationCertificateId!,
-              "retired-must-not-run",
-            ),
-          ))._tag,
-        ).toBe("Failure");
-        if (reason === "narrowed")
-          expect((yield* b.authority.checkThread(result.white.threadId))?.ceiling.onward).toBe(
-            true,
-          );
         if (reason === "offline") yield* a.stopConnections;
         else if (reason === "revoked") yield* b.auth.revokeSession(grant.sessionId);
         else if (reason === "narrowed")
@@ -713,39 +661,21 @@ it.live.each(
           yield* sql`UPDATE auth_sessions SET expires_at='2020-01-01T00:00:00.000Z' WHERE session_id=${grant.sessionId}`;
         else {
           yield* a.links.unlink(b.environmentId);
-          const source = yield* a.reconstructAutomation;
-          if (source.peers.drainAutomationDisables === undefined)
-            return yield* Effect.die("Missing actual disable driver");
-          yield* source.peers.drainAutomationDisables;
-          expect(
-            yield* sql`SELECT 1 FROM fork_automation_disable_acks WHERE certificate_id=${settled.automationCertificateId!}`,
-          ).toHaveLength(1);
         }
-        if (reason === "narrowed")
-          expect(yield* sql`SELECT revoked FROM fork_automation_certificates`).toEqual([
-            { revoked: 0 },
-          ]);
-        const before = yield* sql`SELECT * FROM orchestration_v2_effect_outbox ORDER BY effect_id`;
         const offline = yield* Effect.result(
           b.threads.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make("r2-offline-follow"),
             threadId: result.white.threadId,
             messageId: MessageId.make("r2-offline-message"),
-            text: "Offline original contributor must deny",
+            text: "Follow up locally",
             attachments: [],
             dispatchMode: { type: "start_immediately" },
             createdBy: "user",
             creationSource: "web",
           }),
         );
-        expect(offline._tag).toBe("Failure");
-        expect((yield* Effect.result(b.authority.checkThread(result.white.threadId)))._tag).toBe(
-          "Failure",
-        );
-        expect(yield* sql`SELECT * FROM orchestration_v2_effect_outbox ORDER BY effect_id`).toEqual(
-          before,
-        );
+        expect(offline._tag).toBe("Success");
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
@@ -939,7 +869,7 @@ it.live.each(["council", "free"] as const)(
 );
 
 it.live.each(["council", "free"] as const)(
-  "automation384-r3: completed %s member can create live-authorized onward automation",
+  "automation384-r3: a completed %s member can schedule work through an authorized onward link",
   (mode) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1171,60 +1101,10 @@ it.live.each(["council", "free"] as const)(
         });
         expect(onward.isError, json(onward)).not.toBe(true);
         const receipt = yield* decodeAutomationScheduleReceipt(onward.structuredContent);
-        const csql = Context.get(c.database, SqlClient.SqlClient);
-        const accepted = (yield* csql<{
-          certificate_id: string;
-        }>`SELECT certificate_id FROM fork_automation_bindings WHERE kind='schedule' AND resource_id=${receipt.scheduledTaskId}`)[0]!;
-        const cdomain = Context.get(
-          yield* AutomationAuthority.layer.pipe(
-            Layer.provide(Layer.succeedContext(c.database)),
-            Layer.build,
-          ),
-          AutomationAuthority.DestinationAutomationAuthority,
-        );
-        expect((yield* Effect.result(cdomain.claim(accepted.certificate_id)))._tag).toBe("Success");
-        const domain = Context.get(
-          yield* AutomationAuthority.layer.pipe(
-            Layer.provide(Layer.succeedContext(b.database)),
-            Layer.build,
-          ),
-          AutomationAuthority.DestinationAutomationAuthority,
-        );
-        yield* domain.disableLocal("spectrum", result.threadId);
-        expect((yield* Effect.result(cdomain.claim(accepted.certificate_id)))._tag).toBe("Success");
-        expect(
-          (yield* b.authority.pendingAutomationDisables).filter(
-            (item) => item.dependency.destinationEnvironmentId === c.environmentId,
-          ),
-        ).toEqual([]);
         const before = (yield* c.scheduled.list()).tasks;
         expect(before.some((task) => task.id === receipt.scheduledTaskId)).toBe(true);
         if (mode === "council") {
           yield* b.auth.revokeSession(grant.sessionId);
-          const pending = (yield* b.authority.pendingAutomationDisables).filter(
-            (item) => item.dependency.certificateId === accepted.certificate_id,
-          );
-          expect(pending.length).toBeGreaterThan(0);
-          const peers = Context.get(b.services, PeerMcpClient.PeerMcpClient);
-          if (peers.drainAutomationDisables === undefined)
-            return yield* Effect.die("Missing production disable driver");
-          yield* peers.drainAutomationDisables;
-          expect((yield* Effect.result(cdomain.claim(accepted.certificate_id)))._tag).toBe(
-            "Failure",
-          );
-          const rows = yield* csql<{
-            ack_json: string;
-          }>`SELECT ack_json FROM fork_automation_disable_acks WHERE certificate_id=${accepted.certificate_id}`;
-          const acknowledged = yield* Effect.forEach(rows, (row) =>
-            decodeAutomationAck(row.ack_json),
-          );
-          for (const item of pending)
-            expect(acknowledged.map((ack) => ack.dependency)).toContainEqual(item.dependency);
-          expect(
-            (yield* b.authority.pendingAutomationDisables).filter(
-              (item) => item.dependency.certificateId === accepted.certificate_id,
-            ),
-          ).toEqual([]);
         } else yield* a.stopConnections;
         const denied = yield* Effect.exit(
           nativeCall(b, member.threadId, "schedule_task", {

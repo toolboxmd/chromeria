@@ -235,7 +235,8 @@ const make = Effect.gen(function* () {
             : Option.isSome(authority) && scope.thread !== undefined
               ? authority.value.forThread(scope.thread.threadId).pipe(
                   Effect.flatMap((record) =>
-                    record?.ceiling.onward === true
+                    record?.ceiling.onward === true ||
+                    (record === undefined && caller.caller?.linkOrigin?.access === "full-access")
                       ? Effect.void
                       : Effect.fail(
                           new OrchestratorMcpFailure({

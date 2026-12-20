@@ -502,9 +502,11 @@ it.effect("a monitor run after the result does not hold the delegated result", (
     yield* finish(monitor, null);
     yield* orchestrator.recoverDelegatedTasks;
     const parent = yield* orchestrator.getThreadProjection(parentId);
-    assert.strictEqual(
-      parent.contextTransfers.filter((x) => x.type === "subagent_result").length,
-      1,
+    assert.deepStrictEqual(
+      parent.contextTransfers
+        .filter((x) => x.type === "subagent_result")
+        .map((x) => x.sourcePoint.runId),
+      [run.id],
     );
     assert.strictEqual(parent.subagents[0]?.status, "completed");
     assert.strictEqual(parent.subagents[0]?.completionDelivery?.state, "claimed");

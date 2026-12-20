@@ -1532,7 +1532,6 @@ it.effect(
         const late = yield* Effect.exit(
           service.upsert({ ...input, schedule: { ...plain, weekdays: [1] } }).pipe(
             Effect.provideService(MutationReceipts.DefinitionExtension, {
-              definition: undefined,
               prepare:
                 sql`UPDATE scheduled_tasks SET schedule_json = ${newer} WHERE task_id = ${id}`.pipe(
                   Effect.as(Effect.void),
@@ -2624,10 +2623,7 @@ it.effect.each(["ordinary", "command", "command round-trip"] as const)(
                 command: "true",
                 checks: [],
               });
-        const pauseAt =
-          kind === "ordinary"
-            ? "ScheduledTaskChecks.read"
-            : "DestinationAutomationAuthority.currentAutomationCertificate";
+        const pauseAt = "ScheduledTaskChecks.read";
         const checkedSnapshot = yield* Deferred.make<void>();
         const continueAdmission = yield* Deferred.make<void>();
         const starting = yield* service.runNow({ id: task.id }).pipe(

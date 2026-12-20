@@ -3616,8 +3616,6 @@ const make = Effect.gen(function* () {
     destinationProjectId?: ProjectId,
   ) {
     const caller = yield* loadCaller(scope, ["runs"]);
-    if (Option.isSome(peerAuthority) && scope.thread !== undefined)
-      yield* peerAuthority.value.checkThread(scope.thread.threadId);
     if (taskId !== undefined) {
       const task = yield* loadScheduledTask(taskId, caller.limits);
       yield* assertSameLink({ scope, caller: caller.parent?.thread }, task);
@@ -5228,6 +5226,7 @@ const make = Effect.gen(function* () {
           );
         }
         const parentNodeId = parentRun.rootNodeId;
+        const linkOrigin = callerLinkOrigin({ scope, caller: parent.thread });
         const providers = yield* loadProviders;
         const cwd = yield* parentWorkspaceCwd(parent);
         const key = yield* requestKey(input.clientRequestId);
@@ -5356,9 +5355,7 @@ const make = Effect.gen(function* () {
                   ...(parent.thread.toolOverrides === undefined
                     ? {}
                     : { toolOverrides: parent.thread.toolOverrides }),
-                  ...(parent.thread.linkOrigin === undefined
-                    ? {}
-                    : { linkOrigin: parent.thread.linkOrigin }),
+                  ...(linkOrigin === undefined ? {} : { linkOrigin }),
                   ...(initialMessage === undefined ? {} : { initialMessage }),
                 })
                 .pipe(

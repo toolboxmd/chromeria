@@ -330,6 +330,7 @@ const make = Effect.gen(function* () {
             return yield* authorized.failure;
           }
           const owner = authorized.success;
+          yield* sql`INSERT INTO peer_task_stop_authority (task_id, request_id, record_id) VALUES (${pair.taskId},${operation.requestId},${owner.id}) ON CONFLICT DO NOTHING`;
           yield* sql`INSERT INTO peer_task_stop_receipts (command_id,semantic_json) VALUES (${commandId},${semantic}) ON CONFLICT DO NOTHING`;
           const stored = yield* sql<{
             semantic_json: string;

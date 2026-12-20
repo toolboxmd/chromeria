@@ -128,11 +128,6 @@ export class ValidatedAcceptance {
   }
 }
 
-export class CurrentAutomationAcceptance extends Context.Service<
-  CurrentAutomationAcceptance,
-  ValidatedAcceptance
->()("t3/scheduledTasks/DestinationAutomationAuthority/CurrentAutomationAcceptance") {}
-
 export const AutomationDisable = Schema.Struct({
   version: Schema.Literal(1),
   dependency: AutomationDependency,
@@ -463,7 +458,7 @@ const claimSnapshot = Effect.fn("DestinationAutomationAuthority.claimSnapshot")(
 
 const claimBirthCertificate = (id: string) => claimSnapshot(id, "birth");
 
-export const claimAutomationCertificate = (id: string) => claimSnapshot(id, "execution");
+const claimAutomationCertificate = (id: string) => claimSnapshot(id, "execution");
 
 export const currentAutomationCertificate = Effect.fn(
   "DestinationAutomationAuthority.currentAutomationCertificate",
@@ -475,111 +470,6 @@ export const currentAutomationCertificate = Effect.fn(
     Effect.mapError(unavailable),
   ))[0];
   return row === undefined ? undefined : (yield* readCertificate(row.certificate_id)).certificate;
-});
-
-/** Native acceptance calls this inside the event/receipt transaction; no peer I/O is permitted. */
-export const checkAutomationCommit = Effect.fn(
-  "DestinationAutomationAuthority.checkAutomationCommit",
-)(function* (recordIds: ReadonlyArray<string>, liveBirths: ReadonlySet<string> = new Set()) {
-  const sql = yield* SqlClient.SqlClient;
-  const pending = [...recordIds];
-  const seen = new Set<string>();
-  const certificates: Extract<ExecutionRecord, { readonly certificateId: string }>[] = [];
-  const sessions = new Set<string>();
-  while (pending.length !== 0) {
-    const id = pending.pop()!;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    if (seen.size > 256)
-      return yield* denied("The native automation contributor bound was exceeded.");
-    const row = (yield* sql<{
-      record_json: string;
-    }>`SELECT record_json FROM peer_authority_records WHERE id=${id}`.pipe(
-      Effect.mapError(unavailable),
-    ))[0];
-    if (row === undefined) return yield* denied("The native authority owner is unavailable.");
-    const record = yield* decodeExecutionRecord(row.record_json).pipe(Effect.mapError(unavailable));
-    if ("envelope" in record) {
-      for (const sessionId of [
-        record.sessionId,
-        record.originClientId,
-        record.requestClientSessionId,
-        record.resourceSessionId,
-      ])
-        if (sessionId !== null && sessionId !== undefined) sessions.add(sessionId);
-    } else if ("resourceSessionId" in record && record.resourceSessionId !== undefined)
-      sessions.add(record.resourceSessionId);
-    if ("certificateId" in record) {
-      certificates.push(record);
-    } else if (record.context !== undefined) {
-      const context = record.context;
-      if (context.type === "task-stop") continue;
-      pending.push(
-        ...(context.type === "run-inputs"
-          ? context.recordIds
-          : context.type === "owned-thread"
-            ? [context.creationRecordId, context.runRecordId]
-            : [context.runRecordId]),
-      );
-    } else if (record.parentId !== null) pending.push(record.parentId);
-  }
-  if (certificates.length !== 0) {
-    const now = DateTime.formatIso(yield* DateTime.now);
-    for (const sessionId of sessions) {
-      const active =
-        yield* sql`SELECT 1 FROM auth_sessions WHERE session_id=${sessionId} AND revoked_at IS NULL AND expires_at>${now}`.pipe(
-          Effect.mapError(unavailable),
-        );
-      if (active.length !== 1)
-        return yield* denied(
-          "A native automation contributor expired or was revoked before commit.",
-        );
-    }
-  }
-  const covered = new Map<string, ExecutionRecord>();
-  const failures: { record: (typeof certificates)[number]; error: OrchestratorMcpFailure }[] = [];
-  for (const record of certificates) {
-    const result = yield* Effect.result(
-      record.kind === "automation-birth"
-        ? claimBirthCertificate(record.certificateId)
-        : claimAutomationCertificate(record.certificateId),
-    );
-    if (result._tag === "Failure") {
-      if (record.kind === "automation-birth") return yield* result.failure;
-      failures.push({ record, error: result.failure });
-      continue;
-    }
-    const certificate = result.success;
-    if (
-      record.kind === "automation-birth" &&
-      !liveBirths.has(record.id) &&
-      !certificates.some(
-        (owner) =>
-          owner.kind === "automation-execution" && owner.certificateId === record.certificateId,
-      )
-    ) {
-      failures.push({
-        record,
-        error: denied("A native birth requires live original-contributor admission."),
-      });
-      continue;
-    }
-    if (certificate.binding.projectId !== record.projectId)
-      return yield* denied("The native automation project changed.");
-    if (record.kind === "automation-birth") continue;
-    for (const node of certificate.graph.records)
-      if (node.environmentId === certificate.audience) {
-        const prior = covered.get(node.record.id);
-        if (prior !== undefined && requestDigest(prior) !== requestDigest(node.record))
-          return yield* denied("The native automation contributor changed.");
-        covered.set(node.record.id, node.record);
-      }
-  }
-  for (const failure of failures) {
-    const frozen = covered.get(failure.record.id);
-    if (frozen === undefined || requestDigest(frozen) !== requestDigest(failure.record))
-      return yield* failure.error;
-  }
 });
 
 const make = Effect.gen(function* () {

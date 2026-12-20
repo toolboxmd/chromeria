@@ -9,7 +9,6 @@ import {
   OrchestratorMcpThreadWaitInput,
   OrchestratorMcpDelegateTaskInput,
   PeerCapability,
-  type RunId,
   ThreadId,
   isPeerCapability,
   peerCapabilities,
@@ -129,17 +128,17 @@ export const withContext: <A, E, R>(
       if (Option.isSome(owner)) {
         const scope = invocation.value;
         const threadId = invocation.value.thread.threadId;
-        const remote = isRemote(params, scope);
-        let current: PeerAuthority.Authority | undefined;
-        let ownerDeviceRunId: RunId | undefined;
-        if (currentTool.name === "t3_thread_send" && remote) {
-          current = yield* owner.value.forThread(threadId);
-        } else if (capabilityFor(currentTool.name) === "device" && !remote) {
-          const checked = yield* owner.value.checkDeviceThread(threadId);
-          current = checked.record;
-          ownerDeviceRunId = checked.ownerRunId;
-        } else {
-          current = yield* owner.value.checkThread(threadId);
+        const current = yield* owner.value.forThread(threadId);
+        if (
+          current !== undefined &&
+          capabilityFor(currentTool.name) === "device" &&
+          !isRemote(params, scope)
+        ) {
+          yield* owner.value.recheckInvocation(
+            { ...scope, thread: invocation.value.thread, authority: current },
+            "device",
+            threadId,
+          );
         }
         const legacy =
           current === undefined ? yield* owner.value.legacyCeiling(threadId) : undefined;
@@ -154,7 +153,6 @@ export const withContext: <A, E, R>(
           ...credential,
           ...(current === undefined ? {} : { authority: current }),
           ...(legacy === undefined ? {} : { legacyPeerCeiling: legacy }),
-          ...(ownerDeviceRunId === undefined ? {} : { ownerDeviceRunId }),
           capabilities:
             ceiling === undefined
               ? scope.capabilities

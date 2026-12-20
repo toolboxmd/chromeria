@@ -1,9 +1,5 @@
-import { ForkCommitGuardRejected } from "../childThreads/ForkCommitPlan.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
-import * as AutomationAuthority from "../scheduledTasks/DestinationAutomationAuthority.ts";
 import * as Invocation from "../mcp/McpInvocationContext.ts";
-import { PeerDispatchAuthority } from "../peer/peerEffectAuthority.ts";
-import { CurrentRequest, requestDigest } from "../mcp/McpRequestReceipts.ts";
+import { callerLinkOrigin } from "../mcp/linkOrigin.ts";
 import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
 import * as Settings from "../serverSettings.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -25,7 +21,6 @@ import {
   type PrismLane,
   type PrismRole,
   type RunId,
-  peerCapabilities,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -166,7 +161,6 @@ function shell(
 }
 
 const make = Effect.gen(function* () {
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const settings = yield* Settings.ServerSettingsService;
   const bareLaunch = yield* BareLaunch.BareLaunch;
   const projects = yield* ProjectStore.ProjectStoreV2;
@@ -426,8 +420,13 @@ const make = Effect.gen(function* () {
             title,
             now,
           });
+    const invocation = yield* Effect.serviceOption(Invocation.McpInvocationContext);
+    const linkOrigin = Option.isSome(invocation)
+      ? callerLinkOrigin({ scope: invocation.value, caller })
+      : caller.linkOrigin;
+    const origin = linkOrigin === undefined ? caller : { ...caller, linkOrigin };
     const threads = [
-      shell(caller, {
+      shell(origin, {
         id: state.threadId,
         parentId: caller.id,
         title,
@@ -435,7 +434,7 @@ const make = Effect.gen(function* () {
         now,
       }),
       ...[...resolved, white].map((color) => ({
-        ...shell(caller, {
+        ...shell(origin, {
           id: color.threadId,
           parentId: state.threadId,
           title: color.label,
@@ -447,57 +446,6 @@ const make = Effect.gen(function* () {
           : { bare: { ...color.bare, nativeHomeOwnerThreadId: color.threadId } }),
       })),
     ];
-    const scope = yield* Effect.serviceOption(Invocation.McpInvocationContext);
-    if (Option.isSome(scope) && scope.value.authority !== undefined && Option.isNone(authority))
-      return yield* new SpectrumLaunchError({
-        threadId: state.threadId,
-        cause: "Native automation authority is unavailable",
-      });
-    const automationBinding: AutomationAuthority.AutomationBinding = {
-      kind: "spectrum",
-      resourceId: state.threadId,
-      threadId: state.threadId,
-      callerThreadId: caller.id,
-      memberThreadIds: [
-        resolved[0]!.threadId,
-        ...resolved.slice(1).map((member) => member.threadId),
-        white.threadId,
-      ],
-      projectId: caller.projectId,
-      incarnation: null,
-      definitionGeneration: input.commandId,
-      workflowGeneration: state.generation,
-      definitionDigest: requestDigest({
-        input,
-        resolved,
-        white,
-        runtimeMode: caller.runtimeMode,
-        interactionMode: caller.interactionMode,
-      }),
-    };
-    const action = yield* CurrentRequest;
-    const accepted = Option.isNone(authority)
-      ? undefined
-      : yield* authority.value.captureAutomation(
-          Option.getOrUndefined(scope),
-          automationBinding,
-          action ?? { nativeCommandId: input.commandId },
-          {
-            runtimeMode: caller.runtimeMode,
-            interactionMode: caller.interactionMode,
-            resourceScope: "environment-resources",
-            onward: true,
-            capabilities: Option.isSome(scope)
-              ? peerCapabilities(scope.value.capabilities)
-              : ["orchestration", "worktree", "pull-requests", "preview", "device"],
-          },
-        );
-    const admission =
-      accepted === undefined || Option.isNone(authority)
-        ? undefined
-        : yield* authority.value.automationAdmission(accepted, automationBinding, input.commandId);
-    if (accepted !== undefined)
-      state = { ...state, automationCertificateId: accepted.certificate.id };
     const commit = (boundState: SpectrumState) =>
       sink.commitCommand({
         commandId: input.commandId,
@@ -521,23 +469,6 @@ const make = Effect.gen(function* () {
         forkPlans: [
           {
             ...spectrumRegistrationPlan(boundState, caller),
-            mutations: [
-              ...spectrumRegistrationPlan(boundState, caller).mutations,
-              ...(admission === undefined
-                ? []
-                : [
-                    admission.commit.pipe(
-                      Effect.mapError(
-                        (cause) =>
-                          new ForkCommitGuardRejected({
-                            cause,
-                            threadId: state.threadId,
-                            kind: "invalid_transition",
-                          }),
-                      ),
-                    ),
-                  ]),
-            ],
             guards: [
               ...spectrumRegistrationPlan(boundState, caller).guards,
               ...(boundState.schedulerRunId === null || boundState.scheduledTaskId === null
@@ -554,14 +485,11 @@ const make = Effect.gen(function* () {
         ],
       });
     yield* commit(state).pipe(
-      Effect.provideService(PeerDispatchAuthority, admission?.record.id),
       Effect.catchTags({
         ForkCommitGuardRejected: (error) => {
           if (binding === null || error.kind !== "state_conflict") return Effect.fail(error);
           state = { ...state, scheduledTaskId: null, schedulerRunId: null };
-          return commit(state).pipe(
-            Effect.provideService(PeerDispatchAuthority, admission?.record.id),
-          );
+          return commit(state);
         },
       }),
     );
