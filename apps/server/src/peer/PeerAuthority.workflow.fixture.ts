@@ -3984,11 +3984,9 @@ export const captureV1Schedule = Effect.fn("fixture.captureV1Schedule")(function
     definitionDigest: record.envelope.digest,
     incarnation: row.incarnation,
   } as const;
-  const [previous] = yield* sql<{
-    link_origin_json: string;
-  }>`SELECT link_origin_json FROM scheduled_tasks WHERE task_id=${id}`;
-  // Capture used to run before the first insert. A visible stamp adds a second legacy dependency.
-  yield* sql`UPDATE scheduled_tasks SET link_origin_json=NULL WHERE task_id=${id}`;
+  // Capture preceded the first insert. Even an unstamped row is an existing target for a restricted link.
+  const hidden = `pending:${id}`;
+  yield* sql`UPDATE scheduled_tasks SET task_id=${hidden} WHERE task_id=${id}`;
   const accepted = yield* node.authority
     .captureAutomation(
       {
@@ -4006,9 +4004,7 @@ export const captureV1Schedule = Effect.fn("fixture.captureV1Schedule")(function
     )
     .pipe(
       Effect.ensuring(
-        sql`UPDATE scheduled_tasks SET link_origin_json=${previous!.link_origin_json} WHERE task_id=${id}`.pipe(
-          Effect.orDie,
-        ),
+        sql`UPDATE scheduled_tasks SET task_id=${id} WHERE task_id=${hidden}`.pipe(Effect.orDie),
       ),
     );
   if (!accepted) return yield* Effect.die("Missing v1 acceptance");
@@ -4016,4 +4012,5 @@ export const captureV1Schedule = Effect.fn("fixture.captureV1Schedule")(function
   yield* beforeCommit;
   yield* admission.commit;
   yield* sql`UPDATE scheduled_tasks SET schedule_json=json_object('type','destination-automation-v1','certificateId',${accepted.certificate.id},'schedule',json(schedule_json)) WHERE task_id=${id}`;
+  return admission.record;
 });

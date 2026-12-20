@@ -2482,6 +2482,18 @@ const make = Effect.gen(function* () {
       : "resourceSessionId" in record
         ? (record.resourceSessionId ?? null)
         : null;
+  // V1 births and executions store the destination's resource owners in the captured graph.
+  const automationResourceSessions = (graph: Automation.AcceptedGraph) => {
+    const sessions = new Set<string>();
+    for (const node of graph.records) {
+      if (node.environmentId !== here) continue;
+      const sessionId = resourceSession(node.record);
+      if (sessionId !== null) sessions.add(sessionId);
+    }
+    for (const owner of graph.legacy)
+      if (owner.environmentId === here) sessions.add(owner.sessionId);
+    return sessions;
+  };
   // Creation membership is a union; an acting authority is a conjunction.
   // Only permanent birth bindings use membership, never an existing target's run.
   const hasResourceSession: (
@@ -2497,14 +2509,7 @@ const make = Effect.gen(function* () {
         : yield* record.kind === "automation-birth"
             ? automation.birth(record.certificateId)
             : automation.claim(record.certificateId);
-      return (
-        certificate.graph.records.some(
-          (node) => node.environmentId === here && resourceSession(node.record) === sessionId,
-        ) ||
-        certificate.graph.legacy.some(
-          (node) => node.environmentId === here && node.sessionId === sessionId,
-        )
-      );
+      return automationResourceSessions(certificate.graph).has(sessionId);
     }
     const context = record.context;
     if (context === undefined) return resourceSession(record) === sessionId;
@@ -4986,21 +4991,34 @@ const make = Effect.gen(function* () {
         for (const id of ids) pending.push(yield* read(id));
         continue;
       }
-      if (!("envelope" in current) || current.sessionId === null) continue;
-      const local = yield* grant(current.sessionId);
-      ceiling = intersect(ceiling, {
-        ...current.ceiling,
-        resourceScope: local.resourceScope,
-        onward: local.onward,
-        capabilities: current.ceiling.capabilities.filter(
-          (c) => (c !== "preview" && c !== "device") || local[c],
-        ),
-      });
+      const sessions =
+        "certificateId" in current
+          ? [...automationResourceSessions((yield* automation.facts(current.certificateId)).graph)]
+          : current.sessionId === null
+            ? []
+            : [current.sessionId];
       if (
-        local.resourceScope === "created-work" ||
-        current.ceiling.resourceScope === "created-work"
+        "certificateId" in current &&
+        current.ceiling.resourceScope === "created-work" &&
+        sessions.length === 0
       )
-        yield* checkCreated(current.sessionId, target);
+        return yield* denied("The restricted automation has no local resource owner.");
+      for (const sessionId of sessions) {
+        const local = yield* grant(sessionId);
+        ceiling = intersect(ceiling, {
+          ...current.ceiling,
+          resourceScope: local.resourceScope,
+          onward: local.onward,
+          capabilities: current.ceiling.capabilities.filter(
+            (c) => (c !== "preview" && c !== "device") || local[c],
+          ),
+        });
+        if (
+          local.resourceScope === "created-work" ||
+          current.ceiling.resourceScope === "created-work"
+        )
+          yield* checkCreated(sessionId, target);
+      }
     }
     return ceiling;
   });
@@ -5131,9 +5149,31 @@ const make = Effect.gen(function* () {
         scope.authority.callerRunId !== caller.activeRunId
       )
         return yield* denied("The original caller run is no longer active.");
-      // A scheduled thread can carry its creator's link without a v1 owner.
-      if (record === undefined && caller.linkOrigin !== undefined)
-        (yield* GrantReads)?.add(caller.linkOrigin.sessionId);
+      const grants = yield* GrantReads;
+      if (grants !== undefined) {
+        if (record === undefined && caller.linkOrigin !== undefined)
+          grants.add(caller.linkOrigin.sessionId);
+        // A schedule can start or steer work in a thread with no link stamp of its own.
+        if (caller.activeRunId !== null) {
+          const { runs, messages } = yield* threads
+            .getThreadRecords(caller.id, ["runs", "messages"], {
+              runIds: [caller.activeRunId],
+              messageRunIds: [caller.activeRunId],
+              messageRoles: ["user"],
+            })
+            .pipe(Effect.mapError(unavailable));
+          const ids = new Set<ScheduledTaskId>();
+          const provenance = runs[0]?.purpose?.provenance;
+          if (provenance?.type === "schedule") ids.add(provenance.scheduledTaskId);
+          for (const message of messages)
+            if (message.scheduledTaskId !== undefined) ids.add(message.scheduledTaskId);
+          for (const taskId of ids) {
+            const task = yield* loadResource({ type: "schedule", taskId });
+            if (task.type === "schedule" && task.linkOrigin !== undefined)
+              grants.add(task.linkOrigin.sessionId);
+          }
+        }
+      }
       modes = Invocation.intersectModes(caller, modes);
     } else modes = Invocation.intersectModes(Invocation.clientModeCeiling(scope.client), modes);
     if (ownerLocal) {

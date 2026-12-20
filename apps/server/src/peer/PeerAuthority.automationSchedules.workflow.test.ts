@@ -1732,7 +1732,7 @@ it.live(
     ),
 );
 
-it.live.each(["non-turn", "non-turn-offline", "policy", "onward"] as const)(
+it.live.each(["non-turn", "non-turn-offline", "policy", "onward", "historical"] as const)(
   "automation384-r3: peer schedule birth retains %s behavior across lifecycle and policy changes",
   (scenario) =>
     Effect.scoped(
@@ -1787,6 +1787,10 @@ it.live.each(["non-turn", "non-turn-offline", "policy", "onward"] as const)(
         });
         expect(created.isError, json(created)).not.toBe(true);
         const receipt = yield* decodeAutomationScheduleReceipt(created.structuredContent);
+        const execution =
+          scenario === "historical"
+            ? yield* captureV1Schedule(b, created.structuredContent)
+            : undefined;
         yield* b.scheduled.runNow({ id: receipt.scheduledTaskId });
         const sql = Context.get(b.database, SqlClient.SqlClient);
         const threadId = ThreadId.make(
@@ -1822,6 +1826,32 @@ it.live.each(["non-turn", "non-turn-offline", "policy", "onward"] as const)(
                 (yield* drainAutomationRun(b, threadId, run.event.payload)).event.payload,
               ).toMatchObject({ status: "completed" });
           });
+        if (execution !== undefined) {
+          // Recreate the immutable birth row the v1 event sink copied from the admission.
+          const owner = { ...execution, kind: "automation-birth", id: `birth:${execution.id}` };
+          yield* sql`INSERT INTO peer_authority_records (id,record_json) VALUES (${owner.id},${json(owner)})`;
+          yield* sql`INSERT INTO peer_thread_authority (thread_id,record_id) VALUES (${threadId},${owner.id})`;
+          expect((yield* b.authority.forThread(threadId))?.ceiling.resourceScope).toBe(
+            "created-work",
+          );
+          const unrelated = ThreadId.make("historical-unrelated");
+          yield* seedParent(b, unrelated);
+          yield* b.authority.setGrant({ ...grant, resourceScope: "environment-resources" });
+          yield* a.stopConnections;
+          yield* follow("r3-historical-local", true);
+          const rename = (target: ThreadId) =>
+            nativeCall(b, threadId, "t3_thread_update", {
+              threadId: target,
+              action: "rename",
+              title: "From historical automation",
+            });
+          const own = yield* rename(threadId);
+          expect(own.isError, json(own)).not.toBe(true);
+          const denied = yield* rename(unrelated);
+          expect(json(denied)).toContain("capability_denied");
+          expect((yield* b.threads.getThreadShell(unrelated))?.title).toBe(unrelated);
+          return;
+        }
         if (scenario === "non-turn" || scenario === "non-turn-offline") {
           const control = yield* delegate(a, b, parent, "r3-interactive-control");
           const rename = (target: ThreadId, title: string) =>
@@ -2351,12 +2381,12 @@ it.live.each(["browser-off-after", "device-default", "browser-off-nested"] as co
 const decodeVault860Tab = Schema.decodeUnknownEffect(
   Schema.Struct({ resource: Schema.Struct({ tabId: Schema.String }) }),
 );
-it.live.each(["local", "linked"] as const)(
+it.live.each(["local", "linked", "bound"] as const)(
   "vault860: a %s schedule uses its creator's vault permissions after remote edits",
   (creator) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const linked = creator === "linked";
+        const linked = creator !== "local";
         const source = (id: string) =>
           makeNode(
             descriptorOf(`vault860-${creator}-${id}`, id.toUpperCase(), { peerAuthority: 1 }),
@@ -2429,10 +2459,34 @@ it.live.each(["local", "linked"] as const)(
           });
           expect(edited.isError, json(edited)).not.toBe(true);
         }
+        if (creator === "bound") {
+          yield* b.threads.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("vault860-unlinked-thread"),
+            threadId: local,
+            projectId: b.project.id,
+            title: "Local thread",
+            modelSelection: selection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const [task] = (yield* b.scheduled.list()).tasks;
+          yield* b.scheduled.upsert({
+            ...task!,
+            threadMode: "continue",
+            threadId: local,
+            requireExisting: true,
+          });
+        }
         const { threadId } = yield* b.scheduled.runNow({ id: scheduledTaskId });
         if (!threadId) return yield* Effect.die("Missing scheduled thread");
         const origin = (yield* b.threads.getThreadShell(threadId))?.linkOrigin;
-        if (linked) expect(origin?.access).toBe("full-access");
+        if (creator === "bound") expect(threadId).toBe(local);
+        if (creator === "linked") expect(origin?.access).toBe("full-access");
         else expect(origin).toBeUndefined();
         yield* awaitAutomationRunning(b, threadId);
         const capabilities = new Set(["orchestration", "preview"] as const);
@@ -2466,7 +2520,8 @@ it.live.each(["local", "linked"] as const)(
         expect(credentialFills()).toBe(typed + 1);
         if (!linked) return;
         const grant = (yield* b.authority.grants).find((g) => g.environmentId === a.environmentId)!;
-        expect(origin?.sessionId).toBe(grant.sessionId);
+        expect((yield* b.scheduled.list()).tasks[0]?.linkOrigin?.sessionId).toBe(grant.sessionId);
+        if (creator === "linked") expect(origin?.sessionId).toBe(grant.sessionId);
         for (const disabled of ["vault", "preview"] as const) {
           yield* b.authority.setGrant({ ...grant, [disabled]: false });
           expect(json(yield* fill(resource.tabId, disabled))).toContain("capability_denied");
@@ -2476,6 +2531,9 @@ it.live.each(["local", "linked"] as const)(
         expect((yield* fill(resource.tabId, "restored")).structuredContent).toMatchObject({
           filled: true,
         });
+        expect(credentialFills()).toBe(typed + 2);
+        yield* b.auth.revokeSession(grant.sessionId);
+        expect(json(yield* fill(resource.tabId, "revoked"))).toContain("capability_denied");
         expect(credentialFills()).toBe(typed + 2);
       }),
     ).pipe(
