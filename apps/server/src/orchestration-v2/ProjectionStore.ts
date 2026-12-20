@@ -4789,6 +4789,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       const deferWorkMode = normalizeDeferredWorkMode(window.deferWork);
       const deferWorkEnabled = deferWorkMode !== undefined;
       const deferTurnEnabled = deferWorkMode === "turn";
+      // A pruned leaf still belongs to the run's only terminal attempt. Mixed root/leaf
+      // groups must keep their attempt key across compaction (including history jumps below).
+      const itemRoot = sql`COALESCE(node.root_node_id, CASE WHEN item.node_id IS NOT NULL THEN (
+        SELECT MIN(root_node_id) FROM orchestration_v2_projection_run_attempts
+        WHERE run_id = item.run_id
+        HAVING COUNT(*) = 1 AND status IN ('completed','failed','interrupted','cancelled')
+      ) END, item.node_id)`;
       const runCanFold = (runId: Statement.Fragment) => sql`(
         EXISTS (
           SELECT 1 FROM orchestration_v2_projection_runs
@@ -4816,7 +4823,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   LEFT JOIN orchestration_v2_projection_run_attempts AS attempt
                     ON ${deferWorkEnabled ? 1 : 0} = 1 AND attempt.attempt_id = (
                       SELECT attempt_id FROM orchestration_v2_projection_run_attempts
-                      WHERE run_id = item.run_id AND root_node_id = COALESCE(node.root_node_id, item.node_id)
+                      WHERE run_id = item.run_id AND root_node_id = ${itemRoot}
                       ORDER BY attempt_ordinal DESC LIMIT 1
                     )
                   WHERE item.thread_id = ${threadId}
@@ -5267,7 +5274,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   ON node.node_id = item.node_id AND node.root_node_id IS NOT NULL
                 LEFT JOIN orchestration_v2_projection_run_attempts AS attempt ON attempt.attempt_id = (
                   SELECT attempt_id FROM orchestration_v2_projection_run_attempts
-                  WHERE run_id = item.run_id AND root_node_id = COALESCE(node.root_node_id, item.node_id)
+                  WHERE run_id = item.run_id AND root_node_id = ${itemRoot}
                   ORDER BY attempt_ordinal DESC LIMIT 1
                 )
                 WHERE NOT (
@@ -10637,6 +10644,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         string,
         Map<string, { readonly id: string; readonly status: string; readonly ordinal: number }>
       >();
+      const soleTerminalRoot = new Map<string, string | null>();
       const recordAttempt = (
         runId: string,
         rootNodeId: string,
@@ -10649,6 +10657,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           byRoot = new Map();
           latestAttemptByRunRoot.set(runId, byRoot);
         }
+        soleTerminalRoot.set(
+          runId,
+          !soleTerminalRoot.has(runId) &&
+            ["completed", "failed", "interrupted", "cancelled"].includes(status)
+            ? rootNodeId
+            : null,
+        );
         const current = byRoot.get(rootNodeId);
         if (current === undefined || ordinal > current.ordinal) {
           byRoot.set(rootNodeId, { id, status, ordinal });
@@ -10716,7 +10731,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           options.includePersistentOutput && row.run_id !== null && row.node_id !== null
             ? latestAttemptByRunRoot
                 .get(row.run_id)
-                ?.get(nodeRootByNodeId.get(row.node_id) ?? row.node_id)
+                ?.get(
+                  nodeRootByNodeId.get(row.node_id) ??
+                    soleTerminalRoot.get(row.run_id) ??
+                    row.node_id,
+                )
             : undefined;
         return {
           id: TurnItemId.make(row.turn_item_id),
