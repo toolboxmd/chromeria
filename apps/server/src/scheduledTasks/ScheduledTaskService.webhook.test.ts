@@ -10,6 +10,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -718,34 +719,49 @@ it.effect("guards bad-signature floods separately from valid run admission", () 
   ),
 );
 
-it.effect("start failures release both replay keys and relay claims for redelivery", () =>
-  withService(
-    ({ service, sql, launches }) =>
-      Effect.gen(function* () {
-        const { task } = yield* service.upsert(
-          yield* webhookTaskInput({
-            schedule: { type: "webhook", dedupe: { replayKey: "{{body}}" } },
+it.effect.each(["before creation", "after creation"] as const)(
+  "start failures %s release both replay keys and relay claims for redelivery",
+  (stage) =>
+    Effect.gen(function* () {
+      const gate = yield* Deferred.make<void>();
+      yield* withService(
+        ({ service, sql, launches }) =>
+          Effect.gen(function* () {
+            const { task } = yield* service.upsert(
+              yield* webhookTaskInput({
+                schedule: { type: "webhook", dedupe: { replayKey: "{{body}}" } },
+              }),
+            );
+            const request = requestFor(task, { relayDeliveryId: "failed-start" });
+            const delivery = yield* waitForSpan(
+              service.triggerWebhook(request),
+              "ScheduledTaskService.runWebhookDelivery",
+            ).pipe(Effect.forkChild);
+            const launch = yield* Queue.take(launches);
+            if (stage === "after creation") {
+              yield* sql`INSERT INTO orchestration_command_receipts
+            (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+            VALUES (${launch.commandId}, 'thread', 'thread-1', 'thread.create', '2026-01-01T00:00:00.000Z', 1, 'accepted', NULL)`;
+            }
+            yield* Deferred.succeed(gate, undefined);
+            yield* Fiber.join(delivery);
+            assert.equal((yield* sql`SELECT * FROM scheduled_task_webhook_replay_keys`).length, 0);
+            assert.equal(
+              (yield* sql`SELECT * FROM scheduled_task_webhook_relay_deliveries`).length,
+              0,
+            );
+            assert.equal((yield* service.list()).tasks[0]!.lastRunError, "injected start failure");
+            const retry = yield* waitForSpan(
+              service.triggerWebhook(request),
+              "ScheduledTaskService.runWebhookDelivery",
+            );
+            assert.equal(retry._tag === "accepted" && retry.outcome, "accepted");
+            yield* Queue.take(launches);
+            assert.equal((yield* service.list()).tasks[0]!.lastRunStatus, "succeeded");
           }),
-        );
-        const request = requestFor(task, { relayDeliveryId: "failed-start" });
-        yield* waitForSpan(
-          service.triggerWebhook(request),
-          "ScheduledTaskService.runWebhookDelivery",
-        );
-        yield* Queue.take(launches);
-        assert.equal((yield* sql`SELECT * FROM scheduled_task_webhook_replay_keys`).length, 0);
-        assert.equal((yield* sql`SELECT * FROM scheduled_task_webhook_relay_deliveries`).length, 0);
-        assert.equal((yield* service.list()).tasks[0]!.lastRunError, "injected start failure");
-        const retry = yield* waitForSpan(
-          service.triggerWebhook(request),
-          "ScheduledTaskService.runWebhookDelivery",
-        );
-        assert.equal(retry._tag === "accepted" && retry.outcome, "accepted");
-        yield* Queue.take(launches);
-        assert.equal((yield* service.list()).tasks[0]!.lastRunStatus, "succeeded");
-      }),
-    { failLaunches: { remaining: 1 } },
-  ),
+        { gate, failLaunches: { remaining: 1 } },
+      );
+    }),
 );
 
 it.effect("main retention keeps fifty runs and preserves filtered and dedupe buckets", () =>

@@ -234,6 +234,23 @@ const SCOPE_SUMMARY_TEMPLATES = {
   failed: (environments: string) => msg`Could not load scheduled tasks: ${{ environments }}`,
 } as const;
 
+function TaskExamples({
+  environment,
+  label,
+  renderTemplates,
+}: {
+  readonly environment: EnvironmentPresentation;
+  readonly label: string;
+  readonly renderTemplates: (environment: EnvironmentPresentation) => ReactNode;
+}) {
+  const canOperate = useAtomValue(
+    serverEnvironment.upsertScheduledTask.permissionAtom(environment.environmentId),
+  );
+  return canOperate ? (
+    <SettingsSection title={label}>{renderTemplates(environment)}</SettingsSection>
+  ) : null;
+}
+
 /**
  * Every selected environment's tasks as one list: upcoming one-time tasks, recurring
  * tasks, then the one-time tasks that already ran, collapsed until asked for.
@@ -270,6 +287,7 @@ export function ScheduledTaskList({
     const selected = projectIds(environment.environmentId);
     return {
       environment,
+      empty: data?.tasks.length === 0,
       timeZone: data?.timeZone,
       tasks: data?.tasks.filter((task) => selected === null || selected.includes(task.projectId)),
       error: query._tag === "Failure" ? formatEnvironmentQueryError(query.cause, messages) : null,
@@ -372,7 +390,16 @@ export function ScheduledTaskList({
           </AppText>
         </Pressable>
       ) : null}
-      {loaded && entries.length === 0 && environments[0] ? renderTemplates(environments[0]) : null}
+      {states.map(({ environment, empty }) =>
+        empty ? (
+          <TaskExamples
+            key={environment.environmentId}
+            environment={environment}
+            label={machineLabel(environment)}
+            renderTemplates={renderTemplates}
+          />
+        ) : null,
+      )}
       {loaded && entries.length === 0 ? (
         <AppText className="px-2 text-base text-foreground-muted">
           {environments.some((entry) => projectIds(entry.environmentId) !== null)

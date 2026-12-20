@@ -2,6 +2,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId, ProjectId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -136,8 +137,9 @@ vi.mock("../../state/session", () => ({
 }));
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
-    scheduledTasksLive: () => ({}),
-    upsertScheduledTask: { permissionAtom: () => Atom.make(true) },
+    scheduledTasksLive: ({ environmentId }: { environmentId: string }) =>
+      Atom.make(AsyncResult.success({ tasks: environmentId === "environment" ? mocks.tasks : [] })),
+    upsertScheduledTask: { permissionAtom: (id: string) => Atom.make(id !== "read-only") },
   },
 }));
 vi.mock("../../state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
@@ -150,6 +152,8 @@ vi.mock("../../state/queries", () => ({
 }));
 
 import { appAtomRegistry } from "../../state/atom-registry";
+import { ScheduledTaskList } from "./scheduledTaskFork";
+import type { EnvironmentPresentation } from "../../state/environments";
 import { editDraft } from "./scheduledTaskDraft";
 import {
   scheduledTaskEditorSessionAtom,
@@ -288,3 +292,35 @@ describe("scheduled task batched edits", () => {
     }
   });
 });
+
+it.each([false, true])(
+  "offers examples only on empty writable machines (filter applied: %s)",
+  (filtered) => {
+    const environments = ["environment", "target", "read-only", "another"].map(
+      (id) =>
+        ({
+          environmentId: EnvironmentId.make(id),
+          label: id,
+          displayUrl: null,
+        }) as EnvironmentPresentation,
+    );
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={appAtomRegistry}>
+          <ScheduledTaskList
+            environments={environments}
+            disconnected={[]}
+            now={0}
+            projectIds={() => (filtered ? [] : null)}
+            projectName={() => undefined}
+            renderRow={() => null}
+            renderTemplates={(environment) => <button>{environment.label}</button>}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(
+      Array.from(container.querySelectorAll("button"), (button) => button.textContent),
+    ).toEqual(["target", "another"]);
+  },
+);
