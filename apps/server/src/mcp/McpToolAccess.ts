@@ -445,13 +445,12 @@ export const writesEnvironment = <P, A, E, R>(
     Effect.tap((caller) =>
       Effect.gen(function* () {
         const tool = yield* McpRouting.CurrentTool;
-        if (
-          (tool?.name === "t3_environment_link" || tool?.name === "t3_environment_unlink") &&
-          callerLinkOrigin(caller) !== undefined
-        )
+        if (tool?.name !== "t3_environment_link" && tool?.name !== "t3_environment_unlink") return;
+        const origin = callerLinkOrigin(caller);
+        if (origin !== undefined)
           return yield* new OrchestratorMcpFailure({
             code: "capability_denied",
-            message: "Only a local caller can change this environment's links.",
+            message: `This work came from ${origin.label}. Only a local caller can change this environment's links.`,
           });
       }),
     ),

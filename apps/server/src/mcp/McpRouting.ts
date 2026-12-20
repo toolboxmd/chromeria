@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import type * as Tool from "effect/ai/Tool";
 
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as Invocation from "./McpInvocationContext.ts";
@@ -117,10 +118,10 @@ export const withContext: <A, E, R>(
       invocation.value.client === undefined &&
       currentTool !== undefined
     ) {
-      const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
-      if (Option.isSome(threads)) {
-        const generation = (yield* threads.value
-          .getThreadShell(invocation.value.thread.threadId)
+      const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+      if (Option.isSome(projections)) {
+        const generation = (yield* projections.value
+          .findThread(invocation.value.thread.threadId)
           .pipe(Effect.mapError(unavailable)))?.linkOrigin?.requestGeneration;
         if (generation !== undefined)
           invocation = Option.some({ ...invocation.value, requestGeneration: generation });
