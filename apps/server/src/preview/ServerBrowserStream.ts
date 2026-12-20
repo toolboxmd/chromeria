@@ -936,45 +936,34 @@ const makeHandler = Effect.fn("ServerBrowserStream.makeHandler")(
             }
           }),
         );
-        const receive = Effect.fn("receive")((chunk: Uint8Array | string) => {
+        const receive = Effect.fn("receive")(function* (chunk: Uint8Array | string) {
           if (access !== undefined && !validViewerMessage(chunk, canOperate))
-            return Effect.interrupt;
+            return yield* Effect.interrupt;
           const message = parseMessage(chunk);
           if (isPause(message) || isResume(message)) {
             const nextPaused = isPause(message);
             streamPaused = nextPaused;
             const dropped = nextPaused ? pending : null;
             if (nextPaused) pending = null;
-            return Effect.andThen(
+            return yield* Effect.andThen(
               dropped ? Effect.forkScoped(dropped.ack) : Effect.void,
               viewer.setPaused(nextPaused).pipe(Effect.forkScoped, Effect.asVoid),
             );
           }
           const frameCap = asFrameCap(message);
           if (frameCap !== null) {
-            if (frameCap.maxWidth === 0 || frameCap.maxHeight === 0) return Effect.void;
-            return viewer
+            if (frameCap.maxWidth === 0 || frameCap.maxHeight === 0) return;
+            return yield* viewer
               .setFrameCap(frameCap.maxWidth, frameCap.maxHeight)
               .pipe(Effect.forkScoped, Effect.asVoid);
           }
           // Ownership serializes actions in the service. Keep reading so dialog
           // replies and takeover can unblock an action already waiting on the page.
           if (!isAck(message))
-            return recheck.pipe(
-              Effect.andThen(
-                canOperate
-                  ? viewer.enqueueInput(message).pipe(
-                      Effect.catchTags({
-                        BrowserInputOverloaded: () =>
-                          writer
-                            .write(new Socket.CloseEvent(1013, "browser input backlog"))
-                            .pipe(Effect.andThen(Effect.interrupt)),
-                      }),
-                    )
-                  : Effect.void,
-              ),
+            return yield* recheck.pipe(
+              Effect.andThen(canOperate ? viewer.enqueueInput(message) : Effect.void),
             );
-          return Effect.flatMap(Clock.currentTimeMillis, (now) => {
+          return yield* Effect.flatMap(Clock.currentTimeMillis, (now) => {
             const ack = window.acked(now) === "frame" ? held.shift() : null;
             const next = !streamPaused && window.canSend(now) ? pending : null;
             if (next !== null) pending = null;
@@ -991,7 +980,16 @@ const makeHandler = Effect.fn("ServerBrowserStream.makeHandler")(
         return yield* Effect.raceFirst(
           invalidated.pipe(Effect.andThen(Effect.interrupt)),
           Effect.raceFirst(Effect.forever(sendOutput), Effect.forever(receiveInput)),
-        ).pipe(Effect.onInterrupt(() => Effect.sync(() => transport.destroy())));
+        ).pipe(
+          Effect.onInterrupt(() => Effect.sync(() => transport.destroy())),
+          // Destroying the transport after queuing a close frame can reset the peer mid-write.
+          Effect.catchTags({
+            BrowserInputOverloaded: () =>
+              writer
+                .write(new Socket.CloseEvent(1013, "browser input backlog"))
+                .pipe(Effect.as(HttpServerResponse.empty())),
+          }),
+        );
       }),
     ).pipe(
       Effect.catchTags({
