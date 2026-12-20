@@ -965,6 +965,20 @@ const decoratedLayer = Layer.effect(
             : prismRole.role === "worker"
               ? { ...prismRole, lane: prismRole.lane ?? DEFAULT_PRISM_LANE }
               : prismRole;
+        if (input.id !== undefined) {
+          const stored = yield* withSql(readCheckState(input.id)).pipe(
+            Effect.mapError(toTaskError(input.id)),
+          );
+          // A binding edit can echo the role while authorization holds the task lock.
+          if (
+            stored === null
+              ? prismRole === null
+              : stored.kind === "agent" &&
+                stored.role === fields.role &&
+                stored.lane === (fields.role === "worker" ? fields.lane : null)
+          )
+            return yield* upsertTask(input, options);
+        }
         return yield* runs.withTaskLock(id, upsertTask({ ...input, id }, options, fields));
       }),
       setEnabled: Effect.fn("ScheduledTaskService.ScheduledTaskService.setEnabled")((input) =>
