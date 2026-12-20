@@ -1,10 +1,8 @@
-import * as Invocation from "../mcp/McpInvocationContext.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
-import { PeerDispatchAuthority } from "../peer/peerEffectAuthority.ts";
 import { requestDigest } from "../mcp/McpRequestReceipts.ts";
 import * as MutationReceipts from "../scheduledTasks/mutationReceipts.ts";
 import {
   isForkScheduledTaskSchedule,
+  linkOriginIsFenced,
   scheduledTaskThreadMode,
   OrchestrationV2RunJson,
   ScheduledTaskError,
@@ -61,20 +59,13 @@ import {
   checkedRunPassed,
   checkedRunStatus,
   commandSummary,
-  compact,
   outcomeCheckSummary,
   unfinishedRun,
   type CheckState,
   type CheckedRun,
   type RunSend,
 } from "./state.ts";
-import {
-  ensureCheckSchema,
-  listCheckStates,
-  bindCheckAutomation,
-  readCheckState,
-  writeCheckState,
-} from "./store.ts";
+import { ensureCheckSchema, listCheckStates, readCheckState } from "./store.ts";
 import { ownedCheckedRunThreadId, ownsScheduledThread } from "./runPrompt.ts";
 
 /** The fork summaries an agent sees on a listed task. */
@@ -223,7 +214,6 @@ const checkError = (message: string) => (cause: unknown) =>
   });
 
 const makeEngine = Effect.gen(function* () {
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const sql = yield* SqlClient.SqlClient;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
@@ -262,16 +252,13 @@ const makeEngine = Effect.gen(function* () {
     // Automatic sends are server messages: they never acknowledge a retirement.
     const provenance = { createdBy: "system", creationSource: "server" } as const;
     const launch = payload.launch;
-    const target = payload.linkOrigin === undefined ? null : yield* shellOf(threadId);
-    if (
-      payload.automationCertificateId === undefined &&
-      payload.linkOrigin !== undefined &&
-      target !== null &&
-      target.linkOrigin?.sessionId !== payload.linkOrigin.sessionId
-    )
-      return yield* new ScheduledTaskCheckError({
-        message: "A linked scheduled send may target only its own link's thread.",
-      });
+    if (payload.linkOrigin !== undefined && linkOriginIsFenced(payload.linkOrigin)) {
+      const target = yield* shellOf(threadId);
+      if (target !== null && target.linkOrigin?.sessionId !== payload.linkOrigin.sessionId)
+        return yield* new ScheduledTaskCheckError({
+          message: "A linked scheduled send may target only its own link's thread.",
+        });
+    }
     if (launch !== null && (launch.bare !== undefined || (yield* shellOf(threadId)) === null)) {
       const start = threadLaunch.launch({
         purposeSource: payload.purposeSource,
@@ -439,22 +426,7 @@ const makeEngine = Effect.gen(function* () {
       Effect.provideService(SqlClient.SqlClient, sql),
     ),
     dispatch: Effect.fn("ScheduledTaskChecks.dispatch")(function* ({ taskId, run, send }) {
-      if (run.automationCertificateId === undefined)
-        return yield* dispatchCheckedSend(taskId, run, send);
-      if (send.payload?.automationCertificateId !== run.automationCertificateId)
-        return yield* new ScheduledTaskCheckError({
-          message: "The stored send does not match its accepted automation run.",
-        });
-      if (Option.isNone(authority))
-        return yield* new ScheduledTaskCheckError({
-          message: "Native automation execution is unavailable.",
-        });
-      const record = yield* authority.value
-        .automationExecution(run.automationCertificateId, send.commandId)
-        .pipe(Effect.mapError((cause) => new ScheduledTaskCheckError({ message: cause.message })));
-      return yield* dispatchCheckedSend(taskId, run, send).pipe(
-        Effect.provideService(PeerDispatchAuthority, record.id),
-      );
+      return yield* dispatchCheckedSend(taskId, run, send);
     }),
     runCheck: Effect.fn("ScheduledTaskChecks.runCheck")(function* ({
       command,
@@ -463,20 +435,6 @@ const makeEngine = Effect.gen(function* () {
       runId,
       date,
     }) {
-      if (runId.endsWith(":creation")) {
-        const scope = yield* Effect.serviceOption(Invocation.McpInvocationContext);
-        if (Option.isSome(scope) && scope.value.authority !== undefined) {
-          if (Option.isNone(authority))
-            return yield* new ScheduledTaskCheckError({
-              message: "Live creation-check authority is unavailable.",
-            });
-          yield* authority.value
-            .checkInteractiveRecord(scope.value.authority.id)
-            .pipe(
-              Effect.mapError((cause) => new ScheduledTaskCheckError({ message: cause.message })),
-            );
-        }
-      }
       return yield* expandCheckCommand(command, { taskId, runId, date }).pipe(
         Effect.flatMap((expanded) =>
           processes
@@ -569,42 +527,12 @@ const policyLayer = Layer.effect(
       Effect.provideService(effect, SqlClient.SqlClient, sql);
     return {
       beforeDefinitionChange: Effect.fn("ScheduledTaskDispatchPolicy.beforeDefinitionChange")(
-        function* (id, operation) {
+        function* (id) {
           const state = yield* readCheckState(id);
           const run = state === null ? undefined : unfinishedRun(state);
           if (state === null || run === undefined) return;
-          if (
-            operation === "resume" &&
-            state.kind === "agent" &&
-            run.automationCertificateId !== undefined
-          ) {
-            const retired = yield* sql`
-              SELECT 1 FROM fork_automation_certificates
-              WHERE id = ${run.automationCertificateId} AND disabled = 1 AND revoked = 0
-            `;
-            if (retired.length > 0) {
-              const error = "The run stopped when its automation authority was retired.";
-              yield* writeCheckState(
-                state,
-                compact({
-                  ...state,
-                  runs: state.runs.map((entry) =>
-                    entry.id === run.id
-                      ? { ...entry, stage: "done", retiredAuthority: true, error, retryAt: null }
-                      : entry,
-                  ),
-                  failureStreak: state.failureStreak + 1,
-                  lastError: error,
-                }),
-              );
-              return;
-            }
-          }
           return yield* new ScheduledTaskError({
-            message:
-              operation === "move"
-                ? "Let the unfinished scheduled run finish before moving the task."
-                : "Let the unfinished scheduled run finish before editing the task.",
+            message: "Let the unfinished scheduled run finish before moving the task.",
             taskId: id,
           });
         },
@@ -896,12 +824,10 @@ const decoratedLayer = Layer.effect(
         const outer = yield* MutationReceipts.DefinitionExtension;
         const result = yield* save.pipe(
           Effect.provideService(MutationReceipts.DefinitionExtension, {
-            definition: outer?.definition,
             prepare:
               outer === undefined
                 ? Effect.succeed(unchanged)
                 : outer.prepare.pipe(Effect.map((commit) => Effect.andThen(unchanged, commit))),
-            ...(outer?.accepted === undefined ? {} : { accepted: outer.accepted }),
           }),
         );
         return { task: yield* attach(result.task) };
@@ -958,7 +884,6 @@ const decoratedLayer = Layer.effect(
             taskId,
             upsertTask(input, options).pipe(
               Effect.provideService(MutationReceipts.DefinitionExtension, {
-                definition: { command },
                 prepare,
               }),
             ),
@@ -1090,12 +1015,7 @@ const checksLayer = Layer.effect(
               id,
               save({ ...input, id }).pipe(
                 Effect.provideService(MutationReceipts.DefinitionExtension, {
-                  definition: fields,
                   prepare,
-                  accepted: (certificateId) =>
-                    withSql(bindCheckAutomation(id, certificateId)).pipe(
-                      Effect.mapError(toTaskError(id)),
-                    ),
                 }),
               ),
             );
@@ -1181,12 +1101,7 @@ const checksLayer = Layer.effect(
                 });
                 return yield* save(updated).pipe(
                   Effect.provideService(MutationReceipts.DefinitionExtension, {
-                    definition: fields,
                     prepare,
-                    accepted: (certificateId) =>
-                      withSql(bindCheckAutomation(current.id, certificateId)).pipe(
-                        Effect.mapError(toTaskError(current.id)),
-                      ),
                   }),
                 );
               }),

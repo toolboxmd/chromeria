@@ -1,7 +1,5 @@
 import { CommandId, executionPurposeOf, type RunId } from "@t3tools/contracts";
 import { causeErrorTag, errorTag } from "@t3tools/shared/observability";
-import { PeerDispatchAuthority } from "../peer/peerEffectAuthority.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -48,8 +46,6 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
     effectId: Schema.String,
     effectType: Schema.String,
     cause: Schema.optional(Schema.Defect()),
-    // Peer authority refused the effect before the executor could own its run.
-    deniedBeforeExecution: Schema.optional(Schema.Literal(true)),
   },
 ) {}
 
@@ -84,8 +80,7 @@ const cannotSettleRun = (cause: Cause.Cause<unknown>) =>
     Option.exists(
       (error) =>
         isOrchestrationEffectExecutionError(error) &&
-        (error.deniedBeforeExecution === true ||
-          ProviderTurnStartService.isProviderTurnStartRunStateMissingError(error.cause) ||
+        (ProviderTurnStartService.isProviderTurnStartRunStateMissingError(error.cause) ||
           // A last restart attempt whose Stop failed already settled its run before start.
           (error.effectType === "provider-turn.restart" &&
             !ProviderTurnStartService.isProviderTurnStartError(error.cause))),
@@ -96,11 +91,6 @@ export interface OrchestrationEffectExecutorV2Shape {
   readonly execute: (
     effect: EffectOutbox.OrchestrationEffectV2,
     options?: { readonly willRetry: boolean; readonly launchSlot?: LaunchSlot },
-  ) => Effect.Effect<void, OrchestrationEffectExecutionError>;
-  /** Fails the run a start would have begun once peer authority refused it for good. */
-  readonly settleRefusedRun?: (
-    effect: EffectOutbox.OrchestrationEffectV2,
-    refusal: string,
   ) => Effect.Effect<void, OrchestrationEffectExecutionError>;
 }
 
@@ -178,41 +168,6 @@ export const layerExecutor: Layer.Layer<
         ),
       );
     return OrchestrationEffectExecutorV2.of({
-      settleRefusedRun: Effect.fn("OrchestrationEffectExecutorV2.settleRefusedRun")(
-        function* (effect, refusal) {
-          // Fork: a refused continuation never runs, so its cut is declined like one that failed.
-          if (effect.request.type === "provider-runtime.continue") {
-            yield* threads.recordRestartCutDecline(
-              effect.threadId,
-              effect.request.sourceRunId,
-              RESTART_CUT_REASONS.EFFECT_FAILED,
-            );
-            return;
-          }
-          if (
-            effect.request.type !== "provider-turn.start" &&
-            effect.request.type !== "provider-turn.restart"
-          )
-            return;
-          yield* providerTurnStart.settleUnstartedRun({
-            threadId: effect.threadId,
-            runId: effect.request.runId,
-            cause: refusal,
-            reason: { type: "refused", message: refusal },
-          });
-        },
-        (self, effect) =>
-          self.pipe(
-            Effect.mapError(
-              (cause) =>
-                new OrchestrationEffectExecutionError({
-                  effectId: effect.id,
-                  effectType: effect.request.type,
-                  cause,
-                }),
-            ),
-          ),
-      ),
       execute: Effect.fn("OrchestrationEffectExecutorV2.execute")(function (effect, options) {
         const willRetry = options?.willRetry ?? false;
         switch (effect.request.type) {
@@ -949,7 +904,6 @@ export const layerWithOptions = (
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       const executor = yield* OrchestrationEffectExecutorV2;
-      const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
       const workerId = options.workerId ?? `orchestration-v2:${process.pid}`;
       const maxAttempts = Math.max(1, options.maxAttempts ?? (yield* EffectWorkerMaxAttempts));
       const wasCancelled = (effectId: string) =>
@@ -1106,68 +1060,12 @@ export const layerWithOptions = (
                     ),
                 }
               : launchSlot;
-          const authorized =
-            Option.isSome(authority) &&
-            [
-              "provider-turn.start",
-              "provider-runtime.continue",
-              "provider-turn.steer",
-              "provider-turn.restart",
-              "runtime-request.respond",
-              "provider-thread.rollback",
-            ].includes(effect.request.type)
-              ? authority.value.checkEffect(effect.id, effect.threadId).pipe(
-                  Effect.map((record) => record?.id),
-                  // A failed settlement keeps retry ownership of the starting run.
-                  Effect.tapError((refusal) =>
-                    effect.attemptCount < maxAttempts || executor.settleRefusedRun === undefined
-                      ? Effect.void
-                      : executor.settleRefusedRun(effect, refusal.message),
-                  ),
-                  Effect.mapError((cause) =>
-                    isOrchestrationEffectExecutionError(cause)
-                      ? cause
-                      : new OrchestrationEffectExecutionError({
-                          effectId: effect.id,
-                          effectType: effect.request.type,
-                          cause,
-                          deniedBeforeExecution: true,
-                        }),
-                  ),
-                )
-              : Effect.undefined;
-          const stopOwner =
-            Option.isSome(authority) &&
-            ["provider-turn.interrupt", "provider-session.detach", "delegated-tasks.stop"].includes(
-              effect.request.type,
-            )
-              ? authority.value.authorizeStopEffect(effect.id, effect.threadId).pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new OrchestrationEffectExecutionError({
-                        effectId: effect.id,
-                        effectType: effect.request.type,
-                        cause,
-                      }),
-                  ),
-                )
-              : Effect.undefined;
-          const execution = authorized.pipe(
-            Effect.flatMap((executionOwner) =>
-              stopOwner.pipe(
-                Effect.flatMap((owner) =>
-                  executor
-                    .execute(effect, {
-                      willRetry: effect.attemptCount < maxAttempts,
-                      ...(slot && { launchSlot: slot }),
-                    })
-                    .pipe(Effect.provideService(PeerDispatchAuthority, owner ?? executionOwner)),
-                ),
-              ),
-            ),
-            boundExecution(effect),
-            Effect.as("executed" as const),
-          );
+          const execution = executor
+            .execute(effect, {
+              willRetry: effect.attemptCount < maxAttempts,
+              ...(slot && { launchSlot: slot }),
+            })
+            .pipe(boundExecution(effect), Effect.as("executed" as const));
           const exit = yield* Effect.exit(Effect.raceFirst(execution, cancellation)).pipe(
             Effect.ensuring(outbox.clearCancellation(effect.id)),
           );

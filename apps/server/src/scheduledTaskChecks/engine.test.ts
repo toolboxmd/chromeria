@@ -990,29 +990,30 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("admission refuses a superseded certificate even when the project matches", () =>
-  Effect.gen(function* () {
-    const reached = yield* Deferred.make<void>();
-    const proceed = yield* Deferred.make<void>();
-    const h = yield* harness({
-      beforeRole: Deferred.succeed(reached, undefined).pipe(
-        Effect.andThen(Deferred.await(proceed)),
-      ),
-    });
-    yield* h.save({ checkCommand: "check", checkReason: "outcome" });
-    const before = yield* h.state();
-    const admitting = yield* h.decide("manual").pipe(Effect.result, Effect.forkScoped);
-    yield* Deferred.await(reached);
-    const sql = yield* SqlClient.SqlClient;
-    // The launch snapshot still names the same project, but a new definition now owns it.
-    yield* sql`
-      INSERT INTO fork_automation_bindings (kind, resource_id, certificate_id)
-      VALUES ('schedule', ${taskId}, 'new-definition')
+it.effect(
+  "admission refuses a definition edited during role selection even when the project matches",
+  () =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      const proceed = yield* Deferred.make<void>();
+      const h = yield* harness({
+        beforeRole: Deferred.succeed(reached, undefined).pipe(
+          Effect.andThen(Deferred.await(proceed)),
+        ),
+      });
+      yield* h.save({ checkCommand: "check", checkReason: "outcome" });
+      const before = yield* h.state();
+      const admitting = yield* h.decide("manual").pipe(Effect.result, Effect.forkScoped);
+      yield* Deferred.await(reached);
+      const sql = yield* SqlClient.SqlClient;
+      // The launch snapshot still names the same project, but a new definition now owns it.
+      yield* sql`
+      UPDATE scheduled_tasks SET updated_at='2026-10-02T00:00:00.000Z' WHERE task_id=${taskId}
     `;
-    yield* Deferred.succeed(proceed, undefined);
-    assert.equal((yield* Fiber.join(admitting))._tag, "Failure");
-    assert.deepEqual(yield* h.state(), before);
-  }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+      yield* Deferred.succeed(proceed, undefined);
+      assert.equal((yield* Fiber.join(admitting))._tag, "Failure");
+      assert.deepEqual(yield* h.state(), before);
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect("check edits require a reason and reverts copy an earlier version", () =>
