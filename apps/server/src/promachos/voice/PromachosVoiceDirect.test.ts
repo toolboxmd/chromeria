@@ -11,6 +11,7 @@ import {
   EnvironmentId,
   EventId,
   IsoDateTime,
+  type OrchestrationV2ThreadShell,
   PROMACHOS_VOICE_WS_PATH,
   ProjectId,
   ProviderDriverKind,
@@ -53,6 +54,7 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ResourceWebSocketServer from "../../http/ResourceWebSocketServer.ts";
 import { guardHttpResponseWriteErrors } from "../../httpResponseErrorGuard.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
+import { idleThreadProjection, liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as BareLaunch from "../../orchestration-v2/BareLaunch.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as EventStore from "../../orchestration-v2/EventStore.ts";
@@ -327,6 +329,19 @@ const connectClientVoiceWs = (url: string) =>
           socket.send(encodeUnknownJson(payload));
         }),
     };
+  });
+
+const voiceProjectionLayer = (current: () => OrchestrationV2ThreadShell) =>
+  Layer.mock(ProjectionStore.ProjectionStoreV2)({
+    findThread: (id) => {
+      const shell = current();
+      return Effect.succeed(id === shell.id ? idleThreadProjection(shell).thread : null);
+    },
+    getThreadShell: (id) => {
+      const shell = current();
+      return Effect.succeed(id === shell.id ? shell : null);
+    },
+    getThreadRecords: () => Effect.succeed(idleThreadProjection(current())),
   });
 
 describe("Direct Promachos voice agent (#1272)", () => {
@@ -1648,22 +1663,12 @@ describe("Direct Promachos voice agent (#1272)", () => {
           const createdTasks: Array<Record<string, unknown>> = [];
 
           const idleThreadShell = {
-            id: threadId,
+            ...liveThreadShell(threadId, { activeRunId: null }),
             projectId,
             title: "Promachos Idle Voice",
             modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
-            providerInstanceId,
-            runtimeMode: "full-access" as const,
-            interactionMode: "default" as const,
-            branch: null,
-            worktreePath: null,
-            lineage: { parentThreadId: null, relationshipToParent: null },
-            createdBy: "user" as const,
+            status: "idle" as const,
             creationSource: "server" as const,
-            activeRunId: null,
-            latestRunId: null,
-            archivedAt: null,
-            deletedAt: null,
             createdAt: now,
             updatedAt: now,
           };
@@ -1734,11 +1739,9 @@ describe("Direct Promachos voice agent (#1272)", () => {
           );
 
           const stubThreadManagement = Layer.mock(ThreadManagement.ThreadManagementService)({
-            getThreadShell: (id) =>
-              Effect.succeed(id === threadId ? (idleThreadShell as never) : null),
-            getProjectThreadRecords: () =>
-              Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
-            getThreadRecords: () => Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
+            getThreadShell: (id) => Effect.succeed(id === threadId ? idleThreadShell : null),
+            getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(idleThreadShell)),
+            getThreadRecords: () => Effect.succeed(idleThreadProjection(idleThreadShell)),
           });
 
           const stubProjectService = Layer.mock(ProjectService.ProjectService)({
@@ -1803,10 +1806,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
               getEnvironmentId: Effect.succeed(envId),
             }),
             Layer.mock(Orchestrator.OrchestratorV2)({}),
-            Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getThreadRecords: () =>
-                Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
-            }),
+            voiceProjectionLayer(() => idleThreadShell),
             stubThreadManagement,
             stubProjectService,
             stubScheduledTasks,
@@ -1943,22 +1943,12 @@ describe("Direct Promachos voice agent (#1272)", () => {
           const futureExpires = DateTime.makeUnsafe("2027-12-11T10:00:00.000Z");
 
           const idleThreadShell = {
-            id: threadId,
+            ...liveThreadShell(threadId, { activeRunId: null }),
             projectId: localProjId,
             title: "Promachos Idle Peer Voice",
             modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
-            providerInstanceId,
-            runtimeMode: "full-access" as const,
-            interactionMode: "default" as const,
-            branch: null,
-            worktreePath: null,
-            lineage: { parentThreadId: null, relationshipToParent: null },
-            createdBy: "user" as const,
+            status: "idle" as const,
             creationSource: "server" as const,
-            activeRunId: null,
-            latestRunId: null,
-            archivedAt: null,
-            deletedAt: null,
             createdAt: now,
             updatedAt: now,
           };
@@ -1988,13 +1978,9 @@ describe("Direct Promachos voice agent (#1272)", () => {
                 getEnvironmentId: Effect.succeed(localEnvId),
               }),
               Layer.mock(Orchestrator.OrchestratorV2)({}),
-              Layer.mock(ProjectionStore.ProjectionStoreV2)({
-                getThreadRecords: () =>
-                  Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
-              }),
+              voiceProjectionLayer(() => idleThreadShell),
               Layer.mock(ThreadManagement.ThreadManagementService)({
-                getThreadShell: (id) =>
-                  Effect.succeed(id === threadId ? (idleThreadShell as never) : null),
+                getThreadShell: (id) => Effect.succeed(id === threadId ? idleThreadShell : null),
               }),
               Layer.mock(ProjectService.ProjectService)({
                 create: () =>
@@ -2100,19 +2086,11 @@ describe("Direct Promachos voice agent (#1272)", () => {
             archivedAt: DateTime.Utc | null;
           } = idleThreadShell;
           const threadMgmtLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
-            getThreadShell: (id) =>
-              Effect.succeed(id === threadId ? (currentThreadShell as never) : null),
-            getThreadRecords: () =>
-              Effect.succeed({ thread: currentThreadShell, runs: [] } as never),
-            getProjectThreadRecords: () =>
-              Effect.succeed({ thread: currentThreadShell, runs: [] } as never),
+            getThreadShell: (id) => Effect.succeed(id === threadId ? currentThreadShell : null),
+            getThreadRecords: () => Effect.succeed(idleThreadProjection(currentThreadShell)),
+            getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(currentThreadShell)),
           });
-          const projStoreLayer = Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getThreadShell: (id) =>
-              Effect.succeed(id === threadId ? (currentThreadShell as never) : null),
-            getThreadRecords: () =>
-              Effect.succeed({ thread: currentThreadShell, runs: [] } as never),
-          });
+          const projStoreLayer = voiceProjectionLayer(() => currentThreadShell);
           const peerLinksLayer = Layer.mock(PeerLinks.PeerLinks)({
             disabled: undefined,
             get: (id) =>
