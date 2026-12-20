@@ -10298,6 +10298,7 @@
   ],
   "9bbecec926c3b695": "Retry",
   "de5331276861cb54": "Copy message",
+  "adbc79728e399f1e": "Copy as plain text",
   "4e61e6a74e395adc": [
     [
       "count",
@@ -12260,6 +12261,7 @@
   "32906eedaf3f26c6": ["Stop ", ["name"]],
   "933754876d6ccd32": "Stop",
   "b7fc3c8b11777d62": ["Open ", ["name"]],
+  "5c8cbf5fb7113613": "Copy quote as plain text",
   "cc58d74d2f63d6fc": "View device",
   "f9e08a2beb1ea60a": "View browser",
   "c85769280573010d": ["Start ", ["name"]],

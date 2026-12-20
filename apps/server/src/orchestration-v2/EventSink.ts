@@ -1395,7 +1395,7 @@ const layerBase: Layer.Layer<
           }
           // Planning does not lock the source. Once deletion commits, maintenance
           // can remove its checkpoints, so a new fork must not revive that history.
-          if (input.commandType === "thread.fork") {
+          if (input.commandType === "thread.fork" || input.commandType === "thread.merge_back") {
             for (const event of input.events) {
               let sourceId: ThreadId;
               let forkRunId: RunId | undefined;
