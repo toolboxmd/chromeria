@@ -376,12 +376,12 @@ export class PeerAuthority extends Context.Service<
       effectId: string,
       threadId: ThreadId,
     ) => Effect.Effect<string | undefined, OrchestratorMcpFailure>;
-    readonly authorizeTaskStop: (
+    readonly authorizePairedStop: (
       scope: Invocation.McpInvocationScope,
       input: PeerTaskLifecycleRequest & {
         operation: Extract<PeerTaskLifecycleRequest["operation"], { type: "stop" }>;
       },
-    ) => Effect.Effect<InteractiveAuthority, OrchestratorMcpFailure>;
+    ) => Effect.Effect<InteractiveAuthority | undefined, OrchestratorMcpFailure>;
     /** Authenticates only an already committed receipt, never a new operation. */
     readonly verifyTaskReceipt: (
       scope: Invocation.McpInvocationScope,
@@ -5450,14 +5450,14 @@ const make = Effect.gen(function* () {
         validate(record, undefined, undefined, "interactive"),
       ).pipe(Effect.asVoid),
     ),
-    authorizeTaskStop: Effect.fn("PeerAuthority.authorizeTaskStop")(function* (scope, input) {
-      yield* verifyTask(scope, input);
+    authorizePairedStop: Effect.fn("PeerAuthority.authorizePairedStop")(function* (scope, input) {
       const rows = yield* sql<{
         record_id: string;
       }>`SELECT record_id FROM peer_return_pairs WHERE task_id=${input.pair.taskId}`.pipe(
         Effect.mapError(unavailable),
       );
-      if (!rows[0]) return yield* denied("Unknown stop pair.");
+      if (rows[0] === undefined) return undefined;
+      yield* verifyTask(scope, input);
       const original = yield* readInteractive(rows[0].record_id);
       const control = {
         pair: input.pair,

@@ -1797,7 +1797,11 @@ const make = Effect.gen(function* () {
             ...(stop.reason === undefined ? {} : { reason: stop.reason }),
           },
         },
-      ).pipe(Effect.result);
+      ).pipe(
+        // A retained link client can outlive the parent runtime that owns the Stop.
+        Effect.provideService(ThreadManagement.ThreadManagementService, threads),
+        Effect.result,
+      );
       if (answer._tag === "Success" && answer.success.type === "stop") {
         yield* observe(parentThreadId, taskId, {
           stop: { ...stop, state: "acknowledged", destinationCommandId: answer.success.commandId },

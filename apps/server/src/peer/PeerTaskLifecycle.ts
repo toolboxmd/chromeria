@@ -139,7 +139,7 @@ const requestDetail = (requestId: string, items: ReadonlyArray<OrchestrationV2Tu
 };
 
 const make = Effect.gen(function* () {
-  const authority = yield* PeerAuthority;
+  const authority = yield* Effect.serviceOption(PeerAuthority);
   const threads = yield* Threads.ThreadManagementService;
   const events = yield* Events.EventStoreV2;
   const sql = yield* SqlClient.SqlClient;
@@ -316,15 +316,16 @@ const make = Effect.gen(function* () {
   });
   const authorizeStop = Effect.fn("PeerTaskLifecycle.authorizeStop")(function* (
     scope: McpInvocationScope,
-    input: Parameters<PeerAuthority["Service"]["authorizeTaskStop"]>[1],
+    input: Parameters<PeerAuthority["Service"]["authorizePairedStop"]>[1],
     stopModes: "header" | "v1",
   ) {
     const child = yield* owned(scope, input);
-    // Old Stop requests carried neither an envelope nor a mode limit. The v1 pair owns that check.
-    const modes = intersectModes(
-      clientModeCeiling(scope.client),
-      stopModes === "v1" ? (yield* authority.authorizeTaskStop(scope, input)).ceiling : undefined,
-    );
+    // Only v1 launches have a return pair that can supply a missing parent mode.
+    const paired =
+      stopModes === "v1" && Option.isSome(authority)
+        ? yield* authority.value.authorizePairedStop(scope, input)
+        : undefined;
+    const modes = intersectModes(clientModeCeiling(scope.client), paired?.ceiling);
     yield* assertTargetWithinLimits(modes, child);
     for (const id of yield* readStopDescendantIds(child.id).pipe(
       Effect.provideService(SqlClient.SqlClient, sql),

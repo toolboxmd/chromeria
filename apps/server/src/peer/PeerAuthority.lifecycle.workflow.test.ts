@@ -2953,20 +2953,20 @@ it.live("lifecycle381: same public cancellation replays after an in-flight launc
   ),
 );
 
-it.live(
-  "lifecycle381: production kernel exports the authenticated lifecycle transport and registered delegation",
-  () =>
+it.live.each([false, true])(
+  "lifecycle381: production kernel exports the authenticated lifecycle transport and registered delegation (headerless unpaired Stop %s)",
+  (unpaired) =>
     Effect.scoped(
       Effect.gen(function* () {
         const b = yield* makeNode(
-          descriptorOf("native-route-b", "B", { peerAuthority: 1 }),
+          descriptorOf("native-route-b", "B", unpaired ? {} : { peerAuthority: 1 }),
           "disk",
           { productionKernel: true },
         );
         const a = yield* makeNode(
           descriptorOf("native-route-a", "A", { peerAuthority: 1 }),
           "disk",
-          { productionKernel: true },
+          { productionKernel: true, legacyPeerHeaders: unpaired },
         );
         yield* linkTo(a.links, b, "full-access");
         const session = (yield* b.linkedSessions)[0];
@@ -3009,6 +3009,7 @@ it.live(
           clientRequestId: "native-route-stop",
         });
         expect(stop.isError, json(stop.content)).not.toBe(true);
+        expect(stop.structuredContent).not.toMatchObject({ stopState: "unconfirmed" });
         const stoppedObservation = (state: "acknowledged" | "confirmed") =>
           a.orchestrator
             .streamStoredEventsFrom({

@@ -405,7 +405,7 @@ const responseJson = (contentType: string | undefined, text: string) =>
     : text;
 
 const make = Effect.gen(function* () {
-  const threads = yield* Effect.serviceOption(Threads.ThreadManagementService);
+  const runtimeThreads = yield* Effect.serviceOption(Threads.ThreadManagementService);
   const secretSql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const links = yield* PeerLinks.PeerLinks;
   const httpClient = yield* HttpClient.HttpClient;
@@ -1187,6 +1187,10 @@ const make = Effect.gen(function* () {
       const peer = { environmentId: self, generation: resolved.link.launchIdentity };
       let modeLimit: string | undefined;
       if (input !== undefined && "operation" in input && input.operation.type === "stop") {
+        const threads = Option.orElse(
+          yield* Effect.serviceOption(Threads.ThreadManagementService),
+          () => runtimeThreads,
+        );
         if (Option.isNone(threads))
           return yield* new OrchestratorMcpFailure({
             code: "capability_denied",
