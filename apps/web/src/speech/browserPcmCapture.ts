@@ -65,12 +65,15 @@ export function createBrowserPcmCapture(
   let stopAcceptingAudio: (() => void) | undefined;
   let feed: ((pcm: Float32Array) => void) | undefined;
   let recordingStarted: (() => void) | undefined;
+  let stateListener: AbortController | undefined;
   let muteTimeout: ReturnType<typeof setTimeout> | undefined;
   let stopped:
     | { readonly resolve: () => void; readonly reject: (error: Error) => void }
     | undefined;
 
   const cleanupCapture = () => {
+    stateListener?.abort();
+    stateListener = undefined;
     clearTimeout(muteTimeout);
     muteTimeout = undefined;
     source?.disconnect();
@@ -201,14 +204,18 @@ export function createBrowserPcmCapture(
         node.connect(context.destination);
         await Promise.race([context.resume(), cancelled.promise]);
         captureSignal.throwIfAborted();
-        // Registered after resume so only a context that later leaves "running" is reported;
-        // the identity check skips the "closed" change from our own cleanup.
-        context.addEventListener("statechange", () => {
-          if (audioContext !== context || context.state === "running") return;
-          const error = translatableError(msg("Microphone processing failed."));
-          stopped?.reject(error);
-          input.onError({ ...messageFromError(error), code: "microphone-failed" });
-        });
+        // The reused context is suspended between recordings. Listen only for this take.
+        stateListener = new AbortController();
+        context.addEventListener(
+          "statechange",
+          () => {
+            if (audioContext !== context || context.state === "running") return;
+            const error = translatableError(msg("Microphone processing failed."));
+            stopped?.reject(error);
+            input.onError({ ...messageFromError(error), code: "microphone-failed" });
+          },
+          { signal: stateListener.signal },
+        );
       } catch (error) {
         opening.abort(error);
         // Only a context that started a recording is known to work, so a failed start never keeps one.

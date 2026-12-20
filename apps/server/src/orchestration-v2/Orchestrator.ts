@@ -243,6 +243,7 @@ import {
   isBufferedProviderNotification,
   isLaunchCompletion,
   isUnreadSteer,
+  isLaunchNoticeItem,
   isUndeliveredMailboxSteer,
 } from "./NotificationMailbox.ts";
 import {
@@ -4924,7 +4925,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const firstSteer = firstSteers.get(message.id);
       // Stop drops user steers. An unread launch result joins the held queue instead.
       if (
-        item.type === "user_message" &&
+        !isLaunchNoticeItem(item) &&
         (yield* projectionStore.hasRunInterruptRequest(threadId, run.id))
       ) {
         const now = yield* DateTime.now;
@@ -4969,7 +4970,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         ];
         // Nobody can resend a wake, so only a person's steer gets the notice.
-        yield* writeSystemEvents(dropped);
+        yield* writeSystemEvents(item.type === "notification" ? dropped.slice(0, 1) : dropped);
         continue;
       }
       // The message's first steer effect recorded which runs were queued before it was sent; a

@@ -1523,7 +1523,7 @@ it.effect(
         Layer.provide(
           Layer.mergeAll(
             Layer.succeed(Orchestrator.OrchestratorV2, {
-              streamDomainEvents: Stream.fromIterable(events),
+              streamReactorEvents: () => Stream.fromIterable(events),
             } as unknown as Orchestrator.OrchestratorV2["Service"]),
             Layer.succeed(ProjectionStore.ProjectionStoreV2, {
               getThreadRecords: () =>
