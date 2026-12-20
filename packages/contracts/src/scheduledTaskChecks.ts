@@ -208,10 +208,10 @@ const CheckReason = TrimmedNonEmptyString.check(Schema.isMaxLength(2_000));
 const CHECK_REASON =
   "Why passing this check proves the task is done. Required with checkCommand or revertCheckVersion.";
 const ROLE =
-  "Prism role whose kit and model list start each run, such as planner, worker or writer. Writer needs bindToCurrentThread false and uses only writing Colors. A role that Prism cannot place makes the run retry; it never falls back to another model.";
+  "Prism role that picks each run's model. New fresh-thread tasks, webhooks included, default to worker; bound tasks use the bound thread's model. Pass null only to opt out to the caller's fixed model. worker does tasks (see lane); planner plans, coordinates or delegates; computer-use drives a browser, web portal or desktop app; researcher does read-only web or code research, not reminders, calculations or changes; writer drafts or edits text, uses only writing Colors and needs bindToCurrentThread false. A role Prism cannot place makes the run retry; it never falls back to another model.";
 const Lane = PrismLane.annotate({
   description:
-    "Lane for the worker role: easy, medium (default) or hard for difficulty, or ui for UI and frontend work, which runs only on the ui lane's Colors and so needs bindToCurrentThread false.",
+    "Worker lane: easy for simple checks, reminders and triage; medium (default) for routine work, reports, calculations and coding; hard for deep debugging or complex engineering; ui for UI and frontend work, which uses only UI Colors and needs bindToCurrentThread false.",
 });
 const ShellCommand = TrimmedNonEmptyString.check(Schema.isMaxLength(8_000));
 const SHELL_COMMAND =
