@@ -29,11 +29,19 @@ export const callerLinkOrigin = (
   const record = caller.scope.authority;
   const client = caller.scope.client;
   const inherited = caller.caller?.linkOrigin;
-  const accessFor = (id: string) =>
-    client?.linked === true && client.sessionId === id
-      ? client.access
-      : ((inherited?.sessionId === id ? inherited.access : undefined) ??
-        record?.ceiling.runtimeMode);
+  const accessFor = (id: string) => {
+    // An unstamped legacy access is itself a fence, even in a full-access runtime.
+    if (inherited?.sessionId === id && linkOriginIsFenced(inherited)) return inherited.access;
+    const access =
+      client?.linked === true && client.sessionId === id
+        ? client.access
+        : inherited?.sessionId === id
+          ? inherited.access
+          : record?.ceiling.runtimeMode;
+    return record?.ceiling.resourceScope === "created-work" && access === "full-access"
+      ? undefined
+      : access;
+  };
   const resourceSessionId =
     record !== undefined && "resourceSessionId" in record ? record.resourceSessionId : undefined;
   if (resourceSessionId !== undefined)
@@ -53,12 +61,12 @@ export const callerLinkOrigin = (
   const threadOrigin =
     caller.caller?.linkOrigin?.adopted === true ? undefined : caller.caller?.linkOrigin;
   return (
-    threadOrigin ??
+    (threadOrigin && { ...threadOrigin, access: accessFor(threadOrigin.sessionId) }) ??
     (caller.scope.client?.linked === true
       ? {
           sessionId: caller.scope.client.sessionId,
           label: caller.scope.client.label,
-          access: caller.scope.client.access,
+          access: accessFor(caller.scope.client.sessionId),
         }
       : undefined)
   );

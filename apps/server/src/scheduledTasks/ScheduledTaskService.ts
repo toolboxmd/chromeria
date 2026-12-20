@@ -1,6 +1,6 @@
 import * as RemoteSecretRequests from "../secrets/RemoteSecretRequests.ts";
 import { requestDigest } from "../mcp/McpRequestReceipts.ts";
-import { SavedPurposeIntent, type ExecutionPurpose } from "@t3tools/contracts";
+import { linkOriginIsFenced, SavedPurposeIntent, type ExecutionPurpose } from "@t3tools/contracts";
 import * as PurposeAdmission from "../orchestration-v2/ExecutionPurpose.ts";
 import * as MutationReceipts from "./mutationReceipts.ts";
 import * as CommandReceipts from "../orchestration-v2/CommandReceiptStore.ts";
@@ -1303,7 +1303,11 @@ export const layer = Layer.effect(
           );
       }
 
-      if (task.linkOrigin !== undefined && task.threadId !== null) {
+      if (
+        task.linkOrigin !== undefined &&
+        linkOriginIsFenced(task.linkOrigin) &&
+        task.threadId !== null
+      ) {
         const target = yield* threadManagement
           .getThreadShell(task.threadId)
           .pipe(
@@ -2978,15 +2982,6 @@ export const layer = Layer.effect(
           }),
         )
         .pipe(Effect.mapError(manualUnavailable), Effect.andThen(notifyChanged));
-    const validateManualRun = Effect.fn("ScheduledTaskService.validateManualRun")(function* (
-      task: ScheduledTask,
-    ) {
-      if (!task.enabled && task.linkOrigin !== undefined)
-        return yield* taskError("This schedule is paused. Resume it before running it now.", {
-          taskId: task.id,
-        });
-    });
-
     // Only one live caller may dispatch a manual key. Durable stages survive
     // restart; this owner ends with the call, allowing receipt-based recovery.
     const manualDispatchOwners = yield* Ref.make<ReadonlySet<string>>(new Set());
@@ -3041,9 +3036,6 @@ export const layer = Layer.effect(
               (yield* Ref.get(activeRuns)).has(input.id)
             )
               return yield* taskError("Schedule task is already running.", { taskId: input.id });
-            yield* validateManualRun(current).pipe(
-              Effect.mapError((error) => manualFailed(error.message)),
-            );
             yield* validateBinding(current);
             const startedAt = yield* localNow;
             const bareAuthority =
@@ -3315,13 +3307,6 @@ export const layer = Layer.effect(
           taskId: input.id,
         });
       }
-      yield* validateManualRun(task).pipe(
-        Effect.mapError((cause) =>
-          cause._tag === "ScheduledTaskError"
-            ? cause
-            : taskError("Could not validate schedule task.", { taskId: input.id, cause }),
-        ),
-      );
       return yield* runTask(task, "manual").pipe(
         Effect.mapError((cause) =>
           isScheduledTaskError(cause)

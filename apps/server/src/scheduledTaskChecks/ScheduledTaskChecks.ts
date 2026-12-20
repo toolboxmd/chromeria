@@ -2,6 +2,7 @@ import { requestDigest } from "../mcp/McpRequestReceipts.ts";
 import * as MutationReceipts from "../scheduledTasks/mutationReceipts.ts";
 import {
   isForkScheduledTaskSchedule,
+  linkOriginIsFenced,
   scheduledTaskThreadMode,
   OrchestrationV2RunJson,
   ScheduledTaskError,
@@ -251,15 +252,13 @@ const makeEngine = Effect.gen(function* () {
     // Automatic sends are server messages: they never acknowledge a retirement.
     const provenance = { createdBy: "system", creationSource: "server" } as const;
     const launch = payload.launch;
-    const target = payload.linkOrigin === undefined ? null : yield* shellOf(threadId);
-    if (
-      payload.linkOrigin !== undefined &&
-      target !== null &&
-      target.linkOrigin?.sessionId !== payload.linkOrigin.sessionId
-    )
-      return yield* new ScheduledTaskCheckError({
-        message: "A linked scheduled send may target only its own link's thread.",
-      });
+    if (payload.linkOrigin !== undefined && linkOriginIsFenced(payload.linkOrigin)) {
+      const target = yield* shellOf(threadId);
+      if (target !== null && target.linkOrigin?.sessionId !== payload.linkOrigin.sessionId)
+        return yield* new ScheduledTaskCheckError({
+          message: "A linked scheduled send may target only its own link's thread.",
+        });
+    }
     if (launch !== null && (launch.bare !== undefined || (yield* shellOf(threadId)) === null)) {
       const start = threadLaunch.launch({
         purposeSource: payload.purposeSource,

@@ -2764,6 +2764,9 @@ it.live("legacy creation and a modern run both constrain every actual target", (
       });
       expect(created.isError, json(created.content)).not.toBe(true);
       const child = (yield* decodeCreatedThreads(created.structuredContent)).threads[0]!.threadId;
+      const childOrigin = (yield* b.threads.getThreadShell(child))?.linkOrigin;
+      expect(childOrigin?.sessionId).toBe(dGrant.sessionId);
+      expect(childOrigin?.access).toBeUndefined();
       yield* activate(b, child);
       const childCredential = yield* b.registry.issue({
         threadId: child,
@@ -5835,7 +5838,7 @@ it.live(
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
-it.live.each(["queue", "spectrum", "schedule", "retry"] as const)(
+it.live.each(["queue", "spectrum", "schedule", "binding", "retry"] as const)(
   "#1440: the destination owns %s after the originating turn ends and the link goes offline",
   (action) =>
     Effect.scoped(
@@ -5915,12 +5918,52 @@ it.live.each(["queue", "spectrum", "schedule", "retry"] as const)(
           schedule: { type: "interval", everyMs: 3600000 },
           clientRequestId: "ownership-schedule",
         };
+        if (action === "binding") {
+          const target = ThreadId.make("ownership-local");
+          yield* seedParent(b, target);
+          yield* activeProvider(b, target);
+          const sent = yield* nativeCall(a, parent, "t3_thread_send", {
+            environmentId: b.environmentId,
+            threadId: target,
+            message: "Schedule work here",
+            mode: "steer",
+            clientRequestId: "ownership-steer",
+          });
+          expect(sent.isError, json(sent)).not.toBe(true);
+          const saved = yield* nativeCall(b, target, "schedule_task", {
+            ...schedule,
+            bindToCurrentThread: true,
+          });
+          expect(saved.isError, json(saved)).not.toBe(true);
+          const { scheduledTaskId: id } = yield* decodeAutomationScheduleReceipt(
+            saved.structuredContent,
+          );
+          expect((yield* b.scheduled.list()).tasks[0]).toMatchObject({
+            threadId: target,
+            linkOrigin: { access: "full-access" },
+          });
+          expect((yield* b.threads.getThreadShell(target))?.linkOrigin).toBeUndefined();
+          yield* disconnect;
+          yield* completeActive(b, target, "ownership-local-end");
+          const fired = yield* b.scheduled.runNow({ id });
+          expect(fired.threadId).toBe(target);
+          expect(fired.task.lastRunStatus).toBe("succeeded");
+          return;
+        }
         if (action === "schedule") {
           const saved = yield* nativeCall(a, parent, "schedule_task", { ...remote, ...schedule });
           expect(saved.isError, json(saved)).not.toBe(true);
           const { scheduledTaskId: id } = yield* decodeAutomationScheduleReceipt(
             saved.structuredContent,
           );
+          const edited = yield* nativeCall(a, parent, "update_scheduled_task", {
+            environmentId: b.environmentId,
+            scheduledTaskId: id,
+            prompt: "Updated work",
+            clientRequestId: "ownership-edit",
+          });
+          expect(edited.isError, json(edited)).not.toBe(true);
+          expect((yield* b.scheduled.list()).tasks[0]?.prompt).toBe("Updated work");
           const attempts = yield* traceAutomationValidation(b);
           yield* disconnect;
           const { threadId } = yield* b.scheduled.runNow({ id });

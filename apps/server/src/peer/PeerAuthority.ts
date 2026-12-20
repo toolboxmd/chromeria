@@ -5131,6 +5131,9 @@ const make = Effect.gen(function* () {
         scope.authority.callerRunId !== caller.activeRunId
       )
         return yield* denied("The original caller run is no longer active.");
+      // A scheduled thread can carry its creator's link without a v1 owner.
+      if (record === undefined && caller.linkOrigin !== undefined)
+        (yield* GrantReads)?.add(caller.linkOrigin.sessionId);
       modes = Invocation.intersectModes(caller, modes);
     } else modes = Invocation.intersectModes(Invocation.clientModeCeiling(scope.client), modes);
     if (ownerLocal) {

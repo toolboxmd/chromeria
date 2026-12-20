@@ -68,7 +68,7 @@ import {
 } from "./PeerAuthority.workflow.fixture.ts";
 
 it.live.each(["client", "mcp", "unkeyed-mcp"] as const)(
-  "paused linked schedule refuses %s manual runs with resume guidance",
+  "paused linked schedule allows manual runs via %s without resuming",
   (entry) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -93,7 +93,7 @@ it.live.each(["client", "mcp", "unkeyed-mcp"] as const)(
           environmentId: b.environmentId,
           projectId: b.project.id,
           purposeIntent: { version: 1, intent: { type: "unscoped" } },
-          prompt: "Must not run while paused",
+          prompt: "Run once while paused",
           bindToCurrentThread: false,
           schedule: { type: "interval", everyMs: 60_000 },
           clientRequestId: "paused586-create",
@@ -102,19 +102,12 @@ it.live.each(["client", "mcp", "unkeyed-mcp"] as const)(
         const receipt = yield* decodeAutomationScheduleReceipt(created.structuredContent);
         const id = receipt.scheduledTaskId;
         yield* b.scheduled.setEnabled({ id, enabled: false });
-        const paused = (yield* b.scheduled.list()).tasks.find((task) => task.id === id);
-        const sql = Context.get(b.database, SqlClient.SqlClient);
         const localParent = ThreadId.make("paused586-local-parent");
         if (entry === "unkeyed-mcp") yield* seedParent(b, localParent);
-        const effectsBefore = yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox`;
-        expect(
-          yield* sql`SELECT 1 FROM fork_automation_certificates WHERE disabled=1`,
-        ).toHaveLength(0);
         if (entry === "client") {
-          const error = yield* b.scheduled.runNow({ id }).pipe(Effect.flip);
-          expect(error.message).toMatch(/paused.*resume/i);
+          yield* b.scheduled.runNow({ id });
         } else {
-          const refused = yield* nativeCall(
+          const result = yield* nativeCall(
             entry === "mcp" ? a : b,
             entry === "mcp" ? parent : localParent,
             "run_scheduled_task_now",
@@ -124,15 +117,13 @@ it.live.each(["client", "mcp", "unkeyed-mcp"] as const)(
               ...(entry === "mcp" ? { clientRequestId: "paused586-run" } : {}),
             },
           );
-          expect(refused.isError, json(refused)).toBe(true);
-          expect(json(refused)).toMatch(/paused.*resume/i);
+          expect(result.isError, json(result)).not.toBe(true);
         }
-        expect((yield* b.scheduled.list()).tasks.find((task) => task.id === id)).toEqual(paused);
-        expect(yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox`).toEqual(effectsBefore);
-        expect(yield* sql`SELECT 1 FROM scheduled_manual_requests`).toHaveLength(0);
-        expect(
-          yield* sql`SELECT 1 FROM fork_automation_certificates WHERE disabled=1`,
-        ).toHaveLength(0);
+        expect((yield* b.scheduled.list()).tasks.find((task) => task.id === id)).toMatchObject({
+          enabled: false,
+          runCount: 1,
+          lastRunStatus: "succeeded",
+        });
       }),
     ).pipe(
       Effect.provide(
@@ -576,6 +567,8 @@ it.live.each(["fresh_session", "continue"] as const)(
           created.structuredContent,
         );
         const original = (yield* b.scheduled.list()).tasks.find((task) => task.id === id)!;
+        expect(original.linkOrigin?.sessionId).toBe((yield* b.authority.grants)[0]!.sessionId);
+        expect(original.linkOrigin?.access).toBeUndefined();
         if (threadMode === "continue") yield* b.scheduled.upsert({ ...original, threadMode });
         const foreign = ThreadId.make("binding-foreign");
         yield* seedParent(b, foreign);
@@ -620,7 +613,8 @@ it.live.each(["fresh_session", "continue"] as const)(
           scheduledTaskId: id,
           title: "Must retain the acting execution fence",
         });
-        expect(callerEdit.isError, json(callerEdit)).not.toBe(true);
+        expect(callerEdit.isError, json(callerEdit)).toBe(true);
+        expect(json(callerEdit)).toContain("outside the link's current resource scope");
         const activeSave = yield* b.scheduled.upsert({ ...original, threadId: null, threadMode });
         expect(activeSave.task.threadId).toBe(first);
         expect((yield* b.scheduled.runNow({ id })).threadId).toBe(first);
@@ -2357,22 +2351,22 @@ it.live.each(["browser-off-after", "device-default", "browser-off-nested"] as co
 const decodeVault860Tab = Schema.decodeUnknownEffect(
   Schema.Struct({ resource: Schema.Struct({ tabId: Schema.String }) }),
 );
-it.live(
-  "vault860: editing a local schedule from linked environments preserves destination ownership",
-  () =>
+it.live.each(["local", "linked"] as const)(
+  "vault860: a %s schedule uses its creator's vault permissions after remote edits",
+  (creator) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const vaultOff = "a";
+        const linked = creator === "linked";
         const source = (id: string) =>
           makeNode(
-            descriptorOf(`vault860-${vaultOff}-${id}`, id.toUpperCase(), { peerAuthority: 1 }),
+            descriptorOf(`vault860-${creator}-${id}`, id.toUpperCase(), { peerAuthority: 1 }),
             "disk",
             { productionKernel: true, attachmentRequests: true },
           );
         const a = yield* source("a");
         const c = yield* source("c");
         const b = yield* makeNode(
-          descriptorOf(`vault860-${vaultOff}-b`, "Destination", { peerAuthority: 1 }),
+          descriptorOf(`vault860-${creator}-b`, "Destination", { peerAuthority: 1 }),
           "disk",
           {
             productionKernel: true,
@@ -2386,28 +2380,38 @@ it.live(
             manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
           },
         );
-        const local = ThreadId.make(`vault860-${vaultOff}-local`);
-        yield* seedParent(b, local);
-        const created = yield* nativeCall(b, local, "schedule_task", {
-          projectId: b.project.id,
-          purposeIntent: { version: 1, intent: { type: "unscoped" } },
-          title: "Keep the session alive",
-          prompt: "Sign in",
-          schedule: { type: "interval", everyMs: 60_000 },
-          bindToCurrentThread: false,
-          clientRequestId: `vault860-${vaultOff}-create`,
-        });
+        const local = ThreadId.make(`vault860-${creator}-local`);
+        const sourceParent = ThreadId.make(`vault860-${creator}-a-parent`);
+        const editorParent = ThreadId.make(`vault860-${creator}-c-parent`);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a, sourceParent);
+        yield* linkTo(c.links, b, "full-access");
+        yield* seedParent(c, editorParent);
+        if (!linked) yield* seedParent(b, local);
+        const created = yield* nativeCall(
+          linked ? a : b,
+          linked ? sourceParent : local,
+          "schedule_task",
+          {
+            ...(linked ? { environmentId: b.environmentId } : {}),
+            projectId: b.project.id,
+            purposeIntent: { version: 1, intent: { type: "unscoped" } },
+            title: "Keep the session alive",
+            prompt: "Sign in",
+            schedule: { type: "interval", everyMs: 60_000 },
+            bindToCurrentThread: false,
+            clientRequestId: `vault860-${creator}-create`,
+          },
+        );
         expect(created.isError, json(created)).not.toBe(true);
         const { scheduledTaskId } = yield* decodeAutomationScheduleReceipt(
           created.structuredContent,
         );
-        for (const [peer, id] of [
-          [a, "a"],
-          [c, "c"],
+        for (const [peer, parent] of [
+          [a, sourceParent],
+          [c, editorParent],
         ] as const) {
-          yield* linkTo(peer.links, b, "full-access");
-          const parent = ThreadId.make(`vault860-${vaultOff}-${id}-parent`);
-          yield* seedParent(peer, parent);
+          if (linked && peer === a) continue;
           const enrolled = yield* nativeCall(peer, parent, "t3_project_list", {
             environmentId: b.environmentId,
           });
@@ -2415,25 +2419,21 @@ it.live(
           const grant = (yield* b.authority.grants).find(
             (g) => g.environmentId === peer.environmentId,
           )!;
-          if (id === "a") yield* b.authority.setGrant({ ...grant, vault: false });
+          yield* b.authority.setGrant({ ...grant, vault: false });
           const edited = yield* nativeCall(peer, parent, "update_scheduled_task", {
             purposeIntent: { version: 1, intent: { type: "unscoped" } },
             environmentId: b.environmentId,
             scheduledTaskId,
-            prompt: `Sign in, as edited from ${id}`,
-            clientRequestId: `vault860-${vaultOff}-${id}-edit`,
+            prompt: `Sign in, as edited from ${peer.environmentId}`,
+            clientRequestId: `vault860-${creator}-${peer.environmentId}-edit`,
           });
           expect(edited.isError, json(edited)).not.toBe(true);
         }
-        yield* b.scheduled.runNow({ id: scheduledTaskId });
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        const threadId = ThreadId.make(
-          (yield* sql<{
-            thread_id: string;
-          }>`SELECT thread_id FROM orchestration_v2_projection_threads WHERE project_id=${b.project.id} AND thread_id<>${local}`)[0]!
-            .thread_id,
-        );
-        expect((yield* b.threads.getThreadShell(threadId))?.linkOrigin).toBeUndefined();
+        const { threadId } = yield* b.scheduled.runNow({ id: scheduledTaskId });
+        if (!threadId) return yield* Effect.die("Missing scheduled thread");
+        const origin = (yield* b.threads.getThreadShell(threadId))?.linkOrigin;
+        if (linked) expect(origin?.access).toBe("full-access");
+        else expect(origin).toBeUndefined();
         yield* awaitAutomationRunning(b, threadId);
         const capabilities = new Set(["orchestration", "preview"] as const);
         // One agent session for the run, which owns the tab it opens.
@@ -2450,20 +2450,33 @@ it.live(
             item: "synthetic-item",
             field: "password",
             locator: "#password",
-            clientRequestId: `vault860-${vaultOff}-${key}`,
+            clientRequestId: `vault860-${creator}-${key}`,
           });
         const typed = credentialFills();
         const opened = yield* call("preview_open", {
           url: "https://example.test/login",
           profileId: "default",
           show: false,
-          clientRequestId: `vault860-${vaultOff}-open`,
+          clientRequestId: `vault860-${creator}-open`,
         });
         expect(opened.isError, json(opened)).not.toBe(true);
         const { resource } = yield* decodeVault860Tab(opened.structuredContent);
         const filled = yield* fill(resource.tabId, "fill");
         expect(filled.structuredContent, json(filled)).toMatchObject({ filled: true });
         expect(credentialFills()).toBe(typed + 1);
+        if (!linked) return;
+        const grant = (yield* b.authority.grants).find((g) => g.environmentId === a.environmentId)!;
+        expect(origin?.sessionId).toBe(grant.sessionId);
+        for (const disabled of ["vault", "preview"] as const) {
+          yield* b.authority.setGrant({ ...grant, [disabled]: false });
+          expect(json(yield* fill(resource.tabId, disabled))).toContain("capability_denied");
+          expect(credentialFills()).toBe(typed + 1);
+        }
+        yield* b.authority.setGrant(grant);
+        expect((yield* fill(resource.tabId, "restored")).structuredContent).toMatchObject({
+          filled: true,
+        });
+        expect(credentialFills()).toBe(typed + 2);
       }),
     ).pipe(
       Effect.provide(
