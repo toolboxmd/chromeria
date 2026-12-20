@@ -314,7 +314,7 @@ const probeHandlers: McpToolAccess.Handlers<typeof ProbeToolkit.tools> = {
   acts_on_resource: McpToolAccess.actsOnResource("preview", () => ran),
   stages_attachments: McpToolAccess.stagesAttachments(() => ran),
   inspects_attachments: McpToolAccess.readsAsCaller(() =>
-    McpToolAccess.recheckAttachmentStaging.pipe(Effect.as({ ran: "ran" })),
+    McpToolAccess.recheckResourceContext.pipe(Effect.as({ ran: "ran" })),
   ),
   writes: McpToolAccess.writes(() => ran, { linkedCallers: { refused: "drive the probe" } }),
   writes_with_capability: McpToolAccess.writesWithCapability(() => ran),
@@ -619,7 +619,6 @@ it.layer(probeServer())("local tool access", (it) => {
       Effect.flatMap((server) => server.callTool({ name: "writes", arguments: {} })),
       Effect.map(({ content }) =>
         expect(content.map((part) => (part.type === "text" ? part.text : "")).join("")).toContain(
-          // Fork: the refusal names the caller's authority.
           "cannot drive the probe.",
         ),
       ),

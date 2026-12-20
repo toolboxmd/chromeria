@@ -1,4 +1,8 @@
-import { peerRequestOwner } from "./requestIdentity.ts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
+import * as Settings from "../serverSettings.ts";
+import { assertSameLink, fencingLinkOrigin } from "./linkOrigin.ts";
+import { assertTargetWithinLimits } from "./threadAccess.ts";
 import {
   PREVIEW_AUTOMATION_V1_OPERATIONS,
   PreviewWatchError,
@@ -46,7 +50,6 @@ import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import { requestNamespace, requestGeneration } from "./requestIdentity.ts";
 import {
   externalDispatch,
@@ -196,7 +199,7 @@ const selectorDiagnosticsFromInput = (
 };
 
 const peerOwnerKey = (scope: McpInvocationContext.McpThreadInvocationScope): string | undefined =>
-  scope.client?.linked === true && peerRequestOwner(scope) !== undefined
+  scope.client?.linked === true && scope.requestOwner !== undefined
     ? `peer:${requestDigest([scope.environmentId, requestNamespace(scope), requestGeneration(scope)])}`
     : undefined;
 
@@ -445,25 +448,51 @@ const classifyResponseError = (
 
 export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   const random = yield* SecureRandom.SecureRandom;
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-  const recheckScope = (
+  const threads = yield* Effect.serviceOption(Threads.ThreadManagementService);
+  const settings = yield* Effect.serviceOption(Settings.ServerSettingsService);
+  const denied = () =>
+    new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "Browser access is unavailable for this thread.",
+    });
+  const recheckScope = Effect.fn("PreviewAutomationBroker.recheckScope")(function* (
     scope: McpInvocationContext.McpThreadInvocationScope,
     operation: PreviewAutomationOperation,
-  ) => {
-    // A fill also needs the vault grant of every link it acts for, up to the moment it types.
-    if (Option.isSome(authority))
-      return operation === "fillCredential"
-        ? Effect.asVoid(authority.value.authorizeVault(scope))
-        : Effect.asVoid(authority.value.recheckInvocation(scope, "preview", scope.thread.threadId));
-    return scope.authority !== undefined || scope.client?.linked === true
-      ? Effect.fail(
-          new OrchestratorMcpFailure({
-            code: "capability_denied",
-            message: "Current original preview authority is unavailable.",
-          }),
-        )
-      : Effect.void;
-  };
+    ceiling?: McpInvocationContext.ClientModes,
+  ) {
+    if (!scope.capabilities.has("preview")) return yield* denied();
+    if (Option.isNone(threads)) {
+      if (scope.client?.linked === true) return yield* denied();
+      return;
+    }
+    const thread = yield* threads.value
+      .getThreadShell(scope.thread.threadId)
+      .pipe(Effect.mapError(denied));
+    if (thread === null || thread.archivedAt !== null || thread.deletedAt !== null)
+      return yield* denied();
+    if (
+      ceiling === undefined &&
+      scope.client === undefined &&
+      scope.thread.voiceCall !== true &&
+      !McpInvocationContext.isLiveCallerShell(thread, scope.thread.providerInstanceId)
+    )
+      return yield* denied();
+    const caller = { scope, caller: scope.client?.linked ? undefined : thread };
+    yield* assertSameLink(caller, thread);
+    if (operation === "fillCredential" && fencingLinkOrigin(caller) !== undefined)
+      return yield* denied();
+    if (scope.client?.linked === true) {
+      if (scope.client.access === "read-only") return yield* denied();
+      yield* assertTargetWithinLimits(McpInvocationContext.clientModeCeiling(scope.client), thread);
+    }
+    if (ceiling !== undefined) yield* assertTargetWithinLimits(ceiling, thread);
+    if (Option.isSome(settings)) {
+      const current = yield* settings.value.getSettings.pipe(Effect.mapError(denied));
+      if (!resolveProjectSettings(current, thread.projectId).settings.enableAgentBrowserAccess)
+        return yield* denied();
+    }
+    return { runtimeMode: thread.runtimeMode, interactionMode: thread.interactionMode };
+  });
   const state = yield* SynchronizedRef.make<BrokerState>({
     clients: new Map(),
     assignments: new Map(),
@@ -621,7 +650,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   const invoke = Effect.fn("PreviewAutomationBroker.invoke")(function* <A = unknown>(
     input: Parameters<PreviewAutomationBroker["Service"]["invoke"]>[0],
   ): Effect.fn.Return<A, PreviewAutomationError | OrchestratorMcpFailure> {
-    if (input.scope.client?.linked === true && peerRequestOwner(input.scope) === undefined)
+    if (input.scope.client?.linked === true && input.scope.requestOwner === undefined)
       return yield* new OrchestratorMcpFailure({
         code: "invalid_request",
         message:
@@ -880,21 +909,14 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         code: "capability_denied",
         message: "The original preview request or execution host is no longer current.",
       });
-    yield* recheckScope(pending.scope, pending.context.operation);
+    const ceiling = yield* recheckScope(pending.scope, pending.context.operation);
     const watch =
       pending.context.operation === "watchStart"
-        ? Option.isSome(authority)
-          ? yield* authority.value.acquirePreviewWatchAuthority(pending.scope)
-          : Effect.fail(
-              new OrchestratorMcpFailure({
-                code: "capability_denied",
-                message: "Durable browser watch authority is unavailable.",
-              }),
-            )
+        ? recheckScope(pending.scope, pending.context.operation, ceiling).pipe(Effect.asVoid)
         : undefined;
     return {
       ...(watch === undefined ? {} : { watch }),
-      resource: recheckScope(pending.scope, pending.context.operation),
+      resource: recheckScope(pending.scope, pending.context.operation).pipe(Effect.asVoid),
       dispatch: Effect.gen(function* () {
         // Checked first: the caller can stop waiting while its authority is read.
         yield* recheckScope(pending.scope, pending.context.operation);

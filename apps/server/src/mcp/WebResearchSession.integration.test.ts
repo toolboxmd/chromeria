@@ -1,8 +1,5 @@
-import { WebResearchToolkit } from "./toolkits/webResearch/tools.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
-import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -513,18 +510,11 @@ const modernPeerServices = <E>(
 ) =>
   Effect.gen(function* () {
     const threadContext = yield* Layer.build(threadLayer);
-    const threads = Context.get(threadContext, Threads.ThreadManagementService);
     return yield* PeerForwarding.layer.pipe(
       Layer.provideMerge(PeerMcpClient.layer),
-      Layer.provideMerge(PeerAuthority.layer),
       Layer.provideMerge(PeerLinks.layer),
       Layer.provideMerge(RequestReceipts.layer),
       Layer.provideMerge(Sqlite.layerMemory),
-      Layer.provide(
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getThreadShell: (id) => threads.getThreadShell(id).pipe(Effect.orDie),
-        }),
-      ),
       Layer.provideMerge(Layer.succeedContext(threadContext)),
       Layer.provideMerge(ServerSecretStore.layer),
       Layer.provide(FetchHttpClient.layer),
@@ -535,7 +525,7 @@ const modernPeerServices = <E>(
         }),
       ),
       Layer.provide(Settings.layerTest({ enableAgentBrowserAccess: true })),
-      Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "session446-authority-" })),
+      Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "session446-peer-" })),
       Layer.provideMerge(NodeServices.layer),
       Layer.fresh,
       Layer.build,
@@ -546,8 +536,8 @@ it.effect(
   "a bestia caller reaches only the selected owner through authenticated loopback and preserves the destination fence",
   () =>
     Effect.gen(function* () {
-      const bestia = descriptorOf("public-bestia", "Bestia", { peerAuthority: 1 });
-      const owner = descriptorOf(local, "Profile owner", { peerAuthority: 1 });
+      const bestia = descriptorOf("public-bestia", "Bestia");
+      const owner = descriptorOf(local, "Profile owner");
       const ownerScope = scopeOf();
       const linkSession = yield* Ref.make("");
       const ownerRequests = yield* Queue.unbounded<string>();
@@ -577,22 +567,25 @@ it.effect(
         McpHttpServer.layerWebResearchToolkit.pipe(
           Layer.provide(SessionRead.layer),
           Layer.provide(reader(ownerRequests)),
-          Layer.provide(Settings.layerTest({ webResearch: { host: bestia.environmentId } })),
+          Layer.provide(
+            Settings.layerTest({
+              enableAgentBrowserAccess: true,
+              webResearch: { host: bestia.environmentId },
+            }),
+          ),
           Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
           Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
           Layer.provide(ownerThreads),
           Layer.provide(Layer.succeedContext(ownerCommon)),
         ),
         {
-          authorityServices: ownerServices,
+          services: ownerServices,
           database: Layer.succeed(
             SqlClient.SqlClient,
             Context.get(ownerServices, SqlClient.SqlClient),
           ),
           secretStore: Context.get(ownerServices, ServerSecretStore.ServerSecretStore),
           serverConfig: Context.get(ownerServices, Config.ServerConfig),
-          scopeForThread: () =>
-            Effect.die("Modern session reads must not borrow a provider credential"),
         },
       ).pipe(Effect.provide(httpServer));
       const sourceRequests = yield* Queue.unbounded<string>();
@@ -601,24 +594,16 @@ it.effect(
       yield* linkTo(links, peer, "auto");
       const linked = yield* peer.linkedSessions;
       yield* Ref.set(linkSession, linked[0]!.sessionId);
-      const enrollment = yield* Context.get(linking, PeerForwarding.PeerForwarding)
-        .call(scopeOf(bestia.environmentId), WebResearchToolkit.tools.web_read, local, { url })
-        .pipe(Effect.flip);
-      expect(enrollment.code).toBe("research_host_unavailable");
-      const ownerAuthority = Context.get(ownerServices, PeerAuthority.PeerAuthority);
-      const grant = (yield* ownerAuthority.grants)[0];
-      if (grant === undefined)
-        return yield* Effect.die("Missing authenticated research peer grant");
-      yield* ownerAuthority.setGrant({
-        ...grant,
-        resourceScope: "created-work",
-        preview: true,
-      });
       const sourceContext = yield* Layer.build(
         McpHttpServer.layerWebResearchToolkit.pipe(
           Layer.provide(reader(sourceRequests)),
           Layer.provide(PageCache.layer),
-          Layer.provide(Settings.layerTest({ webResearch: { host: bestia.environmentId } })),
+          Layer.provide(
+            Settings.layerTest({
+              enableAgentBrowserAccess: true,
+              webResearch: { host: bestia.environmentId },
+            }),
+          ),
           Layer.provide(liveThreadsLayer),
           Layer.provide(Layer.succeedContext(linking)),
           Layer.provide(

@@ -51,7 +51,6 @@ import {
 import { mutateProjectWithClone } from "../../../project/ProjectMutation.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
-import * as PeerAuthority from "../../../peer/PeerAuthority.ts";
 import * as DelegatedWorktreeBase from "../../../peer/DelegatedWorktreeBase.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
@@ -482,15 +481,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               );
         const threadId = ThreadId.make(commandId);
         const messageId = MessageId.make(commandId);
-        if (scope.authority !== undefined) {
-          const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-          if (Option.isNone(authority)) return yield* unavailable();
-          yield* authority.value.bind(
-            scope.authority,
-            threadId,
-            scope.client?.linked === true ? true : undefined,
-          );
-        }
         const attachments = input.attachments ?? [];
         if (input.generateTitle === true && !input.message?.trim() && attachments.length === 0)
           return yield* new OrchestratorMcpFailure({

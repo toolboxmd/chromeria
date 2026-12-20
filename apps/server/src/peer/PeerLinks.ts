@@ -1,9 +1,5 @@
 import { ensurePeerLinksSchema } from "../persistence/forkPeerLinksSchema.ts";
 import * as RemoteSecretPersistence from "../secrets/remoteSecretPersistence.ts";
-import {
-  ensureAutomationAuthoritySchema,
-  invalidateAutomationLink,
-} from "../scheduledTasks/DestinationAutomationAuthority.ts";
 import * as PeerLinkEvents from "./PeerLinkEvents.ts";
 import {
   AuthMcpClientAccess,
@@ -137,11 +133,11 @@ export class PeerLinks extends Context.Service<
     readonly resolve: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<ResolvedPeerLink, PeerLinkError>;
-    /** Records the outcome of a call, so listing shows whether the peer answered last time. */
-    readonly resolveAutomationRecovery?: (
+    /** Resolve only the original credential for an outstanding secret retirement. */
+    readonly resolveSecretRecovery?: (
       environmentId: EnvironmentId,
       generation: string,
-    ) => Effect.Effect<ResolvedPeerLink, PeerLinkError>;
+    ) => Effect.Effect<Pick<ResolvedPeerLink, "url" | "token">, PeerLinkError>;
     readonly recordOutcome: (
       environmentId: EnvironmentId,
       outcome: { readonly error: string | null },
@@ -311,53 +307,18 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  yield* ensureAutomationAuthoritySchema.pipe(Effect.catch(failStorage));
-  yield* sql`CREATE TABLE IF NOT EXISTS fork_automation_retired_links (generation TEXT PRIMARY KEY,environment_id TEXT NOT NULL,secret_name TEXT NOT NULL,label TEXT NOT NULL,urls_json TEXT NOT NULL,access TEXT NOT NULL,linked_at TEXT NOT NULL,expires_at TEXT NOT NULL,last_reached_at TEXT,last_error TEXT,paired_primary_origin TEXT)`.pipe(
-    Effect.catch(failStorage),
-  );
-  if (
-    !(yield* sql<{ name: string }>`PRAGMA table_info(fork_automation_retired_links)`).some(
-      (column) => column.name === "paired_primary_origin",
-    )
-  )
-    yield* sql`ALTER TABLE fork_automation_retired_links ADD COLUMN paired_primary_origin TEXT`.pipe(
-      Effect.catch(failStorage),
-    );
-  if (
-    !(yield* sql<{ name: string }>`PRAGMA table_info(fork_automation_retired_links)`).some(
-      (column) => column.name === "fenced",
-    )
-  )
-    yield* sql`ALTER TABLE fork_automation_retired_links ADD COLUMN fenced INTEGER NOT NULL DEFAULT 1`.pipe(
-      Effect.catch(failStorage),
-    );
-  // Route knowledge outlives ordinary links only while an original disable
-  // remains unacknowledged. It never retains a replacement's bearer or alternates.
-  const rememberRecoveryPrimary = (environmentId: string, primary: string) =>
-    sql`UPDATE fork_automation_retired_links SET paired_primary_origin=${primary}
-        WHERE environment_id=${environmentId} AND (EXISTS (
-          SELECT 1 FROM fork_automation_obligations
-          WHERE next_environment_id=${environmentId}
-            AND next_generation=fork_automation_retired_links.generation AND ack_json IS NULL
-        ) OR EXISTS (SELECT 1 FROM remote_secret_obligations WHERE environment_id=${environmentId} AND generation=fork_automation_retired_links.generation AND ack_json IS NULL))`;
-  yield* RemoteSecretPersistence.schema;
-  const retireAutomationLink = Effect.fn("PeerLinks.retireAutomationLink")(function* (
-    row: PeerLinkRow,
-  ) {
+  yield* RemoteSecretPersistence.initializeRoutes.pipe(Effect.catch(failStorage));
+  const retireSecretLink = Effect.fn("PeerLinks.retireSecretLink")(function* (row: PeerLinkRow) {
     const generation = yield* launchIdentity(row.secret_name);
     yield* RemoteSecretPersistence.invalidateLink(row.environment_id, generation).pipe(
       Effect.provideService(SqlClient.SqlClient, sql),
     );
-    yield* invalidateAutomationLink(row.environment_id, generation).pipe(
-      Effect.provideService(SqlClient.SqlClient, sql),
-    );
     const obligations =
-      yield* sql`SELECT 1 FROM fork_automation_obligations WHERE next_environment_id=${row.environment_id} AND next_generation=${generation} AND ack_json IS NULL UNION ALL SELECT 1 FROM remote_secret_obligations WHERE environment_id=${row.environment_id} AND generation=${generation} AND ack_json IS NULL LIMIT 1`;
+      yield* sql`SELECT 1 FROM remote_secret_obligations WHERE environment_id=${row.environment_id} AND generation=${generation} AND ack_json IS NULL LIMIT 1`;
     const retained = obligations.length !== 0;
     if (retained)
-      yield* sql`INSERT INTO fork_automation_retired_links ${sql.insert({ generation, ...row })} ON CONFLICT DO NOTHING`;
-    const primary = (yield* decodeUrls(row.urls_json))[0];
-    if (primary !== undefined) yield* rememberRecoveryPrimary(row.environment_id, primary);
+      yield* sql`INSERT INTO remote_secret_routes (generation,environment_id,secret_name,urls_json)
+        VALUES (${generation},${row.environment_id},${row.secret_name},${row.urls_json}) ON CONFLICT DO NOTHING`;
     return retained;
   });
   const clientFor = (origin: string) =>
@@ -672,9 +633,7 @@ const make = Effect.gen(function* () {
     const retainPrevious = yield* sql
       .withTransaction(
         Effect.gen(function* () {
-          const retain = Option.isSome(previous)
-            ? yield* retireAutomationLink(previous.value)
-            : false;
+          const retain = Option.isSome(previous) ? yield* retireSecretLink(previous.value) : false;
           yield* sql`
         INSERT INTO peer_environment_links (
           environment_id, secret_name, label, urls_json, access, linked_at, expires_at,
@@ -695,7 +654,6 @@ const make = Effect.gen(function* () {
           last_reached_at = excluded.last_reached_at,
           last_error = NULL
       `;
-          yield* rememberRecoveryPrimary(linked.environmentId, primary);
           return retain;
         }),
       )
@@ -718,7 +676,7 @@ const make = Effect.gen(function* () {
         );
       }
     }
-    if (Option.isSome(changes)) yield* changes.value.changed(linked.environmentId);
+    if (Option.isSome(changes)) yield* changes.value.changed;
     return { link: linked, alreadyLinked: false };
   });
 
@@ -823,7 +781,7 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const row = yield* readRow(environmentId);
             if (Option.isNone(row)) return undefined;
-            const retained = yield* retireAutomationLink(row.value);
+            const retained = yield* retireSecretLink(row.value);
             yield* sql`DELETE FROM peer_environment_links WHERE environment_id=${environmentId}`;
             return { secretName: row.value.secret_name, urlsJson: row.value.urls_json, retained };
           }),
@@ -851,7 +809,7 @@ const make = Effect.gen(function* () {
           );
         }
       }
-      if (Option.isSome(changes)) yield* changes.value.changed(environmentId);
+      if (Option.isSome(changes)) yield* changes.value.changed;
       return { removed: retired !== undefined, endedThere };
     },
   );
@@ -936,7 +894,7 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const resolveAutomationRecovery = Effect.fn("PeerLinks.resolveAutomationRecovery")(function* (
+  const resolveSecretRecovery = Effect.fn("PeerLinks.resolveSecretRecovery")(function* (
     environmentId: EnvironmentId,
     generation: string,
   ) {
@@ -947,69 +905,37 @@ const make = Effect.gen(function* () {
         : undefined;
     const row =
       current ??
-      (yield* sql<PeerLinkRow>`SELECT environment_id,secret_name,label,urls_json,access,linked_at,expires_at,last_reached_at,last_error FROM fork_automation_retired_links WHERE environment_id=${environmentId} AND generation=${generation}`.pipe(
-        Effect.catch(failStorage),
-      ))[0];
+      (yield* sql<Pick<PeerLinkRow, "secret_name" | "urls_json">>`
+      SELECT secret_name, urls_json FROM remote_secret_routes
+      WHERE environment_id=${environmentId} AND generation=${generation} AND EXISTS (
+        SELECT 1 FROM remote_secret_obligations WHERE environment_id=${environmentId}
+          AND generation=${generation} AND pending=1 AND ack_json IS NULL
+      )`.pipe(Effect.catch(failStorage)))[0];
     if (row === undefined)
       return yield* new PeerLinkError({
         reason: "unknown_link",
-        message: "The original automation recovery identity is unavailable.",
+        message: "The original secret retirement route is unavailable.",
       });
-    const obligations =
-      yield* sql`SELECT 1 FROM fork_automation_obligations WHERE next_environment_id=${environmentId} AND next_generation=${generation} AND ack_json IS NULL UNION ALL SELECT 1 FROM remote_secret_obligations WHERE environment_id=${environmentId} AND generation=${generation} AND ack_json IS NULL LIMIT 1`.pipe(
-        Effect.catch(failStorage),
-      );
-    if (obligations.length === 0) {
-      yield* sql`UPDATE fork_automation_retired_links SET paired_primary_origin=NULL WHERE environment_id=${environmentId} AND generation=${generation}`.pipe(
-        Effect.catch(failStorage),
-      );
-      return yield* new PeerLinkError({
-        reason: "unknown_link",
-        message: "No original automation disable dependency is registered.",
-      });
-    }
-    const link = yield* toLink(row);
     const stored = yield* secrets.get(row.secret_name).pipe(Effect.catch(failStorage));
     if (Option.isNone(stored))
       return yield* new PeerLinkError({
         reason: "unknown_link",
-        message: "The protected automation recovery identity is unavailable.",
+        message: "The protected secret retirement identity is unavailable.",
       });
     // Only the primary origin completed OAuth pairing. A replacement's
     // alternate URLs and an unpaired descriptor are not continuity evidence.
     const pairedOrigins = Option.isSome(ordinary)
       ? yield* decodeUrls(ordinary.value.urls_json).pipe(Effect.catch(failStorage))
       : [];
-    const retainedPrimary = (yield* sql<{
-      origin: string | null;
-    }>`SELECT paired_primary_origin AS origin FROM fork_automation_retired_links WHERE environment_id=${environmentId} AND generation=${generation}`.pipe(
-      Effect.catch(failStorage),
-    ))[0]?.origin;
-    let answered:
-      | { readonly url: string; readonly capabilities: ExecutionEnvironmentCapabilities }
-      | undefined;
-    for (const candidate of new Set([
-      ...pairedOrigins.slice(0, 1),
-      ...(retainedPrimary == null ? [] : [retainedPrimary]),
-      ...link.urls,
-    ])) {
-      const peer = yield* answersAs(candidate, environmentId);
-      if (Option.isSome(peer)) {
-        answered = { url: candidate, capabilities: peer.value.capabilities };
-        break;
-      }
+    const urls = yield* decodeUrls(row.urls_json).pipe(Effect.catch(failStorage));
+    for (const url of new Set([...pairedOrigins.slice(0, 1), ...urls])) {
+      if (Option.isSome(yield* answersAs(url, environmentId)))
+        return { url, token: new TextDecoder().decode(stored.value) };
     }
-    if (answered === undefined)
-      return yield* new PeerLinkError({
-        reason: "unreachable",
-        message: "The original automation disable destination is unreachable.",
-      });
-    return {
-      link,
-      url: answered.url,
-      token: new TextDecoder().decode(stored.value),
-      capabilities: answered.capabilities,
-    };
+    return yield* new PeerLinkError({
+      reason: "unreachable",
+      message: "The original secret destination is unreachable.",
+    });
   });
 
   const recordOutcome: PeerLinks["Service"]["recordOutcome"] = (environmentId, outcome) =>
@@ -1045,7 +971,7 @@ const make = Effect.gen(function* () {
     get,
     unlink,
     resolve,
-    resolveAutomationRecovery,
+    resolveSecretRecovery,
     recordOutcome,
     recordExpiry,
   });

@@ -3,7 +3,6 @@ import { qualifiedAttachmentReader, qualifiedNativeDownloadReader } from "./asse
 import { clientHandlers as pendingRequestClientHandlers } from "./childThreads/PendingRequestIngress.ts";
 import * as PendingRequestService from "./childThreads/PendingRequestService.ts";
 import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
-import * as PeerAuthority from "./peer/PeerAuthority.ts";
 import { stopSpectrum } from "./spectrum/humanStopRpc.ts";
 import { abandonScheduledReport } from "./spectrum/humanReportRpc.ts";
 import { SPECTRUM_WS_METHODS } from "@t3tools/contracts";
@@ -3557,7 +3556,6 @@ export const layerWsRpc = (
         const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
         const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
         const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
-        const peerAuthority = yield* PeerAuthority.PeerAuthority;
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
         const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
         const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
@@ -4466,8 +4464,6 @@ export const layerWsRpc = (
               input.taskId,
               `client-stop:${input.clientRequestId}`,
             ),
-          [WS_METHODS.peerGrantsList]: () => peerAuthority.grants,
-          [WS_METHODS.peerGrantsUpdate]: (input) => peerAuthority.setGrant(input),
           [WS_METHODS.peerLinksList]: (_input) =>
             peerLinks.list.pipe(Effect.map((links) => ({ links }))),
           [WS_METHODS.peerLinksNames]: (_input) =>
@@ -5457,7 +5453,6 @@ export const layer = Layer.unwrap(
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
     const issueService = yield* ForkIssueService.IssueService;
     const issueLinks = yield* IssueLinks.IssueLinks;
-    const peerAuthority = yield* PeerAuthority.PeerAuthority;
     const deviceViewers = yield* DeviceHubProxy.DeviceViewers;
     const previewViewers = yield* ServerBrowserStream.PreviewViewers;
     const promachosVoice = yield* Effect.serviceOption(PromachosVoiceService.PromachosVoiceService);
@@ -5518,7 +5513,6 @@ export const layer = Layer.unwrap(
                 Layer.provide(Layer.succeed(ThreadHandoff.ThreadHandoff, threadHandoff)),
                 Layer.provide(Layer.succeed(ForkIssueService.IssueService, issueService)),
                 Layer.provide(Layer.succeed(IssueLinks.IssueLinks, issueLinks)),
-                Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, peerAuthority)),
                 Layer.provide(Layer.succeed(DeviceHubProxy.DeviceViewers, deviceViewers)),
                 Layer.provide(Layer.succeed(ServerBrowserStream.PreviewViewers, previewViewers)),
                 Layer.provide(

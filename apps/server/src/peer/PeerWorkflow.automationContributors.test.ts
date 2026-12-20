@@ -1,5 +1,5 @@
 import * as Redacted from "effect/Redacted";
-import { layerFixtureHostServices } from "./PeerAuthority.workflow.fixture.ts";
+import { layerFixtureHostServices } from "./PeerWorkflow.fixture.ts";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
@@ -14,7 +14,6 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Sink from "effect/Sink";
 import * as ScheduledChecks from "../scheduledTaskChecks/ScheduledTaskChecks.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import * as AutomationAuthority from "../scheduledTasks/DestinationAutomationAuthority.ts";
 import * as CheckStore from "../scheduledTaskChecks/store.ts";
 import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
 import * as FileSystem from "effect/FileSystem";
@@ -25,9 +24,7 @@ import * as Ref from "effect/Ref";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
-import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import * as HttpBody from "effect/http/HttpBody";
+
 import * as Schema from "effect/Schema";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -36,7 +33,6 @@ import {
   MessageId,
   OrchestratorMcpFailure,
   ProjectId,
-  ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -48,22 +44,19 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import { CurrentTransformer } from "effect/sql/Statement";
 import type * as Adapter from "@t3tools/provider-core/server/ProviderAdapter";
-import * as PeerForwarding from "./PeerForwarding.ts";
+
 import { descriptorOf, linkTo } from "./PeerLinks.testkit.ts";
 import { layerLoopbackServerTest } from "../testUtils/loopbackHttpServer.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
-import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import type { McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
 import {
   activate,
-  captureV1Schedule,
   automationAdapter,
   automationReply,
   automationWorkspace,
   awaitAutomationRunning,
   caller,
-  decodeAutomationAck,
   decodeAutomationScheduleReceipt,
   decodePendingWsReply,
   decodeScheduledTaskList,
@@ -77,8 +70,7 @@ import {
   nativeInvalidParams,
   seedParent,
   selection,
-  traceAutomationValidation,
-} from "./PeerAuthority.workflow.fixture.ts";
+} from "./PeerWorkflow.fixture.ts";
 
 it.live.each([false, true])(
   "an authenticated save preserves the schedule when a concurrent edit commits first (%s)",
@@ -88,16 +80,12 @@ it.live.each([false, true])(
         const armed = yield* Ref.make(false);
         const captured = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
-        const a = yield* makeNode(
-          descriptorOf("automation384-r2-origin", "Origin", { peerAuthority: 1 }),
-          "disk",
-          {
-            productionKernel: true,
-            attachmentRequests: true,
-          },
-        );
+        const a = yield* makeNode(descriptorOf("automation384-r2-origin", "Origin"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const b = yield* makeNode(
-          descriptorOf("automation384-r2-destination", "Destination", { peerAuthority: 1 }),
+          descriptorOf("automation384-r2-destination", "Destination"),
           "disk",
           {
             productionKernel: true,
@@ -105,11 +93,10 @@ it.live.each([false, true])(
             manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
           },
         );
-        const c = yield* makeNode(
-          descriptorOf("automation384-r2-narrower", "Narrower", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const c = yield* makeNode(descriptorOf("automation384-r2-narrower", "Narrower"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         yield* linkTo(c.links, b, "full-access");
         const parent = ThreadId.make("automation384-r2-parent");
@@ -125,12 +112,6 @@ it.live.each([false, true])(
           });
           expect(routed.isError, json(routed)).not.toBe(true);
         }
-        for (const grant of yield* b.authority.grants)
-          yield* b.authority.setGrant({
-            ...grant,
-            resourceScope: "environment-resources",
-            preview: grant.environmentId === a.environmentId,
-          });
         const created = yield* nativeCall(a, parent, "schedule_task", {
           environmentId: b.environmentId,
           projectId: b.project.id,
@@ -313,185 +294,12 @@ it.live.each([false, true])(
 );
 
 it.live(
-  "automation384: a preview grant change during a schedule creation check leaves the schedule intact",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("automation384-fence-source", "Fence source", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const root = yield* automationWorkspace;
-        let narrow: (() => Effect.Effect<void>) | undefined;
-        let checks = 0;
-        const spawner = ChildProcessSpawner.make(() =>
-          Effect.gen(function* () {
-            expect(yield* ScheduleMutation.InAcceptance).toBe(false);
-            if (narrow === undefined) return yield* Effect.die("Missing fixture grant mutation");
-            checks++;
-            yield* narrow().pipe(Effect.orDie);
-            return ChildProcessSpawner.makeHandle({
-              pid: ChildProcessSpawner.ProcessId(384),
-              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
-              exitStatus: Effect.map(Effect.succeed(ChildProcessSpawner.ExitCode(1)), (code) => ({
-                _tag: "Exited" as const,
-                code,
-              })),
-              isRunning: Effect.succeed(false),
-              kill: () => Effect.void,
-              stdin: Sink.drain,
-              stdout: Stream.empty,
-              stderr: Stream.empty,
-              all: Stream.empty,
-              getInputFd: () => Sink.drain,
-              getOutputFd: () => Stream.empty,
-              unref: Effect.succeed(Effect.void),
-            });
-          }),
-        );
-        const b = yield* makeNode(
-          descriptorOf("automation384-fence-destination", "Fence destination", {
-            peerAuthority: 1,
-          }),
-          "disk",
-          {
-            productionKernel: true,
-            attachmentRequests: true,
-            ownerWorkspace: root,
-            commandSpawner: spawner,
-            manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
-          },
-        );
-        yield* linkTo(a.links, b, "full-access");
-        const parent = ThreadId.make("automation384-fence-parent");
-        yield* seedParent(a, parent);
-        yield* nativeCall(a, parent, "t3_project_list", { environmentId: b.environmentId });
-        const originalGrant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...originalGrant, preview: true });
-        narrow = () =>
-          b.authority
-            .setGrant({ ...originalGrant, preview: false })
-            .pipe(Effect.asVoid, Effect.orDie);
-        const result = yield* nativeCall(a, parent, "schedule_task", {
-          environmentId: b.environmentId,
-          projectId: b.project.id,
-          purposeIntent: { version: 1, intent: { type: "unscoped" } },
-          prompt: "Isolated grant fence",
-          title: "Grant fence",
-          checkCommand: "isolated-fence-check",
-          checkReason: "Fixture outcome",
-          schedule: { type: "interval", everyMs: 60_000 },
-          bindToCurrentThread: false,
-          clientRequestId: "automation384-fence-create",
-        });
-        expect(checks).toBe(1);
-        expect(result.isError, json(result)).not.toBe(true);
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        expect(yield* sql`SELECT 1 FROM scheduled_tasks`).toHaveLength(1);
-        expect(yield* sql`SELECT 1 FROM fork_automation_certificates`).toHaveLength(0);
-        expect(yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox`).toHaveLength(0);
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.merge(NodeServices.layer, layerFixtureHostServices),
-          FetchHttpClient.layer,
-        ),
-      ),
-    ),
-);
-
-it.live(
-  "automation384: a source disable received before native acceptance tombstones the captured definition",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("automation384-tombstone-source", "Tombstone source", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("automation384-tombstone-destination", "Tombstone destination", {
-            peerAuthority: 1,
-          }),
-          "disk",
-          {
-            productionKernel: true,
-            attachmentRequests: true,
-            manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
-          },
-        );
-        yield* linkTo(a.links, b, "full-access");
-        const parent = ThreadId.make("automation384-tombstone-parent");
-        yield* seedParent(a, parent);
-        const disable = Effect.gen(function* () {
-          const sql = Context.get(a.database, SqlClient.SqlClient);
-          const registered =
-            yield* sql`SELECT 1 FROM fork_automation_obligations WHERE originating=1 AND ack_json IS NULL`;
-          expect(registered).toHaveLength(1);
-          yield* a.links.unlink(b.environmentId);
-          const pending = (yield* a.authority.pendingAutomationDisables)[0];
-          if (pending === undefined || a.links.resolveAutomationRecovery === undefined)
-            return yield* Effect.die("Capture did not retain its exact source disable dependency");
-          const original = yield* a.links.resolveAutomationRecovery(
-            pending.environmentId,
-            pending.generation,
-          );
-          const http = yield* HttpClient.HttpClient;
-          const reply = yield* http.execute(
-            HttpClientRequest.post(`${original.url}/mcp/peer-control/automation-disable`).pipe(
-              HttpClientRequest.setHeader("authorization", `Bearer ${original.token}`),
-              HttpClientRequest.setBody(
-                HttpBody.text(
-                  json({ version: 1, dependency: pending.dependency }),
-                  "application/json",
-                ),
-              ),
-            ),
-          );
-          expect(reply.status).toBe(200);
-          expect((yield* decodeAutomationAck(yield* reply.text)).dependency).toEqual(
-            pending.dependency,
-          );
-        }).pipe(Effect.provide(FetchHttpClient.layer), Effect.orDie);
-        const result = yield* nativeCall(a, parent, "schedule_task", {
-          environmentId: b.environmentId,
-          projectId: b.project.id,
-          purposeIntent: { version: 1, intent: { type: "unscoped" } },
-          prompt: "Isolated grant fence",
-          title: "Grant fence",
-          schedule: { type: "interval", everyMs: 60_000 },
-          bindToCurrentThread: false,
-          clientRequestId: "automation384-tombstone-create",
-        });
-        expect(result.isError, json(result)).not.toBe(true);
-        expect(
-          (yield* Effect.result(captureV1Schedule(b, result.structuredContent, disable)))._tag,
-        ).toBe("Failure");
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        expect(yield* sql`SELECT 1 FROM fork_automation_disable_acks`).toHaveLength(1);
-        expect(yield* sql`SELECT 1 FROM fork_automation_certificates`).toHaveLength(0);
-        expect(yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox`).toHaveLength(0);
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.merge(NodeServices.layer, layerFixtureHostServices),
-          FetchHttpClient.layer,
-        ),
-      ),
-    ),
-);
-
-it.live(
   "automation384: an admitted outcome check finishes offline even after the schedule is disabled",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
         const a = yield* makeNode(
-          descriptorOf("automation384-checked-source", "Checked source", { peerAuthority: 1 }),
+          descriptorOf("automation384-checked-source", "Checked source"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -523,9 +331,7 @@ it.live(
         const started: Adapter.ProviderAdapterTurnInput[] = [];
         const opened: Adapter.ProviderAdapterOpenSessionInput[] = [];
         const b = yield* makeNode(
-          descriptorOf("automation384-checked-destination", "Checked destination", {
-            peerAuthority: 1,
-          }),
+          descriptorOf("automation384-checked-destination", "Checked destination"),
           "disk",
           {
             productionKernel: true,
@@ -575,7 +381,6 @@ it.live(
           const run = state.runs.at(-1);
           if (run?.threadId === null || run?.threadId === undefined)
             return yield* Effect.die("Missing pinned checked native thread");
-          expect(run.automationCertificateId).toBe(state.automationCertificateId);
           expect(run.error, json(run)).toBeNull();
           expect(yield* b.threads.getThreadShell(run.threadId), json(run)).not.toBeNull();
           const prepared = yield* b.threads
@@ -627,9 +432,6 @@ it.live(
         yield* checks.reconcile;
         expect(checkStarts).toBe(3);
         expect(started).toHaveLength(2);
-        expect(
-          yield* sql`SELECT 1 FROM peer_control_frames WHERE answer_json IS NULL AND json_extract(frame_json,'$.body.type') IN ('validate','capture-automation')`,
-        ).toHaveLength(0);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
@@ -640,12 +442,12 @@ it.live(
     Effect.scoped(
       Effect.gen(function* () {
         const a = yield* makeNode(
-          descriptorOf("automation384-edit-source", "Edit source", { peerAuthority: 1 }),
+          descriptorOf("automation384-edit-source", "Edit source"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
         const b = yield* makeNode(
-          descriptorOf("automation384-edit-destination", "Edit destination", { peerAuthority: 1 }),
+          descriptorOf("automation384-edit-destination", "Edit destination"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -682,12 +484,12 @@ it.live(
     Effect.scoped(
       Effect.gen(function* () {
         const a = yield* makeNode(
-          descriptorOf("automation384-legacy-onward-a", "Legacy source", { peerAuthority: 1 }),
+          descriptorOf("automation384-legacy-onward-a", "Legacy source"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
         const b = yield* makeNode(
-          descriptorOf("automation384-legacy-onward-b", "Legacy destination", { peerAuthority: 1 }),
+          descriptorOf("automation384-legacy-onward-b", "Legacy destination"),
           "disk",
           {
             productionKernel: true,
@@ -698,7 +500,7 @@ it.live(
           },
         );
         const c = yield* makeNode(
-          descriptorOf("automation384-legacy-onward-c", "Onward target", { peerAuthority: 1 }),
+          descriptorOf("automation384-legacy-onward-c", "Onward target"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -709,8 +511,6 @@ it.live(
         yield* seedParent(a, parent);
         yield* seedParent(b, local);
         yield* nativeCall(a, parent, "t3_project_list", { environmentId: b.environmentId });
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, onward: true });
         const native = yield* b.registry.issue({ threadId: local, providerInstanceId: instanceId });
         const credential = {
           ...native,
@@ -764,7 +564,6 @@ it.live(
         });
         expect(online.isError, json(online)).not.toBe(true);
         yield* a.stopConnections;
-        expect((yield* Effect.result(b.authority.checkThread(threadId)))._tag).toBe("Success");
         const offline = yield* nativeCall(b, threadId, "t3_project_list", {
           environmentId: c.environmentId,
         });
@@ -786,7 +585,7 @@ it.live(
     Effect.scoped(
       Effect.gen(function* () {
         const a = yield* makeNode(
-          descriptorOf("automation384-legacy-multihop-a", "Legacy source", { peerAuthority: 1 }),
+          descriptorOf("automation384-legacy-multihop-a", "Legacy source"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -794,9 +593,7 @@ it.live(
         const started: Adapter.ProviderAdapterTurnInput[] = [];
         const opened: Adapter.ProviderAdapterOpenSessionInput[] = [];
         const b = yield* makeNode(
-          descriptorOf("automation384-legacy-multihop-b", "Legacy destination", {
-            peerAuthority: 1,
-          }),
+          descriptorOf("automation384-legacy-multihop-b", "Legacy destination"),
           "disk",
           {
             productionKernel: true,
@@ -807,7 +604,7 @@ it.live(
           },
         );
         const c = yield* makeNode(
-          descriptorOf("automation384-legacy-multihop-c", "Onward target", { peerAuthority: 1 }),
+          descriptorOf("automation384-legacy-multihop-c", "Onward target"),
           "disk",
           {
             productionKernel: true,
@@ -817,7 +614,7 @@ it.live(
           },
         );
         const d = yield* makeNode(
-          descriptorOf("automation384-legacy-multihop-d", "Final target", { peerAuthority: 1 }),
+          descriptorOf("automation384-legacy-multihop-d", "Final target"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -829,8 +626,6 @@ it.live(
         yield* seedParent(a, parent);
         yield* seedParent(b, local);
         yield* nativeCall(a, parent, "t3_project_list", { environmentId: b.environmentId });
-        const grant = (yield* b.authority.grants)[0]!;
-        yield* b.authority.setGrant({ ...grant, onward: true });
         const native = yield* b.registry.issue({ threadId: local, providerInstanceId: instanceId });
         const credential = {
           ...native,
@@ -897,12 +692,6 @@ it.live(
             Stream.runHead,
             Effect.flatMap(Effect.fromOption),
           );
-        const onwardGrant = (yield* c.authority.grants)[0]!;
-        yield* c.authority.setGrant({
-          ...onwardGrant,
-          onward: true,
-          resourceScope: "environment-resources",
-        });
         const next = yield* nativeCall(b, threadId, "schedule_task", {
           environmentId: c.environmentId,
           projectId: c.project.id,
@@ -930,7 +719,6 @@ it.live(
         });
         expect(onlineNext.isError, json(onlineNext)).not.toBe(true);
         yield* a.stopConnections;
-        expect((yield* Effect.result(c.authority.checkThread(nextThread)))._tag).toBe("Success");
         const offline = yield* nativeCall(c, nextThread, "t3_project_list", {
           environmentId: d.environmentId,
         });
@@ -947,180 +735,16 @@ it.live(
 );
 
 it.live(
-  "automation384: an imported thread runs its local schedule offline and accepts a later steer",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("automation384-bound-modern", "Modern", { peerAuthority: 1 }),
-          "disk",
-        );
-        const c = yield* makeNode(
-          descriptorOf("automation384-bound-legacy", "Legacy", { peerAuthority: 1 }),
-          "disk",
-        );
-        const started: Adapter.ProviderAdapterTurnInput[] = [];
-        const opened: Adapter.ProviderAdapterOpenSessionInput[] = [];
-        const replies: Effect.Effect<void>[] = [];
-        let steers = 0;
-        const root = yield* automationWorkspace;
-        const b = yield* makeNode(
-          descriptorOf("automation384-bound-destination", "Bound", { peerAuthority: 1 }),
-          "disk",
-          {
-            productionKernel: true,
-            attachmentRequests: true,
-            ownerWorkspace: root,
-            providerAdapter: automationAdapter(
-              started,
-              opened,
-              (turn, events) => {
-                const reply = automationReply(turn, events, "Bound native answer");
-                if (started.length <= 2) {
-                  replies.push(reply);
-                  return Effect.void;
-                }
-                return reply;
-              },
-              () => {
-                steers++;
-              },
-            ),
-            manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
-          },
-        );
-        const parent = ThreadId.make("automation384-bound-parent");
-        const legacyParent = ThreadId.make("automation384-bound-legacy-parent");
-        yield* seedParent(a, parent);
-        yield* seedParent(c, legacyParent);
-        yield* linkTo(a.links, b, "full-access");
-        yield* linkTo(c.links, b, "full-access");
-        yield* a.forwarding.call(
-          caller(a, parent),
-          ProjectToolkit.tools.t3_project_list,
-          b.environmentId,
-          {},
-        );
-        yield* c.forwarding.call(
-          caller(c, legacyParent),
-          ProjectToolkit.tools.t3_project_list,
-          b.environmentId,
-          {},
-        );
-        const modern = (yield* b.authority.grants).find(
-          (grant) => grant.environmentId === a.environmentId,
-        )!;
-        const legacy = (yield* b.authority.grants).find(
-          (grant) => grant.environmentId === c.environmentId,
-        )!;
-        yield* b.authority.setGrant({ ...modern, resourceScope: "environment-resources" });
-        const target = ThreadId.make("automation384-bound-target");
-        yield* b.threads.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make("automation384-bound-create"),
-          threadId: target,
-          projectId: b.project.id,
-          title: "Imported bound work",
-          modelSelection: selection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          createdBy: "agent",
-          creationSource: "mcp",
-          linkOrigin: { sessionId: legacy.sessionId, label: "Legacy" },
-        });
-        const sent = yield* nativeCall(a, parent, "t3_thread_send", {
-          environmentId: b.environmentId,
-          threadId: target,
-          message: "Modern contribution",
-          clientRequestId: "automation384-bound-send",
-        });
-        expect(sent.isError, json(sent)).not.toBe(true);
-        yield* Context.get(b.runtime, EffectWorker.OrchestrationEffectWorkerV2).drain();
-        expect(started).toHaveLength(1);
-        const accepted = yield* b.scheduled.upsert({
-          purposeIntent: { version: 1, intent: { type: "unscoped" } },
-          title: "Bound accepted work",
-          prompt: "Bound offline continuation",
-          enabled: true,
-          projectId: b.project.id,
-          threadId: target,
-          workspaceStrategy: { type: "root" },
-          modelSelection: selection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          schedule: { type: "interval", everyMs: 60_000 },
-        });
-        const sql = Context.get(b.database, SqlClient.SqlClient);
-        const initialReply = replies[0];
-        if (initialReply === undefined)
-          return yield* Effect.die("Missing isolated external provider response");
-        yield* initialReply;
-        yield* finishAutomationRun(b, target);
-        const validationAttempts = yield* traceAutomationValidation(b);
-        yield* a.stopConnections;
-        yield* c.stopConnections;
-        yield* b.scheduled.runNow({ id: accepted.task.id });
-        const next = yield* b.threads.getThreadShell(target);
-        if (next?.activeRunId === null || next?.activeRunId === undefined)
-          return yield* Effect.die("Missing accepted bound run");
-        yield* Context.get(b.runtime, EffectWorker.OrchestrationEffectWorkerV2).drain();
-        expect(started).toHaveLength(2);
-        expect(yield* validationAttempts).toHaveLength(0);
-        const liveLegacy = yield* c.reconnect();
-        const incoming = yield* Context.get(
-          liveLegacy.services,
-          PeerForwarding.PeerForwarding,
-        ).call(caller(c, legacyParent), OrchestratorToolkit.tools.t3_thread_send, b.environmentId, {
-          threadId: target,
-          mode: "steer",
-          message: "A new unrelated live contributor",
-          clientRequestId: "automation384-unrelated-input",
-        });
-        expect(incoming.threadId).toBe(target);
-        yield* c.threads.dispatch({
-          type: "thread.runtime-mode.set",
-          commandId: CommandId.make("automation384-unrelated-narrow"),
-          threadId: legacyParent,
-          runtimeMode: "auto",
-        });
-        expect((yield* b.authority.checkThread(target))?.ceiling.runtimeMode).toBe("auto");
-        const narrowedCredential = yield* b.registry.issue({
-          threadId: target,
-          providerInstanceId: instanceId,
-        });
-        const token = narrowedCredential.config.authorizationHeader.slice("Bearer ".length);
-        expect((yield* b.registry.resolve(token))?.authority?.ceiling.runtimeMode).toBe(
-          "full-access",
-        );
-        yield* Context.get(b.runtime, EffectWorker.OrchestrationEffectWorkerV2).drain();
-        expect(started).toHaveLength(2);
-        expect(steers).toBe(1);
-        yield* liveLegacy.stop;
-        yield* c.links.unlink(b.environmentId);
-        yield* Context.get(b.runtime, EffectWorker.OrchestrationEffectWorkerV2).drain();
-        expect(started).toHaveLength(2);
-        expect(
-          yield* sql`SELECT 1 FROM peer_control_frames WHERE answer_json IS NULL AND json_extract(frame_json,'$.body.type') IN ('validate','capture-automation','capture-legacy-automation')`,
-        ).toHaveLength(0);
-      }),
-    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
-);
-
-it.live(
   "automation384: editing an imported schedule after unlink keeps the original session and label",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
         const source = yield* makeNode(
-          descriptorOf("automation384-legacy-source", "Legacy source", { peerAuthority: 1 }),
+          descriptorOf("automation384-legacy-source", "Legacy source"),
           "disk",
         );
         const b = yield* makeNode(
-          descriptorOf("automation384-legacy-destination", "Legacy destination", {
-            peerAuthority: 1,
-          }),
+          descriptorOf("automation384-legacy-destination", "Legacy destination"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -1133,7 +757,7 @@ it.live(
           b.environmentId,
           {},
         );
-        const grant = (yield* b.authority.grants)[0]!;
+        const session = (yield* b.linkedSessions)[0]!;
         const created = yield* b.scheduled.upsert({
           purposeIntent: { version: 1, intent: { type: "unscoped" } },
           workspaceStrategy: { type: "root" },
@@ -1149,16 +773,12 @@ it.live(
         });
         const sql = Context.get(b.database, SqlClient.SqlClient);
         // Reproduce the historical row format, which has no acceptance certificate or native thread.
-        yield* sql`UPDATE scheduled_tasks SET schedule_json=${json(created.task.schedule)},link_origin_json=${json({ sessionId: grant.sessionId, label: "Legacy source" })} WHERE task_id=${created.task.id}`;
+        yield* sql`UPDATE scheduled_tasks SET schedule_json=${json(created.task.schedule)},link_origin_json=${json({ sessionId: session.sessionId, label: "Legacy source" })} WHERE task_id=${created.task.id}`;
         const imported = (yield* b.scheduled.list()).tasks.find(
           (task) => task.id === created.task.id,
         )!;
         const live = yield* b.scheduled.upsert({ ...imported, title: "Explicit live import" });
-        const sourceSql = Context.get(source.database, SqlClient.SqlClient);
-        expect(
-          yield* sourceSql`SELECT 1 FROM fork_automation_obligations WHERE json_extract(dependency_json,'$.resourceId')=${created.task.id}`,
-        ).toHaveLength(0);
-        yield* b.auth.revokeSession(grant.sessionId);
+        yield* b.auth.revokeSession(session.sessionId);
         const updated = yield* b.scheduled.upsert({ ...live.task, title: "Offline import" });
         expect(updated.task.linkOrigin).toEqual(imported.linkOrigin);
       }),
@@ -1168,11 +788,11 @@ it.live(
 it.live("moves a disabled schedule through both MCP update tools", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const node = yield* makeNode(
-        descriptorOf("scheduler-move", "Scheduler move", { peerAuthority: 1 }),
-        "disk",
-        { productionKernel: true, attachmentRequests: true, nativeOwners: true },
-      );
+      const node = yield* makeNode(descriptorOf("scheduler-move", "Scheduler move"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+        nativeOwners: true,
+      });
       const parent = ThreadId.make("scheduler-move-parent");
       yield* seedParent(node, parent);
       const sql = Context.get(node.database, SqlClient.SqlClient);
@@ -1332,12 +952,12 @@ it.live("preserves an active checked run and resumes after an explicit pause", (
   Effect.scoped(
     Effect.gen(function* () {
       const source = yield* makeNode(
-        descriptorOf("scheduler-held-source", "Scheduler held source", { peerAuthority: 1 }),
+        descriptorOf("scheduler-held-source", "Scheduler held source"),
         "disk",
         { productionKernel: true, attachmentRequests: true },
       );
       const node = yield* makeNode(
-        descriptorOf("scheduler-held-edit", "Scheduler held edit", { peerAuthority: 1 }),
+        descriptorOf("scheduler-held-edit", "Scheduler held edit"),
         "disk",
         {
           productionKernel: true,
@@ -1480,11 +1100,10 @@ it.live("preserves an active checked run and resumes after an explicit pause", (
 it.live("scheduler-replay382: replayed creation preserves later independent schedule edits", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const node = yield* makeNode(
-        descriptorOf("scheduler-replay382", "Scheduler", { peerAuthority: 1 }),
-        "disk",
-        { productionKernel: true, attachmentRequests: true },
-      );
+      const node = yield* makeNode(descriptorOf("scheduler-replay382", "Scheduler"), "disk", {
+        productionKernel: true,
+        attachmentRequests: true,
+      });
       const parent = ThreadId.make("scheduler-replay382-parent");
       yield* seedParent(node, parent);
       const input = {
@@ -1527,7 +1146,7 @@ it.live(
     Effect.scoped(
       Effect.gen(function* () {
         const node = yield* makeNode(
-          descriptorOf("scheduler-history382", "Scheduler history", { peerAuthority: 1 }),
+          descriptorOf("scheduler-history382", "Scheduler history"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
@@ -1724,16 +1343,14 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("scheduler-secret-a382", "A", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("scheduler-secret-b382", "B", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const a = yield* makeNode(descriptorOf("scheduler-secret-a382", "A"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
+        const b = yield* makeNode(descriptorOf("scheduler-secret-b382", "B"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("scheduler-secret382-parent");
         yield* seedParent(a, parent);
@@ -1861,11 +1478,11 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const node = yield* makeNode(
-          descriptorOf("links382", "Links", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true, nativeOwners: true },
-        );
+        const node = yield* makeNode(descriptorOf("links382", "Links"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+          nativeOwners: true,
+        });
         const parent = ThreadId.make("links382-parent");
         yield* seedParent(node, parent);
         const caps = new Set<
@@ -1959,16 +1576,12 @@ it.live(
             "Fixture baseline",
           ])).code,
         ).toBe(0);
-        const node = yield* makeNode(
-          descriptorOf("worktree382", "Worktree", { peerAuthority: 1 }),
-          "disk",
-          {
-            productionKernel: true,
-            attachmentRequests: true,
-            nativeOwners: true,
-            ownerWorkspace: root,
-          },
-        );
+        const node = yield* makeNode(descriptorOf("worktree382", "Worktree"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+          nativeOwners: true,
+          ownerWorkspace: root,
+        });
         const parent = ThreadId.make("worktree382-parent");
         yield* seedParent(node, parent);
         const capabilities = new Set(["orchestration", "worktree"] as const);
@@ -2067,11 +1680,11 @@ it.live(
             });
           }),
         );
-        const node = yield* makeNode(
-          descriptorOf("manual382-command", "Command", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true, commandSpawner: spawner },
-        );
+        const node = yield* makeNode(descriptorOf("manual382-command", "Command"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+          commandSpawner: spawner,
+        });
         const parent = ThreadId.make("manual382-command-parent");
         yield* seedParent(node, parent);
         const scheduled = yield* nativeCall(node, parent, "schedule_task", {
@@ -2150,14 +1763,12 @@ it.live.each(["update_scheduled_task", "schedule_task"] as const)(
     Effect.scoped(
       Effect.gen(function* () {
         const a = yield* makeNode(
-          descriptorOf(`issue1137-lifecycle-${tool}-source`, "Source", { peerAuthority: 1 }),
+          descriptorOf(`issue1137-lifecycle-${tool}-source`, "Source"),
           "disk",
           { productionKernel: true, attachmentRequests: true },
         );
         const b = yield* makeNode(
-          descriptorOf(`issue1137-lifecycle-${tool}-destination`, "Destination", {
-            peerAuthority: 1,
-          }),
+          descriptorOf(`issue1137-lifecycle-${tool}-destination`, "Destination"),
           "disk",
           {
             productionKernel: true,
@@ -2285,13 +1896,12 @@ it.live.each(["idle-caller", "stopped-creator-thread", "removed-link", "narrowed
   (scenario) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf(`issue1137-${scenario}-source`, "Source", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const a = yield* makeNode(descriptorOf(`issue1137-${scenario}-source`, "Source"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const b = yield* makeNode(
-          descriptorOf(`issue1137-${scenario}-destination`, "Destination", { peerAuthority: 1 }),
+          descriptorOf(`issue1137-${scenario}-destination`, "Destination"),
           "disk",
           {
             productionKernel: true,
@@ -2372,13 +1982,12 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("issue1137-stop-resume-source", "Source", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const a = yield* makeNode(descriptorOf("issue1137-stop-resume-source", "Source"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const b = yield* makeNode(
-          descriptorOf("issue1137-stop-resume-destination", "Destination", { peerAuthority: 1 }),
+          descriptorOf("issue1137-stop-resume-destination", "Destination"),
           "disk",
           {
             productionKernel: true,
@@ -2458,18 +2067,16 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("issue1137-widen-source-a", "Source A", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const c = yield* makeNode(
-          descriptorOf("issue1137-widen-source-c", "Source C", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
+        const a = yield* makeNode(descriptorOf("issue1137-widen-source-a", "Source A"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
+        const c = yield* makeNode(descriptorOf("issue1137-widen-source-c", "Source C"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
         const b = yield* makeNode(
-          descriptorOf("issue1137-widen-destination", "Destination", { peerAuthority: 1 }),
+          descriptorOf("issue1137-widen-destination", "Destination"),
           "disk",
           {
             productionKernel: true,
@@ -2492,13 +2099,6 @@ it.live(
           });
           expect(enrolled.isError, json(enrolled)).not.toBe(true);
         }
-        // Narrow creator link A's grant (no preview), while editor link C has preview enabled.
-        for (const grant of yield* b.authority.grants)
-          yield* b.authority.setGrant({
-            ...grant,
-            resourceScope: "environment-resources",
-            preview: grant.environmentId === c.environmentId,
-          });
 
         const run1A = (yield* a.threads.getThreadShell(parentA))!.activeRunId!;
         const created = yield* nativeCall(a, parentA, "schedule_task", {
@@ -2515,6 +2115,9 @@ it.live(
         const { scheduledTaskId } = yield* decodeAutomationScheduleReceipt(
           created.structuredContent,
         );
+        const sessionA = (yield* b.scheduled.list()).tasks.find(
+          (task) => task.id === scheduledTaskId,
+        )!.linkOrigin!.sessionId;
         yield* finishLifecycleRun(a, parentA, "widen-run1", "completed", "Done", run1A);
 
         const edited = yield* nativeCall(c, parentC, "update_scheduled_task", {
@@ -2525,14 +2128,13 @@ it.live(
         });
         expect(edited.isError, json(edited)).not.toBe(true);
 
-        const sessionA = (yield* b.authority.grants).find(
-          (g) => g.environmentId === a.environmentId,
-        )!.sessionId;
         expect(
           (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.linkOrigin
             ?.sessionId,
         ).toBe(sessionA);
-        yield* b.auth.revokeSession(sessionA);
+        yield* b.auth.revokeSession(
+          (yield* b.linkedSessions).find((s) => s.sessionId === sessionA)!.sessionId,
+        );
         const afterRevoke = yield* nativeCall(c, parentC, "update_scheduled_task", {
           environmentId: b.environmentId,
           scheduledTaskId,
@@ -2555,231 +2157,23 @@ it.live(
 );
 
 it.live(
-  "issue1137: retained-schedule exemption stays bound to verified obligations and never covers the acting caller",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("issue1137-guards-source", "Source", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("issue1137-guards-destination", "Destination", { peerAuthority: 1 }),
-          "disk",
-          {
-            productionKernel: true,
-            attachmentRequests: true,
-            manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
-          },
-        );
-        yield* linkTo(a.links, b, "full-access");
-        const parent = ThreadId.make("issue1137-guards-parent");
-        yield* seedParent(a, parent);
-        const run1 = (yield* a.threads.getThreadShell(parent))!.activeRunId!;
-
-        const created = yield* nativeCall(a, parent, "schedule_task", {
-          environmentId: b.environmentId,
-          projectId: b.project.id,
-          purposeIntent: { version: 1, intent: { type: "unscoped" } },
-          title: "Guard proof task",
-          prompt: "Original prompt",
-          schedule: { type: "fixed_time", timeOfDay: "09:00", daysOfMonth: [1] },
-          bindToCurrentThread: false,
-          clientRequestId: "issue1137-guards-create",
-        });
-        expect(created.isError, json(created)).not.toBe(true);
-        const { scheduledTaskId } = yield* decodeAutomationScheduleReceipt(
-          created.structuredContent,
-        );
-
-        yield* captureV1Schedule(b, created.structuredContent);
-        const link = Option.getOrThrow(yield* a.links.get(b.environmentId));
-        const unrelatedEnvelope = yield* a.authority.prepare(
-          caller(a, parent),
-          b.environmentId,
-          link.launchIdentity,
-          "t3_thread_send",
-          { threadId: "unrelated", message: "hello" },
-          { runtimeMode: "full-access", interactionMode: "default" },
-        );
-
-        const sqlB = Context.get(b.database, SqlClient.SqlClient);
-        const cert1 = (yield* AutomationAuthority.currentAutomationCertificate(
-          "schedule",
-          scheduledTaskId,
-        ).pipe(Effect.provideService(SqlClient.SqlClient, sqlB)))!;
-        const sourceRecord = cert1.graph.records.find(
-          (node) => node.environmentId === a.environmentId && "envelope" in node.record,
-        )!.record;
-        const destinationRecord = cert1.graph.records.find(
-          (node) => node.environmentId === b.environmentId && "envelope" in node.record,
-        )!.record;
-        if (!("envelope" in sourceRecord) || !("envelope" in destinationRecord))
-          return yield* Effect.die("Expected interactive contributor records");
-
-        yield* finishLifecycleRun(a, parent, "guards-run1", "completed", "Done", run1);
-
-        const retainedSchedule = {
-          audience: b.environmentId,
-          resourceId: scheduledTaskId,
-          certificateId: cert1.id,
-        };
-        const limits = {
-          runtimeMode: "full-access" as const,
-          interactionMode: "default" as const,
-          resourceScope: "environment-resources" as const,
-          onward: true,
-          capabilities: ["orchestration", "worktree", "pull-requests"] as const,
-        };
-
-        // Control: destination capture with only retained contributors succeeds after run 1 completes.
-        const retainedOnly = yield* b.authority.captureAutomation(
-          undefined,
-          {
-            ...cert1.binding,
-            definitionGeneration: "guards-control",
-            definitionDigest: "guards-control",
-          },
-          { nativeCommandId: "guards-control" },
-          limits,
-        );
-        expect(retainedOnly).toBeDefined();
-
-        // Acting-caller guard: even a record with a valid retained obligation fails when passed as scope.authority.
-        const staleActing = yield* Effect.result(
-          b.authority.captureAutomation(
-            {
-              environmentId: b.environmentId,
-              requestNamespace: "fixture:stale-acting",
-              issuedAt: 0,
-              thread: undefined,
-              client: {
-                sessionId: destinationRecord.sessionId!,
-                label: "Source",
-                access: "full-access",
-                linked: true,
-              },
-              capabilities: new Set(["orchestration"]),
-              authority: destinationRecord,
-            },
-            {
-              ...cert1.binding,
-              definitionGeneration: "guards-stale-acting",
-              definitionDigest: "guards-stale-acting",
-            },
-            { nativeCommandId: "guards-stale-acting" },
-            limits,
-          ),
-        );
-        expect(staleActing._tag).toBe("Failure");
-        if (staleActing._tag === "Failure")
-          expect(staleActing.failure.message).toContain("The originating run is no longer active.");
-
-        // Source obligation guard: positive control passes for the registered schedule record.
-        const validAnswer = yield* a.authority.process(b.environmentId, link.launchIdentity, {
-          id: "guards-valid-validate",
-          body: {
-            type: "validate",
-            envelope: sourceRecord.envelope,
-            retainedSchedule,
-          },
-        });
-        expect(validAnswer.result.ok, json(validAnswer)).toBe(true);
-
-        // Unrelated record on the same completed run cannot borrow the schedule's obligation.
-        const unrelatedAnswer = yield* a.authority.process(b.environmentId, link.launchIdentity, {
-          id: "guards-unrelated-validate",
-          body: {
-            type: "validate",
-            envelope: unrelatedEnvelope,
-            retainedSchedule,
-          },
-        });
-        expect(unrelatedAnswer.result.ok, json(unrelatedAnswer)).toBe(false);
-        if (!unrelatedAnswer.result.ok)
-          expect(unrelatedAnswer.result.message).toContain(
-            "The originating run is no longer active.",
-          );
-
-        // Wrong resourceId fails the exact obligation match.
-        const wrongResourceAnswer = yield* a.authority.process(
-          b.environmentId,
-          link.launchIdentity,
-          {
-            id: "guards-wrong-resource-validate",
-            body: {
-              type: "validate",
-              envelope: sourceRecord.envelope,
-              retainedSchedule: {
-                ...retainedSchedule,
-                resourceId: ScheduledTaskId.make("scheduled-task:other"),
-              },
-            },
-          },
-        );
-        expect(wrongResourceAnswer.result.ok, json(wrongResourceAnswer)).toBe(false);
-        if (!wrongResourceAnswer.result.ok)
-          expect(wrongResourceAnswer.result.message).toContain(
-            "The originating run is no longer active.",
-          );
-
-        // capture-automation refuses a retainedSchedule targeting a different schedule binding.
-        const mismatchedCapture = yield* a.authority.process(b.environmentId, link.launchIdentity, {
-          id: "guards-mismatched-capture",
-          body: {
-            type: "capture-automation",
-            envelope: sourceRecord.envelope,
-            certificateId: "automation:guards-forged",
-            audience: b.environmentId,
-            binding: {
-              ...cert1.binding,
-              resourceId: ScheduledTaskId.make("scheduled-task:other"),
-            },
-            remaining: 16,
-            retainedSchedule,
-          },
-        });
-        expect(mismatchedCapture.result.ok, json(mismatchedCapture)).toBe(false);
-        if (!mismatchedCapture.result.ok)
-          expect(mismatchedCapture.result.message).toContain(
-            "The retained schedule authority belongs to another automation.",
-          );
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.merge(NodeServices.layer, layerFixtureHostServices),
-          FetchHttpClient.layer,
-        ),
-      ),
-    ),
-);
-
-it.live(
   "issue1147: editing a linked schedule succeeds after a creating or editing thread is archived without widening authority",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const a = yield* makeNode(
-          descriptorOf("issue1147-source-a", "Source A", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const c = yield* makeNode(
-          descriptorOf("issue1147-source-c", "Source C", { peerAuthority: 1 }),
-          "disk",
-          { productionKernel: true, attachmentRequests: true },
-        );
-        const b = yield* makeNode(
-          descriptorOf("issue1147-destination", "Destination", { peerAuthority: 1 }),
-          "disk",
-          {
-            productionKernel: true,
-            attachmentRequests: true,
-            manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
-          },
-        );
+        const a = yield* makeNode(descriptorOf("issue1147-source-a", "Source A"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
+        const c = yield* makeNode(descriptorOf("issue1147-source-c", "Source C"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+        });
+        const b = yield* makeNode(descriptorOf("issue1147-destination", "Destination"), "disk", {
+          productionKernel: true,
+          attachmentRequests: true,
+          manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
+        });
         yield* linkTo(a.links, b, "full-access");
         yield* linkTo(c.links, b, "full-access");
         const parentA = ThreadId.make("issue1147-parent-a");
@@ -2799,13 +2193,6 @@ it.live(
           });
           expect(enrolled.isError, json(enrolled)).not.toBe(true);
         }
-        // Creator link A has no preview capability; editor link C has preview enabled.
-        for (const grant of yield* b.authority.grants)
-          yield* b.authority.setGrant({
-            ...grant,
-            resourceScope: "environment-resources",
-            preview: grant.environmentId === c.environmentId,
-          });
 
         const run1A = (yield* a.threads.getThreadShell(parentA))!.activeRunId!;
         const created = yield* nativeCall(a, parentA, "schedule_task", {

@@ -101,8 +101,6 @@ const RPC_AGGREGATES = {
   [WS_METHODS.remoteTaskRequest]: "orchestration",
   [WS_METHODS.remoteTaskRequestRead]: "orchestration",
   [WS_METHODS.remoteTaskStop]: "orchestration",
-  [WS_METHODS.peerGrantsList]: "peerLinks",
-  [WS_METHODS.peerGrantsUpdate]: "peerLinks",
   [WS_METHODS.peerLinksList]: "peerLinks",
   [WS_METHODS.peerLinksNames]: "peerLinks",
   [WS_METHODS.peerLinksLink]: "peerLinks",

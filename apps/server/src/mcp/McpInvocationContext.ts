@@ -45,7 +45,6 @@ export interface McpThreadCaller {
   readonly voiceCall?: boolean;
   /**
    * Server-internal authenticated session id backing an active Promachos voice call.
-   * Used by PeerAuthority to bind idle voice-thread peer forwards to the live revocable session.
    */
   readonly voiceSessionId?: string;
 }
@@ -99,6 +98,8 @@ export const LINK_EXPIRES_AT_HEADER = "t3-link-expires-at";
  * it. Read only from a linked client.
  */
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
+export const SOURCE_ENVIRONMENT_HEADER = "t3-source-environment-id";
+export const LINK_GENERATION_HEADER = "t3-link-generation";
 export const SECRET_ORIGIN_HEADER = "t3-secret-origin";
 export const REQUEST_OWNER_HEADER = "t3-request-owner";
 export const TASK_ID_HEADER = "t3-task-id";
@@ -179,10 +180,7 @@ export const applyRuntimeModeCeiling = (
 
 /** Thread callers default to their own thread; client callers need thread for tools that act as the caller. */
 /** Intersect mode ceilings without inventing a caller or credential. */
-export const intersectModes = (
-  approved: ClientModes,
-  asked: ClientModes | undefined,
-): ClientModes =>
+const intersectModes = (approved: ClientModes, asked: ClientModes | undefined): ClientModes =>
   asked === undefined
     ? approved
     : {
@@ -207,24 +205,12 @@ export interface McpInvocationScope {
     readonly environmentId: EnvironmentId;
     readonly generation: string;
     readonly credentialIdentity: string;
-    readonly restricted?: boolean;
   };
   readonly requestOwner?: { readonly namespace: string; readonly generation: string };
   readonly requestGeneration?: string;
   readonly taskId?: import("@t3tools/contracts").NodeId;
   readonly questionCursor?: string | undefined;
   readonly bareToolNames?: ReadonlyArray<string>;
-  /** Frozen migration ceiling for pre-protocol linked work, without invented remote provenance. */
-  readonly legacyPeerCeiling?: import("@t3tools/contracts").PeerCeiling;
-  /** Server-verified durable authority, absent for legacy and ordinary local callers. */
-  readonly authority?: import("../peer/PeerAuthority.ts").Authority & {
-    readonly callerRunId?: import("@t3tools/contracts").RunId | null;
-  };
-  /**
-   * Server-verified active owner run id pinned for local device tool invocations
-   * on a peer-created thread. Never set from external headers or tool params.
-   */
-  readonly ownerDeviceRunId?: import("@t3tools/contracts").RunId;
   readonly environmentId: EnvironmentId;
   readonly capabilities: ReadonlySet<McpCapability>;
   readonly issuedAt: number;

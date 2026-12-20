@@ -15,7 +15,6 @@ import {
   PreviewStreamInput,
   WS_METHODS,
   type PreviewViewerAccess,
-  type PeerAuthorityEnvelope,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -45,7 +44,7 @@ import { requestUrl } from "../requestUrl.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
+import { viewerAccess } from "../assets/LinkedResourceAccess.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -78,7 +77,6 @@ type PreviewViewerBinding = {
       readonly type: "outgoing";
       readonly origin: string;
       access: PreviewViewerAccess;
-      readonly envelope: PeerAuthorityEnvelope;
     }
 );
 const viewerRefused = (message: string) =>
@@ -144,7 +142,7 @@ export const layerViewers = Layer.effect(
     const environment = yield* ServerEnvironment.ServerEnvironment;
     const here = yield* environment.getEnvironmentId;
     const browser = yield* Effect.serviceOption(ServerBrowser.ServerBrowser);
-    const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
+    const access = yield* viewerAccess;
     const peers = yield* Effect.serviceOption(PeerMcpClient.PeerMcpClient);
     const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
     const nativeSessions = yield* AuthSessions.AuthSessionRepository;
@@ -254,7 +252,7 @@ export const layerViewers = Layer.effect(
         (scope !== undefined &&
           (binding.type !== "incoming" ||
             scope.peer?.generation !== binding.scope.peer?.generation ||
-            scope.authority?.id !== binding.scope.authority?.id))
+            scope.peer?.environmentId !== binding.scope.peer?.environmentId))
       )
         return yield* viewerRefused("The exact original browser viewer cannot be renewed.");
       const check = Effect.gen(function* () {
@@ -264,12 +262,8 @@ export const layerViewers = Layer.effect(
           yield* binding.authorize.pipe(
             Effect.mapError(() => viewerRefused("The original native client was retired.")),
           );
-        else {
-          if (Option.isNone(authority)) return yield* viewerUnsupported();
-          if (binding.type === "incoming")
-            yield* authority.value.recheckPreviewViewer(binding.scope, binding.input);
-          else yield* authority.value.checkRecord(binding.envelope.recordId);
-        }
+        else if (binding.type === "incoming") yield* access.incoming(binding.scope, binding.input);
+        else yield* access.outgoing(binding.input, binding.generation);
         if (binding.type !== "outgoing") yield* resource(binding.input);
       });
       yield* check;
@@ -278,7 +272,7 @@ export const layerViewers = Layer.effect(
           return yield* viewerUnsupported();
         const remote = yield* peers.value.openPreviewViewer({
           request: { ...binding.input, viewerId: binding.access.viewerId },
-          authority: binding.envelope,
+          generation: binding.generation,
         });
         yield* check;
         if (remote.access.viewerId !== binding.access.viewerId || remote.origin !== binding.origin)
@@ -340,7 +334,6 @@ export const layerViewers = Layer.effect(
           });
         }
         if (
-          Option.isNone(authority) ||
           Option.isNone(peers) ||
           Option.isNone(links) ||
           peers.value.openPreviewViewer === undefined
@@ -351,38 +344,33 @@ export const layerViewers = Layer.effect(
           .pipe(Effect.mapError(() => viewerRefused("The browser environment is not linked.")));
         if (Option.isNone(link))
           return yield* viewerRefused("The browser environment is not linked.");
-        const envelope = yield* authority.value.preparePreviewViewer(
-          session.sessionId,
-          input.resource.environmentId,
-          link.value.launchIdentity,
-          input,
-        );
+        const generation = link.value.launchIdentity;
         const remote = yield* peers.value.openPreviewViewer({
           request: input,
-          authority: envelope,
+          generation,
         });
         const binding: PreviewViewerBinding = {
           type: "outgoing",
           input,
-          generation: envelope.generation,
-          envelope,
+          generation,
           ...remote,
         };
-        return yield* authority.value.checkRecord(envelope.recordId).pipe(
+        return yield* access.outgoing(input, generation).pipe(
           Effect.andThen(issue(session.sessionId, binding)),
           Effect.onError(() => closeRemote(binding).pipe(Effect.asVoid)),
         );
       }),
       accept: Effect.fn("ServerBrowserStream.accept")(function* (scope, input) {
-        if (Option.isNone(authority) || scope.client?.linked !== true || scope.peer === undefined)
-          return yield* viewerRefused(
-            "Browser viewing needs its original authenticated peer authority.",
-          );
+        if (
+          scope.client?.linked !== true ||
+          scope.peer === undefined ||
+          input.resource.environmentId !== here
+        )
+          return yield* viewerRefused("Browser viewing needs an authenticated peer link.");
         if (input.viewerId !== undefined)
           return yield* renew(AuthSessionId.make(scope.client.sessionId), input, scope);
-        yield* authority.value.recheckPreviewViewer(scope, input);
+        yield* access.incoming(scope, input);
         yield* resource(input);
-        yield* authority.value.recheckPreviewViewer(scope, input);
         return yield* issue(AuthSessionId.make(scope.client.sessionId), {
           type: "incoming",
           input,
@@ -416,14 +404,12 @@ export const layerViewers = Layer.effect(
           yield* resource(input);
           return { type: "local" as const };
         }
-        if (Option.isNone(authority)) return yield* viewerUnsupported();
         if (binding.type === "incoming") {
-          yield* authority.value.recheckPreviewViewer(binding.scope, input);
+          yield* access.incoming(binding.scope, input);
           yield* resource(input);
-          yield* authority.value.recheckPreviewViewer(binding.scope, input);
           return { type: "local" as const };
         }
-        yield* authority.value.checkRecord(binding.envelope.recordId);
+        yield* access.outgoing(binding.input, binding.generation);
         return { type: "peer" as const, origin: binding.origin, ticket: binding.access.ticket };
       }),
     });

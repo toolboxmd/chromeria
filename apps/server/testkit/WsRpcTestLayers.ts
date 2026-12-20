@@ -125,7 +125,6 @@ import * as DeviceHubProxy from "../src/device/DeviceHubProxy.ts";
 import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
 import * as IssueLinks from "../src/issueLinks/IssueLinks.ts";
 import * as ForkIssueService from "../src/issues/IssueService.ts";
-import * as PeerAuthority from "../src/peer/PeerAuthority.ts";
 import * as PendingRequestService from "../src/childThreads/PendingRequestService.ts";
 import * as ServerBrowserStream from "../src/preview/ServerBrowserStream.ts";
 import * as RemoteDelegation from "../src/peer/RemoteDelegation.ts";
@@ -1403,7 +1402,6 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
   Layer.mock(GitVcsDriver.GitVcsDriver)({}),
   Layer.mock(IssueLinks.IssueLinks)({}),
   Layer.mock(ForkIssueService.IssueService)({}),
-  Layer.mock(PeerAuthority.PeerAuthority)({}),
   Layer.mock(PendingRequestService.PendingRequests)({}),
   Layer.mock(ServerBrowserStream.PreviewViewers)({}),
   Layer.mock(RemoteDelegation.RemoteDelegation)({}),

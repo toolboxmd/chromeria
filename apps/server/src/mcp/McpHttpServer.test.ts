@@ -1380,11 +1380,12 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
         { disableListenLog: true, disableLogger: true },
       ).pipe(Layer.build);
       const httpClient = yield* HttpClient.HttpClient;
-      const initialize = (authorization?: string) =>
+      const initialize = (authorization?: string, metadata: Record<string, string> = {}) =>
         httpClient.post("/mcp", {
           headers: {
             accept: "application/json, text/event-stream",
             ...(authorization === undefined ? {} : { authorization }),
+            ...metadata,
           },
           body: HttpBody.text(
             `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcp-header-test","version":"1.0.0"}}}`,
@@ -1400,6 +1401,17 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
           const response = yield* initialize(`${scheme} ${token}`);
           expect.soft(response.status, `${kind} ${scheme}`).toBe(200);
         }
+      }
+      for (const token of [providerToken, oauth.token]) {
+        const response = yield* initialize(`Bearer ${token}`, {
+          "t3-source-environment-id": "another-environment",
+          "t3-link-generation": "generation",
+          "t3-request-owner": JSON.stringify({
+            namespace: "source",
+            generation: "local:generation",
+          }),
+        });
+        expect(response.status).toBe(403);
       }
       messages.length = 0;
       for (const [authorization, reason] of [

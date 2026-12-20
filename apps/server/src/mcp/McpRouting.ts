@@ -1,7 +1,5 @@
 import { peerRequestOwner } from "./requestIdentity.ts";
 import * as RemoteSecretRelay from "../secrets/RemoteSecretRelay.ts";
-import { interactiveAuthority } from "../peer/PeerAuthorityRecord.ts";
-import { PeerDispatchAuthority } from "../peer/peerEffectAuthority.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -11,8 +9,8 @@ import {
   OrchestratorMcpDelegateTaskInput,
   PeerCapability,
   ThreadId,
-  isPeerCapability,
   peerCapabilities,
+  isPeerCapability,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -25,7 +23,6 @@ import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as Invocation from "./McpInvocationContext.ts";
 import * as Registry from "./McpSessionRegistry.ts";
-import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import { assertSameLink } from "./linkOrigin.ts";
 import { assertTargetWithinLimits, unavailable } from "./threadAccess.ts";
 import * as RequestReceipts from "./McpRequestReceipts.ts";
@@ -60,7 +57,6 @@ export const fields = {
 
 export const parameters = <F extends Schema.Struct.Fields>(schema: Schema.Struct<F>) =>
   Schema.Struct({
-    // Retain existing field order for legacy authority digests, then add defaults.
     ...schema.fields,
     clientRequestId: Schema.optional(
       clientRequestIdSchema.annotate({
@@ -96,11 +92,7 @@ export const isRemote = (params: unknown, scope: Invocation.McpInvocationScope) 
 const denied = (message: string) =>
   new OrchestratorMcpFailure({ code: "capability_denied", message });
 
-/**
- * A linked session may act in its own live destination thread, using an existing
- * credential's capability grants. The link ceiling is checked before borrowing
- * that scope; its modes must be at least the thread's, so no scope gains access.
- */
+/** Idle destination resources have no provider credential. A live one can further narrow access. */
 export const withContext: <A, E, R>(
   params: unknown,
   here: Effect.Effect<A, E, R>,
@@ -125,78 +117,18 @@ export const withContext: <A, E, R>(
       invocation.value.client === undefined &&
       currentTool !== undefined
     ) {
-      const owner = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-      if (Option.isSome(owner)) {
-        const scope = invocation.value;
-        const threadId = invocation.value.thread.threadId;
-        const current = yield* owner.value.forThread(threadId);
-        const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
-        const generation =
-          current === undefined && Option.isSome(threads)
-            ? (yield* threads.value.getThreadShell(threadId).pipe(Effect.mapError(unavailable)))
-                ?.linkOrigin?.requestGeneration
-            : undefined;
-        if (
-          current !== undefined &&
-          capabilityFor(currentTool.name) === "device" &&
-          !isRemote(params, scope)
-        ) {
-          yield* owner.value.recheckInvocation(
-            { ...scope, thread: invocation.value.thread, authority: current },
-            "device",
-            threadId,
-          );
-        }
-        const legacy =
-          current === undefined ? yield* owner.value.legacyCeiling(threadId) : undefined;
-        const {
-          authority: _oldAuthority,
-          legacyPeerCeiling: _oldLegacy,
-          ownerDeviceRunId: _oldOwnerDeviceRunId,
-          ...credential
-        } = scope;
-        const ceiling = current?.ceiling ?? legacy;
-        invocation = Option.some({
-          ...credential,
-          ...(generation === undefined ? {} : { requestGeneration: generation }),
-          ...(current === undefined ? {} : { authority: current }),
-          ...(legacy === undefined ? {} : { legacyPeerCeiling: legacy }),
-          capabilities:
-            ceiling === undefined
-              ? scope.capabilities
-              : new Set(
-                  [...scope.capabilities].filter(
-                    (capability) =>
-                      isPeerCapability(capability) && ceiling.capabilities.includes(capability),
-                  ),
-                ),
-        });
-      } else if (
-        invocation.value.authority !== undefined ||
-        invocation.value.legacyPeerCeiling !== undefined ||
-        invocation.value.ownerDeviceRunId !== undefined
-      )
-        return yield* unavailable();
+      const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+      if (Option.isSome(threads)) {
+        const generation = (yield* threads.value
+          .getThreadShell(invocation.value.thread.threadId)
+          .pipe(Effect.mapError(unavailable)))?.linkOrigin?.requestGeneration;
+        if (generation !== undefined)
+          invocation = Option.some({ ...invocation.value, requestGeneration: generation });
+      }
     }
     const execution = Option.isSome(invocation)
-      ? here.pipe(
-          Effect.provideService(PeerDispatchAuthority, invocation.value.authority?.id),
-          Effect.provideService(Invocation.McpInvocationContext, invocation.value),
-        )
+      ? here.pipe(Effect.provideService(Invocation.McpInvocationContext, invocation.value))
       : here;
-    if (
-      Option.isSome(invocation) &&
-      invocation.value.client?.linked === true &&
-      invocation.value.authority !== undefined &&
-      currentTool !== undefined
-    ) {
-      const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-      if (Option.isNone(authority)) return yield* unavailable();
-      const wire = interactiveAuthority(invocation.value.authority);
-      if (wire === undefined)
-        return yield* denied("A linked call requires its original interactive authority.");
-      yield* authority.value.checkPayload(wire, currentTool.name, params);
-    }
     const decoded = target(params);
     if (Option.isNone(decoded) || decoded.value.contextThreadId === undefined)
       return yield* execution;
@@ -220,75 +152,44 @@ export const withContext: <A, E, R>(
     if (shell === null || shell.deletedAt !== null)
       return yield* denied("The destination thread was not found.");
     yield* assertSameLink({ scope, caller: undefined }, shell);
-    yield* assertTargetWithinLimits(
-      Invocation.intersectModes(
-        Invocation.clientModeCeiling(scope.client),
-        scope.authority?.ceiling,
-      ),
-      shell,
-    );
-    if (scope.authority !== undefined || scope.peer !== undefined) {
-      const capabilities = new Set(
-        scope.authority?.ceiling.capabilities ?? decoded.value.contextCapabilities ?? [],
-      );
-      if (scope.authority === undefined) {
-        const owner = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-        if (Option.isNone(owner)) return yield* unavailable();
-        const grant = yield* owner.value.linkGrant(scope.client.sessionId);
-        if (!grant.preview) capabilities.delete("preview");
-        if (!grant.device) capabilities.delete("device");
-        if (
-          grant.resourceScope === "created-work" &&
-          shell.linkOrigin?.sessionId !== scope.client.sessionId
-        )
-          return yield* denied("The destination is outside this link's resource scope.");
-      }
-      const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
-      if (Option.isSome(settings)) {
-        const current = yield* settings.value.getSettings.pipe(
-          Effect.mapError(() => denied("Destination agent access settings are unavailable.")),
-        );
-        const effective = resolveProjectSettings(current, shell.projectId).settings;
-        if (!effective.enableAgentBrowserAccess) capabilities.delete("preview");
-        if (!effective.enableAgentDeviceAccess) capabilities.delete("device");
-      }
-      const bound: Invocation.McpInvocationScope = {
-        ...scope,
-        thread: {
-          threadId: shell.id,
-          providerSessionId: `peer:${scope.authority?.id ?? scope.client.sessionId}`,
-          providerInstanceId: shell.providerInstanceId,
-        },
-        capabilities,
-      };
-      return yield* here.pipe(
-        Effect.provideService(PeerDispatchAuthority, scope.authority?.id),
-        Effect.provideService(Invocation.McpInvocationContext, bound),
-      );
-    }
-    if (Option.isNone(registry)) return yield* unavailable();
-    const credential = yield* registry.value.scopeForThread(shell.id);
-    if (credential === undefined)
+    yield* assertTargetWithinLimits(Invocation.clientModeCeiling(scope.client), shell);
+    const credential = Option.isSome(registry)
+      ? yield* registry.value.scopeForThread(shell.id)
+      : undefined;
+    if (credential === undefined && scope.peer === undefined)
       return yield* denied("The destination thread has no live MCP credential.");
     const allowed = new Set(decoded.value.contextCapabilities ?? []);
+    const capabilities =
+      credential === undefined
+        ? allowed
+        : new Set(
+            [...credential.capabilities].filter(
+              (capability) => isPeerCapability(capability) && allowed.has(capability),
+            ),
+          );
+    const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+    if (Option.isSome(settings)) {
+      const current = yield* settings.value.getSettings.pipe(
+        Effect.mapError(() => denied("Destination agent access settings are unavailable.")),
+      );
+      const effective = resolveProjectSettings(current, shell.projectId).settings;
+      if (!effective.enableAgentBrowserAccess) capabilities.delete("preview");
+      if (!effective.enableAgentDeviceAccess) capabilities.delete("device");
+    }
     const bound: Invocation.McpInvocationScope = {
-      ...credential,
-      requestNamespace: scope.requestNamespace,
-      client: scope.client,
-      capabilities: new Set(
-        [...credential.capabilities].filter(
-          (capability) => isPeerCapability(capability) && allowed.has(capability),
-        ),
-      ),
+      ...scope,
+      thread:
+        scope.peer === undefined && credential !== undefined
+          ? credential.thread
+          : {
+              threadId: shell.id,
+              providerSessionId: `peer:${scope.client.sessionId}`,
+              providerInstanceId: shell.providerInstanceId,
+            },
+      capabilities,
     };
     return yield* here.pipe(Effect.provideService(Invocation.McpInvocationContext, bound));
   },
-  (effect) =>
-    Effect.flatMap(Effect.serviceOption(PeerAuthority.PeerAuthority), (owner) =>
-      Option.isSome(owner) && owner.value.withVerificationCache !== undefined
-        ? owner.value.withVerificationCache(effect)
-        : effect,
-    ),
 );
 
 const capabilityFor = (name: string): Invocation.McpCapability | undefined =>
@@ -436,12 +337,7 @@ export const invoke: <P, A, E, R>(
   const effect = yield* CurrentEffect;
   const scope = yield* Effect.serviceOption(Invocation.McpInvocationContext);
   const receipts = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
-  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
-  const clearCache = <B, Err, Env>(eff: Effect.Effect<B, Err, Env>) =>
-    Option.isSome(authority) && authority.value.withoutVerificationCache !== undefined
-      ? authority.value.withoutVerificationCache(eff)
-      : eff;
-  const run = clearCache(invokeRouted(params, handle)).pipe(
+  const run = invokeRouted(params, handle).pipe(
     Effect.provideService(
       RequestReceipts.CurrentOperation,
       tool !== undefined &&

@@ -2,7 +2,7 @@ import { RemoteSecretDestination } from "./remoteSecret.ts";
 import { ThreadTools, ThreadToolsRequest } from "./threadTools.ts";
 import { NativeInputEvidence, NativeExecutionSegment, UsageClosure } from "./nativeExecution.ts";
 import { PeerTaskObservation, PeerTaskResult, PeerTaskSnapshot, PeerTaskStop } from "./peerTask.ts";
-import { PeerCeiling } from "./peerAuthority.ts";
+import { PeerCapability } from "./environment.ts";
 import { BareLaunchRequest, ThreadBare, BareReceipt } from "./bareLaunch.ts";
 import { VoiceCallReceipt } from "./promachosVoice.ts";
 import { PrismLane, StoredPrismRole } from "./prism.ts";
@@ -1335,7 +1335,7 @@ export const OrchestrationV2RemoteTaskLaunch = Schema.Struct({
   /** Nonsecret grant-generation identity; relinking must not create a replacement child. */
   linkIdentity: Schema.String,
   /** Accepted origin ceiling; absent legacy launches retain orchestration only. */
-  capabilities: Schema.optional(PeerCeiling.fields.capabilities),
+  capabilities: Schema.optional(Schema.Array(PeerCapability)),
   projectId: ProjectId,
   title: Schema.String,
   modelSelection: Schema.optional(ModelSelection),
