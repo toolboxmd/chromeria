@@ -26978,5 +26978,44 @@
   "6db56aa2cb6f2b33": "Ocorreu um erro na conexão de voz.",
   "a4a1a04f16fcc710": "Chamada de voz desconectada.",
   "08678f2a9f2e857d": "A chamada de voz terminou porque outro aplicativo assumiu o foco de áudio.",
-  "5602d61816870977": "Sem resposta"
+  "5602d61816870977": "Sem resposta",
+  "d5b14dce4da94d53": "Fácil",
+  "1385dbf1d12edecf": "Médio",
+  "d64e5b49472ca8b1": "Difícil",
+  "46d3a85bb2d94ae0": "IU",
+  "4b18ae8c3e97d843": "Planejador",
+  "a1aa0b61d8602452": "Pesquisador",
+  "5862fe33b9c69fec": "Auditor",
+  "12f1369dc48dfd0c": "Designer",
+  "4561b63a09a33832": "Executor",
+  "f7a3549e4cee0e5a": "Redator",
+  "5bf087f4b4b88b08": "Uso do computador",
+  "2333207c07960d16": "Crítico",
+  "cf06c96c7cb99efb": "Revisor",
+  "fa1508cc31f229d6": "Juiz",
+  "5ef98c7efcbb39c1": "Promachos",
+  "056b5ce06386d98b": [
+    "Prism · ",
+    [
+      "role"
+    ]
+  ],
+  "7ec0be74c1f37187": [
+    "Prism · ",
+    [
+      "role"
+    ],
+    " (",
+    [
+      "lane"
+    ],
+    ")"
+  ],
+  "6a0657b7b597bb93": "Função do Prism não salva",
+  "5f70414139e892f2": "Este ambiente executa uma versão mais antiga do Chromeria, então a tarefa usa um modelo fixo. Atualize-o para executar tarefas pelo Prism.",
+  "7bc652fc5773882e": "Modelo fixo",
+  "e5ea45c06a4f367d": "Função do Prism",
+  "36295887495040a7": "Faixa do Worker",
+  "5fb2d5d33f45dcc0": "O Prism escolhe o modelo de cada execução no kit desta função, ou o modelo padrão do ambiente enquanto o kit estiver vazio.",
+  "dd1d62eb926c93bc": "O Prism escolhe o modelo de cada execução no kit desta função. As execuções falham enquanto o kit estiver vazio."
 }

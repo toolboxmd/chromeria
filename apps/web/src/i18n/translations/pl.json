@@ -49728,5 +49728,45 @@
     ]
   ],
   "3419832a5c4a7173": "The map is only available for a GitHub project on a server that reads it.",
-  "5602d61816870977": "Brak odpowiedzi"
+  "5602d61816870977": "Brak odpowiedzi",
+  "d5b14dce4da94d53": "Łatwy",
+  "1385dbf1d12edecf": "Średni",
+  "d64e5b49472ca8b1": "Trudny",
+  "46d3a85bb2d94ae0": "UI",
+  "4b18ae8c3e97d843": "Planista",
+  "a1aa0b61d8602452": "Badacz",
+  "5862fe33b9c69fec": "Audytor",
+  "12f1369dc48dfd0c": "Projektant",
+  "4561b63a09a33832": "Wykonawca",
+  "f7a3549e4cee0e5a": "Redaktor",
+  "5bf087f4b4b88b08": "Sterowanie komputerem",
+  "2333207c07960d16": "Krytyk",
+  "cf06c96c7cb99efb": "Recenzent",
+  "fa1508cc31f229d6": "Sędzia",
+  "5ef98c7efcbb39c1": "Promachos",
+  "056b5ce06386d98b": [
+    "Prism · ",
+    [
+      "role"
+    ]
+  ],
+  "7ec0be74c1f37187": [
+    "Prism · ",
+    [
+      "role"
+    ],
+    " (",
+    [
+      "lane"
+    ],
+    ")"
+  ],
+  "41baeca79074c7f9": "Wybór modelu",
+  "e5ea45c06a4f367d": "Rola Prism",
+  "36295887495040a7": "Tor workera",
+  "5fb2d5d33f45dcc0": "Prism wybiera model każdego uruchomienia z zestawu tej roli, a gdy zestaw jest pusty, używa domyślnego modelu środowiska.",
+  "dd1d62eb926c93bc": "Prism wybiera model każdego uruchomienia z zestawu tej roli. Gdy zestaw jest pusty, uruchomienia kończą się błędem.",
+  "8415c1dc0b258a4c": "Stały model",
+  "6a0657b7b597bb93": "Nie zapisano roli Prism",
+  "5f70414139e892f2": "To środowisko działa na starszej wersji Chromeria, więc zadanie używa stałego modelu. Zaktualizuj je, aby uruchamiać zadania przez Prism."
 }

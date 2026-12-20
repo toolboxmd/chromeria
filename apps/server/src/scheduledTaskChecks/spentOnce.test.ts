@@ -25,7 +25,7 @@ const rows: ReadonlyArray<{
   readonly lastRunAt?: string | null;
   readonly enabled?: number;
   readonly next?: string;
-  readonly check?: "agent" | "command";
+  readonly check?: "agent" | "command" | "role" | "history" | "corrupt";
   readonly removed: boolean;
 }> = [
   { id: "spent-at", schedule: at(spentAt), removed: true },
@@ -55,7 +55,9 @@ const rows: ReadonlyArray<{
   },
   { id: "due", schedule: at(spentAt), next: "2026-10-09T10:00:00.000Z", removed: false },
   { id: "run-early", schedule: at("2026-10-08T11:00:00Z"), removed: false },
-  ...(["agent", "command"] as const).map((check) => ({
+  { id: "role", schedule: at(spentAt), check: "role", removed: true },
+  { id: "role-wrapped", schedule: wrap(at(spentAt)), check: "role", removed: true },
+  ...(["agent", "command", "history", "corrupt"] as const).map((check) => ({
     id: `checked-${check}`,
     schedule: at(spentAt),
     check,
@@ -102,14 +104,74 @@ it.effect("completion removes exactly the spent one-time tasks of every form", (
         last_run_error: null,
         run_count: 1,
       })}`;
-      if (row.check !== undefined)
+      if (row.check !== undefined) {
+        const state = {
+          version: 1,
+          taskId: row.id,
+          revision: 1,
+          kind: row.check === "command" ? "command" : "agent",
+          command: row.check === "command" ? "echo ok" : null,
+          role: row.check === "role" ? "worker" : null,
+          lane: null,
+          runs:
+            row.check === "history"
+              ? [
+                  {
+                    id: "imported",
+                    slot: RAN,
+                    checkVersion: null,
+                    threadId: null,
+                    checkCwd: null,
+                    stage: "done",
+                    attempt: 1,
+                    retryAt: null,
+                    hasWork: false,
+                    sends: [],
+                    error: null,
+                    check: null,
+                    imported: { from: "v1", status: "done" },
+                  },
+                ]
+              : [],
+          failureStreak: 0,
+          lastError: null,
+          lastSuccessfulRunId: null,
+          checks:
+            row.check === "agent"
+              ? [
+                  {
+                    version: 1,
+                    command: "test -f done",
+                    actor: "agent",
+                    reason: "done",
+                    createdAt: RAN,
+                    revertedFrom: null,
+                  },
+                ]
+              : [],
+        };
+        const json =
+          row.id === "role-wrapped"
+            ? {
+                version: "destination-automation-v1",
+                state: { ...state, automationCertificateId: "c" },
+              }
+            : state;
         yield* sql`INSERT INTO fork_scheduled_task_checks (task_id, revision, state_json)
-          VALUES (${row.id}, 1, ${JSON.stringify({ taskId: row.id, kind: row.check })})`;
+          VALUES (${row.id}, 1, ${row.check === "corrupt" ? "broken" : JSON.stringify(json)})`;
+      }
     }
     for (const row of rows) {
       const removed = yield* deleteSpentOnceTask(ScheduledTaskId.make(row.id), RAN);
       assert.equal(removed, row.removed, row.id);
     }
+    const kept = yield* sql<{
+      task_id: string;
+    }>`SELECT task_id FROM fork_scheduled_task_checks ORDER BY task_id`;
+    assert.deepEqual(
+      kept.map((row) => row.task_id),
+      ["checked-agent", "checked-command", "checked-corrupt", "checked-history"],
+    );
     const left = yield* sql<{ task_id: string }>`SELECT task_id FROM scheduled_tasks`;
     assert.deepEqual(
       left.map((row) => row.task_id).toSorted(),

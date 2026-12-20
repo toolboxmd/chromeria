@@ -26849,5 +26849,44 @@
   "6db56aa2cb6f2b33": "La connexion vocale a rencontré une erreur.",
   "a4a1a04f16fcc710": "Appel vocal déconnecté.",
   "08678f2a9f2e857d": "L’appel vocal s’est terminé car une autre application a pris le focus audio.",
-  "5602d61816870977": "Aucune réponse"
+  "5602d61816870977": "Aucune réponse",
+  "d5b14dce4da94d53": "Facile",
+  "1385dbf1d12edecf": "Moyen",
+  "d64e5b49472ca8b1": "Difficile",
+  "46d3a85bb2d94ae0": "IU",
+  "4b18ae8c3e97d843": "Planificateur",
+  "a1aa0b61d8602452": "Chercheur",
+  "5862fe33b9c69fec": "Auditeur",
+  "12f1369dc48dfd0c": "Concepteur",
+  "4561b63a09a33832": "Exécutant",
+  "f7a3549e4cee0e5a": "Rédacteur",
+  "5bf087f4b4b88b08": "Contrôle de l’ordinateur",
+  "2333207c07960d16": "Critique",
+  "cf06c96c7cb99efb": "Relecteur",
+  "fa1508cc31f229d6": "Juge",
+  "5ef98c7efcbb39c1": "Promachos",
+  "056b5ce06386d98b": [
+    "Prism · ",
+    [
+      "role"
+    ]
+  ],
+  "7ec0be74c1f37187": [
+    "Prism · ",
+    [
+      "role"
+    ],
+    " (",
+    [
+      "lane"
+    ],
+    ")"
+  ],
+  "6a0657b7b597bb93": "Rôle Prism non enregistré",
+  "5f70414139e892f2": "Cet environnement exécute une ancienne version de Chromeria : la tâche utilise donc un modèle fixe. Mettez-le à jour pour exécuter les tâches via Prism.",
+  "7bc652fc5773882e": "Modèle fixe",
+  "e5ea45c06a4f367d": "Rôle Prism",
+  "36295887495040a7": "Voie de l'exécutant",
+  "5fb2d5d33f45dcc0": "Prism choisit le modèle de chaque exécution dans le kit de ce rôle, ou le modèle par défaut de l'environnement tant que le kit est vide.",
+  "dd1d62eb926c93bc": "Prism choisit le modèle de chaque exécution dans le kit de ce rôle. Les exécutions échouent tant que le kit est vide."
 }

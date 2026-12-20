@@ -217,7 +217,7 @@ const harness = (
         actorThreadId,
       });
     // Fires act only on a task that still matches upstream's row, so each one is stored.
-    const decide = (trigger: "scheduled" | "manual", at = NOW, current = task()) =>
+    const decide = (trigger: "scheduled" | "manual" | "webhook", at = NOW, current = task()) =>
       storeRow(current).pipe(
         Effect.andThen(runs.decide({ task: current, trigger, startedAt: DateTime.makeUnsafe(at) })),
       );
@@ -296,7 +296,7 @@ const exhaust = (h: Effect.Success<ReturnType<typeof harness>>) =>
     assert.equal((yield* h.state()).runs[0]?.attempt, 6);
   });
 
-it.effect("creation refuses a check that already passes, and webhook tasks", () =>
+it.effect("creation refuses a passing check and webhooks with checks or commands", () =>
   Effect.gen(function* () {
     const h = yield* harness();
     h.pass(true);
@@ -306,19 +306,21 @@ it.effect("creation refuses a check that already passes, and webhook tasks", () 
     assert.isTrue(Exit.isFailure(passing));
     assert.include(String(passing), "already passes");
     assert.isNull(yield* readCheckState(taskId));
-    const webhook = yield* Effect.exit(
-      h.runs.save({
-        taskId,
-        projectId: ProjectId.make("project"),
-        threadId,
-        schedule: { type: "webhook" },
-        fields: { checkCommand: "x", checkReason: "y" },
-        actor: "a",
-        actorThreadId: null,
-      }),
-    );
-    assert.isTrue(Exit.isFailure(webhook));
-    assert.include(String(webhook), "Webhook tasks");
+    for (const fields of [{ checkCommand: "x", checkReason: "y" }, { command: "x" }]) {
+      const webhook = yield* Effect.exit(
+        h.runs.save({
+          taskId,
+          projectId: ProjectId.make("project"),
+          threadId,
+          schedule: { type: "webhook" },
+          fields,
+          actor: "a",
+          actorThreadId: null,
+        }),
+      );
+      assert.isTrue(Exit.isFailure(webhook));
+      assert.include(String(webhook), "Webhook tasks");
+    }
     h.pass(false);
     yield* h.save({ checkCommand: "test -f done", checkReason: "done file", role: "planner" });
     const stored = yield* h.state();
@@ -588,6 +590,10 @@ it.effect("a role needs no outcome check, until the task gets one", () =>
       _tag: "upstream",
       role: { modelSelection: { ...selection, model: "picked-model" } },
     });
+    assert.deepEqual(yield* h.decide("webhook", NOW, launched), {
+      _tag: "upstream",
+      role: { modelSelection: { ...selection, model: "picked-model" } },
+    });
     assert.deepEqual((yield* h.state()).runs, []);
     // Its first check is tested like any new one, and judges the runs after it.
     h.pass(true);
@@ -626,14 +632,32 @@ it.effect("a ui-lane or unchecked task without a role runs as a worker, so Prism
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("moving a task without a role to the ui lane makes it a worker", () =>
+it.effect("role edits retain a worker lane only while the task stays a worker", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
     const h = yield* harness();
     yield* h.save({ checkCommand: "check", checkReason: "outcome" }, null, null);
     assert.isNull((yield* h.state()).role);
+    yield* h.save({ lane: "hard" }, null, null);
+    yield* h.save({ role: "worker" }, null, null);
+    assert.equal((yield* h.state()).lane, "hard");
+    yield* h.save({ role: "planner" });
+    assert.isNull((yield* h.state()).lane);
+    for (const fields of [
+      { lane: "easy" },
+      { role: "writer", lane: "easy" },
+      { role: null, lane: "ui" },
+    ]) {
+      assert.include((yield* Effect.flip(h.save(fields))).message, "lane only applies");
+    }
+    yield* h.save({ role: "worker" });
+    assert.equal((yield* h.state()).lane, "medium");
     yield* h.save({ lane: "ui" }, null, null);
     assert.equal((yield* h.state()).role, "worker");
+    yield* h.save({ role: null });
+    assert.isNull((yield* h.state()).role);
+    assert.isNull((yield* h.state()).lane);
+    assert.lengthOf((yield* h.state()).checks, 1);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 

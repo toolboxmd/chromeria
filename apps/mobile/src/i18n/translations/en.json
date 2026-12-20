@@ -26935,5 +26935,44 @@
   "6db56aa2cb6f2b33": "Voice connection encountered an error.",
   "a4a1a04f16fcc710": "Voice call disconnected.",
   "08678f2a9f2e857d": "Voice call ended because another app took audio focus.",
-  "5602d61816870977": "No reply"
+  "5602d61816870977": "No reply",
+  "d5b14dce4da94d53": "Easy",
+  "1385dbf1d12edecf": "Medium",
+  "d64e5b49472ca8b1": "Hard",
+  "46d3a85bb2d94ae0": "UI",
+  "4b18ae8c3e97d843": "Planner",
+  "a1aa0b61d8602452": "Researcher",
+  "5862fe33b9c69fec": "Auditor",
+  "12f1369dc48dfd0c": "Designer",
+  "4561b63a09a33832": "Worker",
+  "f7a3549e4cee0e5a": "Writer",
+  "5bf087f4b4b88b08": "Computer use",
+  "2333207c07960d16": "Roast",
+  "cf06c96c7cb99efb": "Reviewer",
+  "fa1508cc31f229d6": "Judge",
+  "5ef98c7efcbb39c1": "Promachos",
+  "056b5ce06386d98b": [
+    "Prism · ",
+    [
+      "role"
+    ]
+  ],
+  "7ec0be74c1f37187": [
+    "Prism · ",
+    [
+      "role"
+    ],
+    " (",
+    [
+      "lane"
+    ],
+    ")"
+  ],
+  "6a0657b7b597bb93": "Prism role not saved",
+  "5f70414139e892f2": "This environment runs an older Chromeria, so the task uses a fixed model. Update it to run tasks through Prism.",
+  "7bc652fc5773882e": "Fixed model",
+  "e5ea45c06a4f367d": "Prism role",
+  "36295887495040a7": "Worker lane",
+  "5fb2d5d33f45dcc0": "Prism picks each run's model from this role's kit, or the environment's default model while the kit is empty.",
+  "dd1d62eb926c93bc": "Prism picks each run's model from this role's kit. Runs fail while the kit is empty."
 }
