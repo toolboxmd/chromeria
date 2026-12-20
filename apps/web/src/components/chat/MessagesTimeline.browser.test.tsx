@@ -1181,8 +1181,9 @@ describe("MessagesTimeline messages", () => {
 
   it("copies a quote, and the whole reply, as plain text or Markdown", async () => {
     const reply =
-      "Here is the draft:\n\n> **Dear Sir,**\n>\n> See [the form](https://example.com).<br><br><br>Thanks.\n>\n> ```py\n> # Configuration\n> enabled = True\n> ```";
-    const quote = "Dear Sir,\n\nSee the form.\n\n\nThanks.\n\n# Configuration\nenabled = True";
+      "Here is the draft:\n\n> **Dear Sir,**\n>\n> See [the form](https://example.com).<br><br><br>Thanks.\n>\n> Best,  \n> Luke\n>\n> ```py\n> # Configuration\n> enabled = True\n> ```";
+    const quote =
+      "Dear Sir,\n\nSee the form.\n\n\nThanks.\n\nBest,\nLuke\n\n# Configuration\nenabled = True";
     await using screen = await renderTimeline([message(reply, { role: "assistant" })]);
     using writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
 

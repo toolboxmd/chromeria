@@ -1,12 +1,27 @@
 import type { Nodes, Root, RootContent } from "mdast";
 import { decodeString } from "micromark-util-decode-string";
+import remarkCjkFriendly from "remark-cjk-friendly";
+import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import { remarkGithubAlerts } from "./markdownGithubAlerts.ts";
 import { parseMarkdownWithMath } from "./markdownMath.ts";
 
 // Fork: plain-text copy for blockquotes and messages (toolboxmd/chromeria#1446).
 
+// CJK emphasis closes next to CJK punctuation, as the chat renderer's does.
+const parser = unified()
+  .use(remarkParse)
+  .use(remarkGfm)
+  .use(remarkCjkFriendly)
+  .use(remarkCjkFriendlyGfmStrikethrough)
+  .use(remarkMath, { singleDollarTextMath: true })
+  .freeze();
+
 function parse(markdown: string): Root {
-  const tree = parseMarkdownWithMath(markdown);
+  const tree = parseMarkdownWithMath(markdown, parser);
   remarkGithubAlerts()(tree);
   return tree;
 }
@@ -15,10 +30,10 @@ function parse(markdown: string): Root {
 function htmlText(html: string): string {
   const text = html
     .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<br\b[^>]*>/gi, "\n")
+    .replace(/<br\b(?:"[^"]*"|'[^']*'|[^"'>])*>/gi, "\n")
     .replace(/<\/(?:p|div|h[1-6]|blockquote|pre|ul|ol|table)>\s*/gi, "\n\n")
     .replace(/<\/(?:li|tr)>\s*/gi, "\n")
-    .replace(/<\/?[A-Za-z][^>]*>/g, "");
+    .replace(/<\/?[A-Za-z](?:"[^"]*"|'[^']*'|[^"'>])*>/g, "");
   // HTML has no backslash escapes, so doubled backslashes come back as written.
   return decodeString(text.replaceAll("\\", "\\\\"));
 }
@@ -102,8 +117,6 @@ function block(node: RootContent): string {
 
 /** Markdown as the plain text a reader sees: no quote markers, emphasis, headings or link syntax. */
 export function markdownToPlainText(markdown: string): string {
-  // Only blank lines trim: code keeps its leading and trailing spaces.
-  return blocks(parse(markdown).children)
-    .replace(/^(?:[ \t]*\n)+/, "")
-    .replace(/\n+$/, "");
+  // No trim: blocks start and end with text, and code keeps its edge lines and spaces.
+  return blocks(parse(markdown).children);
 }

@@ -43,7 +43,14 @@ export function CopyableBlockquote({
       code.push((pre.textContent ?? "").replace(/\n$/, ""));
       block.replaceWith(placeholder);
     }
-    for (const br of quote.querySelectorAll("br")) br.replaceWith(BREAK_MARK);
+    for (const br of quote.querySelectorAll("br")) {
+      // A Markdown hard break renders as `<br>` and then its source newline: one line break.
+      const next = br.nextSibling;
+      if (next?.nodeType === Node.TEXT_NODE && next.textContent?.startsWith("\n")) {
+        next.textContent = next.textContent.slice(1);
+      }
+      br.replaceWith(BREAK_MARK);
+    }
     const text = markdownToPlainText(serializeRenderedMarkdownFragment(quote));
     copyToClipboard(
       text

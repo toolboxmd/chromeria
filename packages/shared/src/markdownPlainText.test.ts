@@ -36,6 +36,13 @@ describe("markdownToPlainText", () => {
     ],
     ["repeated breaks", "Dear Sir,<br><br><br>Thank you.", "Dear Sir,\n\n\nThank you."],
     ["trailing code spaces", "```text\nACCOUNT01   \n```", "ACCOUNT01   "],
+    ["empty code edge lines", "```text\n\nACCOUNT01   \n\n```", "\nACCOUNT01   \n"],
+    [
+      "quoted > in HTML attributes",
+      '<p>Balance due.<br title="Amount > 0">Please pay within 30 days.</p>',
+      "Balance due.\nPlease pay within 30 days.",
+    ],
+    ["CJK emphasis", "**已返回总部工作。**据美联社报道", "已返回总部工作。据美联社报道"],
     [
       "leading code indentation",
       "```py\n  # Configuration\nenabled = True\n```",
