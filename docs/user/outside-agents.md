@@ -56,10 +56,12 @@ Only a local Full access caller can manage links. A moved thread counts as local
 once you choose **Make it a normal thread** on the receiving environment.
 
 The receiving environment can finish accepted work while the source is offline.
-The parent's environment collects delegated results over its own link. For a
-child to send a message directly to its parent, link the child's environment
-back to the parent's with **Also link … back**. The parent queues these messages.
-They cannot interrupt or restart its turn.
+The parent's environment collects delegated results over its own link.
+
+For a remote child to message a locally started parent directly, both directions
+need **Full access**. Choose **Also link … back** when linking the environments.
+The child's mode must also allow it to message the parent. The parent queues
+these messages. They cannot interrupt or restart its turn.
 
 ## Use a linked browser or device
 
