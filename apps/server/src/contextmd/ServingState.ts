@@ -32,6 +32,23 @@ CREATE TABLE IF NOT EXISTS claims (delivery TEXT NOT NULL, kind TEXT NOT NULL, h
 CREATE INDEX IF NOT EXISTS claims_delivery ON claims(delivery);
 CREATE INDEX IF NOT EXISTS claims_session_epoch ON claims(harness, session, epoch);
 CREATE INDEX IF NOT EXISTS claims_entry ON claims(run_id, epoch, entry, version) WHERE settled = 1;
+-- A session can resume after the serving log expires. Keep only the current epoch's dedup keys.
+CREATE TABLE IF NOT EXISTS pruned_claims (harness TEXT NOT NULL, session TEXT NOT NULL,
+  epoch INTEGER NOT NULL, entry TEXT NOT NULL, version TEXT NOT NULL,
+  PRIMARY KEY (harness, session, epoch, entry, version)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS retain_settled_claim AFTER DELETE ON claims
+WHEN OLD.settled = 1 AND EXISTS (
+  SELECT 1 FROM sessions WHERE harness = OLD.harness AND session = OLD.session AND epoch = OLD.epoch
+)
+BEGIN
+  INSERT OR IGNORE INTO pruned_claims (harness, session, epoch, entry, version)
+    VALUES (OLD.harness, OLD.session, OLD.epoch, OLD.entry, OLD.version);
+END;
+CREATE TRIGGER IF NOT EXISTS forget_pruned_claims AFTER UPDATE OF epoch ON sessions
+WHEN NEW.epoch != OLD.epoch
+BEGIN
+  DELETE FROM pruned_claims WHERE harness = OLD.harness AND session = OLD.session AND epoch = OLD.epoch;
+END;
 CREATE TABLE IF NOT EXISTS deny_state (harness TEXT NOT NULL, session TEXT NOT NULL, epoch INTEGER NOT NULL,
   entry TEXT NOT NULL, version TEXT NOT NULL, rule_kind TEXT NOT NULL, target TEXT,
   denies INTEGER NOT NULL DEFAULT 0, lifted INTEGER NOT NULL DEFAULT 0, lift_outcome TEXT,
@@ -1520,7 +1537,14 @@ export class ServingState {
   private settledIn(sel: Selection, epoch: number, entry: string, version: string) {
     return (
       this.get(
-        "SELECT 1 FROM claims WHERE harness = ? AND session = ? AND epoch = ? AND entry = ? AND version = ? AND settled = 1",
+        `SELECT 1 FROM claims WHERE harness = ? AND session = ? AND epoch = ? AND entry = ? AND version = ? AND settled = 1
+         UNION ALL
+         SELECT 1 FROM pruned_claims WHERE harness = ? AND session = ? AND epoch = ? AND entry = ? AND version = ?`,
+        sel.profile.harness,
+        sel.moment.session,
+        epoch,
+        entry,
+        version,
         sel.profile.harness,
         sel.moment.session,
         epoch,

@@ -1726,6 +1726,9 @@ describe("ServingState shown evidence", () => {
     );
     assert.equal((h.db.prepare("SELECT at FROM heartbeats").get() as { at: number }).at, 2000);
 
+    const session = sessionIn(false);
+    const turn = { kind: "user_message", session, cue: cueOk({ research: 2 }) } as const;
+    assert.equal(h.fire(turn).status, 200);
     const old = h.fire({ kind: "tool_result", candidates: [entry("old", "old body")] });
     const oldMomentId = (
       h.db.prepare("SELECT moment_id FROM deliveries WHERE delivery = ?").get(old.delivery) as {
@@ -1752,6 +1755,9 @@ describe("ServingState shown evidence", () => {
       1,
     );
     assert.equal(h.state.pruneOld(h.now(), 14), 0);
+    assert.equal(h.fire({ ...turn, run: "resumed" }).status, 204);
+    h.fire({ kind: "session_start", session, source: "compact", run: "resumed" });
+    assert.equal(h.fire({ ...turn, run: "resumed" }).status, 200);
     h.db.close();
   });
 });
