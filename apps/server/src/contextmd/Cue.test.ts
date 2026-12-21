@@ -2,6 +2,7 @@
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 
+import { KEEP_WARM_PING_TEXT } from "@t3tools/contracts/threadIdleMode";
 import { assert, describe, it } from "@effect/vitest";
 
 import {
@@ -33,9 +34,9 @@ const OK = JSON.stringify({
 const scripted = (
   answers: Array<Awaited<ReturnType<Transport>> | Promise<Awaited<ReturnType<Transport>>>>,
 ) => {
-  const calls: Array<{ method: string; path: string; body: string | null }> = [];
-  const transport: Transport = (method, path, body) => {
-    calls.push({ method, path, body });
+  const calls: Array<{ method: string; path: string; body: string | null; timeoutMs: number }> = [];
+  const transport: Transport = (method, path, body, timeoutMs) => {
+    calls.push({ method, path, body, timeoutMs });
     const next = answers.shift();
     if (next === undefined) throw new Error("unexpected call");
     return Promise.resolve(next);
@@ -53,6 +54,23 @@ describe("Cue client", () => {
     assert.strictEqual(calls[0]!.path, "/score");
     assert.deepStrictEqual(JSON.parse(calls[0]!.body!).entries, REQ.entries);
   });
+
+  it.each([
+    ["user_message", 1600, 1600],
+    ["tool_failure", 889.9, 889],
+    ["tool_failure", 30, 100],
+  ] as const)(
+    "sends the %s wait of %d ms to Cue with 100 ms transport grace",
+    async (kind, wait, deadline) => {
+      const { transport, calls } = scripted([{ kind: "reply", status: 200, body: OK }]);
+      await new CueClient(transport).score({ ...REQ, moment: { kind } }, wait);
+      const call = calls[0]!;
+      assert.deepStrictEqual(
+        [JSON.parse(call.body!).deadline_ms, call.timeoutMs],
+        [deadline, deadline + 100],
+      );
+    },
+  );
 
   it("marks the service unavailable on a connect failure, skips it, and returns after a good probe", async () => {
     const { transport, calls } = scripted([
@@ -229,7 +247,12 @@ describe("transcript items", () => {
       type,
       payload_json: JSON.stringify(payload),
     });
+    const quote = "[Assistant quote](t3-citation://thread/message) please explain";
     const items = transcriptItems([
+      row("user_message", { text: quote, createdBy: "user" }),
+      row("user_message", { text: KEEP_WARM_PING_TEXT, createdBy: "agent" }),
+      row("user_message", { text: "Report", createdBy: "agent" }),
+      row("user_message", { text: "Notice", createdBy: "system" }),
       row("user_message", { text: "Fix the bug" }),
       row("assistant_message", { text: "   " }),
       row("command_execution", { input: "pytest -q" }),
@@ -240,6 +263,9 @@ describe("transcript items", () => {
       { ordinal: 99, type: "user_message", payload_json: "{not json" },
     ]);
     assert.deepStrictEqual(items, [
+      ["user", quote],
+      ["user", "[Message from agent] Report"],
+      ["user", "[Message from system] Notice"],
       ["user", "Fix the bug"],
       ["tool", "command_execution: pytest -q"],
       ["tool", 'mcp__t3__task_status: {"taskId":"t1"}'],

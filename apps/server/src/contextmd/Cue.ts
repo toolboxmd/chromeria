@@ -5,6 +5,7 @@
  * until a health probe passes; timeouts, 4xx rejections and lost collects affect one call only.
  */
 import * as NodeHttp from "node:http";
+import { KEEP_WARM_PING_TEXT } from "@t3tools/contracts/threadIdleMode";
 
 /** At most how long a tool result waits for the score its pre-tool moment started. */
 export const COLLECT_MS = 300;
@@ -238,7 +239,7 @@ export class CueClient {
           "POST",
           "/score",
           JSON.stringify({ ...req, deadline_ms: deadlineMs }),
-          deadlineMs + 500,
+          deadlineMs + 100,
           signal,
         ),
       )
@@ -316,11 +317,12 @@ export class CueClient {
   }
 
   /** Score now and wait at most `waitMs`. */
-  async score(req: CueRequest, waitMs: number): Promise<CueReply> {
+  async score(req: CueRequest, waitMs = DEADLINE_MS): Promise<CueReply> {
     if (!this.available) return { status: "not_called", ms: null, waitMs: 0 };
     const t0 = this.clock();
     const abort = new AbortController();
-    const r = await this.within(this.request(req, abort.signal), waitMs);
+    const deadlineMs = Math.max(100, Math.floor(waitMs));
+    const r = await this.within(this.request(req, abort.signal, deadlineMs), waitMs);
     const waited = this.clock() - t0;
     if (r === null) {
       abort.abort();
@@ -368,7 +370,10 @@ export const transcriptItems = (rows: ReadonlyArray<TranscriptRow>): CueRequest[
     }
     const str = (v: unknown) => (typeof v === "string" ? v : v == null ? "" : JSON.stringify(v));
     if (row.type === "user_message" && typeof p["text"] === "string") {
-      out.push(["user", clip(p["text"], ITEM_CHARS)]);
+      if (p["text"] === KEEP_WARM_PING_TEXT) continue;
+      const author = p["createdBy"];
+      const prefix = author === "agent" || author === "system" ? `[Message from ${author}] ` : "";
+      out.push(["user", clip(prefix + p["text"], ITEM_CHARS)]);
     } else if (row.type === "assistant_message" && typeof p["text"] === "string") {
       if (p["text"].trim()) out.push(["asst", clip(p["text"], ITEM_CHARS)]);
     } else if (
