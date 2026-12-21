@@ -45,14 +45,31 @@ const scripted = (
 };
 
 describe("Cue client", () => {
-  it("scores a message and returns the adapter, threshold and scores", async () => {
-    const { transport, calls } = scripted([{ kind: "reply", status: 200, body: OK }]);
-    const r = await new CueClient(transport).score(REQ, WAIT);
-    assert.strictEqual(r.status, "ok");
-    assert.deepStrictEqual([r.adapter, r.threshold, r.scores], ["v1", 0.5, { a: 1.25 }]);
-    assert.deepStrictEqual(r.detail, { ms: 300, queue_ms: 0 });
-    assert.strictEqual(calls[0]!.path, "/score");
-    assert.deepStrictEqual(JSON.parse(calls[0]!.body!).entries, REQ.entries);
+  it.each([{ scoredIds: undefined }, { scoredIds: null }, { scoredIds: ["a"] }, { scoredIds: [] }])(
+    "scores a message with shortlist %j",
+    async ({ scoredIds }) => {
+      const body = JSON.stringify({ ...JSON.parse(OK), scored_ids: scoredIds });
+      const { transport, calls } = scripted([{ kind: "reply", status: 200, body }]);
+      const r = await new CueClient(transport).score(REQ, WAIT);
+      assert.strictEqual(r.status, "ok");
+      assert.deepStrictEqual([r.adapter, r.threshold, r.scores], ["v1", 0.5, { a: 1.25 }]);
+      assert.deepStrictEqual(r.scoredIds, scoredIds ?? undefined);
+      assert.deepStrictEqual(r.detail, {
+        ms: 300,
+        queue_ms: 0,
+        ...(scoredIds ? { scored_ids: scoredIds } : {}),
+      });
+      assert.strictEqual(calls[0]!.path, "/score");
+      assert.deepStrictEqual(JSON.parse(calls[0]!.body!).entries, REQ.entries);
+    },
+  );
+
+  it("rejects a non-array shortlist", async () => {
+    const body = JSON.stringify({ ...JSON.parse(OK), scored_ids: "a" });
+    const { transport } = scripted([{ kind: "reply", status: 200, body }]);
+    const reply = await new CueClient(transport).score(REQ, WAIT);
+    assert.equal(reply.status, "error");
+    assert.deepStrictEqual(reply.detail, { reply: "shape" });
   });
 
   it.each([

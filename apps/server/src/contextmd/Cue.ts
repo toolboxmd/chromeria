@@ -42,6 +42,7 @@ export interface CueReply {
   readonly waitMs: number | null;
   readonly adapter?: string;
   readonly threshold?: number;
+  readonly scoredIds?: ReadonlyArray<string>;
   readonly scores?: Readonly<Record<string, number>>;
   /** Service-side timing and window size, for the log (never the text). */
   readonly detail?: Readonly<Record<string, unknown>>;
@@ -156,9 +157,12 @@ const parseScore = (status: number, body: string, ms: number): CueReply => {
   try {
     const out = JSON.parse(body) as Record<string, unknown>;
     const scores = out["scores"];
+    const scoredIds = out["scored_ids"] ?? undefined;
     if (
       typeof out["adapter"] !== "string" ||
       typeof out["threshold"] !== "number" ||
+      (scoredIds !== undefined &&
+        (!Array.isArray(scoredIds) || !scoredIds.every((id) => typeof id === "string"))) ||
       typeof scores !== "object" ||
       scores === null ||
       !Object.values(scores).every((s) => typeof s === "number" && Number.isFinite(s))
@@ -166,12 +170,14 @@ const parseScore = (status: number, body: string, ms: number): CueReply => {
       return { status: "error", ms, waitMs: null, detail: { reply: "shape" } };
     }
     const { adapter, threshold, scores: _scores, ...detail } = out;
+    if (scoredIds === undefined) delete detail["scored_ids"];
     return {
       status: "ok",
       ms,
       waitMs: null,
       adapter: adapter as string,
       threshold: threshold as number,
+      ...(scoredIds === undefined ? {} : { scoredIds }),
       scores: scores as Record<string, number>,
       detail,
     };
