@@ -1801,7 +1801,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "https://github.com/toolboxmd/chromeria/issues/1259",
     "https://github.com/toolboxmd/chromeria/issues/1397",
     "https://github.com/toolboxmd/chromeria/issues/1421",
-    "https://github.com/toolboxmd/chromeria/issues/1415"
+    "https://github.com/toolboxmd/chromeria/issues/1415",
+    "https://github.com/toolboxmd/chromeria/issues/1461"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/fork/v2...feat/175-promachos-v2"],
   "newFiles": [
@@ -1874,6 +1875,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
   ],
   "upstreamFiles": [
     "apps/server/benchmarks/transferBudgetV2.integration.test.ts",
+    "apps/server/src/mcp/toolkits/toolSearch/tools.ts",
     "packages/client-runtime/src/work-log/threadFeed.ts",
     "patches/react-native-keyboard-controller@1.23.0.patch",
     "apps/mobile/src/components/ui/Button.android.tsx",

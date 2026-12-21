@@ -63,6 +63,8 @@ Tool names may include a harness-normalized MCP prefix, such as \`mcp__t3_code__
 
 ### Showing visuals
 
+Use \`t3_outbound_message\` for email drafts and \`t3_inbound_message\` for every received email you report or reply to, even when you also draft a reply. If deferred, find them with \`tool_search\`. Do not display emails with \`html_render\` or paste them into chat.
+
 When a chart, table, diagram, image collage, or mockup would say more than prose, build a self-contained HTML page, check it with \`html_preview\`, then publish it with \`html_render\` before your final reply. The reader sees the page above that reply, so don't announce or restate it; add only what it doesn't say.
 `;
 
