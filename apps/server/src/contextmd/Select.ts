@@ -259,9 +259,11 @@ const outputText = (value: unknown): string => {
 /** A pointer always recovers the entry's own knowledge when its body is omitted. */
 const pointer = (e: Store.Entry | Store.CueEntry) =>
   e.target ? `${e.self} and ${e.target}` : e.self;
-const contextText = (e: Store.Entry | Store.CueEntry, room: number) => {
+const contextText = (e: Store.Entry | Store.CueEntry, room: number, inline = true) => {
   const text = e.text + (e.target ? ` Read ${e.target} in full.` : "");
-  return !e.long && Buffer.byteLength(text, "utf8") <= room ? text : `Read ${pointer(e)} in full.`;
+  return inline && !e.long && Buffer.byteLength(text, "utf8") <= room
+    ? { text, pointerOnly: false }
+    : { text: `Read ${pointer(e)} in full.`, pointerOnly: true };
 };
 
 const cutDisplay = (value: string, bytes: number) => {
@@ -284,9 +286,9 @@ const cueText = (e: Store.CueEntry, room: number, inline: boolean) => {
           .join("")
           .replace(/\s+\S*$/u, "") + " [...]";
   let name = e.name;
-  let body = inline ? contextText(e, room) : `Read ${pointer(e)} in full.`;
+  let body = contextText(e, room, inline);
   const render = () =>
-    `${name} applies when: ${applies}\nCue judged that this holds now; if it does not, ignore this. ${body}`;
+    `${name} applies when: ${applies}\nCue judged that this holds now; if it does not, ignore this. ${body.text}`;
   applies = cutDisplay(
     applies,
     Math.max(0, Buffer.byteLength(applies, "utf8") + room - Buffer.byteLength(render(), "utf8")),
@@ -295,8 +297,8 @@ const cueText = (e: Store.CueEntry, room: number, inline: boolean) => {
     name,
     Math.max(0, Buffer.byteLength(name, "utf8") + room - Buffer.byteLength(render(), "utf8")),
   );
-  if (Buffer.byteLength(render(), "utf8") > room) body = `Read ${pointer(e)} in full.`;
-  return render();
+  if (Buffer.byteLength(render(), "utf8") > room) body = contextText(e, room, false);
+  return { text: render(), pointerOnly: body.pointerOnly };
 };
 
 /** Display metadata may shrink; the document sent to Cue keeps its complete scored text. */
@@ -310,7 +312,7 @@ export const cueCandidate = (
   entry: e.id,
   version: e.version,
   key: null,
-  text: cueText(
+  ...cueText(
     e,
     profile.limit_bytes - Buffer.byteLength(profile.heads.context, "utf8") - 2,
     isProcedure(e.id) || score >= libraryInlineMinScore,
@@ -522,7 +524,8 @@ export const select = Effect.fn("contextmd.select")(function* (
           entry: e.id,
           version: e.version,
           key,
-          text: contextText(e, harness.limitBytes - Buffer.byteLength(CONTEXT_HEAD, "utf8") - 2),
+          text: contextText(e, harness.limitBytes - Buffer.byteLength(CONTEXT_HEAD, "utf8") - 2)
+            .text,
           must_know: e.mustKnowBefore,
           ...denyCandidate(e, harness),
         });

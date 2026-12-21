@@ -1334,6 +1334,65 @@ describe("ServingState Cue", () => {
     target: null,
   };
 
+  const mediumCue = (profile: Profile): CueMoment => ({
+    reply: { status: "ok", ms: 1, waitMs: 1, threshold: 0.5625, scores: { research: 2.1 } },
+    candidates: [cueCandidate(libraryEntry, profile, 2.1)],
+  });
+
+  it.each([PROFILE, GROK])(
+    "deduplicates a printed pointer but not later exact guidance on $harness",
+    (profile) => {
+      const h = makeHarness();
+      const scope = { session: sessionIn(false, profile.harness), profile };
+      const turn = { ...scope, kind: "user_message", cue: mediumCue(profile) } as const;
+      const deliver = (input: Fire) => {
+        const result = h.fire(input);
+        return profile === GROK ? h.fire({ ...scope, kind: "pre_tool" }) : result;
+      };
+      const pointer = h.text(deliver(turn))!;
+      assert.include(pointer, "Read /repo/research.md in full.");
+      assert.notInclude(pointer, libraryEntry.text);
+      assert.equal(deliver(turn).status, 204);
+      if (profile === GROK) {
+        h.advance(15 * 86_400 * 1_000);
+        assert.isAbove(h.state.pruneOld(h.now(), 14), 0);
+        assert.equal(deliver(turn).status, 204);
+      }
+      const exact = entry("research", libraryEntry.text, {
+        key: "error:failed",
+        version: libraryEntry.version,
+      });
+      const failure: Fire = { ...scope, kind: "tool_failure", candidates: [exact] };
+      assert.include(h.text(deliver(failure))!, libraryEntry.text);
+      assert.equal(deliver(failure).status, 204);
+      h.advance(15 * 86_400 * 1_000);
+      assert.isAbove(h.state.pruneOld(h.now(), 14), 0);
+      assert.equal(deliver(failure).status, 204);
+    },
+  );
+
+  it.each(["intent", "exact_key"])(
+    "keeps exact guidance after a self-read with %s queued first",
+    (first) => {
+      const h = makeHarness();
+      const scope = { session: sessionIn(false, "grok"), profile: GROK };
+      const intent = { ...scope, kind: "user_message", cue: mediumCue(GROK) } as const;
+      const exact: Fire = {
+        ...scope,
+        kind: "tool_failure",
+        candidates: [entry("research", libraryEntry.text, { version: libraryEntry.version })],
+      };
+      h.fire(first === "intent" ? intent : exact);
+      h.fire(first === "intent" ? exact : intent);
+      h.fire({
+        ...scope,
+        kind: "tool_result",
+        reads: [{ kind: "shell_full", path: libraryEntry.self }],
+      });
+      assert.include(h.text(h.fire({ ...scope, kind: "pre_tool" }))!, libraryEntry.text);
+    },
+  );
+
   it("uses the service threshold for procedures and the Library floor for near misses", () => {
     const h = makeHarness();
     const { reply, candidates } = cueOk({ "agentsmd-check": 0.5625, low: 1.99, medium: 2 }, 0.5625);
@@ -1546,9 +1605,13 @@ describe("ServingState Cue", () => {
   it("logs a holdout session's would-fires without printing or charging them", () => {
     const h = makeHarness();
     const session = sessionIn(true);
-    const r = h.fire({ kind: "user_message", session, cue: cueOk({ research: 1.5 }) });
+    const { reply, candidates } = cueOk({ research: 1.99, manual: 2 });
+    const r = h.fire({ kind: "user_message", session, cue: { reply, candidates } });
     assert.strictEqual(r.status, 204);
-    assert.deepStrictEqual(scores(h.db), [{ entry: "research", outcome: "holdout", score: 1.5 }]);
+    assert.deepStrictEqual(scores(h.db), [
+      { entry: "manual", outcome: "holdout", score: 2 },
+      { entry: "research", outcome: "near_miss", score: 1.99 },
+    ]);
     assert.strictEqual(moments(h.db)[0]!["holdout"], 1);
     // The holdout cost nothing: the whole serve budget is left for exact keys.
     const big = h.fire({
@@ -1800,7 +1863,7 @@ describe("ServingState shown evidence", () => {
     });
     assert.equal(
       (h.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
-      1,
+      2,
     );
     assert.ok(
       h.db

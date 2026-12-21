@@ -18,6 +18,7 @@ const DENY_HEAD =
   "ContextMD, the user's own rule store, stopped this call: follow this rule from the user, then run the same call again.";
 const CONTEXT_HEAD = "ContextMD, the user's own rule store, applies this rule from the user here:";
 
+const CUE_HEAD = `[ContextMD]\n${CONTEXT_HEAD}`;
 const MAX_CUE_INJECTION_BYTES = 3_000;
 const CUE_TIMEOUT_MS = 1_500;
 const VOICE_ENTRY_LIMIT_BYTES = 3_000;
@@ -26,12 +27,12 @@ const VOICE_CONTEXTMD_PROFILE: Profile = {
   harness: "promachos-voice",
   delivering: ["user_message", "pre_tool", "tool_result", "tool_failure"],
   carry_to: null,
-  limit_bytes: VOICE_ENTRY_LIMIT_BYTES,
+  limit_bytes: MAX_CUE_INJECTION_BYTES,
   settle_within_ms: 0,
   session_start_limit_bytes: VOICE_ENTRY_LIMIT_BYTES,
   new_epoch_sources: [],
   templates: { context: null, deny: null },
-  heads: { deny: DENY_HEAD, context: CONTEXT_HEAD },
+  heads: { deny: DENY_HEAD, context: CUE_HEAD },
   deny_evidence: "none",
 };
 
@@ -45,11 +46,11 @@ export interface PromachosVoiceContextmdPreToolResult {
 export interface PromachosVoiceContextmdServedEntry {
   readonly id: string;
   readonly version: string;
+  readonly pointerOnly: boolean;
 }
 
-export interface PromachosVoiceContextmdCueItem {
-  readonly id: string;
-  readonly version: string;
+export interface PromachosVoiceContextmdCueItem extends PromachosVoiceContextmdServedEntry {
+  readonly readPath: string;
   readonly text: string;
 }
 
@@ -136,7 +137,12 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
 
   const parseCache: Store.ParseCache = new Map();
   const servedEntries = new Map<string, string>();
+  const servedPointers = new Map<string, string>();
   const readFiles = new Set<string>();
+  const needsCue = (id: string, version: string, readPath: string) =>
+    !readFiles.has(readPath) &&
+    servedEntries.get(id) !== version &&
+    servedPointers.get(id) !== version;
   const readFileCoverage = new Map<
     string,
     { readonly totalBytes: number; readonly ranges: Array<readonly [number, number]> }
@@ -470,7 +476,7 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
         (entry) =>
           (scores[entry.id] ?? Number.NEGATIVE_INFINITY) >=
             Cue.fireThreshold(entry.id, threshold, loaded.config.libraryMinScore) &&
-          servedEntries.get(entry.id) !== entry.version,
+          needsCue(entry.id, entry.version, entry.target ?? entry.self),
       )
       .map((entry) => ({ entry, score: scores[entry.id]! }))
       .toSorted((a, b) => b.score - a.score);
@@ -478,9 +484,7 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
     if (hits.length === 0) return null;
 
     const chosenItems: Array<PromachosVoiceContextmdCueItem> = [];
-    const chosenIds: string[] = [];
-    const chosenTexts: string[] = [];
-    let totalBytes = 0;
+    let text = CUE_HEAD;
 
     for (const { entry, score } of hits) {
       const candidate = Select.cueCandidate(
@@ -489,21 +493,23 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
         score,
         loaded.config.libraryInlineMinScore,
       );
-      const entryBytes = Buffer.byteLength(candidate.text, "utf8");
-      if (chosenTexts.length > 0 && totalBytes + entryBytes + 2 > MAX_CUE_INJECTION_BYTES) {
-        break;
-      }
-      chosenItems.push({ id: entry.id, version: entry.version, text: candidate.text });
-      chosenIds.push(entry.id);
-      chosenTexts.push(candidate.text);
-      totalBytes += entryBytes + 2;
+      const next = `${text}\n\n${candidate.text}`;
+      if (Buffer.byteLength(next, "utf8") > MAX_CUE_INJECTION_BYTES) continue;
+      chosenItems.push({
+        id: entry.id,
+        version: entry.version,
+        readPath: entry.target ?? entry.self,
+        pointerOnly: candidate.pointerOnly === true,
+        text: candidate.text,
+      });
+      text = next;
     }
 
     if (chosenItems.length === 0) return null;
     return {
       items: chosenItems,
-      entryIds: chosenIds,
-      text: `[ContextMD]\n${CONTEXT_HEAD}\n\n${chosenTexts.join("\n\n")}`,
+      entryIds: chosenItems.map((item) => item.id),
+      text,
     };
   });
 
@@ -511,19 +517,20 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
     items,
   ) =>
     Effect.sync(() => {
-      const unseen = items.filter((item) => servedEntries.get(item.id) !== item.version);
+      const unseen = items.filter((item) => needsCue(item.id, item.version, item.readPath));
       if (unseen.length === 0) return null;
       return {
-        entries: unseen.map((item) => ({ id: item.id, version: item.version })),
+        entries: unseen,
         entryIds: unseen.map((item) => item.id),
-        text: `[ContextMD]\n${CONTEXT_HEAD}\n\n${unseen.map((item) => item.text).join("\n\n")}`,
+        text: [CUE_HEAD, ...unseen.map((item) => item.text)].join("\n\n"),
       };
     });
 
   const markEntriesServed: PromachosVoiceContextmdSession["markEntriesServed"] = (entries) =>
     Effect.sync(() => {
       for (const entry of entries) {
-        servedEntries.set(entry.id, entry.version);
+        const served = entry.pointerOnly ? servedPointers : servedEntries;
+        served.set(entry.id, entry.version);
       }
     });
 

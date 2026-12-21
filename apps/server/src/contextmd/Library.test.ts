@@ -360,13 +360,18 @@ describe("Library sources and cache", () => {
   it.effect("excludes changelogs from Cue without removing their exact keys", () =>
     Effect.gen(function* () {
       const d = temp();
-      NodeFS.writeFileSync(
-        NodePath.join(d, "ChAnGeS.md"),
-        "---\ncommand: deploy\nname: History\napplies: Deploying\n---\nLog.",
-      );
-      const library = yield* Store.load([d], new Map());
-      assert.lengthOf(library.entries, 1);
-      assert.isEmpty(library.cue);
+      const file = NodePath.join(d, "ChAnGeS.md");
+      for (const [content, count] of [
+        ["# Changes\nLog.", 0],
+        ["---\nname: History\napplies: Deploying\n---\nLog.", 0],
+        ["---\ncommand: deploy\nname: History\napplies: Deploying\n---\nLog.", 1],
+      ] as const) {
+        NodeFS.writeFileSync(file, content);
+        const library = yield* Store.load([d], new Map());
+        assert.isEmpty(library.errors);
+        assert.isEmpty(library.cue);
+        assert.lengthOf(library.entries, count);
+      }
       NodeFS.rmSync(d, { recursive: true });
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCryptoServices.layer))),
   );

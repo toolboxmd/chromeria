@@ -36,14 +36,6 @@ CREATE INDEX IF NOT EXISTS claims_entry ON claims(run_id, epoch, entry, version)
 CREATE TABLE IF NOT EXISTS pruned_claims (harness TEXT NOT NULL, session TEXT NOT NULL,
   epoch INTEGER NOT NULL, entry TEXT NOT NULL, version TEXT NOT NULL,
   PRIMARY KEY (harness, session, epoch, entry, version)) WITHOUT ROWID;
-CREATE TRIGGER IF NOT EXISTS retain_settled_claim AFTER DELETE ON claims
-WHEN OLD.settled = 1 AND EXISTS (
-  SELECT 1 FROM sessions WHERE harness = OLD.harness AND session = OLD.session AND epoch = OLD.epoch
-)
-BEGIN
-  INSERT OR IGNORE INTO pruned_claims (harness, session, epoch, entry, version)
-    VALUES (OLD.harness, OLD.session, OLD.epoch, OLD.entry, OLD.version);
-END;
 CREATE TRIGGER IF NOT EXISTS forget_pruned_claims AFTER UPDATE OF epoch ON sessions
 WHEN NEW.epoch != OLD.epoch
 BEGIN
@@ -88,6 +80,9 @@ const ADDED_COLUMNS: ReadonlyArray<readonly [table: string, column: string, type
   ["moments", "cue_wait_ms", "REAL"],
   ["moments", "cue_json", "TEXT"],
   ["moments", "source", "TEXT"],
+  ["claims", "pointer_only", "INTEGER NOT NULL DEFAULT 0"],
+  ["pruned_claims", "pointer_only", "INTEGER NOT NULL DEFAULT 0"],
+  ["carries", "pointer_only", "INTEGER NOT NULL DEFAULT 0"],
   ["carries", "matcher", "TEXT"],
   ["carries", "score", "REAL"],
   ["carries", "target", "TEXT"],
@@ -347,6 +342,7 @@ interface Claim {
   readonly rule: string | null;
   readonly whole: boolean;
   candidateId: number;
+  readonly pointerOnly?: boolean;
   readonly carryId?: number;
   readonly probe?: string;
 }
@@ -440,7 +436,22 @@ export class ServingState {
       const { user_version } = this.get<{ user_version: number }>("PRAGMA user_version")!;
       if (user_version < 1) {
         db.exec("UPDATE moments SET server_ms = server_ms * 1000");
-        db.exec("PRAGMA user_version = 1");
+      }
+      if (user_version < 2) {
+        // A body claim outranks a pointer regardless of pruning order.
+        db.exec(`
+          DROP TRIGGER IF EXISTS retain_settled_claim;
+          CREATE TRIGGER retain_settled_claim AFTER DELETE ON claims
+          WHEN OLD.settled = 1 AND EXISTS (
+            SELECT 1 FROM sessions WHERE harness = OLD.harness AND session = OLD.session AND epoch = OLD.epoch
+          )
+          BEGIN
+            INSERT INTO pruned_claims (harness, session, epoch, entry, version, pointer_only)
+              VALUES (OLD.harness, OLD.session, OLD.epoch, OLD.entry, OLD.version, OLD.pointer_only)
+              ON CONFLICT DO UPDATE SET pointer_only = min(pointer_only, excluded.pointer_only);
+          END;
+          PRAGMA user_version = 2;
+        `);
       }
     });
   }
@@ -1536,22 +1547,26 @@ export class ServingState {
     };
   }
 
-  private settledIn(sel: Selection, epoch: number, entry: string, version: string) {
+  private settledIn(
+    sel: Selection,
+    epoch: number,
+    c: { readonly entry: string; readonly version: string; readonly matcher: string | null },
+  ) {
+    const key = [
+      sel.profile.harness,
+      sel.moment.session,
+      epoch,
+      c.entry,
+      c.version,
+      c.matcher === "intent" ? 1 : 0,
+    ];
     return (
       this.get(
-        `SELECT 1 FROM claims WHERE harness = ? AND session = ? AND epoch = ? AND entry = ? AND version = ? AND settled = 1
+        `SELECT 1 FROM claims WHERE harness = ? AND session = ? AND epoch = ? AND entry = ? AND version = ? AND pointer_only <= ? AND settled = 1
          UNION ALL
-         SELECT 1 FROM pruned_claims WHERE harness = ? AND session = ? AND epoch = ? AND entry = ? AND version = ?`,
-        sel.profile.harness,
-        sel.moment.session,
-        epoch,
-        entry,
-        version,
-        sel.profile.harness,
-        sel.moment.session,
-        epoch,
-        entry,
-        version,
+         SELECT 1 FROM pruned_claims WHERE harness = ? AND session = ? AND epoch = ? AND entry = ? AND version = ? AND pointer_only <= ?`,
+        ...key,
+        ...key,
       ) !== undefined
     );
   }
@@ -2147,8 +2162,8 @@ export class ServingState {
     for (const c of claims) {
       this.run(
         `INSERT INTO claims (delivery, kind, harness, session, epoch, run_id, entry, version, rule, whole, candidate_id,
-           evidence, tool_use_id, probe)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           evidence, tool_use_id, probe, pointer_only)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         delivery,
         c.kind,
         harness,
@@ -2163,6 +2178,7 @@ export class ServingState {
         c.kind === "deny" ? evidence.kind : "none",
         evidence.toolUseId,
         c.probe ?? null,
+        c.pointerOnly ? 1 : 0,
       );
       if (c.carryId !== undefined) {
         this.run(
@@ -2437,10 +2453,19 @@ export class ServingState {
       }
     }
     out.keepBack(sel.greatLibraryBytes ?? 0);
-    this.appendCarries(sel.profile.harness, sel, epoch, momentId, runId, out, claims);
+    this.appendCarries(
+      sel.profile.harness,
+      sel,
+      epoch,
+      momentId,
+      runId,
+      out,
+      claims,
+      sel.candidates.filter((c) => c.matcher === "exact_key"),
+    );
     for (const c of sel.candidates) {
       if (claims.some((claim) => claim.entry === c.entry && claim.version === c.version)) continue;
-      if (this.settledIn(sel, epoch, c.entry, c.version)) {
+      if (this.settledIn(sel, epoch, c)) {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped" });
         continue;
       }
@@ -2468,6 +2493,7 @@ export class ServingState {
         rule: null,
         whole: true,
         candidateId: id,
+        pointerOnly: c.pointerOnly === true,
       };
       out.add(c.text, claim);
       claims.push(claim);
@@ -2490,7 +2516,7 @@ export class ServingState {
     now: number,
   ) {
     for (const c of sel.candidates) {
-      if (this.settledIn(sel, epoch, c.entry, c.version)) {
+      if (this.settledIn(sel, epoch, c)) {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped" });
         continue;
       }
@@ -2503,13 +2529,22 @@ export class ServingState {
         );
         continue;
       }
-      const older = this.all<{ id: number; candidate_id: number; version: string }>(
-        "SELECT id, candidate_id, version FROM carries WHERE harness = ? AND session = ? AND entry = ? AND state = 'waiting'",
+      const older = this.all<{
+        id: number;
+        candidate_id: number;
+        version: string;
+        matcher: string | null;
+      }>(
+        "SELECT id, candidate_id, version, matcher FROM carries WHERE harness = ? AND session = ? AND entry = ? AND state = 'waiting'",
         harness,
         sel.moment.session,
         c.entry,
       );
-      if (older.some((o) => o.version === c.version)) {
+      if (
+        older.some(
+          (o) => o.version === c.version && !(o.matcher === "intent" && c.matcher === "exact_key"),
+        )
+      ) {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped", reason: "carried" });
         continue;
       }
@@ -2524,8 +2559,8 @@ export class ServingState {
       });
       this.run(
         `INSERT INTO carries (harness, session, run_id, entry, version, text, candidate_id, state, created_at,
-           matcher, score, target)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?)`,
+           matcher, score, target, pointer_only)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?)`,
         harness,
         sel.moment.session,
         runId,
@@ -2537,6 +2572,7 @@ export class ServingState {
         c.matcher,
         c.score ?? null,
         c.target,
+        c.pointerOnly ? 1 : 0,
       );
     }
   }
@@ -2598,7 +2634,7 @@ export class ServingState {
     runId: string,
     out: Composer,
     claims: Claim[],
-    freshFiles: ReadonlyArray<Candidate> = [],
+    preferred: ReadonlyArray<Candidate> = [],
   ) {
     const waiting = this.all<{
       id: number;
@@ -2608,17 +2644,26 @@ export class ServingState {
       matcher: string | null;
       score: number | null;
       target: string | null;
+      pointer_only: number;
     }>(
-      "SELECT id, entry, version, text, matcher, score, target FROM carries WHERE harness = ? AND session = ? AND run_id = ? AND state = 'waiting' ORDER BY id",
+      "SELECT id, entry, version, text, matcher, score, target, pointer_only FROM carries WHERE harness = ? AND session = ? AND run_id = ? AND state = 'waiting' ORDER BY id",
       harness,
       sel.moment.session,
       runId,
     );
     for (const w of waiting) {
-      if (freshFiles.some((c) => c.entry === w.entry && c.version === w.version)) continue;
+      if (
+        preferred.some(
+          (c) =>
+            c.entry === w.entry &&
+            c.version === w.version &&
+            (c.matcher === "session_start" || w.matcher === "intent"),
+        )
+      )
+        continue;
       if (claims.some((c) => c.entry === w.entry && c.version === w.version)) continue;
       if (
-        this.settledIn(sel, epoch, w.entry, w.version) ||
+        this.settledIn(sel, epoch, w) ||
         (w.matcher === "great_library" &&
           !this.greatLibraryOwed(harness, sel.moment.session, epoch))
       ) {
@@ -2678,6 +2723,7 @@ export class ServingState {
         whole: true,
         candidateId: id,
         carryId: w.id,
+        pointerOnly: w.pointer_only === 1,
       };
       out.add(w.text, claim, startup);
       claims.push(claim);

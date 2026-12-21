@@ -508,6 +508,103 @@ describe("Direct Promachos voice agent (#1272)", () => {
       ),
   );
 
+  const voiceCue = Effect.fnUntraced(function* (scores: Record<string, number>) {
+    const dir = yield* withTempDir;
+    const configPath = NodePath.join(dir, "serving.json");
+    NodeFS.writeFileSync(
+      configPath,
+      JSON.stringify({ cue: [dir], cue_url: "http://127.0.0.1:9998" }),
+    );
+    const session = yield* createPromachosVoiceContextmdSession({
+      workspaceRoot: null,
+      configPath,
+      cueTransportFactory: () => async () => ({
+        kind: "reply",
+        status: 200,
+        body: JSON.stringify({ adapter: "test", threshold: 0.5625, scores }),
+      }),
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layerDigest,
+          Layer.succeed(HostProcess.HomeDirectory, dir),
+        ),
+      ),
+    );
+    const write = (id: string, body: string, keys = "") => {
+      const file = NodePath.join(dir, id + ".md");
+      NodeFS.writeFileSync(
+        file,
+        `---\nid: ${id}\nname: Deploy\napplies: Deploying\n${keys}---\n${body}`,
+      );
+      return file;
+    };
+    return {
+      dir,
+      session,
+      write,
+      score: () => session.scoreUserSpeech({ entries: [], latestUserText: "Deploy now" }),
+    };
+  });
+
+  it.effect("deduplicates Cue pointers without satisfying mandatory inline rules", () =>
+    Effect.gen(function* () {
+      const { dir, session, write, score } = yield* voiceCue({
+        low: 1.9,
+        medium: 2.1,
+        recovery: 2,
+      });
+      write("low", "Weak guidance.");
+      write("recovery", "Restart daemon.", "error: daemon stopped\n");
+      write("medium", "Check readiness.", "command: deploy\nmust-know-before: true\n");
+      const hit = yield* score();
+      assert.deepEqual(hit?.entryIds, ["medium", "recovery"]);
+      assert.include(hit!.text, "medium.md in full.");
+      assert.notInclude(hit!.text, "Check readiness.");
+      const ready = yield* session.formatUnservedCueItems(hit!.items);
+      yield* session.markEntriesServed(ready!.entries);
+      assert.isNull(yield* score());
+      const result = yield* session.checkPreTool({
+        tool: "run_command",
+        toolInput: { command: "deploy" },
+        cwd: dir,
+      });
+      assert.isTrue(result.blocked);
+      assert.include(result.blockMessage!, "Check readiness.");
+      const advisory = yield* session.checkCommandFailure({
+        command: "probe",
+        cwd: dir,
+        output: "daemon stopped",
+      });
+      assert.include(advisory!, "Restart daemon.");
+    }),
+  );
+
+  it.effect("drops both queued and fresh Cue after a confirmed self-read", () =>
+    Effect.gen(function* () {
+      const { session, write, score } = yield* voiceCue({ runbook: 3 });
+      const file = write("runbook", "Deploy safely.");
+      const queued = yield* score();
+      yield* session.recordFileRead(file);
+      assert.isNull(yield* session.formatUnservedCueItems(queued!.items));
+      assert.isNull(yield* score());
+    }),
+  );
+
+  it.effect("counts the complete voice Cue heading and separators against the byte limit", () =>
+    Effect.gen(function* () {
+      const { session, write, score } = yield* voiceCue({ first: 3, second: 2.5 });
+      write("first", "文".repeat(460));
+      write("second", "文".repeat(460));
+      const hit = yield* score();
+      assert.deepEqual(hit?.entryIds, ["first"]);
+      const ready = yield* session.formatUnservedCueItems(hit!.items);
+      assert.equal(ready?.text, hit!.text);
+      assert.isAtMost(Buffer.byteLength(ready!.text), 3000);
+    }),
+  );
+
   it.live(
     "executes read_file, run_command (full-access gate, timeout/kill, interruption/kill, truncation), and ContextMD exact-key block/lift + error post-match + Cue deduplication/offline fallback",
     () =>

@@ -1562,14 +1562,28 @@ describe("contextmd routes", () => {
         ]).pipe(Effect.asVoid),
         { cueUrl: cue.url },
       );
+      NodeFS.writeFileSync(
+        NodePath.join(s.store.keys, "recovery.md"),
+        "---\nerror: remote rejected\n---\nCheck remote permissions.",
+      );
       const fail = (command: string) =>
         s.moment(claude("PostToolUseFailure", servedSession, command));
       assert.include((yield* fail("echo a")).body, "rule a");
+      assert.lengthOf(cue.requests, 0);
+      const mixed = yield* s.moment({
+        ...claude("PostToolUseFailure", servedSession, "git push"),
+        error: "remote rejected",
+      });
+      assert.include(mixed.body, "Check remote permissions.");
+      assert.deepStrictEqual(s.outcomes("push"), ["suppressed"]);
       assert.lengthOf(cue.requests, 0);
       const recovery = yield* fail("gh pr create");
       assert.lengthOf(cue.requests, 1);
       assert.include(recovery.body, "AgentsMD: follow the research procedure.");
       assert.notInclude(recovery.body, "rule pr");
+      yield* fail("cat /tmp/skills/ops/SKILL.md");
+      assert.deepStrictEqual(s.outcomes("skill"), ["suppressed"]);
+      assert.lengthOf(cue.requests, 2);
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 

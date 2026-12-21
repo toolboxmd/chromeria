@@ -23,6 +23,8 @@ export interface Candidate {
   readonly version: string;
   readonly key: string | null;
   readonly text: string;
+  /** Cue rendered a read instruction instead of the entry body. */
+  readonly pointerOnly?: boolean;
   readonly must_know: boolean;
   readonly rule: "pointer" | "inline" | "entry" | null;
   readonly target: string | null;
