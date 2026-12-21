@@ -1423,6 +1423,31 @@ describe("ServingState Cue", () => {
     assert.strictEqual(h.fire({ ...scope, kind: "pre_tool" }).status, 204);
   });
 
+  it("keeps an exact-key carry when a full read suppresses Cue for the same entry", () => {
+    const h = makeHarness();
+    const scope = { session: sessionIn(false, "grok"), profile: GROK };
+    const target = "/repo/research.md";
+    const exact = entry("research", "exact guidance", { target });
+    h.fire({
+      ...scope,
+      kind: "tool_result",
+      reads: [{ kind: "shell_full", path: target }],
+      candidates: [exact],
+    });
+    h.fire({
+      ...scope,
+      kind: "tool_failure",
+      cue: {
+        ...cueOk({ research: 1 }),
+        candidates: [{ ...cueEntry("research"), target, version: exact.version }],
+      },
+    });
+    assert.deepStrictEqual(h.outcomes("research"), ["carried", "suppressed"]);
+    const printed = h.fire({ ...scope, kind: "pre_tool" });
+    assert.strictEqual(printed.status, 200);
+    assert.include(h.text(printed)!, exact.text);
+  });
+
   it.each([PROFILE, GROK])("keeps repeat fires deduped after reading on $harness", (profile) => {
     const h = makeHarness();
     const scope = { session: sessionIn(false, profile.harness), profile };

@@ -2499,7 +2499,7 @@ export class ServingState {
       }
       if (this.suppressReadCue(sel, epoch, momentId, c)) {
         this.run(
-          "UPDATE carries SET state = 'expired' WHERE harness = ? AND session = ? AND entry = ? AND state = 'waiting'",
+          "UPDATE carries SET state = 'expired' WHERE harness = ? AND session = ? AND entry = ? AND state = 'waiting' AND matcher = 'intent'",
           harness,
           sel.moment.session,
           c.entry,
