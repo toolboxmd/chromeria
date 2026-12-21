@@ -1363,7 +1363,7 @@ describe("ServingState Cue", () => {
     assert.strictEqual(big.status, 200);
   });
 
-  it("serves a collected fire beside the tool result with the exact-key matches, once per run", () => {
+  it("serves a collected fire beside the tool result with the exact-key matches, once per version and session epoch", () => {
     const h = makeHarness();
     const session = sessionIn(false);
     const first = h.fire({
@@ -1375,9 +1375,18 @@ describe("ServingState Cue", () => {
     assert.include(h.text(first)!, "rule a");
     assert.include(h.text(first)!, "procedure research");
     h.fire({ kind: "tool_result", session, cue: cueOk({ research: 2 }) });
+    const turn = { kind: "user_message", session, run: "run-2" } as const;
+    assert.equal(h.fire({ ...turn, cue: cueOk({ research: 2 }) }).status, 204);
+    const edited = {
+      ...cueOk({ research: 2 }),
+      candidates: [{ ...cueEntry("research", "updated procedure"), version: "c2" }],
+    };
+    assert.include(h.text(h.fire({ ...turn, cue: edited }))!, "updated procedure");
+    h.fire({ kind: "session_start", source: "compact", session, run: turn.run });
+    assert.include(h.text(h.fire({ ...turn, cue: edited }))!, "updated procedure");
     assert.deepStrictEqual(
       scores(h.db).map((c) => c.outcome),
-      ["injected", "deduped"],
+      ["injected", "deduped", "deduped", "injected", "injected"],
     );
   });
 
@@ -1717,6 +1726,9 @@ describe("ServingState shown evidence", () => {
     );
     assert.equal((h.db.prepare("SELECT at FROM heartbeats").get() as { at: number }).at, 2000);
 
+    const session = sessionIn(false);
+    const turn = { kind: "user_message", session, cue: cueOk({ research: 2 }) } as const;
+    assert.equal(h.fire(turn).status, 200);
     const old = h.fire({ kind: "tool_result", candidates: [entry("old", "old body")] });
     const oldMomentId = (
       h.db.prepare("SELECT moment_id FROM deliveries WHERE delivery = ?").get(old.delivery) as {
@@ -1743,6 +1755,9 @@ describe("ServingState shown evidence", () => {
       1,
     );
     assert.equal(h.state.pruneOld(h.now(), 14), 0);
+    assert.equal(h.fire({ ...turn, run: "resumed" }).status, 204);
+    h.fire({ kind: "session_start", session, source: "compact", run: "resumed" });
+    assert.equal(h.fire({ ...turn, run: "resumed" }).status, 200);
     h.db.close();
   });
 });

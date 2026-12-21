@@ -32,6 +32,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as ContextmdRoute from "./ContextmdRoute.ts";
 import * as ContextmdServing from "./ContextmdServing.ts";
+import { CueClient } from "./Cue.ts";
 import * as Store from "./Store.ts";
 import { isHoldout } from "./ServingState.ts";
 const decodeProviderThread = Schema.decodeUnknownEffect(OrchestrationV2ProviderThread);
@@ -1616,6 +1617,7 @@ describe("contextmd routes", () => {
 
   it.live("replies within the moment's budget when Cue never answers a failed call (#251)", () =>
     Effect.gen(function* () {
+      using score = vi.spyOn(CueClient.prototype, "score");
       const cue = yield* fakeCue({ "agentsmd-research": 2.5 }, undefined, 10_000);
       const s = yield* serve(
         Effect.all([
@@ -1636,6 +1638,10 @@ describe("contextmd routes", () => {
         yield* s.moment(event);
         // Measured by the client: the connection, the moment's work, the Cue wait and the reply.
       }
+      assert.deepStrictEqual(
+        cue.requests.map((req) => [req["moment"]["kind"], req["deadline_ms"]]),
+        score.mock.calls.map(([req, wait]) => [req.moment.kind, wait]),
+      );
       assert.deepStrictEqual(
         s.cueLog().moments.map((m) => [m.kind, m.cue_status]),
         [
