@@ -520,6 +520,19 @@ const unacceptedFollowUp = {
 it.effect.each([
   ["completed", scratchProjectId, backgroundSubagent, true, ""],
   ["completed", ProjectId.make("restart-project"), devServer, false, ""],
+  [
+    "completed",
+    ProjectId.make("restart-project"),
+    {
+      ...devServer,
+      pendingBackgroundTasks: [
+        ...devServer.pendingBackgroundTasks,
+        { ...awaitedBuild.pendingBackgroundTasks[0]!, awaitingWake: true },
+      ],
+    },
+    false,
+    "",
+  ],
   ["completed", ProjectId.make("restart-project"), awaitedBuild, true, ""],
   ["completed", ProjectId.make("restart-project"), awaitedTaskBuild, true, ""],
 ] as const)(
