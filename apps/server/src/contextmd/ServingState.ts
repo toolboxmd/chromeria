@@ -1747,16 +1747,18 @@ export class ServingState {
     };
   }
 
-  /**
-   * Log every entry Cue scored and return the ones to serve: at or above the adapter's threshold, outside
-   * the holdout. A holdout session's would-fires are logged `holdout` and go no further.
-   */
   private cueFires(cue: CueMoment | null, holdout: boolean, momentId: number): Candidate[] {
     const reply = cue?.reply;
     if (cue === null || reply === undefined || reply.status !== "ok") return [];
     const threshold = reply.threshold ?? Number.POSITIVE_INFINITY;
-    const fires: Candidate[] = [];
+    const shortlist = reply.scoredIds === undefined ? null : new Set(reply.scoredIds);
+    const fires: Array<Candidate & { score: number }> = [];
+    const misses: Array<Candidate & { score: number }> = [];
     for (const c of cue.candidates) {
+      if (shortlist !== null && !shortlist.has(c.entry)) {
+        this.insertCandidate(momentId, { ...this.base(c), outcome: "pruned" });
+        continue;
+      }
       const score = reply.scores?.[c.entry];
       if (score === undefined) {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "not_scored" });
@@ -1764,14 +1766,22 @@ export class ServingState {
       }
       const scored = { ...c, score };
       if (score < threshold) {
-        continue;
+        if (score >= 0.2) misses.push(scored);
       } else if (holdout) {
         this.insertCandidate(momentId, { ...this.base(scored), outcome: "holdout" });
       } else {
         fires.push(scored);
       }
     }
-    return fires;
+    for (const miss of misses.sort((a, b) => b.score - a.score).slice(0, 5)) {
+      this.insertCandidate(momentId, { ...this.base(miss), outcome: "near_miss" });
+    }
+    // Library scores are not calibrated against procedure scores yet.
+    return fires.sort(
+      (a, b) =>
+        Number(b.entry.startsWith("agentsmd-")) - Number(a.entry.startsWith("agentsmd-")) ||
+        b.score - a.score,
+    );
   }
 
   /**
@@ -2379,6 +2389,21 @@ export class ServingState {
     return [this.render(sel, "deny", text), { runId, serve: 0, deny: bytes }];
   }
 
+  private suppressReadCue(sel: Selection, epoch: number, momentId: number, c: Candidate) {
+    if (
+      c.matcher !== "intent" ||
+      c.target === null ||
+      !this.wasRead(sel.profile.harness, sel.moment.session, epoch, c.target)
+    )
+      return false;
+    this.insertCandidate(momentId, {
+      ...this.base(c),
+      outcome: "suppressed",
+      reason: "already_read",
+    });
+    return true;
+  }
+
   /** Serve matching entries as context: first fit in the serve budget and the output limit. */
   private serveContext(
     sel: Selection,
@@ -2414,6 +2439,7 @@ export class ServingState {
     this.appendCarries(sel.profile.harness, sel, epoch, momentId, runId, out, claims);
     for (const c of sel.candidates) {
       if (claims.some((claim) => claim.entry === c.entry && claim.version === c.version)) continue;
+      if (this.suppressReadCue(sel, epoch, momentId, c)) continue;
       if (this.settledIn(sel, epoch, c.entry, c.version)) {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped" });
         continue;
@@ -2463,6 +2489,7 @@ export class ServingState {
     now: number,
   ) {
     for (const c of sel.candidates) {
+      if (this.suppressReadCue(sel, epoch, momentId, c)) continue;
       if (this.settledIn(sel, epoch, c.entry, c.version)) {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped" });
         continue;
