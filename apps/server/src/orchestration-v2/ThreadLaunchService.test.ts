@@ -776,6 +776,13 @@ it.live("a chosen thread or task title names the branch without asking a model",
     Effect.gen(function* () {
       const launches = yield* ThreadLaunch.ThreadLaunchService;
       const threads = yield* ThreadManagement.ThreadManagementService;
+      const projects = yield* ProjectService.ProjectService;
+      yield* projects.create({
+        commandId: CommandId.make("project:launch-title"),
+        projectId,
+        title: "Project",
+        workspaceRoot: repo,
+      });
       const workspace = { type: "worktree", baseRef: "main" } as const;
       const launch = Effect.fnUntraced(function* (name: string, title: string) {
         const launched = yield* launches.launch({
