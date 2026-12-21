@@ -20,8 +20,8 @@ export interface PresentAssistantReplyOptions {
   readonly streaming?: boolean | undefined;
   /**
    * Whether the run contains a user-created message.
-   * Only `false` allows hiding an exact marker or streaming prefix; `true` and `undefined`
-   * (unknown, e.g. on a cold page split before the user's message) show `noReplyNote` instead.
+   * Only `false` allows hiding blank replies, exact markers or streaming prefixes.
+   * Unknown history preserves text and shows `noReplyNote` for exact markers.
    */
   readonly runHasUser?: boolean | undefined;
   readonly runHasFailedSendToUser?: boolean | undefined;
@@ -39,6 +39,11 @@ function trimAsciiWhitespace(value: string): string {
 
 export function isExactNoReplyMarker(text: string): boolean {
   return trimAsciiWhitespace(text) === NO_REPLY_MARKER;
+}
+
+export function completedReplyNeedsRunFacts(text: string): boolean {
+  const trimmed = trimAsciiWhitespace(text);
+  return trimmed === "" || trimmed === NO_REPLY_MARKER;
 }
 
 /** True while streaming text could still finish as an exact `NO_REPLY_MARKER` (incl. trailing whitespace). */
@@ -137,7 +142,7 @@ export function presentCodeViewAssistantReply(
 
 /**
  * Classifies and cleans an assistant reply against `NO_REPLY_MARKER`.
- * Exact marker / streaming prefix hides when allowed (`runHasUser === false`, no failed
+ * Blank replies, exact markers and streaming prefixes hide when allowed (`runHasUser === false`, no failed
  * `send_to_user`, no attachments); standalone first/last lines strip; mid-text and code stay.
  */
 export function presentAssistantReply(
@@ -152,7 +157,7 @@ export function presentAssistantReply(
     return canHide ? { kind: "hidden" } : { kind: "noReplyNote" };
   }
 
-  if (options.streaming && isStreamingNoReplyPrefix(text)) {
+  if (trimmed === "" || (options.streaming && isStreamingNoReplyPrefix(text))) {
     return canHide ? { kind: "hidden" } : { kind: "text", text };
   }
 
@@ -216,7 +221,7 @@ export function presentAssistantReply(
     }
   }
 
-  // Only an exact single marker hides or becomes `noReplyNote`; two marker lines stay text.
+  // Two marker lines stay text.
   if (keepStart > keepEnd) {
     return { kind: "text", text };
   }
