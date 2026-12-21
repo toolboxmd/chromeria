@@ -90,6 +90,7 @@ const ADDED_COLUMNS: ReadonlyArray<readonly [table: string, column: string, type
   ["moments", "source", "TEXT"],
   ["carries", "matcher", "TEXT"],
   ["carries", "score", "REAL"],
+  ["carries", "target", "TEXT"],
   ["deliveries", "transcript_path", "TEXT"],
   ["deliveries", "native_turn", "TEXT"],
   ["deliveries", "shown", "TEXT"],
@@ -1737,7 +1738,7 @@ export class ServingState {
     return { ...sel, candidates: sel.candidates.filter((c) => !late(c)) };
   }
 
-  private base(c: Candidate) {
+  private base(c: Pick<Candidate, "matcher" | "entry" | "version" | "key" | "score">) {
     return {
       matcher: c.matcher,
       entry: c.entry,
@@ -1755,10 +1756,8 @@ export class ServingState {
     const fires: Array<Candidate & { score: number }> = [];
     const misses: Array<Candidate & { score: number }> = [];
     for (const c of cue.candidates) {
-      if (shortlist !== null && !shortlist.has(c.entry)) {
-        this.insertCandidate(momentId, { ...this.base(c), outcome: "pruned" });
-        continue;
-      }
+      // cue_json already records the shortlist. A row per excluded entry would scale with the Library.
+      if (shortlist !== null && !shortlist.has(c.entry)) continue;
       const score = reply.scores?.[c.entry];
       if (score === undefined) {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "not_scored" });
@@ -2389,7 +2388,12 @@ export class ServingState {
     return [this.render(sel, "deny", text), { runId, serve: 0, deny: bytes }];
   }
 
-  private suppressReadCue(sel: Selection, epoch: number, momentId: number, c: Candidate) {
+  private suppressReadCue(
+    sel: Selection,
+    epoch: number,
+    momentId: number,
+    c: Pick<Candidate, "matcher" | "entry" | "version" | "key" | "score" | "target">,
+  ) {
     if (
       c.matcher !== "intent" ||
       c.target === null ||
@@ -2439,11 +2443,11 @@ export class ServingState {
     this.appendCarries(sel.profile.harness, sel, epoch, momentId, runId, out, claims);
     for (const c of sel.candidates) {
       if (claims.some((claim) => claim.entry === c.entry && claim.version === c.version)) continue;
-      if (this.suppressReadCue(sel, epoch, momentId, c)) continue;
       if (this.settledIn(sel, epoch, c.entry, c.version)) {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped" });
         continue;
       }
+      if (this.suppressReadCue(sel, epoch, momentId, c)) continue;
       if (!out.fits(c.text)) {
         this.insertCandidate(momentId, {
           ...this.base(c),
@@ -2489,9 +2493,17 @@ export class ServingState {
     now: number,
   ) {
     for (const c of sel.candidates) {
-      if (this.suppressReadCue(sel, epoch, momentId, c)) continue;
       if (this.settledIn(sel, epoch, c.entry, c.version)) {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped" });
+        continue;
+      }
+      if (this.suppressReadCue(sel, epoch, momentId, c)) {
+        this.run(
+          "UPDATE carries SET state = 'expired' WHERE harness = ? AND session = ? AND entry = ? AND state = 'waiting'",
+          harness,
+          sel.moment.session,
+          c.entry,
+        );
         continue;
       }
       const older = this.all<{ id: number; candidate_id: number; version: string }>(
@@ -2515,8 +2527,8 @@ export class ServingState {
       });
       this.run(
         `INSERT INTO carries (harness, session, run_id, entry, version, text, candidate_id, state, created_at,
-           matcher, score)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?)`,
+           matcher, score, target)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?)`,
         harness,
         sel.moment.session,
         runId,
@@ -2527,6 +2539,7 @@ export class ServingState {
         now,
         c.matcher,
         c.score ?? null,
+        c.target,
       );
     }
   }
@@ -2597,8 +2610,9 @@ export class ServingState {
       text: string;
       matcher: string | null;
       score: number | null;
+      target: string | null;
     }>(
-      "SELECT id, entry, version, text, matcher, score FROM carries WHERE harness = ? AND session = ? AND run_id = ? AND state = 'waiting' ORDER BY id",
+      "SELECT id, entry, version, text, matcher, score, target FROM carries WHERE harness = ? AND session = ? AND run_id = ? AND state = 'waiting' ORDER BY id",
       harness,
       sel.moment.session,
       runId,
@@ -2620,6 +2634,10 @@ export class ServingState {
         version: w.version,
         score: w.score,
       };
+      if (this.suppressReadCue(sel, epoch, momentId, { ...base, key: null, target: w.target })) {
+        this.run("UPDATE carries SET state = 'expired' WHERE id = ?", w.id);
+        continue;
+      }
       const startup = w.matcher === "session_start" && sel.profile.session_start_limit_bytes > 0;
       if (
         startup &&

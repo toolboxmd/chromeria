@@ -157,7 +157,7 @@ const parseScore = (status: number, body: string, ms: number): CueReply => {
   try {
     const out = JSON.parse(body) as Record<string, unknown>;
     const scores = out["scores"];
-    const scoredIds = out["scored_ids"];
+    const scoredIds = out["scored_ids"] ?? undefined;
     if (
       typeof out["adapter"] !== "string" ||
       typeof out["threshold"] !== "number" ||
@@ -170,6 +170,7 @@ const parseScore = (status: number, body: string, ms: number): CueReply => {
       return { status: "error", ms, waitMs: null, detail: { reply: "shape" } };
     }
     const { adapter, threshold, scores: _scores, ...detail } = out;
+    if (scoredIds === undefined) delete detail["scored_ids"];
     return {
       status: "ok",
       ms,
