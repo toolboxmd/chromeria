@@ -3449,6 +3449,7 @@ export const credentialFills = () =>
 
 vi.mock("../preview/ServerBrowserContexts.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../preview/ServerBrowserContexts.ts")>()),
+  grantPreviewPermissions: async () => {},
   presentAsChrome: async () => {},
   ServerBrowserContexts: class {
     private readonly options: {

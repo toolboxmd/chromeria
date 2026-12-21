@@ -119,13 +119,7 @@ it.effect.each(["waiting"])(
             getLiveSessionCwds: () => Effect.succeed(new Map()),
             getThread,
             getCheckpointRollbackContext,
-            getShellSnapshot: () =>
-              Effect.succeed({
-                schemaVersion: 1,
-                snapshotSequence: 0,
-                threads: [],
-                archivedThreads: [],
-              }),
+            getRestoreIsolationThreads: () => Effect.succeed({ threads: [], peers: [] }),
           }),
           Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ open }),
           Layer.mock(RuntimePolicy.RuntimePolicyV2)({ resolve: resolveRuntimePolicy }),
@@ -313,23 +307,20 @@ it.effect.each([
             getLiveSessionCwds: () => Effect.succeed(new Map()),
             getThread: () => Effect.succeed(projection.thread),
             getCheckpointRollbackContext: () => Effect.succeed(projection),
-            getShellSnapshot: () =>
+            getRestoreIsolationThreads: () =>
               Effect.succeed({
-                schemaVersion: 1,
-                snapshotSequence: 0,
                 threads: shared
                   ? [
                       {
                         id: ThreadId.make("rollback-worktree-sharer"),
                         projectId,
                         worktreePath,
-                        deletedAt: null,
-                        lineage: {},
+                        lineage: { parentThreadId: null, relationshipToParent: null },
                       },
                     ]
                   : [],
-                archivedThreads: [],
-              } as never),
+                peers: [],
+              }),
             getCheckpointContext: () => Effect.succeed({ checkpointScopes: [] } as never),
             getThreadProviderContext: () => Effect.succeed({ providerSessions: [] } as never),
           }),
@@ -544,13 +535,7 @@ it.effect.each([{ restoreFiles: true, status: "ready" }])(
               getLiveSessionCwds: () => Effect.succeed(new Map()),
               getThread: () => Effect.succeed(projection.thread),
               getCheckpointRollbackContext: () => Effect.succeed(projection),
-              getShellSnapshot: () =>
-                Effect.succeed({
-                  schemaVersion: 1,
-                  snapshotSequence: 0,
-                  threads: [],
-                  archivedThreads: [],
-                }),
+              getRestoreIsolationThreads: () => Effect.succeed({ threads: [], peers: [] }),
             }),
             Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
               open: () =>
@@ -1278,13 +1263,7 @@ it.effect.each([
               runs: [],
               checkpoints: [],
             } as never),
-          getShellSnapshot: () =>
-            Effect.succeed({
-              schemaVersion: 1,
-              snapshotSequence: 0,
-              threads: [],
-              archivedThreads: [],
-            }),
+          getRestoreIsolationThreads: () => Effect.succeed({ threads: [], peers: [] }),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open: () =>

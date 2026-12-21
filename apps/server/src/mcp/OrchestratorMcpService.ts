@@ -5903,12 +5903,12 @@ const make = Effect.gen(function* () {
       // Compare with what the first send stored, not the message a user may since have edited;
       // with its events pruned, the replay stands.
       const sent = result.dispatch.storedEvents.find(
-        ({ event }) => event.type === "message.updated" && event.payload.id === messageId,
+        ({ event }) => event.type === "message.updated" && event.payload.id === deliveryMessageId,
       )?.event;
       if (
         result.dispatch.replayed === true &&
         sent?.type === "message.updated" &&
-        sent.payload.text !== input.message
+        (sent.payload.notification?.detail ?? sent.payload.text) !== input.message
       ) {
         return yield* failure(
           "invalid_request",
