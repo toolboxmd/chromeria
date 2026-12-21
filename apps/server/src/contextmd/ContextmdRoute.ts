@@ -17,6 +17,7 @@ import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import { CROSS_PROCESS_REVOCATION_POLL_INTERVAL } from "../auth/forkCrossProcessRevocation.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ContextmdServing from "./ContextmdServing.ts";
 
@@ -55,11 +56,14 @@ export const layer = HttpRouter.use((router) =>
         readonly expiresAtMs: number;
       }
     >();
+    // An authentication already in flight must not repopulate the cache after invalidation.
+    let generation = 0;
     if (Option.isSome(sessions)) {
       yield* sessions.value.streamChanges.pipe(
         Stream.runForEach((change) =>
           Effect.sync(() => {
             if (change.type !== "clientRemoved") return;
+            generation++;
             for (const [key, entry] of authCache) {
               if (entry.sessionId === change.sessionId) authCache.delete(key);
             }
@@ -69,44 +73,64 @@ export const layer = HttpRouter.use((router) =>
         Effect.forkScoped,
       );
     }
-    const isSessionLiveInDb = Effect.fnUntraced(function* (
-      client: SqlClient.SqlClient,
-      sessionId: string,
-      nowMs: number,
-    ) {
-      const rows = yield* client<{
-        readonly revoked_at: string | null;
-        readonly expires_at: string;
-      }>`
-        SELECT revoked_at, expires_at
-        FROM auth_sessions
-        WHERE session_id = ${sessionId}
-      `.pipe(NodeSqliteClient.readOnly);
-      const row = rows[0];
-      if (row === undefined || row.revoked_at !== null) return false;
-      const expiresMs = Date.parse(row.expires_at);
-      return Number.isFinite(expiresMs) && expiresMs > nowMs;
-    });
+    if (Option.isSome(sql)) {
+      const client = sql.value;
+      let checkedVersion: number | undefined;
+      const poll = Effect.gen(function* () {
+        const now = clock.currentTimeMillisUnsafe();
+        for (const [key, entry] of authCache) {
+          if (now >= entry.expiresAtMs) authCache.delete(key);
+        }
+        if (authCache.size === 0) return;
+        // data_version is connection-local. Use the single writer, never rotating WAL readers.
+        const [row] = yield* client<{ readonly data_version: number }>`PRAGMA data_version`;
+        if (row !== undefined && row.data_version === checkedVersion) return;
+        generation++;
+        const entries = Array.from(authCache);
+        if (entries.length === 0) return;
+        const active = yield* client<{ readonly session_id: string }>`
+          SELECT session_id FROM auth_sessions
+          WHERE ${client.in(
+            "session_id",
+            entries.map(([, entry]) => entry.sessionId),
+          )}
+            AND revoked_at IS NULL
+        `;
+        const live = new Set(active.map((session) => session.session_id));
+        for (const [key, entry] of entries) {
+          if (!live.has(entry.sessionId)) authCache.delete(key);
+        }
+        checkedVersion = row?.data_version;
+      }).pipe(
+        Effect.catch(() => {
+          generation++;
+          authCache.clear();
+          return Effect.logWarning("ContextMD revocation check failed, cleared cached sessions.");
+        }),
+      );
+      yield* Effect.sleep(CROSS_PROCESS_REVOCATION_POLL_INTERVAL).pipe(
+        Effect.andThen(poll),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+    }
     const authorized = Effect.fnUntraced(
       function* (request: HttpServerRequest.HttpServerRequest) {
         const cacheKey = Option.isSome(sql) ? plainBearerCacheKey(request) : "";
         const nowMs = clock.currentTimeMillisUnsafe();
         if (cacheKey !== "" && Option.isSome(sql)) {
           const hit = authCache.get(cacheKey);
-          if (hit !== undefined && nowMs < hit.expiresAtMs) {
-            // Confirm live status on the WAL reader so external CLI revocations apply immediately.
-            if (yield* isSessionLiveInDb(sql.value, hit.sessionId, nowMs)) return hit.allowed;
-            authCache.delete(cacheKey);
-            return false;
-          }
+          if (hit !== undefined && nowMs < hit.expiresAtMs) return hit.allowed;
           if (hit !== undefined) authCache.delete(cacheKey);
         }
+        const startedAtGeneration = generation;
         const session = yield* auth.authenticateHttpRequest(request).pipe(
           // Receipt hooks have only 300 ms after printing. Their auth lookup must not queue on writers.
           NodeSqliteClient.readOnly,
         );
         const allowed = session.scopes.includes("orchestration:read");
         if (
+          startedAtGeneration === generation &&
           cacheKey !== "" &&
           Option.isSome(sql) &&
           session.proofKeyThumbprint === undefined &&

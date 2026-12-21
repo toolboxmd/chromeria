@@ -372,6 +372,9 @@ apps/server/src/htmlRender/HtmlRender.ts
 apps/server/src/mcp/toolkits/html/handlers.ts
 apps/server/src/htmlRender/HtmlRender.test.ts
 
+# ContextMD hook revocation timing, owned by contextmd-serving.
+SECURITY.md
+docs/internals/04_environment-auth.md
 # Great Library native session boundaries (#311), owned by contextmd-serving.
 apps/server/src/orchestration-v2/CheckpointRestoreSafety.test.ts
 apps/server/src/orchestration-v2/CheckpointRollbackService.test.ts
