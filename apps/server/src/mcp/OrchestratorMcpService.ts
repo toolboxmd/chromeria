@@ -1,34 +1,5 @@
-import { peerRequestOwner } from "./requestIdentity.ts";
 import { graphemePrefix } from "@t3tools/shared/graphemes";
-
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import type { ProviderOptionSelection } from "@t3tools/contracts/model";
-import * as RemoteSecretRequests from "../secrets/RemoteSecretRequests.ts";
-import * as RemoteSecretRelay from "../secrets/RemoteSecretRelay.ts";
-import * as ThreadMcpConfig from "../orchestration-v2/ThreadMcpConfig.ts";
-import { toolPolicyRejection, toolAllowlistsEqual } from "@t3tools/provider-core/server/toolPolicy";
-
-import {
-  executionPurposeOf,
-  executionPurposesEqual,
-  purposeIntentsEqual,
-  type ExecutionPurpose,
-} from "@t3tools/contracts/executionPurpose";
-import { executionPurposeWarnings } from "@t3tools/contracts/executionPurpose";
-import type { McpScheduledMutationReceipt } from "@t3tools/contracts/mcpRequest";
-import * as ScheduleMutation from "../scheduledTasks/mutationReceipts.ts";
-import { requestNamespace, requestGeneration } from "./requestIdentity.ts";
-import { exceededDispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
-import type { BareReadGrant } from "../orchestration-v2/bareReadGrant.ts";
-import * as BareRuntime from "@t3tools/provider-core/server/bareLaunch";
-import * as AttachmentStaging from "../assets/AttachmentStaging.ts";
-import * as RequestReceipts from "./McpRequestReceipts.ts";
-import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
-import { callerLinkOrigin, assertSameLink, fencingLinkOrigin } from "./linkOrigin.ts";
-import { SpectrumMcpInterrupt } from "../spectrum/mcpInterrupt.ts";
-import { SpectrumMcpSend } from "../spectrum/mcpSend.ts";
-import * as Prism from "../prism/PrismService.ts";
-import { invalidOptionSelections } from "../prism/modelOptions.ts";
 import {
   CommandId,
   MessageId,
@@ -38,7 +9,20 @@ import {
   type RunId,
   type ProjectId,
 } from "@t3tools/contracts/baseSchemas";
-import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@t3tools/contracts/model";
+import * as RemoteSecretRequests from "../secrets/RemoteSecretRequests.ts";
+import * as RemoteSecretRelay from "../secrets/RemoteSecretRelay.ts";
+import * as ThreadMcpConfig from "../orchestration-v2/ThreadMcpConfig.ts";
+import { toolPolicyRejection, toolAllowlistsEqual } from "@t3tools/provider-core/server/toolPolicy";
+import {
+  executionPurposeOf,
+  executionPurposesEqual,
+  purposeIntentsEqual,
+  type ExecutionPurpose,
+  executionPurposeWarnings,
+} from "@t3tools/contracts/executionPurpose";
+import type { McpScheduledMutationReceipt } from "@t3tools/contracts/mcpRequest";
+import * as ScheduleMutation from "../scheduledTasks/mutationReceipts.ts";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   sideChatContextThreadId,
@@ -60,7 +44,6 @@ import {
   orchestratorMcpThreadMovedTo,
   orchestratorMcpThreadReadOnly,
   type OrchestratorMcpCapabilitiesInput,
-  OrchestratorMcpPrismColorsRequest,
   type OrchestratorMcpCapabilitiesResult,
   type OrchestratorMcpModelOption,
   type OrchestratorMcpCreateThreadsInput,
@@ -79,9 +62,6 @@ import {
   type OrchestratorMcpTarget,
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
-  type OrchestratorMcpTaskOrRunGroupCancelResult,
-  type OrchestratorMcpTaskOrRunGroupResult,
-  type OrchestratorMcpRunGroupResult,
   OrchestratorMcpUpdateScheduledTaskInput,
   type OrchestratorMcpListScheduledTasksInput,
   type OrchestratorMcpThreadDetail,
@@ -99,6 +79,10 @@ import {
   type OrchestratorMcpThreadTimelineItem,
   type OrchestratorMcpThreadWaitInput,
   type OrchestratorMcpThreadWaitResult,
+  OrchestratorMcpPrismColorsRequest,
+  type OrchestratorMcpTaskOrRunGroupCancelResult,
+  type OrchestratorMcpTaskOrRunGroupResult,
+  type OrchestratorMcpRunGroupResult,
 } from "@t3tools/contracts/orchestratorMcp";
 import { threadOwner } from "@t3tools/contracts/people";
 import {
@@ -114,10 +98,10 @@ import {
 } from "@t3tools/contracts/providerPolicy";
 import {
   type ScheduledTask,
-  type ScheduledTaskError,
   type ScheduledTaskUpsertInput,
   scheduledTaskEffectiveSendMode,
   scheduledTaskThreadMode,
+  type ScheduledTaskError,
 } from "@t3tools/contracts/scheduledTask";
 import {
   SECRET_REQUEST_UNSAVED_NOTE,
@@ -167,7 +151,6 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-
 import * as ServerConfig from "../config.ts";
 import * as ContextHandoffService from "../orchestration-v2/ContextHandoffService.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -175,16 +158,27 @@ import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
   subagentStopNotice,
-  restartResultRunIds,
   delegatedTaskProgress,
   delegatedTaskReportRuns,
   monitorUpdateRunIds,
+  restartResultRunIds,
 } from "@t3tools/provider-core/server/subagentProjection";
 import { restartCutView } from "@t3tools/shared/restartCut";
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
+  exceededDispatchModeLimit,
 } from "../orchestration-v2/DispatchModeLimit.ts";
+import type { BareReadGrant } from "../orchestration-v2/bareReadGrant.ts";
+import * as BareRuntime from "@t3tools/provider-core/server/bareLaunch";
+import * as AttachmentStaging from "../assets/AttachmentStaging.ts";
+import * as RequestReceipts from "./McpRequestReceipts.ts";
+import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
+import { callerLinkOrigin, assertSameLink, fencingLinkOrigin } from "./linkOrigin.ts";
+import { SpectrumMcpInterrupt } from "../spectrum/mcpInterrupt.ts";
+import { SpectrumMcpSend } from "../spectrum/mcpSend.ts";
+import * as Prism from "../prism/PrismService.ts";
+import { invalidOptionSelections } from "../prism/modelOptions.ts";
 import type {
   ProjectionRecordField,
   ProjectionRecordFilter,
@@ -198,9 +192,6 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
-import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
-import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
-import * as FileSystem from "effect/FileSystem";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { assertProjectWorktree } from "../childThreads/workspaceAccess.ts";
 import {
@@ -209,6 +200,9 @@ import {
   latestDelegatedResultTransfer,
 } from "../childThreads/delegatedFollowups.ts";
 import { canExportBrowserLogin } from "../preview/BrowserLoginImportService.ts";
+import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
+import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
+import * as FileSystem from "effect/FileSystem";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -217,13 +211,13 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ScheduledTaskChecks from "../scheduledTaskChecks/ScheduledTaskChecks.ts";
 import {
   callerThread,
-  applyRuntimeModeCeiling,
   clientModeCeiling,
-  isLiveCallerShell,
   type McpInvocationScope,
   type McpThreadInvocationScope,
   requireThreadScope,
   threadLinkFor,
+  isLiveCallerShell,
+  applyRuntimeModeCeiling,
 } from "./McpInvocationContext.ts";
 import * as SpawnGroup from "./spawnGroup.ts";
 import * as Metrics from "../observability/Metrics.ts";
@@ -249,6 +243,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as DelegationPlacement from "../peer/DelegationPlacement.ts";
+import { peerRequestOwner, requestNamespace, requestGeneration } from "./requestIdentity.ts";
 
 const isMcpFailure = Schema.is(OrchestratorMcpFailure);
 
@@ -2702,12 +2697,13 @@ const make = Effect.gen(function* () {
       hasPendingApproval: pendingApproval !== null,
       hasPendingQuestion:
         !isTerminalTaskStatus(status) &&
-        childControls.runtimeRequests.some(
-          (request) =>
-            request.kind === "user_input" &&
-            request.status === "pending" &&
-            request.responseCapability.type === "live",
-        ),
+        (recoveredQuestion ||
+          childControls.runtimeRequests.some(
+            (request) =>
+              request.kind === "user_input" &&
+              request.status === "pending" &&
+              request.responseCapability.type === "live",
+          )),
       pendingApproval,
       waitTimedOut,
     } satisfies OrchestratorMcpDelegateTaskResult;
@@ -3658,7 +3654,7 @@ const make = Effect.gen(function* () {
   const service: Omit<OrchestratorMcpServiceShape, RunGroupMethods> = {
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
-      const projectId = yield* resolveProjectTarget(parent, input.projectId);
+      const projectId = yield* resolveProjectTarget(scope, parent, input.projectId);
       yield* assertLiveCallerForOtherProject(scope, parent, projectId);
       const project = yield* requireProject(projectId);
       const request = yield* scheduleRequest(scope);
@@ -6035,12 +6031,12 @@ const make = Effect.gen(function* () {
       // Compare with what the first send stored, not the message a user may since have edited;
       // with its events pruned, the replay stands.
       const sent = result.dispatch.storedEvents.find(
-        ({ event }) => event.type === "message.updated" && event.payload.id === messageId,
+        ({ event }) => event.type === "message.updated" && event.payload.id === deliveryMessageId,
       )?.event;
       if (
         result.dispatch.replayed === true &&
         sent?.type === "message.updated" &&
-        sent.payload.text !== input.message
+        (sent.payload.notification?.detail ?? sent.payload.text) !== input.message
       ) {
         return yield* failure(
           "invalid_request",

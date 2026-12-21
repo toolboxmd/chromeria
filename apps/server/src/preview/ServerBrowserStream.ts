@@ -1082,10 +1082,18 @@ const serveDownload = Effect.fn("ServerBrowserStream.serveDownload")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   // Canonicalize parent aliases while retaining the final entry's no-follow check.
-  const directory = yield* fs.realPath(path.dirname(download.value.path));
+  const directory = yield* fs
+    .realPath(path.dirname(download.value.path))
+    .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null)));
+  if (directory === null) return HttpServerResponse.text("Not Found", { status: 404 });
   const filePath = path.join(directory, path.basename(download.value.path));
   yield* recheck;
-  const file = yield* openMediaFile(filePath);
+  const file = yield* openMediaFile(filePath).pipe(
+    Effect.catchIf(
+      ({ cause }) => cause instanceof Error && "code" in cause && cause.code === "ENOENT",
+      () => Effect.succeed(null),
+    ),
+  );
   if (file === null) return HttpServerResponse.text("Not Found", { status: 404 });
   const request = yield* HttpServerRequest.HttpServerRequest;
   const response = yield* assetFileResponse(

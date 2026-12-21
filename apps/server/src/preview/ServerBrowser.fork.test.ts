@@ -37,12 +37,14 @@ import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { SiteHolds } from "./SiteHold.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
-import { type ChromeIdentity } from "./ServerBrowserContexts.ts";
+import { grantPreviewPermissions, type ChromeIdentity } from "./ServerBrowserContexts.ts";
 import { settlementLayer, settleThread } from "./BrowserSettlement.testkit.ts";
 import * as PreviewBrowser from "./PreviewBrowser.ts";
 
 const fakeContextsLayer = Layer.succeed(ServerBrowser.ServerBrowserContextsProvider, {
-  grantPreviewPermissions: async () => {},
+  grantPreviewPermissions: async (context, page) => {
+    if (context === realContextOverride) await grantPreviewPermissions(context, page);
+  },
   presentAsChrome: async () => {},
   create: (options) => ({
     async contextFor(profileId: string, isolationKey?: string) {
@@ -1242,39 +1244,41 @@ const realSelectPage = (html: string) =>
     return { page, viewer, click, output, evaluate };
   });
 
-it.live("a viewer's input looks like a person's, and only clipboard-write is granted", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const { viewer, click, evaluate } = yield* realSelectPage(
-        `<input id="field" style="position: absolute; left: 40px; top: 20px; width: 200px">
+it.live(
+  "a viewer's input looks like a person's, and unrelated permissions stay at their defaults",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { viewer, click, evaluate } = yield* realSelectPage(
+          `<input id="field" style="position: absolute; left: 40px; top: 20px; width: 200px">
         <script>
           window.seen = [];
           for (const type of ["keydown", "keyup"])
             addEventListener(type, (event) => seen.push(type + ":" + event.keyCode));
           addEventListener("pointerdown", (event) => seen.push("pressure:" + event.pressure));
         </script>`,
-      );
-      yield* click(140, 30);
-      yield* viewer.input({ type: "key", action: "down", key: "b", code: "KeyB", text: "b" });
-      yield* viewer.input({ type: "key", action: "up", key: "b", code: "KeyB" });
-      // A key still held when the viewer lets go is released with its own code too.
-      yield* viewer.input({ type: "key", action: "down", key: "c", code: "KeyC", text: "c" });
-      yield* viewer.input({ type: "releaseControl" });
-      expect(yield* evaluate("seen")).toEqual([
-        "pressure:0.5",
-        "keydown:66",
-        "keyup:66",
-        "keydown:67",
-        "keyup:67",
-      ]);
-      expect(
-        yield* evaluate(
-          `Promise.all(["notifications", "geolocation", "clipboard-write"].map((name) => navigator.permissions.query({ name }).then((state) => state.state)))`,
-        ),
-        "other permissions stay at their default",
-      ).toEqual(["prompt", "prompt", "granted"]);
-    }),
-  ).pipe(Effect.provide(layer)),
+        );
+        yield* click(140, 30);
+        yield* viewer.input({ type: "key", action: "down", key: "b", code: "KeyB", text: "b" });
+        yield* viewer.input({ type: "key", action: "up", key: "b", code: "KeyB" });
+        // A key still held when the viewer lets go is released with its own code too.
+        yield* viewer.input({ type: "key", action: "down", key: "c", code: "KeyC", text: "c" });
+        yield* viewer.input({ type: "releaseControl" });
+        expect(yield* evaluate("seen")).toEqual([
+          "pressure:0.5",
+          "keydown:66",
+          "keyup:66",
+          "keydown:67",
+          "keyup:67",
+        ]);
+        expect(
+          yield* evaluate(
+            `Promise.all(["notifications", "geolocation", "clipboard-write"].map((name) => navigator.permissions.query({ name }).then((state) => state.state)))`,
+          ),
+          "other permissions stay at their default",
+        ).toEqual(["prompt", "prompt", "granted"]);
+      }),
+    ).pipe(Effect.provide(layer)),
 );
 
 it.live("clipboard-write stays granted in a tab after another tab of its profile closes", () =>
@@ -1357,7 +1361,7 @@ it.live(
         expect(yield* Effect.exit(open())).toMatchObject({ _tag: "Failure" });
         const [first, second] = yield* Effect.all([open(), open()], { concurrency: 2 });
         expect(sessions).toBe(2);
-        expect(grants, "tabs opening together share one grant").toBe(1);
+        expect(grants, "tabs share one clipboard and one loopback grant").toBe(2);
         expect(yield* state(PreviewTabId.make(first.tabId!))).toMatchObject({ value: "granted" });
         expect(yield* state(PreviewTabId.make(second.tabId!))).toMatchObject({ value: "granted" });
       }),
