@@ -1779,9 +1779,14 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 
-  it.live.each(["user", "agent"] as const)(
-    "preserves %s marker reply and completion visibility after 101 tool items before voice startup",
-    (createdBy) =>
+  it.live.each([
+    ["user", "[[no-reply]]"],
+    ["agent", "[[no-reply]]"],
+    ["user", "\n"],
+    ["agent", "\n"],
+  ] as const)(
+    "preserves %s reply %j and completion visibility after 101 tool items before voice startup",
+    ([createdBy, text]) =>
       Effect.gen(function* () {
         const h = yield* makeHarness();
         const threadId = ThreadId.make("voice-long-run");
@@ -1874,7 +1879,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
               ordinal: 103,
               type: "assistant_message",
               messageId: MessageId.make("reply"),
-              text: "[[no-reply]]",
+              text,
               streaming: false,
             },
           },
@@ -1889,7 +1894,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
             payload: { ...run, status: "completed", completedAt: now },
           },
         });
-        assert.equal(reply !== null, createdBy === "user");
+        assert.equal(reply !== null, createdBy === "user" && text !== "\n");
         assert.equal(completion !== null, createdBy === "user");
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );

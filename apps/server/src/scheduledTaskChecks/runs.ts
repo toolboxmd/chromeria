@@ -5,13 +5,13 @@ import {
   type ScheduledTaskListRunsResult,
   type ScheduledTaskRunRecord,
 } from "@t3tools/contracts/scheduledTaskRuns";
-import { isExactNoReplyMarker, presentAssistantReply } from "@t3tools/shared/noReply";
+import { completedReplyNeedsRunFacts, presentAssistantReply } from "@t3tools/shared/noReply";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
   conversationPreviewText,
-  loadMarkerRunFactsFromSql,
+  loadReplyRunFactsFromSql,
 } from "../promachos/conversationPreview.ts";
 import { checkedRunPassed, type CheckedRun, type CheckState } from "./state.ts";
 import { readCheckState } from "./store.ts";
@@ -199,17 +199,17 @@ export const listTaskRuns = Effect.fn("ScheduledTaskRuns.list")(
             WHERE sent.message_id IN ${sql.in(messageIds)}
             ORDER BY sent.message_id ASC, reply.created_at DESC, reply.message_id DESC
           `;
-    const markerRunIds: string[] = [];
-    const markerAssistantMessageIds: string[] = [];
+    const candidateRunIds: string[] = [];
+    const candidateMessageIds: string[] = [];
     for (const row of replyRows) {
-      if (isExactNoReplyMarker(row.text ?? "")) {
-        if (row.run_id !== null) markerRunIds.push(row.run_id);
-        markerAssistantMessageIds.push(row.reply_message_id);
+      if (completedReplyNeedsRunFacts(row.text ?? "")) {
+        if (row.run_id !== null) candidateRunIds.push(row.run_id);
+        candidateMessageIds.push(row.reply_message_id);
       }
     }
     const runFacts =
-      markerRunIds.length > 0
-        ? yield* loadMarkerRunFactsFromSql(sql, markerRunIds, markerAssistantMessageIds)
+      candidateRunIds.length > 0
+        ? yield* loadReplyRunFactsFromSql(sql, candidateRunIds, candidateMessageIds)
         : null;
     const summaries = new Map<string, string | null>();
     for (const row of replyRows) {

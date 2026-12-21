@@ -9,7 +9,7 @@ import { isKeepWarmPingMessage } from "@t3tools/contracts/threadIdleMode";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import { isAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContextReferences";
 import {
-  isExactNoReplyMarker,
+  completedReplyNeedsRunFacts,
   isFailedSendToUserToolItem,
   presentAssistantReply,
   type PresentAssistantReplyOptions,
@@ -84,7 +84,7 @@ function buildPreviewSummary(
     : { id: candidate.id, role: candidate.role, text, updatedAt: candidate.updatedAt };
 }
 
-export interface SqlMarkerRunFacts {
+export interface SqlReplyRunFacts {
   readonly runsWithUser: ReadonlySet<string>;
   readonly runsWithFailedSendToUser: ReadonlySet<string>;
   readonly attachedAssistantMessageIds: ReadonlySet<string>;
@@ -92,17 +92,17 @@ export interface SqlMarkerRunFacts {
 
 const decodeJsonPayload = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
-const EMPTY_MARKER_RUN_FACTS: SqlMarkerRunFacts = {
+const EMPTY_REPLY_RUN_FACTS: SqlReplyRunFacts = {
   runsWithUser: new Set(),
   runsWithFailedSendToUser: new Set(),
   attachedAssistantMessageIds: new Set(),
 };
 
 /**
- * Loads run facts needed by `presentAssistantReply` for candidate exact-marker runs only,
+ * Loads run facts needed by `presentAssistantReply` for blank replies and exact markers,
  * evaluating `isFailedSendToUserToolItem` in JS so SQL never duplicates tool/output parsing.
  */
-export const loadMarkerRunFactsFromSql = Effect.fn("ConversationPreview.loadMarkerRunFactsFromSql")(
+export const loadReplyRunFactsFromSql = Effect.fn("ConversationPreview.loadReplyRunFactsFromSql")(
   function* (
     sql: SqlClient.SqlClient,
     runIds: ReadonlyArray<string>,
@@ -110,7 +110,7 @@ export const loadMarkerRunFactsFromSql = Effect.fn("ConversationPreview.loadMark
   ) {
     const uniqueRunIds = [...new Set(runIds)];
     const uniqueMessageIds = [...new Set(assistantMessageIds)];
-    if (uniqueRunIds.length === 0) return EMPTY_MARKER_RUN_FACTS;
+    if (uniqueRunIds.length === 0) return EMPTY_REPLY_RUN_FACTS;
 
     const [userMessageRuns, turnItemRows] = yield* Effect.all([
       sql<{ readonly run_id: string }>`
@@ -185,7 +185,7 @@ export const loadMarkerRunFactsFromSql = Effect.fn("ConversationPreview.loadMark
       runsWithUser,
       runsWithFailedSendToUser,
       attachedAssistantMessageIds,
-    } satisfies SqlMarkerRunFacts;
+    } satisfies SqlReplyRunFacts;
   },
 );
 
@@ -341,7 +341,7 @@ export function buildPreviewCandidatePageSql(
 
 /**
  * Loads the newest visible preview message per thread from SQLite using bounded indexed keyset
- * pages of full candidate messages, classifying markers exclusively in JS via `presentAssistantReply`.
+ * pages of full candidate messages, classifying replies exclusively in JS via `presentAssistantReply`.
  */
 export const loadLatestConversationPreviewsFromSql = Effect.fn(
   "ConversationPreview.loadLatestFromSql",
@@ -389,21 +389,21 @@ export const loadLatestConversationPreviewsFromSql = Effect.fn(
       rows: byThread.get(threadId) ?? [],
     }));
 
-    const markerRunIds: string[] = [];
-    const markerAssistantMessageIds: string[] = [];
+    const candidateRunIds: string[] = [];
+    const candidateMessageIds: string[] = [];
     for (const batch of batches) {
       for (const row of batch.rows) {
-        if (row.role === "assistant" && isExactNoReplyMarker(row.text ?? "")) {
-          if (row.run_id !== null) markerRunIds.push(row.run_id);
-          markerAssistantMessageIds.push(row.message_id);
+        if (row.role === "assistant" && completedReplyNeedsRunFacts(row.text ?? "")) {
+          if (row.run_id !== null) candidateRunIds.push(row.run_id);
+          candidateMessageIds.push(row.message_id);
         }
       }
     }
 
     const runFacts =
-      markerRunIds.length > 0
-        ? yield* loadMarkerRunFactsFromSql(sql, markerRunIds, markerAssistantMessageIds)
-        : EMPTY_MARKER_RUN_FACTS;
+      candidateRunIds.length > 0
+        ? yield* loadReplyRunFactsFromSql(sql, candidateRunIds, candidateMessageIds)
+        : EMPTY_REPLY_RUN_FACTS;
 
     const nextPending: Array<PendingCursor> = [];
     const hasMorePageBudget = page + 1 < MAX_PREVIEW_CANDIDATE_PAGES;

@@ -8,7 +8,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import {
   deriveAssistantReplyRunFacts,
-  isExactNoReplyMarker,
+  completedReplyNeedsRunFacts,
   isFailedSendToUserToolItem,
   presentAssistantReply,
   type AssistantReplyRunFactEntry,
@@ -261,7 +261,7 @@ function formatTurnItemForNarration(
   }
 }
 
-// A voice call can join arbitrarily far into a run. Only an exact marker needs
+// A voice call can join arbitrarily far into a run. Blank replies and exact markers need
 // facts from before the event cursor, and a recent timeline page can miss them.
 export function makeThreadNarrator(
   projections: ProjectionStoreV2Shape,
@@ -276,7 +276,7 @@ export function makeThreadNarrator(
       event.type === "turn-item.updated" &&
       event.payload.type === "assistant_message" &&
       event.payload.status === "completed" &&
-      isExactNoReplyMarker(event.payload.text)
+      completedReplyNeedsRunFacts(event.payload.text)
     ) {
       const runId = event.payload.runId;
       if (

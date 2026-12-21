@@ -1289,7 +1289,7 @@ describe("Promachos V2 timeline", () => {
     ]);
   });
 
-  it("drops suppressed empty assistant rows on subagent-delegation turns while keeping non-empty and unsuppressed empty rows", () => {
+  it("drops suppressed empty assistant rows with unknown run history while keeping non-empty and unsuppressed empty rows", () => {
     const rows = promachosTimelineRows([
       {
         kind: "message",
@@ -1302,7 +1302,7 @@ describe("Promachos V2 timeline", () => {
           createdAt: at(1),
           updatedAt: at(1),
           streaming: false,
-          runId: RunId.make("run-delegated"),
+          runId: null,
         },
         showAssistantMeta: true,
         suppressEmptyResponse: true,
@@ -1320,7 +1320,7 @@ describe("Promachos V2 timeline", () => {
           createdAt: at(2),
           updatedAt: at(2),
           streaming: false,
-          runId: RunId.make("run-delegated"),
+          runId: null,
         },
         showAssistantMeta: true,
         suppressEmptyResponse: true,
@@ -1338,7 +1338,7 @@ describe("Promachos V2 timeline", () => {
           createdAt: at(3),
           updatedAt: at(3),
           streaming: false,
-          runId: RunId.make("run-ordinary"),
+          runId: null,
         },
         showAssistantMeta: true,
         suppressEmptyResponse: false,

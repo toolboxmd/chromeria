@@ -441,7 +441,7 @@ it.effect(
         status: "completed",
         requestedAt: "2026-11-26T08:00:00.000Z",
         completedAt: "2026-11-26T08:01:00.000Z",
-        replies: ["[[no-reply]]"],
+        replies: ["Earlier progress.", "[[no-reply]]"],
       });
       const sql = yield* SqlClient.SqlClient;
       yield* sql`
@@ -472,5 +472,12 @@ it.effect(
           [`scheduled-task-message:${taskId}:1:scheduled`, null],
         ],
       );
+      yield* sql`
+        UPDATE orchestration_v2_projection_messages
+        SET payload_json = ${JSON.stringify({ text: "\n" })}
+        WHERE message_id = ${`${failedSendMsgId}:reply:1`}
+      `;
+      const blankReply = yield* listTaskRuns(taskId);
+      assert.strictEqual(blankReply.runs[0]?.summary, null);
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
