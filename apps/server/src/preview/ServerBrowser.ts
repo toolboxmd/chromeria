@@ -102,7 +102,14 @@ import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import type { CDPSession, Download, FileChooser, Frame, Page } from "playwright-core";
+import type {
+  BrowserContext,
+  CDPSession,
+  Download,
+  FileChooser,
+  Frame,
+  Page,
+} from "playwright-core";
 
 import { PENDING_ATTACHMENT_THREAD_SEGMENT } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -124,6 +131,7 @@ import { ServerCookieMirrorProfiles } from "./ServerCookieMirrorProfiles.ts";
 import { ServerCookieMirror } from "./ServerCookieMirror.ts";
 import { ServerLoginCookies } from "./ServerLoginCookies.ts";
 import {
+  grantPreviewPermissions,
   pagePainting,
   agentColorScheme,
   presentAsChrome,
@@ -165,6 +173,7 @@ interface ServerBrowserContextsFactory {
     options: ConstructorParameters<typeof ServerBrowserContexts>[0],
   ) => ServerBrowserContextsLike;
   readonly presentAsChrome: typeof presentAsChrome;
+  readonly grantPreviewPermissions: typeof grantPreviewPermissions;
 }
 
 export const ServerBrowserContextsProvider = Context.Reference<ServerBrowserContextsFactory>(
@@ -173,6 +182,7 @@ export const ServerBrowserContextsProvider = Context.Reference<ServerBrowserCont
     defaultValue: () => ({
       create: (options) => new ServerBrowserContexts(options),
       presentAsChrome,
+      grantPreviewPermissions,
     }),
   },
 );
@@ -820,7 +830,7 @@ const normalizeViewerInput = (raw: unknown): Record<string, unknown> | null => {
   }
   if (source.type === "dialog" && message.accept !== true) delete message.promptText;
   if (source.type === "text" && typeof message.text === "string")
-    message.text = cutText(message.text, 10_000);
+    message.text = graphemePrefix(message.text, 10_000);
   if (source.type === "viewport") {
     try {
       message.setting = decodeViewportSetting(source.setting);
@@ -1674,8 +1684,12 @@ const make = Effect.gen(function* () {
       await authorize();
       const cdp = (pendingCdp = await context.newCDPSession(page));
       // The desktop page already has its own clipboard.
-      if (!desktop) await grantClipboardWrite(context, cdp);
-      const setPainting = desktop || host.platform !== "linux" ? undefined : await pagePainting(page);
+      if (!desktop) {
+        if (context.browser()) await contextsProvider.grantPreviewPermissions(context, page);
+        else await grantClipboardWrite(context);
+      }
+      const setPainting =
+        desktop || host.platform !== "linux" ? undefined : await pagePainting(page);
       // Until the tab exists a challenge has nowhere to ask, so it waits for the tab.
       const earlyAuth: Array<{
         readonly requestId: string;
@@ -1700,13 +1714,21 @@ const make = Effect.gen(function* () {
       });
       page.setDefaultTimeout(NAVIGATION_TIMEOUT_MS);
       page.setDefaultNavigationTimeout(NAVIGATION_TIMEOUT_MS);
-      const control = new SessionControl(snapshot.automationOwner ?? null, () => {
-        ServerBrowserPage.invalidateRefs(page);
-        if (createdTab) stopTabWatches(createdTab, "ownership");
-      }, (run, agent) => whilePainting(tab, run, agent));
+      const control = new SessionControl(
+        snapshot.automationOwner ?? null,
+        () => {
+          ServerBrowserPage.invalidateRefs(page);
+          if (createdTab) stopTabWatches(createdTab, "ownership");
+        },
+        (run, agent) => whilePainting(tab, run, agent),
+      );
       let pendingFileChooserOffer = Promise.resolve();
       const tab: ServerTab = (createdTab = {
-        setPainting, painting: true, neededAt: Date.now(), working: 0, caughtUp: Promise.resolve(),
+        setPainting,
+        painting: true,
+        neededAt: Date.now(),
+        working: 0,
+        caughtUp: Promise.resolve(),
         authorize,
         threadId: ThreadId.make(snapshot.threadId),
         tabId: snapshot.tabId,
@@ -2558,15 +2580,12 @@ const make = Effect.gen(function* () {
     );
   });
 
-  // Only clipboard-write is granted: grantPermissions would show every other one as "denied".
-  // Chrome drops an override when its session detaches, so it is set on a session as long-lived
-  // as the context. Tabs opening together share one grant; a failed grant is retried.
+  // A persistent profile has no Browser session. Its reserved page keeps the grant alive.
   const contextGrants = new WeakMap<BrowserContext, Promise<void>>();
-  const browserSessions = new WeakMap<object, Promise<CDPSession>>();
-  const grantClipboardWrite = (context: BrowserContext, cdp: CDPSession): Promise<void> => {
+  const grantClipboardWrite = (context: BrowserContext): Promise<void> => {
     let grant = contextGrants.get(context);
     if (!grant) {
-      grant = setClipboardWrite(context, cdp);
+      grant = setClipboardWrite(context);
       contextGrants.set(context, grant);
       grant.catch(() => {
         if (contextGrants.get(context) === grant) contextGrants.delete(context);
@@ -2574,28 +2593,8 @@ const make = Effect.gen(function* () {
     }
     return grant;
   };
-  const setClipboardWrite = async (context: BrowserContext, cdp: CDPSession) => {
-    const browser = context.browser();
+  const setClipboardWrite = async (context: BrowserContext) => {
     const permission = { permission: { name: "clipboard-write" }, setting: "granted" } as const;
-    if (browser) {
-      const { targetInfo } = await cdp.send("Target.getTargetInfo");
-      let session = browserSessions.get(browser);
-      if (!session) {
-        session = browser.newBrowserCDPSession();
-        browserSessions.set(browser, session);
-        const created = session;
-        created.catch(() => {
-          if (browserSessions.get(browser) === created) browserSessions.delete(browser);
-        });
-      }
-      await (
-        await session
-      ).send("Browser.setPermission", {
-        ...permission,
-        ...(targetInfo.browserContextId ? { browserContextId: targetInfo.browserContextId } : {}),
-      });
-      return;
-    }
     const reserved = await contexts.reservedPage(context);
     const session = await context.newCDPSession(reserved);
     await session.send("Browser.setPermission", permission);
@@ -5082,7 +5081,12 @@ const make = Effect.gen(function* () {
       }
       case "press":
         return recordAction(tab, "press", () =>
-          ServerBrowserPage.press(tab.page, input as PreviewAutomationPressInput, authorize),
+          ServerBrowserPage.press(
+            tab.page,
+            input as PreviewAutomationPressInput,
+            authorize,
+            timeoutMs,
+          ),
         );
       case "scroll":
         return recordAction(tab, "scroll", () =>
@@ -5091,6 +5095,7 @@ const make = Effect.gen(function* () {
             input as PreviewAutomationScrollInput,
             authorize,
             humanInput(tab, deadlineMs),
+            timeoutMs,
           ),
         );
       case "fillCredential":

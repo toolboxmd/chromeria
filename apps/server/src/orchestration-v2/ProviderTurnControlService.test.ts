@@ -160,6 +160,7 @@ function layerProjectionStore(
       getLiveSessionCwds: () => Effect.die("unused getLiveSessionCwds"),
       findWelcomeThreadId: () => Effect.die("unused findWelcomeThreadId"),
       getPendingHandoffSnapshot: () => Effect.die("unused getPendingHandoffSnapshot"),
+      getRestoreIsolationThreads: () => Effect.die("unused getRestoreIsolationThreads"),
       applyStoredEvents: () => Effect.die("unused applyStoredEvents"),
       getLimitRecoveryCandidates: () => Effect.die("unused getLimitRecoveryCandidates"),
       getLimitRecoveryWakeAt: () => Effect.die("unused getLimitRecoveryWakeAt"),

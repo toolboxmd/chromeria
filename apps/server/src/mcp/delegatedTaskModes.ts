@@ -150,7 +150,10 @@ export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
     input.prismRole === "auditor"
       ? input.prismRole
       : input.role;
-  return input.bare !== undefined || role === undefined || role === "general" || SLASH_COMMAND_PATTERN.test(input.task.trimStart())
+  return input.bare !== undefined ||
+    role === undefined ||
+    role === "general" ||
+    SLASH_COMMAND_PATTERN.test(input.task.trimStart())
     ? input.task
     : `${delegatedRoleLine(role)}${input.task}`;
 }

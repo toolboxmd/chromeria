@@ -1944,7 +1944,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/lib/assistantCitationSelection.ts",
     "apps/mobile/src/features/threads/threadMessageJump.ts",
     "apps/mobile/src/features/settings/components/settings-page-targets.ts",
-    "apps/mobile/src/features/settings/components/SettingsRow.tsx",
     "apps/mobile/src/features/settings/settings-search.ts",
     "apps/mobile/src/state/threadOutboxDelivery.permissions.test.ts",
     "apps/mobile/src/features/threads/FeedbackRequestCard.tsx",
@@ -3911,6 +3910,9 @@ sources and reasons.
     "apps/server/src/mcp/PreviewAutomationBroker.test.ts",
     "apps/server/src/mcp/PreviewAutomationBroker.ts",
     "apps/server/src/mcp/toolkits/preview/handlers.ts",
+    "apps/server/src/preview/maskedText.raw.js",
+    "apps/server/src/preview/recordingEncoder.raw.js",
+    "apps/server/src/preview/shrinkImage.raw.js",
     "apps/server/src/preview/ServerBrowserPage.ts"
   ],
   "sharedFiles": [

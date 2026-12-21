@@ -1,14 +1,14 @@
 import { makeForegroundWorkTracker } from "../orchestration-v2/foregroundWork.ts";
 import {
-  rollsUpToParentAwareness,
   type AgentAwarenessThread,
+  rollsUpToParentAwareness,
   type LocalPendingWaitAwareness,
 } from "../orchestration-v2/ProjectionStore.ts";
-import { type EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ThreadId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   isListedThreadLineage,
-  isProviderNativeSubagentThread,
   type OrchestrationV2DomainEvent,
+  isProviderNativeSubagentThread,
 } from "@t3tools/contracts/orchestrationV2";
 import { isStrictIsoDateTime } from "@t3tools/contracts/peerTask";
 import type { Project } from "@t3tools/contracts/project";
@@ -21,10 +21,10 @@ import {
 } from "@t3tools/contracts/relay";
 import {
   type SubagentRequestAwareness,
-  isExpiredAgentActivityState,
   projectThreadAwarenessV2,
   subagentUserWait,
   turnItemCanChangeUserWait,
+  isExpiredAgentActivityState,
 } from "@t3tools/shared/agentAwareness";
 import { turnItemUpdateCanEndBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
@@ -49,7 +49,6 @@ import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
-
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import {
   AGENT_ACTIVITY_PENDING_REMOVALS_SECRET,
@@ -359,6 +358,11 @@ interface SubagentWait extends SubagentRequestAwareness {
 
 const waitingUser = (thread: AgentAwarenessThread | null) =>
   thread !== null && thread.archivedAt === null ? subagentUserWait(thread) : null;
+
+const hasSideChatResult = (environmentId: EnvironmentId, thread: AgentAwarenessThread) =>
+  thread.lineage.sideChat === true &&
+  thread.archivedAt === null &&
+  projectThreadAwarenessV2({ environmentId, project: { title: "" }, thread }) !== null;
 
 function localRuntimeWaitsOf(
   thread: AgentAwarenessThread,
@@ -803,7 +807,7 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
     return Effect.all(
       [
         cancelPublishRetries,
-        resetPublishedConnection,
+        resetPublishedConnection({ clearSeedCache: true }),
         secrets
           .remove(AGENT_ACTIVITY_PENDING_REMOVALS_SECRET)
           .pipe(
@@ -937,9 +941,15 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
           ((trackedRemoteChildParent !== undefined && threadShell === null) ||
             (threadShell !== null && !isListedThreadLineage(threadShell.lineage))) &&
           !hasLivePublishedState(yield* Ref.get(publishedStateByThreadRef), threadId) &&
-          !pendingRemovals.has(threadId)
+          !pendingRemovals.has(threadId) &&
+          (threadShell === null ||
+            ((!heldCompletions.has(threadId) || threadShell.activeRunId !== null) &&
+              !hasSideChatResult(environmentId, threadShell)))
         ) {
-          // Subagents and side chats have no relay rows to clear; per-event tombstones would needlessly redeliver user aggregates.
+          // Subagents and unfinished side chats have no relay rows to clear; per-event tombstones would needlessly redeliver user aggregates.
+          // A side chat that resumes during the hold drops the result the relay never saw.
+          publishConfirmDeadlines.delete(threadId);
+          heldCompletions.delete(threadId);
           return;
         }
       }
@@ -1117,8 +1127,12 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
       if (
         publishedStateByThread.get(threadId) === effectivePublishIdentity &&
         !heartbeatDue &&
-        // A held completion settled after an earlier clear still has to alert.
-        !(effectiveProjectedState === null && heldCompletions.has(threadId))
+        // After an earlier clear, a held completion still has to alert and a result the relay may
+        // hold still has to clear.
+        !(
+          effectiveProjectedState === null &&
+          (heldCompletions.has(threadId) || pendingRemovals.has(threadId))
+        )
       ) {
         // Keep main's shadow state updated on every event even while the remote layer publishes.
         if (remoteLayerActive) {
@@ -1143,8 +1157,16 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
         effectiveProjectedState === null ||
         effectiveProjectedState.phase === "completed" ||
         effectiveProjectedState.phase === "failed";
+      // A running side chat publishes nothing, so its old result clears at once: the relay alerts
+      // only on a move into a result, and a quick next run would otherwise stay silent.
+      const sideChatResumed =
+        Option.isSome(thread) &&
+        thread.value.lineage.sideChat === true &&
+        thread.value.activeRunId !== null;
       const requiresConfirmation =
-        effectiveProjectedState === null || effectiveProjectedState.phase === "completed";
+        effectiveProjectedState === null
+          ? !sideChatResumed
+          : effectiveProjectedState.phase === "completed";
       if (isTerminalOrRemoved && relayMayHoldRow) {
         yield* setPendingRemoval(threadId, true);
       }
@@ -1245,6 +1267,8 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
           continue;
         }
       }
+      // The relay may keep a result even if its answer is lost, so the next run still clears it.
+      if (isTerminalOrRemoved && state !== null) yield* setPendingRemoval(threadId, true);
       yield* publishState({
         projectId: effectiveProjectId,
         state,
