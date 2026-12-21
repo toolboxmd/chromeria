@@ -144,7 +144,13 @@ const decodeEvidence = Schema.decodeUnknownSync(
 const decodeCueRequest = Schema.decodeUnknownSync(
   Schema.fromJsonString(
     Schema.Struct({
-      entries: Schema.Array(Schema.Struct({ id: Schema.String, doc: Schema.String })),
+      entries: Schema.Array(
+        Schema.Struct({
+          id: Schema.String,
+          doc: Schema.String,
+          pinned: Schema.optional(Schema.Boolean),
+        }),
+      ),
     }),
   ),
 );
@@ -1008,6 +1014,8 @@ describe("ContextMD Library callback scheduling", () => {
           JSON.stringify({
             exact_keys: roots.slice(0, 2),
             cue: [roots[2]],
+            library_min_score: 1,
+            library_inline_min_score: 1,
             cue_url: `http://127.0.0.1:${address.port}`,
             great_library: index,
           }),
@@ -1054,6 +1062,7 @@ describe("ContextMD Library callback scheduling", () => {
         assert.equal(row!.cue_status, "ok");
         assert.isBelow(Number(row!.server_ms), 950);
         assert.equal(cueRequests.length, 1);
+        assert.isFalse(cueRequests[0]!.entries.some((e) => "pinned" in e));
         assert.lengthOf(cueRequests[0]!.entries, 10);
         assert.include(
           cueRequests[0]!.entries.map((entry) => entry.id),
@@ -1155,7 +1164,7 @@ describe("ContextMD Library callback scheduling", () => {
             cueRequests.push(decodeCueRequest(body));
             response.writeHead(200, { "content-type": "application/json" });
             response.end(
-              JSON.stringify({ adapter: "public", threshold: 0.5, scores: { "cue-0": 1 } }),
+              JSON.stringify({ adapter: "public", threshold: 0.5, scores: { "cue-0": 2.5 } }),
             );
           });
         });

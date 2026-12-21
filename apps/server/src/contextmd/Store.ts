@@ -195,6 +195,8 @@ const fieldValue = (value: string, line: number, tolerant: boolean): Value => {
   return parts.map((p) => scalar(p, line));
 };
 
+const MISSING_FRONT_MATTER = "missing front matter";
+
 const strict = (fileName: string, text: string, version: string, tolerant: boolean): Parsed => {
   text = text.replace(/^\uFEFF/u, "").replace(/\r\n/gu, "\n");
   if (text.includes("\r"))
@@ -205,7 +207,7 @@ const strict = (fileName: string, text: string, version: string, tolerant: boole
     );
   const lines = text.split("\n");
   if (lines[0]!.replace(/[ \t]+$/u, "") !== "---")
-    throw new EntryError("no_header", "missing front matter");
+    throw new EntryError("no_header", MISSING_FRONT_MATTER);
   const end = lines.findIndex((l, i) => i > 0 && l.replace(/[ \t]+$/u, "") === "---");
   if (end < 0) throw new EntryError("no_header", "front matter is not closed");
   const fields = new Map<string, Value>(),
@@ -506,8 +508,15 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
             result = parseBytes(name, raw.value, version, mode === "tolerant");
             hit[mode] = result;
           }
+          const changelog = name.toLowerCase() === "changes.md";
           if (result instanceof EntryError) {
+            if (changelog && result.reason === MISSING_FRONT_MATTER) return null;
             return { type: "error" as const, file, reason: result.message };
+          }
+          // Append-only history is not Cue guidance. Keep any explicit exact keys.
+          if (changelog) {
+            if (!result.exact) return null;
+            result = { ...result, name: null, applies: null };
           }
           return { type: "entry" as const, file, self, result };
         }),
