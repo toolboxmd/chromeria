@@ -1339,6 +1339,11 @@ describe("ServingState Cue", () => {
     candidates: [cueCandidate(libraryEntry, profile, 2.1)],
   });
 
+  const exactResearch = entry(libraryEntry.id, libraryEntry.text, {
+    key: "error:failed",
+    version: libraryEntry.version,
+  });
+
   it.each([PROFILE, GROK])(
     "deduplicates a printed pointer but not later exact guidance on $harness",
     (profile) => {
@@ -1358,11 +1363,7 @@ describe("ServingState Cue", () => {
         assert.isAbove(h.state.pruneOld(h.now(), 14), 0);
         assert.equal(deliver(turn).status, 204);
       }
-      const exact = entry("research", libraryEntry.text, {
-        key: "error:failed",
-        version: libraryEntry.version,
-      });
-      const failure: Fire = { ...scope, kind: "tool_failure", candidates: [exact] };
+      const failure: Fire = { ...scope, kind: "tool_failure", candidates: [exactResearch] };
       assert.include(h.text(deliver(failure))!, libraryEntry.text);
       assert.equal(deliver(failure).status, 204);
       h.advance(15 * 86_400 * 1_000);
@@ -1370,6 +1371,70 @@ describe("ServingState Cue", () => {
       assert.equal(deliver(failure).status, 204);
     },
   );
+
+  it.each(["release", "timeout", "settle"])(
+    "delivers queued exact guidance after Grok pointer reservation: %s",
+    (resolution) => {
+      const h = makeHarness();
+      const scope = { session: sessionIn(false, "grok"), profile: GROK };
+      const next = { ...scope, kind: "pre_tool" } as const;
+      h.fire({ ...scope, kind: "user_message", cue: mediumCue(GROK) });
+      const pointer = h.fire({ ...next, settle: false });
+      assert.include(h.text(pointer)!, "Read /repo/research.md in full.");
+      assert.notInclude(h.text(pointer)!, libraryEntry.text);
+      h.fire({ ...scope, kind: "tool_failure", candidates: [exactResearch] });
+
+      if (resolution === "release") {
+        assert.isTrue(h.state.releaseReservation(pointer.delivery));
+      } else if (resolution === "timeout") {
+        h.advance(SETTLE_MS + 1);
+        h.state.releaseStale(h.now());
+        assert.isFalse(h.state.releaseReservation(pointer.delivery));
+      } else {
+        assert.isTrue(h.state.settle(pointer.delivery, h.now()));
+        assert.equal(
+          h.db.prepare("SELECT pointer_only FROM claims WHERE settled = 1").get()?.["pointer_only"],
+          1,
+        );
+      }
+
+      const text = h.text(h.fire(next))!;
+      assert.include(text, libraryEntry.text);
+      assert.notInclude(text, "Read /repo/research.md in full.");
+      assert.equal(h.fire(next).status, 204);
+    },
+  );
+
+  it("does not retry a released Grok pointer while exact guidance is reserved", () => {
+    const h = makeHarness();
+    const scope = { session: sessionIn(false, "grok"), profile: GROK };
+    const next = { ...scope, kind: "pre_tool" } as const;
+    h.fire({ ...scope, kind: "user_message", cue: mediumCue(GROK) });
+    const pointer = h.fire({ ...next, settle: false });
+    h.fire({ ...scope, kind: "tool_failure", candidates: [exactResearch] });
+    const exact = h.fire({ ...next, settle: false });
+    assert.include(h.text(exact)!, libraryEntry.text);
+    assert.isTrue(h.state.releaseReservation(pointer.delivery));
+    assert.equal(h.fire(next).status, 204);
+    assert.isTrue(h.state.releaseReservation(exact.delivery));
+    assert.include(h.text(h.fire(next))!, libraryEntry.text);
+  });
+
+  it("prefers fresh exact guidance over a retained Claude Cue pointer", () => {
+    const h = makeHarness();
+    const scope = { session: sessionIn(false), profile: PROFILE };
+    h.fire({
+      ...scope,
+      kind: "user_message",
+      cue: mediumCue(PROFILE),
+      deliveryMode: "retained_startup",
+    });
+    assert.deepStrictEqual(h.outcomes(libraryEntry.id), ["carried"]);
+    const text = h.text(h.fire({ ...scope, kind: "tool_failure", candidates: [exactResearch] }))!;
+    assert.include(text, libraryEntry.text);
+    assert.notInclude(text, "Read /repo/research.md in full.");
+    assert.equal(h.fire({ ...scope, kind: "pre_tool" }).status, 204);
+  });
 
   it.each(["intent", "exact_key"])(
     "keeps exact guidance after a self-read with %s queued first",
@@ -1380,7 +1445,7 @@ describe("ServingState Cue", () => {
       const exact: Fire = {
         ...scope,
         kind: "tool_failure",
-        candidates: [entry("research", libraryEntry.text, { version: libraryEntry.version })],
+        candidates: [exactResearch],
       };
       h.fire(first === "intent" ? intent : exact);
       h.fire(first === "intent" ? exact : intent);

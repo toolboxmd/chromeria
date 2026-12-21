@@ -2548,10 +2548,7 @@ export class ServingState {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped", reason: "carried" });
         continue;
       }
-      for (const o of older) {
-        this.run("UPDATE carries SET state = 'superseded' WHERE id = ?", o.id);
-        this.run("UPDATE candidates SET outcome = 'superseded' WHERE id = ?", o.candidate_id);
-      }
+      for (const o of older) this.supersedeCarry(o);
       const id = this.insertCandidate(momentId, {
         ...this.base(c),
         seam: "carry",
@@ -2575,6 +2572,11 @@ export class ServingState {
         c.pointerOnly ? 1 : 0,
       );
     }
+  }
+
+  private supersedeCarry(carry: { id: number; candidate_id: number }) {
+    this.run("UPDATE carries SET state = 'superseded' WHERE id = ?", carry.id);
+    this.run("UPDATE candidates SET outcome = 'superseded' WHERE id = ?", carry.candidate_id);
   }
 
   private expireCarries(harness: string, session: string, runId: string) {
@@ -2636,8 +2638,10 @@ export class ServingState {
     claims: Claim[],
     preferred: ReadonlyArray<Candidate> = [],
   ) {
+    // A released reservation can restore an older intent after exact guidance was queued.
     const waiting = this.all<{
       id: number;
+      candidate_id: number;
       entry: string;
       version: string;
       text: string;
@@ -2645,13 +2649,26 @@ export class ServingState {
       score: number | null;
       target: string | null;
       pointer_only: number;
+      superseded: number;
     }>(
-      "SELECT id, entry, version, text, matcher, score, target, pointer_only FROM carries WHERE harness = ? AND session = ? AND run_id = ? AND state = 'waiting' ORDER BY id",
+      `SELECT id, candidate_id, entry, version, text, matcher, score, target, pointer_only,
+         EXISTS (
+           SELECT 1 FROM carries e
+           WHERE e.harness = w.harness AND e.session = w.session AND e.run_id = w.run_id
+             AND e.state IN ('waiting', 'reserved') AND e.matcher = 'exact_key'
+             AND e.entry = w.entry AND e.version = w.version AND w.matcher = 'intent'
+         ) AS superseded
+       FROM carries w WHERE harness = ? AND session = ? AND run_id = ? AND state = 'waiting'
+       ORDER BY id`,
       harness,
       sel.moment.session,
       runId,
     );
     for (const w of waiting) {
+      if (w.superseded) {
+        this.supersedeCarry(w);
+        continue;
+      }
       if (
         preferred.some(
           (c) =>
