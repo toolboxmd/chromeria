@@ -4380,7 +4380,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
             operation: "evaluate",
             input: { expression: `document.querySelector("p").textContent` },
           }),
-        ).toBe("new");
+        ).toEqual({ value: "new", evaluatedIn: "main" });
         yield* leaveAlone;
 
         // This click expires while the page wakes up. Sent late, it would act twice after a retry.

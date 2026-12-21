@@ -714,7 +714,9 @@ describe("pull request toolkit handlers (fork)", () => {
               });
             }
           }
-          expect((yield* engine.getThreadShell(THREAD_ID))?.pullRequests).toEqual([]);
+          expect((yield* engine.getThreadShell(THREAD_ID))?.pullRequests).toMatchObject([
+            { ...pr, source: "stack-dismissed", snapshot: null, stack: null },
+          ]);
           yield* harness.call("unlink_pull_requests", { states: ["open"] });
           expect((yield* engine.getThreadShell(THREAD_ID))?.purposeSelection?.scope).toEqual(
             next === "retry"
