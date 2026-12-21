@@ -2207,7 +2207,8 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/issues/245",
     "https://github.com/toolboxmd/chromeria/issues/268",
     "https://github.com/toolboxmd/chromeria/issues/311",
-    "https://github.com/toolboxmd/contextmd/issues/34"
+    "https://github.com/toolboxmd/contextmd/issues/34",
+    "https://github.com/toolboxmd/contextmd/issues/82"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/pull/220",
@@ -2240,6 +2241,8 @@ sources and reasons.
     "apps/server/src/contextmd/Cue.ts"
   ],
   "upstreamFiles": [
+    "SECURITY.md",
+    "docs/internals/04_environment-auth.md",
     "apps/server/src/orchestration-v2/Adapters/AntigravityAdapter.test.ts",
     "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.test.ts",
     "apps/server/src/orchestration-v2/CheckpointRestoreSafety.test.ts",
