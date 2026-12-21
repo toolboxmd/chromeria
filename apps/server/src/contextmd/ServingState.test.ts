@@ -1325,13 +1325,14 @@ describe("ServingState Cue", () => {
     const r = h.fire({
       kind: "user_message",
       session,
-      cue: cueOk({ research: 1.5, grilling: 0.25, specify: 0.5 }),
+      cue: cueOk({ research: 1.5, grilling: 0.2, noise: -10, specify: 0.5 }),
     });
     const text = h.text(r)!;
     assert.include(text, "procedure research");
     assert.include(text, "procedure specify");
     assert.notInclude(text, "procedure grilling");
     assert.deepStrictEqual(scores(h.db), [
+      { entry: "grilling", outcome: "near_miss", score: 0.2 },
       { entry: "research", outcome: "injected", score: 1.5 },
       { entry: "specify", outcome: "injected", score: 0.5 },
     ]);
@@ -1345,6 +1346,172 @@ describe("ServingState Cue", () => {
         cue_wait_ms: 340,
       },
     ]);
+  });
+
+  it.each([PROFILE, GROK])(
+    "suppresses only confirmed full reads until compaction on $harness",
+    (profile) => {
+      const h = makeHarness();
+      const scope = { session: sessionIn(false, profile.harness), profile };
+      const kinds = ["read_tool", "shell_full", "shell_partial", "read_partial"] as const;
+      h.fire({
+        ...scope,
+        kind: "tool_result",
+        reads: kinds.map((kind) => ({ kind, path: "/" + kind })),
+      });
+      const cue = {
+        ...cueOk(Object.fromEntries(kinds.map((kind) => [kind, 1]))),
+        candidates: kinds.map((kind) => ({ ...cueEntry(kind), target: "/" + kind })),
+      };
+      h.fire({ ...scope, kind: "user_message", cue });
+      const served = profile === GROK ? "carried" : "injected";
+      assert.deepStrictEqual(
+        scores(h.db).map((c) => c.outcome),
+        ["suppressed", "suppressed", served, served],
+      );
+      assert.equal(
+        h.db.prepare("SELECT count(*) AS n FROM candidates WHERE reason = 'already_read'").get()?.[
+          "n"
+        ],
+        2,
+      );
+      h.fire({ ...scope, kind: "session_start", source: "compact" });
+      h.fire({ ...scope, kind: "user_message", cue });
+      assert.equal(
+        scores(h.db)
+          .filter((c) => c.entry === "read_tool")
+          .at(-1)?.outcome,
+        served,
+      );
+    },
+  );
+
+  it.each([
+    { profile: GROK, next: "pre_tool" },
+    { profile: GROK, next: "user_message" },
+    { profile: PROFILE, next: "tool_result" },
+  ] as const)("expires a queued Cue after a full read at $next", ({ profile, next }) => {
+    const h = makeHarness();
+    const scope = { session: sessionIn(false, profile.harness), profile };
+    const target = "/repo/research.md";
+    const cue = { ...cueOk({ research: 1 }), candidates: [{ ...cueEntry("research"), target }] };
+    h.fire({
+      ...scope,
+      kind: "user_message",
+      cue,
+      ...(profile === PROFILE ? { deliveryMode: "retained_startup" as const } : {}),
+    });
+    assert.deepStrictEqual(h.outcomes("research"), ["carried"]);
+    const result = h.fire({
+      ...scope,
+      kind: "tool_result",
+      reads: [{ kind: "shell_full", path: target }],
+    });
+    assert.strictEqual(result.status, 204);
+    if (next !== "tool_result") {
+      assert.strictEqual(
+        h.fire({ ...scope, kind: next, ...(next === "user_message" ? { cue } : {}) }).status,
+        204,
+      );
+    }
+    assert.deepStrictEqual(h.outcomes("research"), ["carried", "suppressed"]);
+    assert.equal(h.db.prepare("SELECT state FROM carries").get()?.["state"], "expired");
+    assert.equal(
+      h.db.prepare("SELECT reason FROM candidates WHERE outcome = 'suppressed'").get()?.["reason"],
+      "already_read",
+    );
+    assert.strictEqual(h.fire({ ...scope, kind: "pre_tool" }).status, 204);
+  });
+
+  it("keeps an exact-key carry when a full read suppresses Cue for the same entry", () => {
+    const h = makeHarness();
+    const scope = { session: sessionIn(false, "grok"), profile: GROK };
+    const target = "/repo/research.md";
+    const exact = entry("research", "exact guidance", { target });
+    h.fire({
+      ...scope,
+      kind: "tool_result",
+      reads: [{ kind: "shell_full", path: target }],
+      candidates: [exact],
+    });
+    h.fire({
+      ...scope,
+      kind: "tool_failure",
+      cue: {
+        ...cueOk({ research: 1 }),
+        candidates: [{ ...cueEntry("research"), target, version: exact.version }],
+      },
+    });
+    assert.deepStrictEqual(h.outcomes("research"), ["carried", "suppressed"]);
+    const printed = h.fire({ ...scope, kind: "pre_tool" });
+    assert.strictEqual(printed.status, 200);
+    assert.include(h.text(printed)!, exact.text);
+  });
+
+  it.each([PROFILE, GROK])("keeps repeat fires deduped after reading on $harness", (profile) => {
+    const h = makeHarness();
+    const scope = { session: sessionIn(false, profile.harness), profile };
+    const target = "/repo/research.md";
+    const cue = { ...cueOk({ research: 1 }), candidates: [{ ...cueEntry("research"), target }] };
+    h.fire({ ...scope, kind: "user_message", cue });
+    if (profile === GROK) h.fire({ ...scope, kind: "pre_tool" });
+    h.fire({ ...scope, kind: "tool_result", reads: [{ kind: "read_tool", path: target }] });
+    h.fire({ ...scope, kind: "user_message", cue });
+    assert.deepStrictEqual(h.outcomes("research").slice(-2), ["injected", "deduped"]);
+  });
+
+  it("reserves exact keys first, then procedures, then the highest scoring Library entries", () => {
+    const h = makeHarness();
+    const cue = cueOk({ weak: 1, strong: 3, "agentsmd-low": 0.6, "agentsmd-high": 2 });
+    const result = h.fire({
+      kind: "tool_result",
+      session: sessionIn(false),
+      candidates: [entry("exact", "x".repeat(1490))],
+      cue: {
+        ...cue,
+        candidates: cue.candidates.map((c) => ({ ...c, text: c.entry.padEnd(155, ".") })),
+      },
+    });
+    assert.include(h.text(result)!, "xxx");
+    assert.deepStrictEqual(
+      scores(h.db).map((c) => [c.entry, c.outcome]),
+      [
+        ["agentsmd-high", "injected"],
+        ["agentsmd-low", "injected"],
+        ["strong", "injected"],
+        ["weak", "cut_budget"],
+      ],
+    );
+  });
+
+  it("distinguishes pruning from the five closest misses without storing sentinel scores", () => {
+    const h = makeHarness();
+    const cue = cueOk({
+      pruned: -10,
+      noise: -10,
+      a: 0.2,
+      b: 0.21,
+      c: 0.22,
+      d: 0.23,
+      e: 0.24,
+      f: 0.25,
+    });
+    const scoredIds = ["noise", "a", "b", "c", "d", "e", "f"];
+    h.fire({
+      kind: "user_message",
+      session: sessionIn(false),
+      cue: { ...cue, reply: { ...cue.reply, scoredIds, detail: { scored_ids: scoredIds } } },
+    });
+    const json = h.db.prepare("SELECT cue_json FROM moments").get()?.["cue_json"];
+    assert.deepStrictEqual(JSON.parse(String(json)).scored_ids, scoredIds);
+    assert.deepStrictEqual(
+      scores(h.db),
+      ["f", "e", "d", "c", "b"].map((entry) => ({
+        entry,
+        outcome: "near_miss",
+        score: cue.reply.scores?.[entry],
+      })),
+    );
   });
 
   it("logs a holdout session's would-fires without printing or charging them", () => {
