@@ -40,13 +40,9 @@ describe("presentAssistantReply", () => {
       wake,
       { kind: "text", text: "[[NO-REPLY]]" },
     ],
-    ["empty completed message stays text", "", wake, { kind: "text", text: "" }],
-    [
-      "whitespace-only completed message stays text",
-      "  \n ",
-      wake,
-      { kind: "text", text: "  \n " },
-    ],
+    ["empty completed wake reply hides", "", wake, { kind: "hidden" }],
+    ["mixed ASCII whitespace on a completed wake hides", "   \t\n", wake, { kind: "hidden" }],
+    ["newline-only completed wake reply hides", "\n", wake, { kind: "hidden" }],
 
     // First-line and last-line standalone marker stripping
     [
@@ -312,6 +308,16 @@ describe("presentAssistantReply", () => {
     ],
   ])("%s", (_name, text, options, expected) => {
     expect(presentAssistantReply(text, options)).toEqual(expected);
+  });
+
+  it.each(["", "\n", "   \t\n"])("preserves blank replies %j when hiding is unsafe", (text) => {
+    const expected = { kind: "text", text };
+    expect(presentAssistantReply(text, { runHasUser: true })).toEqual(expected);
+    expect(presentAssistantReply(text, { runHasUser: undefined })).toEqual(expected);
+    expect(presentAssistantReply(text, { ...wake, runHasFailedSendToUser: true })).toEqual(
+      expected,
+    );
+    expect(presentAssistantReply(text, { ...wake, hasAttachments: true })).toEqual(expected);
   });
 
   it("recognizes exact marker with ASCII whitespace only", () => {
