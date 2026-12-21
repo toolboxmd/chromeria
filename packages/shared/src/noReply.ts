@@ -137,7 +137,7 @@ export function presentCodeViewAssistantReply(
 
 /**
  * Classifies and cleans an assistant reply against `NO_REPLY_MARKER`.
- * Exact marker / streaming prefix hides when allowed (`runHasUser === false`, no failed
+ * Blank replies, exact markers and streaming prefixes hide when allowed (`runHasUser === false`, no failed
  * `send_to_user`, no attachments); standalone first/last lines strip; mid-text and code stay.
  */
 export function presentAssistantReply(
@@ -152,7 +152,7 @@ export function presentAssistantReply(
     return canHide ? { kind: "hidden" } : { kind: "noReplyNote" };
   }
 
-  if (options.streaming && isStreamingNoReplyPrefix(text)) {
+  if (trimmed === "" || (options.streaming && isStreamingNoReplyPrefix(text))) {
     return canHide ? { kind: "hidden" } : { kind: "text", text };
   }
 
