@@ -7419,7 +7419,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               link !== folded.existing
                 ? link
                 : {
-                    ...withPullRequestWatch(link, undefined),
+                    ...link,
+                    watch: undefined,
+                    endedWatch: undefined,
                     source: "stack-dismissed" as const,
                     snapshot: null,
                     stack: null,
