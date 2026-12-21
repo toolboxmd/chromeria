@@ -3762,6 +3762,39 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
           return tasks;
         });
+        const refreshDetachedCommands = Effect.fnUntraced(function* (
+          sessionId: string,
+          awaitingWake?: string,
+        ) {
+          const previous = (yield* Ref.get(providerThreadByNativeSessionId)).get(sessionId);
+          if (previous === undefined) return;
+          const listed = previous.pendingBackgroundTasks ?? [];
+          const pendingBackgroundTasks = [
+            ...listed.flatMap((task): OrchestrationV2PendingBackgroundTask[] => {
+              if (task.kind !== "command" || !task.awaited || task.awaitingWake) return [task];
+              return task.taskId === awaitingWake ? [{ ...task, awaitingWake: true }] : [];
+            }),
+            ...(yield* pendingDetachedAwaitedTasks(sessionId)),
+          ];
+          if (Equal.equals(listed, pendingBackgroundTasks)) return;
+          const active = yield* Ref.get(activeTurn);
+          const refreshed = {
+            ...previous,
+            ...((active === null || active.finalized) && previous.status === "active"
+              ? { status: "idle" as const }
+              : {}),
+            pendingBackgroundTasks,
+            updatedAt: yield* DateTime.now,
+          };
+          yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+            new Map(current).set(sessionId, refreshed),
+          );
+          yield* emitProviderEvent({
+            type: "provider_thread.updated",
+            driver,
+            providerThread: refreshed,
+          });
+        });
         // A listed terminal is live until its `terminal_update` reports an exit status.
         const liveAgentBackgroundWork = (sessionId: string) =>
           (agentBackgroundWork ?? []).filter(
@@ -8408,14 +8441,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 next.delete(update.toolCallId);
                 return next;
               });
-              // When continuations are enabled, the wake turn's finalize clears the roster once
-              // the agent reacts; clearing early can finalize a delegated child before its reply.
-              if (active === null && !postSettleContinuationEnabled) {
-                yield* reconcileSettledDetachedAwaitedTasks(
-                  owner.nativeThreadId,
-                  new Set([update.toolCallId]),
-                );
-              } else if (active === null && postSettleContinuationEnabled) {
+              // Keep a delegated child open until the reply starts without reporting a lost shell.
+              const awaitsWake = active === null && postSettleContinuationEnabled;
+              yield* refreshDetachedCommands(
+                owner.nativeThreadId,
+                awaitsWake ? update.toolCallId : undefined,
+              );
+              if (awaitsWake) {
                 yield* Ref.update(unassignedEndedDetachedAwaitedIds, (current) =>
                   new Set(current).add(update.toolCallId),
                 );
@@ -12397,7 +12429,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               driver,
               toolCallIds: [...released],
             });
-            const active = yield* Ref.get(activeTurn);
             const owners = yield* Ref.get(detachedUnawaitedTools);
             const nativeThreadIds = new Set<string>();
             for (const toolCallId of released) {
@@ -12410,37 +12441,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               }
             }
             for (const nativeThreadId of nativeThreadIds) {
-              // A running turn on this thread lists what is still awaited when it finalizes.
-              if (
-                active !== null &&
-                !active.finalized &&
-                active.nativeThreadId === nativeThreadId
-              ) {
-                continue;
-              }
-              const previous = (yield* Ref.get(providerThreadByNativeSessionId)).get(
-                nativeThreadId,
-              );
-              const listed = previous?.pendingBackgroundTasks ?? [];
-              const pendingBackgroundTasks = listed.filter((task) => !released.has(task.taskId));
-              if (previous === undefined || pendingBackgroundTasks.length === listed.length) {
-                continue;
-              }
-              const refreshed: OrchestrationV2ProviderThread = {
-                ...previous,
-                // The settled turn's snapshot is still cached as active; no turn runs now.
-                ...(previous.status === "active" ? { status: "idle" as const } : {}),
-                pendingBackgroundTasks,
-                updatedAt: yield* DateTime.now,
-              };
-              yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-                new Map(current).set(nativeThreadId, refreshed),
-              );
-              yield* emitProviderEvent({
-                type: "provider_thread.updated",
-                driver,
-                providerThread: refreshed,
-              });
+              yield* refreshDetachedCommands(nativeThreadId);
             }
           }
         });
@@ -14705,8 +14706,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 ),
               ),
           ),
-          // The held turn already waits on these commands; their tool calls carry no task id,
-          // so any id matches while one runs on this thread.
+          // Detached commands have roster ids. Only a command still holding the current turn
+          // needs the fallback that accepts an arbitrary native task id.
           ...(flavor.toolOutlivesPrompt === undefined
             ? {}
             : {
@@ -14726,6 +14727,36 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     context.nativeThreadId !== providerThread.nativeThreadRef?.nativeId
                   ) {
                     return { matched: [] };
+                  }
+                  const detached = yield* Ref.get(detachedUnawaitedTools);
+                  const matched: string[] = [];
+                  const newlyAwaited: string[] = [];
+                  for (const id of new Set(taskIds)) {
+                    const owner = detached.get(id);
+                    if (owner === undefined || owner.nativeThreadId !== context.nativeThreadId)
+                      continue;
+                    const tool = owner.tools.get(id);
+                    if (tool === undefined || !isDetachableOpenPromptCommand(tool)) continue;
+                    matched.push(id);
+                    const current = yield* Ref.get(detachedAwaitedToolIds);
+                    if (current.has(id) === awaited) continue;
+                    const next = new Map(current);
+                    if (awaited) {
+                      next.set(id, yield* Clock.currentTimeMillis);
+                      holdExpiredCommandIds.delete(id);
+                      newlyAwaited.push(id);
+                    } else next.delete(id);
+                    yield* Ref.set(detachedAwaitedToolIds, next);
+                    yield* emitTool(owner, tool, "running");
+                  }
+                  if (matched.length > 0) {
+                    if (newlyAwaited.length > 0) {
+                      yield* releaseSilentDetachedAwaitedCommands(newlyAwaited).pipe(
+                        Effect.forkIn(sessionScope),
+                      );
+                    }
+                    yield* refreshDetachedCommands(context.nativeThreadId);
+                    return { matched };
                   }
                   const runningOutliving = [...context.tools.values()].filter(
                     (tool) => toolStatus(tool.status) === "running" && outlives(tool),

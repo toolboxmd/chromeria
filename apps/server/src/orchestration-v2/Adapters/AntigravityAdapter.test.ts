@@ -3485,6 +3485,32 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
 
         const turn2 = yield* agy.thread.startTurn("turn 2");
         yield* Deferred.await(turn2UsageSent);
+        for (const awaited of [false, true]) {
+          const previous = new Set(agy.harness.eventsOf("provider_thread.updated"));
+          const taskIds = [agy.command.toolCallId];
+          const result = yield* agy.harness.session.awaitBackgroundTasks!({
+            providerThread: agy.thread.currentProviderThread(),
+            taskIds,
+            awaited,
+          });
+          assert.deepEqual(result.matched, taskIds);
+          yield* agy.harness.awaitEventOf(
+            "provider_thread.updated",
+            (event) =>
+              !previous.has(event) &&
+              event.providerThread.pendingBackgroundTasks?.length === (awaited ? 1 : 0),
+          );
+          const command = agy.harness.turnItems(turn1).find((item) => item.id === origCmd!.id);
+          assert.equal(
+            command?.type === "command_execution" && command.completionWake,
+            awaited ? "always" : undefined,
+          );
+          assert.deepEqual(
+            agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
+              .pendingBackgroundTasks,
+            awaited ? pendingTask : [],
+          );
+        }
         yield* TestClock.adjust("10 seconds");
         assert.equal((yield* turn2.awaitTerminal()).status, "completed");
         assert.equal(agy.controller().cancels(), 0);
@@ -3611,6 +3637,7 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
           1,
         );
 
+        const beforeCompletion = new Set(agy.harness.eventsOf("provider_thread.updated"));
         yield* agy.send(u.cmdDone(agy.command));
         yield* agy.harness.awaitEventOf(
           "turn_item.updated",
@@ -3618,12 +3645,24 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
             e.turnItem.nativeItemRef?.nativeId === agy.command.toolCallId &&
             e.turnItem.status === "completed",
         );
+        yield* agy.harness.awaitEventOf(
+          "provider_thread.updated",
+          (event) => !beforeCompletion.has(event),
+        );
         assert.lengthOf(agy.offers, 1);
         // While the wake is still pending, the roster keeps holding the thread until it runs.
-        assert.lengthOf(
+        assert.deepEqual(
           agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
-            .pendingBackgroundTasks ?? [],
-          1,
+            .pendingBackgroundTasks,
+          [
+            {
+              taskId: agy.command.toolCallId,
+              kind: "command",
+              description: agy.command.title,
+              awaited: true,
+              awaitingWake: true,
+            },
+          ],
         );
 
         // The queued continuation ends before starting, so no wake turn will clear the roster.

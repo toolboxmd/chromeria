@@ -96,7 +96,7 @@ flowchart TD
     AGH["Antigravity global hooks"]
     %% AGH: #1092
     RS["Resume after restart"]
-    %% RS: #1457 #264 #255 PR #417
+    %% RS: #264 #255 PR #417
     SN["Child notices"]
     %% SN: #269 #341 #422 #866 #906 PR #431 PR #492 PR #488
     ST["Urgent interruption"]
