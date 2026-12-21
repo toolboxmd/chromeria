@@ -1788,6 +1788,11 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       const agy = yield* openRunningCommand({ IsDaemon: true, WaitMsBeforeAsync: 500 });
       assert.equal((yield* agy.thread.turn("chart")).terminal.status, "completed");
 
+      const daemon = agy.harness
+        .turnItems()
+        .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId);
+      assert.equal(daemon?.type, "command_execution");
+      assert.notProperty(daemon!, "completionWake");
       yield* agy.send(u.cmdDone(agy.command));
       assert.lengthOf(agy.offers, 1);
       const followUp = {
@@ -1910,12 +1915,12 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       assert.equal(terminal.status, "completed");
       assert.isNull(terminal.failure);
       assert.lengthOf(agy.offers, 0);
-      const commandStatus = () =>
-        agy.harness
-          .turnItems(turn)
-          .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId)?.status;
       // The command still runs in agy; its own exit settles the row.
-      assert.equal(commandStatus(), "running");
+      const command = agy.harness
+        .turnItems(turn)
+        .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId);
+      assert.equal(command?.status, "running");
+      assert.notProperty(command!, "completionWake");
       // Its exit may never be reported, so it must not pin the session or block worktree switches.
       assert.isFalse(yield* agy.harness.session.hasPendingBackgroundWork!);
       yield* agy.send(u.cmdDone(agy.command));
@@ -2033,10 +2038,9 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       yield* TestClock.adjust("5 seconds");
       assert.equal((yield* turn.awaitTerminal()).status, "completed");
       assert.equal(agy.controller().cancels(), 0);
-      assert.equal(
-        agy.harness.turnItems(turn).find((i) => i.id === original!.id)?.status,
-        "running",
-      );
+      const released = agy.harness.turnItems(turn).find((i) => i.id === original!.id);
+      assert.equal(released?.status, "running");
+      assert.notProperty(released!, "completionWake");
 
       yield* agy.send(u.cmdDone(agy.command));
       const completed = yield* agy.harness.awaitEventOf(
@@ -3455,6 +3459,7 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
           .turnItems(turn1)
           .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId);
         assert.isDefined(origCmd);
+        assert.propertyVal(origCmd!, "completionWake", "always");
         yield* profile.writePlannerStep(0, { status: 3 });
         yield* agy.send(AGY_USAGE);
         yield* TestClock.adjust("5 seconds");
@@ -3468,10 +3473,9 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
         assert.equal((yield* turn1.awaitTerminal()).status, "completed");
         assert.equal(agy.controller().cancels(), 0);
         assert.isTrue(yield* Deferred.isDone(agy.prompts[0]!.released!));
-        assert.equal(
-          agy.harness.turnItems(turn1).find((i) => i.id === origCmd!.id)?.status,
-          "running",
-        );
+        const detached = agy.harness.turnItems(turn1).find((i) => i.id === origCmd!.id);
+        assert.equal(detached?.status, "running");
+        assert.propertyVal(detached!, "completionWake", "always");
         assert.deepEqual(
           agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
             .pendingBackgroundTasks,
@@ -3668,6 +3672,12 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
             !settledUpdates.has(event) &&
             (event.providerThread.pendingBackgroundTasks ?? []).length === 0,
         );
+      assert.notProperty(
+        agy.harness
+          .turnItems(turn1)
+          .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId)!,
+        "completionWake",
+      );
       assert.isDefined(released, "the thread still awaits a command silent for 3 hours");
     }).pipe(Effect.provide(layerSession)),
   );

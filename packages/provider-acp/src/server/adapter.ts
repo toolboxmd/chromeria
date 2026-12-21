@@ -7396,6 +7396,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               projectAsCommandExecution,
               inputVariant,
             });
+            if (
+              turnItem.type === "command_execution" &&
+              status === "running" &&
+              postSettleContinuationEnabled &&
+              isDetachableOpenPromptCommand(toolCall) &&
+              (!active?.turn.unawaitedToolCallIds.has(toolCall.toolCallId) ||
+                (yield* Ref.get(detachedAwaitedToolIds)).has(toolCall.toolCallId))
+            ) {
+              turnItem = { ...turnItem, completionWake: "always" };
+            }
           }
           yield* emitProviderEvent({ type: "turn_item.updated", driver, turnItem });
         });
@@ -12389,12 +12399,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             });
             const active = yield* Ref.get(activeTurn);
             const owners = yield* Ref.get(detachedUnawaitedTools);
-            const nativeThreadIds = new Set(
-              [...released].flatMap((toolCallId) => {
-                const owner = owners.get(toolCallId);
-                return owner === undefined ? [] : [owner.nativeThreadId];
-              }),
-            );
+            const nativeThreadIds = new Set<string>();
+            for (const toolCallId of released) {
+              const owner = owners.get(toolCallId);
+              if (owner === undefined) continue;
+              nativeThreadIds.add(owner.nativeThreadId);
+              const tool = owner.tools.get(toolCallId);
+              if (tool !== undefined && isDetachableOpenPromptCommand(tool)) {
+                yield* emitTool(owner, tool, "running");
+              }
+            }
             for (const nativeThreadId of nativeThreadIds) {
               // A running turn on this thread lists what is still awaited when it finalizes.
               if (
@@ -12646,6 +12660,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     if (!isRunningCommand(tool)) continue;
                     context.unawaitedToolCallIds.add(tool.toolCallId);
                     holdExpiredCommandIds.add(tool.toolCallId);
+                    yield* emitTool(context, tool, "running");
                   }
                   yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
                   return;
@@ -14718,7 +14733,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   if (awaited) {
                     if (runningOutliving.length === 0) return { matched: [] };
                     for (const tool of runningOutliving) {
-                      context.unawaitedToolCallIds.delete(tool.toolCallId);
+                      if (
+                        context.unawaitedToolCallIds.delete(tool.toolCallId) &&
+                        isDetachableOpenPromptCommand(tool)
+                      ) {
+                        yield* emitTool(context, tool, "running");
+                      }
                     }
                     return { matched: [...new Set(taskIds)] };
                   }
@@ -14728,6 +14748,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   if (held.length === 0) return { matched: [] };
                   for (const tool of held) {
                     context.unawaitedToolCallIds.add(tool.toolCallId);
+                    if (isDetachableOpenPromptCommand(tool))
+                      yield* emitTool(context, tool, "running");
                   }
                   yield* rearmDeferredFinalize(context);
                   yield* scheduleUnsettledReplyVerification(context);
