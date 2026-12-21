@@ -804,7 +804,7 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
     return Effect.all(
       [
         cancelPublishRetries,
-        resetPublishedConnection,
+        resetPublishedConnection({ clearSeedCache: true }),
         secrets
           .remove(AGENT_ACTIVITY_PENDING_REMOVALS_SECRET)
           .pipe(

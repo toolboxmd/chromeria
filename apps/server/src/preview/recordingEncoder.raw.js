@@ -26,8 +26,10 @@
       y: cursor.fromY + (cursor.y - cursor.fromY) * eased,
     };
   };
-  const paint = () => {
-    if (!frame) return;
+  // A suspended page stops ticking. Only active ticks count against the stalled encoder.
+  let ticksWithoutOutput = 0;
+  const paint = (final = false) => {
+    if (!frame || (!final && ticksWithoutOutput >= 4 * frameRate)) return;
     const now = performance.now();
     const fit = Math.min(canvas.width / frame.width, canvas.height / frame.height);
     const width = frame.width * fit;
@@ -91,8 +93,13 @@
         return false;
       }
       if (!recorder) {
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
+        const fit = Math.min(
+          1,
+          1920 / Math.max(bitmap.width, bitmap.height),
+          1080 / Math.min(bitmap.width, bitmap.height),
+        );
+        canvas.width = Math.max(1, Math.round(bitmap.width * fit));
+        canvas.height = Math.max(1, Math.round(bitmap.height * fit));
         const mimeType = [
           "video/mp4;codecs=avc1.640033",
           "video/webm;codecs=vp9",
@@ -100,11 +107,12 @@
         ].find((type) => MediaRecorder.isTypeSupported(type));
         const bitsPerSecond = Math.min(
           50e6,
-          Math.max(2.5e6, bitmap.width * bitmap.height * frameRate * 0.05),
+          Math.max(2.5e6, canvas.width * canvas.height * frameRate * 0.05),
         );
         recorder = new MediaRecorder(canvas.captureStream(frameRate), {
           mimeType,
           videoBitsPerSecond: bitsPerSecond,
+          videoKeyFrameIntervalDuration: 1000,
         });
         started = new Promise((resolve, reject) => {
           recorder.onstart = resolve;
@@ -126,12 +134,16 @@
             for (const track of recorder.stream.getTracks()) track.stop();
             return;
           }
+          ticksWithoutOutput = 0;
           sizeBytes += event.data.size;
           chunks.push(event.data);
         };
         recorder.start(1000);
         // captureStream only emits on a paint; repainting an idle frame lets the encoder sharpen it.
-        idleTimer = setInterval(paint, 1000 / frameRate);
+        idleTimer = setInterval(() => {
+          ticksWithoutOutput++;
+          paint();
+        }, 1000 / frameRate);
       }
       // Frame px per page CSS px, before fitting into the canvas.
       bitmap.cssScale = bitmap.width / cssWidth;
@@ -177,11 +189,12 @@
           ]);
         const initial = nextFrame();
         void video.play().catch(() => {});
+        paint(true);
         await initial;
         if (recorder.state !== "inactive") {
           const delivered = nextFrame();
           recorder.stream.getVideoTracks()[0].requestFrame();
-          paint();
+          paint(true);
           await delivered;
         }
         video.pause();
