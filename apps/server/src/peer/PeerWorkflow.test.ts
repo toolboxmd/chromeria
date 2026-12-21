@@ -232,6 +232,9 @@ it.live(
           b.environmentId,
           {
             projectId: launch.projectId,
+            ...(launch.workspaceStrategy === undefined
+              ? {}
+              : { workspaceStrategy: launch.workspaceStrategy }),
             title: launch.title,
             modelSelection: launch.modelSelection,
             prismRole: launch.prismRole,

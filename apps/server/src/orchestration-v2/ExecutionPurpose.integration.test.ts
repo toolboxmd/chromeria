@@ -1,3 +1,4 @@
+import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import { updateAgentLinkPurpose } from "../mcp/agentLinkPurpose.ts";
 import * as McpInvocation from "../mcp/McpInvocationContext.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -420,7 +421,10 @@ it.effect(
       assert.deepEqual(after.runs, before.runs);
       assert.deepEqual(after.thread.purposeSelection, before.thread.purposeSelection);
       assert.deepEqual(
-        after.thread.pullRequests?.map((entry) => [entry.repository, entry.number]),
+        visibleThreadPullRequests(after.thread.pullRequests ?? []).map((entry) => [
+          entry.repository,
+          entry.number,
+        ]),
         [
           ["delivery/repo", 202],
           ["delivery/other", 101],

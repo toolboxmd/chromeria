@@ -13685,7 +13685,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (event.type === "run-attempt.created" && event.payload.runId === message.runId),
     );
     if (!startsAttempt) return;
-    const projection = yield* getProjectionWithPendingEvents(command.threadId, events);
+    const projection = { thread: yield* projectionStore.getThread(command.threadId) };
     const followup = yield* resolveSubagentFollowup(command, projection, events);
     if (followup === undefined) return;
     const { child, parent, task: original } = followup;
@@ -13699,9 +13699,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : [],
         )
         .at(-1) ??
-      (yield* projectionStore.getThreadRecords(command.threadId, ["runs"])).runs.find(
-        (row) => row.id === message.runId,
-      );
+      (yield* projectionStore.getThreadRecords(command.threadId, ["runs"], {
+        runIds: [message.runId],
+      })).runs.find((row) => row.id === message.runId);
     if (run === undefined) return;
     const emitEvent = emit(events, command);
     yield* emitEvent({
