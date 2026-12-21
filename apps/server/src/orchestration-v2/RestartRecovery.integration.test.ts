@@ -1,3 +1,4 @@
+import * as ServerConfig from "../config.ts";
 import * as BareLaunch from "./BareLaunch.ts";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -12,6 +13,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ProviderCapabilities,
@@ -30,6 +32,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import type { McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
+import { AntigravityProviderCapabilities } from "../provider/acp/AntigravityConfig.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -63,11 +66,11 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 
 const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
 
-const providers = [
+const providers: ReadonlyArray<readonly [string, OrchestrationV2ProviderCapabilities]> = [
   ["codex", CodexProviderCapabilities],
   ["claudeAgent", ClaudeProviderCapabilities],
   ["grok", GrokProviderCapabilitiesV2],
-] as const;
+];
 
 // Only the external harness is replaced. Commands, turn admission, SQLite,
 // recovery, outbox execution, session ownership and event ingestion are real.
@@ -545,6 +548,11 @@ it.live(
         );
         const services = Layer.mergeAll(
           OrchestratorMcpService.layer.pipe(
+            Layer.provide(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-restart-recovery-" }).pipe(
+                Layer.provide(NodeServices.layer),
+              ),
+            ),
             Layer.provide(SqlitePersistence.layerMemory),
             Layer.provide(Layer.mock(BareLaunch.BareLaunch)({})),
             Layer.provideMerge(runtime),
@@ -837,6 +845,13 @@ it.live.each(
         failOpen: true,
         settleFirst: false,
       },
+      {
+        driver: "antigravity",
+        capabilities: AntigravityProviderCapabilities,
+        loss: "awaited-shell",
+        failOpen: false,
+        settleFirst: false,
+      },
       // regression: #1058 automatic settlement ran before the continuation worker
       {
         driver: "codex",
@@ -961,7 +976,56 @@ it.live.each(
                 },
               ],
             });
-            if (loss === "shutdown") {
+            if (loss === "awaited-shell") {
+              const turn = before.providerTurns[0]!;
+              yield* sink.write({
+                events: [
+                  {
+                    id: EventId.make(`${name}:command`),
+                    type: "turn-item.updated",
+                    threadId,
+                    runId: sourceId,
+                    occurredAt: now,
+                    payload: {
+                      id: TurnItemId.make("item:build"),
+                      threadId,
+                      runId: sourceId,
+                      nodeId: null,
+                      providerThreadId: turn.providerThreadId,
+                      providerTurnId: turn.id,
+                      nativeItemRef: null,
+                      parentItemId: null,
+                      ordinal: 2,
+                      status: "running",
+                      title: null,
+                      startedAt: now,
+                      updatedAt: now,
+                      completedAt: null,
+                      type: "command_execution",
+                      input: "cargo build",
+                      completionWake: "always",
+                    },
+                  },
+                  {
+                    id: EventId.make(`${name}:turn-end`),
+                    type: "provider-turn.updated",
+                    threadId,
+                    runId: sourceId,
+                    occurredAt: now,
+                    payload: { ...turn, status: "completed", completedAt: now },
+                  },
+                  {
+                    id: EventId.make(`${name}:run-end`),
+                    type: "run.updated",
+                    threadId,
+                    runId: sourceId,
+                    occurredAt: now,
+                    payload: { ...source, status: "completed", completedAt: now },
+                  },
+                ],
+              });
+            }
+            if (loss !== "crash") {
               const service = yield* recovery;
               yield* service.prepareForShutdown;
               yield* ProviderSessionManager.ProviderSessionManagerV2.use(
@@ -990,8 +1054,13 @@ it.live.each(
             const cut = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
               (run) => run.id === sourceRunId,
             );
-            assert.equal(cut?.status, "cancelled");
-            assert.equal(cut?.restartCut?.continuation, "scheduled");
+            if (loss === "awaited-shell") {
+              assert.equal(cut?.status, "completed");
+              assert.isTrue(cut?.restartCancelledBackgroundWork?.[0]?.awaited);
+            } else {
+              assert.equal(cut?.status, "cancelled");
+              assert.equal(cut?.restartCut?.continuation, "scheduled");
+            }
             yield* service.recover;
             if (settleFirst) {
               const snapshotAt = (yield* orchestrator.getThreadProjection(threadId)).thread
@@ -1032,6 +1101,10 @@ it.live.each(
             assert.lengthOf(continued, 1);
             const source = after.runs.find((run) => run.id === sourceRunId);
             if (source === undefined) throw new Error("The restart source run disappeared.");
+            if (loss === "awaited-shell") {
+              assert.isNotNull(continued[0]?.startedAt);
+              return;
+            }
             const view = yield* orchestrator.readRestartCutView(source, after.runs);
             if (failOpen) {
               assert.isNull(continued[0]?.startedAt);

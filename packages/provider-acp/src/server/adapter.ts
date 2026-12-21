@@ -90,7 +90,6 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpProtocol from "effect-acp/protocol";
 import type * as EffectAcpSchema from "effect-acp/compat";
-
 import {
   commandDescription,
   formatReadToolLabel,
@@ -171,9 +170,9 @@ import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeI
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
-  type BackgroundWork,
   type BackgroundWorkReport,
   backgroundWorkNotification,
+  type BackgroundWork,
 } from "@t3tools/provider-core/server/notification";
 import {
   makeProviderFailure,
@@ -191,6 +190,7 @@ import {
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { AcpProviderCapabilities } from "./capabilities.ts";
 
 export const ACP_PROTOCOL = "acp.ndjson-jsonrpc" as const;
 
@@ -1138,7 +1138,6 @@ export interface AcpAdapterOptions {
   };
 }
 
-import { AcpProviderCapabilities } from "./capabilities.ts";
 export { AcpProviderCapabilities };
 
 function canSwitchModelInSession(
@@ -3787,6 +3786,39 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
           return tasks;
         });
+        const refreshDetachedCommands = Effect.fnUntraced(function* (
+          sessionId: string,
+          awaitingWake?: string,
+        ) {
+          const previous = (yield* Ref.get(providerThreadByNativeSessionId)).get(sessionId);
+          if (previous === undefined) return;
+          const listed = previous.pendingBackgroundTasks ?? [];
+          const pendingBackgroundTasks = [
+            ...listed.flatMap((task): OrchestrationV2PendingBackgroundTask[] => {
+              if (task.kind !== "command" || !task.awaited || task.awaitingWake) return [task];
+              return task.taskId === awaitingWake ? [{ ...task, awaitingWake: true }] : [];
+            }),
+            ...(yield* pendingDetachedAwaitedTasks(sessionId)),
+          ];
+          if (Equal.equals(listed, pendingBackgroundTasks)) return;
+          const active = yield* Ref.get(activeTurn);
+          const refreshed = {
+            ...previous,
+            ...((active === null || active.finalized) && previous.status === "active"
+              ? { status: "idle" as const }
+              : {}),
+            pendingBackgroundTasks,
+            updatedAt: yield* DateTime.now,
+          };
+          yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+            new Map(current).set(sessionId, refreshed),
+          );
+          yield* emitProviderEvent({
+            type: "provider_thread.updated",
+            driver,
+            providerThread: refreshed,
+          });
+        });
         // A listed terminal is live until its `terminal_update` reports an exit status.
         const liveAgentBackgroundWork = (sessionId: string) =>
           (agentBackgroundWork ?? []).filter(
@@ -4052,7 +4084,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           });
 
         const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterEvent) =>
-          Queue.offer(events, event).pipe(Effect.asVoid);
+          Queue.offer(
+            events,
+            // The settled run must keep reading until the goal's clear arrives.
+            event.type === "provider_thread.updated" && event.providerThread.goal != null
+              ? { ...event, pendingBackgroundWork: true }
+              : event,
+          ).pipe(Effect.asVoid);
         const withModelContextWindow = Effect.fnUntraced(function* (
           sessionId: string,
           usage: ThreadTokenUsageSnapshot,
@@ -7499,6 +7537,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               projectAsCommandExecution,
               inputVariant,
             });
+            if (
+              turnItem.type === "command_execution" &&
+              status === "running" &&
+              postSettleContinuationEnabled &&
+              isDetachableOpenPromptCommand(toolCall) &&
+              (!active?.turn.unawaitedToolCallIds.has(toolCall.toolCallId) ||
+                (yield* Ref.get(detachedAwaitedToolIds)).has(toolCall.toolCallId))
+            ) {
+              turnItem = { ...turnItem, completionWake: "always" };
+            }
           }
           yield* emitProviderEvent({ type: "turn_item.updated", driver, turnItem });
         });
@@ -8502,14 +8550,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 next.delete(update.toolCallId);
                 return next;
               });
-              // When continuations are enabled, the wake turn's finalize clears the roster once
-              // the agent reacts; clearing early can finalize a delegated child before its reply.
-              if (active === null && !postSettleContinuationEnabled) {
-                yield* reconcileSettledDetachedAwaitedTasks(
-                  owner.nativeThreadId,
-                  new Set([update.toolCallId]),
-                );
-              } else if (active === null && postSettleContinuationEnabled) {
+              // Keep a delegated child open until the reply starts without reporting a lost shell.
+              const awaitsWake = active === null && postSettleContinuationEnabled;
+              yield* refreshDetachedCommands(
+                owner.nativeThreadId,
+                awaitsWake ? update.toolCallId : undefined,
+              );
+              if (awaitsWake) {
                 yield* Ref.update(unassignedEndedDetachedAwaitedIds, (current) =>
                   new Set(current).add(update.toolCallId),
                 );
@@ -12529,46 +12576,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               driver,
               toolCallIds: [...released],
             });
-            const active = yield* Ref.get(activeTurn);
             const owners = yield* Ref.get(detachedUnawaitedTools);
-            const nativeThreadIds = new Set(
-              [...released].flatMap((toolCallId) => {
-                const owner = owners.get(toolCallId);
-                return owner === undefined ? [] : [owner.nativeThreadId];
-              }),
-            );
+            const nativeThreadIds = new Set<string>();
+            for (const toolCallId of released) {
+              const owner = owners.get(toolCallId);
+              if (owner === undefined) continue;
+              nativeThreadIds.add(owner.nativeThreadId);
+              const tool = owner.tools.get(toolCallId);
+              if (tool !== undefined && isDetachableOpenPromptCommand(tool)) {
+                yield* emitTool(owner, tool, "running");
+              }
+            }
             for (const nativeThreadId of nativeThreadIds) {
-              // A running turn on this thread lists what is still awaited when it finalizes.
-              if (
-                active !== null &&
-                !active.finalized &&
-                active.nativeThreadId === nativeThreadId
-              ) {
-                continue;
-              }
-              const previous = (yield* Ref.get(providerThreadByNativeSessionId)).get(
-                nativeThreadId,
-              );
-              const listed = previous?.pendingBackgroundTasks ?? [];
-              const pendingBackgroundTasks = listed.filter((task) => !released.has(task.taskId));
-              if (previous === undefined || pendingBackgroundTasks.length === listed.length) {
-                continue;
-              }
-              const refreshed: OrchestrationV2ProviderThread = {
-                ...previous,
-                // The settled turn's snapshot is still cached as active; no turn runs now.
-                ...(previous.status === "active" ? { status: "idle" as const } : {}),
-                pendingBackgroundTasks,
-                updatedAt: yield* DateTime.now,
-              };
-              yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-                new Map(current).set(nativeThreadId, refreshed),
-              );
-              yield* emitProviderEvent({
-                type: "provider_thread.updated",
-                driver,
-                providerThread: refreshed,
-              });
+              yield* refreshDetachedCommands(nativeThreadId);
               yield* refreshSettledGoal(nativeThreadId);
             }
           }
@@ -12791,6 +12811,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     if (!isRunningCommand(tool)) continue;
                     context.unawaitedToolCallIds.add(tool.toolCallId);
                     holdExpiredCommandIds.add(tool.toolCallId);
+                    yield* emitTool(context, tool, "running");
                   }
                   yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
                   return;
@@ -14873,8 +14894,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 ),
               ),
           ),
-          // The held turn already waits on these commands; their tool calls carry no task id,
-          // so any id matches while one runs on this thread.
+          // Detached commands have roster ids. Only a command still holding the current turn
+          // needs the fallback that accepts an arbitrary native task id.
           ...(flavor.toolOutlivesPrompt === undefined
             ? {}
             : {
@@ -14895,13 +14916,48 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   ) {
                     return { matched: [] };
                   }
+                  const detached = yield* Ref.get(detachedUnawaitedTools);
+                  const matched: string[] = [];
+                  const newlyAwaited: string[] = [];
+                  for (const id of new Set(taskIds)) {
+                    const owner = detached.get(id);
+                    if (owner === undefined || owner.nativeThreadId !== context.nativeThreadId)
+                      continue;
+                    const tool = owner.tools.get(id);
+                    if (tool === undefined || !isDetachableOpenPromptCommand(tool)) continue;
+                    matched.push(id);
+                    const current = yield* Ref.get(detachedAwaitedToolIds);
+                    if (current.has(id) === awaited) continue;
+                    const next = new Map(current);
+                    if (awaited) {
+                      next.set(id, yield* Clock.currentTimeMillis);
+                      holdExpiredCommandIds.delete(id);
+                      newlyAwaited.push(id);
+                    } else next.delete(id);
+                    yield* Ref.set(detachedAwaitedToolIds, next);
+                    yield* emitTool(owner, tool, "running");
+                  }
+                  if (matched.length > 0) {
+                    if (newlyAwaited.length > 0) {
+                      yield* releaseSilentDetachedAwaitedCommands(newlyAwaited).pipe(
+                        Effect.forkIn(sessionScope),
+                      );
+                    }
+                    yield* refreshDetachedCommands(context.nativeThreadId);
+                    return { matched };
+                  }
                   const runningOutliving = [...context.tools.values()].filter(
                     (tool) => toolStatus(tool.status) === "running" && outlives(tool),
                   );
                   if (awaited) {
                     if (runningOutliving.length === 0) return { matched: [] };
                     for (const tool of runningOutliving) {
-                      context.unawaitedToolCallIds.delete(tool.toolCallId);
+                      if (
+                        context.unawaitedToolCallIds.delete(tool.toolCallId) &&
+                        isDetachableOpenPromptCommand(tool)
+                      ) {
+                        yield* emitTool(context, tool, "running");
+                      }
                     }
                     return { matched: [...new Set(taskIds)] };
                   }
@@ -14911,6 +14967,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   if (held.length === 0) return { matched: [] };
                   for (const tool of held) {
                     context.unawaitedToolCallIds.add(tool.toolCallId);
+                    if (isDetachableOpenPromptCommand(tool))
+                      yield* emitTool(context, tool, "running");
                   }
                   yield* rearmDeferredFinalize(context);
                   yield* scheduleUnsettledReplyVerification(context);
@@ -15024,7 +15082,23 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                           return undefined;
                         }
                       }
-                      const context = interruptContext;
+                      // Children can outlive a cancelled prompt even if its replacement failed.
+                      let context = interruptContext;
+                      if (
+                        context === null &&
+                        flavor.closeSessionOnStop &&
+                        restartRuntime &&
+                        !(yield* Ref.get(runtimeRestartRequired))
+                      ) {
+                        const last = yield* Ref.get(lastPromptedTurn);
+                        if (
+                          (last?.finalizedStatus === "interrupted" ||
+                            last?.finalizedStatus === "failed") &&
+                          last.nativeThreadId === (yield* Ref.get(activeSessionId))
+                        ) {
+                          context = last;
+                        }
+                      }
                       if (context?.providerTurnId !== turnInput.providerTurnId) {
                         // Contain orphan runtimes on Stop; session-wide teardown must not touch another active turn.
                         const containOrphanRuntime =
@@ -15189,7 +15263,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                         (hardRestart || context.promptSettled || settledSoftInterrupt) &&
                         !context.finalized
                       ) {
-                        yield* finalizeTurn(context, "interrupted");
+                        yield* finalizeTurn(context, "interrupted", undefined, {
+                          keepsBackgroundWork: settledSoftInterrupt,
+                        });
                       }
                       if (hardRestart) {
                         if (runtime.terminateProcessGroup === undefined) {
@@ -15212,7 +15288,18 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       } else {
                         // Settled soft interrupts have no prompt to cancel; cancel could kill background subagents.
                         if (!settledSoftInterrupt && (yield* promptStillRunsAfterHold(context))) {
-                          yield* runtime.cancel;
+                          // Waiting for cancellation can surface the prompt's own rejection.
+                          // The prompt has ended, but Stop still needs to close the session.
+                          yield* runtime.cancel.pipe(
+                            Effect.catchIf(
+                              (error) =>
+                                restartRuntime &&
+                                flavor.closeSessionOnStop === true &&
+                                error._tag === "AcpRequestError" &&
+                                error.method === "session/prompt",
+                              () => Effect.void,
+                            ),
+                          );
                         }
                         if (restartRuntime && flavor.restartRuntimeAfterInterrupt === true) {
                           yield* requireRuntimeRestart;

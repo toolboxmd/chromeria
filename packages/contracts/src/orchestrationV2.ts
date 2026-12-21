@@ -1668,7 +1668,12 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
       /** The linked environment that thread runs in, for a remote delegated task. */
       childEnvironmentId: Schema.optional(EnvironmentId),
     }),
-    Schema.Struct({ ...PendingBackgroundTaskFields, kind: Schema.Literal("command") }),
+    Schema.Struct({
+      ...PendingBackgroundTaskFields,
+      kind: Schema.Literal("command"),
+      /** The command finished. Only its pending reply still holds the thread open. */
+      awaitingWake: Schema.optional(Schema.Literal(true)),
+    }),
     Schema.Struct({ ...PendingBackgroundTaskFields, kind: Schema.Literal("monitor") }),
     Schema.Struct({ ...PendingBackgroundTaskFields, kind: Schema.Literal("background_task") }),
   ],

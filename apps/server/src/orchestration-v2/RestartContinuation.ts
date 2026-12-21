@@ -117,8 +117,10 @@ function hasOpenAwaitedWork(
   return (
     openItem ||
     (providerThread.ownerNodeId === null &&
-      (providerThread.pendingBackgroundTasks ?? []).some((task) =>
-        isAwaitedWork(cancelledRosterTaskWork(task)),
+      (providerThread.pendingBackgroundTasks ?? []).some(
+        (task) =>
+          !(task.kind === "command" && task.awaitingWake) &&
+          isAwaitedWork(cancelledRosterTaskWork(task)),
       ))
   );
 }
