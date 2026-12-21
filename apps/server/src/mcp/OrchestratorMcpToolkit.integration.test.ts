@@ -720,9 +720,15 @@ describe("orchestrator MCP toolkit", () => {
           );
           yield* worker.drain();
           expect(calls).toEqual([]);
-          const repeat = yield* invoke(childId, "t3_thread_send", {
+          const replacement = yield* invoke(childId, "t3_thread_send", {
             threadId: parentThreadId,
             message: "A replacement must not run",
+            clientRequestId: "ancestor-update",
+          });
+          expect(declaredFailure(replacement)).toMatchObject({ code: "invalid_request" });
+          const repeat = yield* invoke(childId, "t3_thread_send", {
+            threadId: parentThreadId,
+            message: text,
             clientRequestId: "ancestor-update",
           });
           expect((yield* decodeThreadSendResult(repeat.structuredContent)).messageId).toBe(
