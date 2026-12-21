@@ -7356,6 +7356,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   ...existing,
                   source: command.source,
                   // Restoring a dismissed link links it anew; settlement and sync read linkedAt.
+                  endedWatch: undefined,
                   linkedAt: DateTime.formatIso(now),
                   url,
                   ...(command.repositoryWebUrl !== undefined && {
@@ -7419,9 +7420,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               link !== folded.existing
                 ? link
                 : {
-                    ...link,
-                    watch: undefined,
-                    endedWatch: undefined,
+                    ...withPullRequestWatch(link, undefined),
                     source: "stack-dismissed" as const,
                     snapshot: null,
                     stack: null,
