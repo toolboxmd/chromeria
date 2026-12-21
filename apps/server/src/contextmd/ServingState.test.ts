@@ -1327,7 +1327,7 @@ describe("ServingState Cue", () => {
     file: "/repo/research.md",
     self: "/repo/research.md",
     name: "Research",
-    applies: "Investigating",
+    applies: "Investigating a regression in the serving budget across overlapping hooks",
     text: "Useful knowledge.",
     long: false,
     legacy: null,
@@ -1420,21 +1420,56 @@ describe("ServingState Cue", () => {
     assert.include(h.text(h.fire(next))!, libraryEntry.text);
   });
 
-  it("prefers fresh exact guidance over a retained Claude Cue pointer", () => {
-    const h = makeHarness();
-    const scope = { session: sessionIn(false), profile: PROFILE };
-    h.fire({
-      ...scope,
-      kind: "user_message",
-      cue: mediumCue(PROFILE),
-      deliveryMode: "retained_startup",
-    });
-    assert.deepStrictEqual(h.outcomes(libraryEntry.id), ["carried"]);
-    const text = h.text(h.fire({ ...scope, kind: "tool_failure", candidates: [exactResearch] }))!;
-    assert.include(text, libraryEntry.text);
-    assert.notInclude(text, "Read /repo/research.md in full.");
-    assert.equal(h.fire({ ...scope, kind: "pre_tool" }).status, 204);
-  });
+  it.each(["settle", "release", "timeout"])(
+    "defers a retained Claude Cue pointer while direct exact guidance is reserved: %s",
+    (resolution) => {
+      const h = makeHarness();
+      const scope = { session: sessionIn(false), profile: PROFILE };
+      const next = { ...scope, kind: "pre_tool" } as const;
+      h.fire({
+        ...scope,
+        kind: "user_message",
+        cue: mediumCue(PROFILE),
+        deliveryMode: "retained_startup",
+      });
+      assert.deepStrictEqual(h.outcomes(libraryEntry.id), ["carried"]);
+      const exact = h.fire({
+        ...scope,
+        kind: "tool_failure",
+        candidates: [exactResearch],
+        settle: false,
+      });
+      assert.include(h.text(exact)!, libraryEntry.text);
+      assert.notInclude(h.text(exact)!, "Read /repo/research.md in full.");
+
+      // The other body fits the pre_tool limit only without the waiting pointer.
+      const other = entry("other", "x".repeat(1_800));
+      h.fire({
+        ...scope,
+        kind: "user_message",
+        candidates: [other],
+        deliveryMode: "retained_startup",
+      });
+      const overlap = h.fire(next);
+      assert.deepStrictEqual(h.outcomes(other.entry), ["carried", "injected"]);
+      assert.include(h.text(overlap)!, other.text);
+      assert.notInclude(h.text(overlap)!, "Read /repo/research.md in full.");
+      assert.equal(h.fire(next).status, 204);
+
+      if (resolution === "settle") {
+        assert.isTrue(h.state.settle(exact.delivery, h.now()));
+        assert.equal(h.fire(next).status, 204);
+        assert.deepEqual(h.db.prepare("SELECT state FROM carries WHERE matcher = 'intent'").get(), {
+          state: "expired",
+        });
+      } else {
+        if (resolution === "release") assert.isTrue(h.state.releaseReservation(exact.delivery));
+        else h.advance(SETTLE_MS + 1);
+        assert.include(h.text(h.fire(next))!, "Read /repo/research.md in full.");
+        assert.equal(h.fire(next).status, 204);
+      }
+    },
+  );
 
   it.each(["intent", "exact_key"])(
     "keeps exact guidance after a self-read with %s queued first",

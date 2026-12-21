@@ -2650,6 +2650,7 @@ export class ServingState {
       target: string | null;
       pointer_only: number;
       superseded: number;
+      body_reserved: number;
     }>(
       `SELECT id, candidate_id, entry, version, text, matcher, score, target, pointer_only,
          EXISTS (
@@ -2657,9 +2658,19 @@ export class ServingState {
            WHERE e.harness = w.harness AND e.session = w.session AND e.run_id = w.run_id
              AND e.state IN ('waiting', 'reserved') AND e.matcher = 'exact_key'
              AND e.entry = w.entry AND e.version = w.version AND w.matcher = 'intent'
-         ) AS superseded
+         ) AS superseded,
+         EXISTS (
+           SELECT 1 FROM claims c
+           JOIN deliveries d ON d.delivery = c.delivery
+           JOIN moments m ON m.id = ?
+           WHERE w.matcher = 'intent' AND c.harness = w.harness AND c.session = w.session
+             AND c.epoch = m.epoch AND c.entry = w.entry AND c.version = w.version
+             AND c.pointer_only = 0 AND c.settled = 0
+             AND d.stage = 'reserved' AND d.expires_at >= m.received_at
+         ) AS body_reserved
        FROM carries w WHERE harness = ? AND session = ? AND run_id = ? AND state = 'waiting'
        ORDER BY id`,
+      momentId,
       harness,
       sel.moment.session,
       runId,
@@ -2697,6 +2708,8 @@ export class ServingState {
         this.run("UPDATE carries SET state = 'expired' WHERE id = ?", w.id);
         continue;
       }
+      // Direct guidance has no carry to retry if released. Keep the intent waiting until settlement.
+      if (w.body_reserved) continue;
       const startup = w.matcher === "session_start" && sel.profile.session_start_limit_bytes > 0;
       if (
         startup &&
