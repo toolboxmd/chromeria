@@ -31,8 +31,27 @@ export type CueStatus =
 export interface CueRequest {
   readonly items: ReadonlyArray<readonly [kind: "user" | "asst" | "tool", text: string]>;
   readonly moment: { readonly kind: string; readonly call?: string; readonly output?: string };
-  readonly entries: ReadonlyArray<{ readonly id: string; readonly doc: string }>;
+  readonly entries: ReadonlyArray<{
+    readonly id: string;
+    readonly doc: string;
+    readonly pinned?: boolean;
+  }>;
 }
+
+export const isProcedure = (id: string) => id.startsWith("agentsmd-");
+
+export const scoreEntry = (e: {
+  readonly id: string;
+  readonly name: string;
+  readonly applies: string;
+}) => ({
+  id: e.id,
+  doc: `${e.name}: ${e.applies}`,
+  ...(isProcedure(e.id) ? { pinned: true } : {}),
+});
+
+export const fireThreshold = (id: string, threshold: number, libraryMinScore = 2) =>
+  isProcedure(id) ? threshold : Math.max(threshold, libraryMinScore);
 
 export interface CueReply {
   readonly status: CueStatus;

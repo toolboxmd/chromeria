@@ -31,6 +31,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerActivation from "../serverActivation.ts";
 import {
   COLLECT_MS,
+  scoreEntry,
   CueClient,
   PROBE_SECONDS,
   httpTransport,
@@ -41,7 +42,7 @@ import {
 import * as Select from "./Select.ts";
 import { HARNESSES } from "./Harnesses.ts";
 import * as Shown from "./Shown.ts";
-import type { Selection } from "./Selection.ts";
+import { tooLateAfterAction, type Selection } from "./Selection.ts";
 import * as Store from "./Store.ts";
 import type { ParseCache } from "./Store.ts";
 import {
@@ -1095,8 +1096,7 @@ const make = Effect.gen(function* () {
       if (m.kind === "pre_tool" || m.kind === "tool_result") {
         if (!allowPreTool) return null;
       } else if (m.kind === "tool_failure") {
-        // Fallback only when no exact key matched this failure.
-        if (selection.candidates.length > 0) return null;
+        if (selection.candidates.some((c) => !tooLateAfterAction(c))) return null;
       } else if (m.kind !== "user_message") {
         return null;
       }
@@ -1115,7 +1115,7 @@ const make = Effect.gen(function* () {
               ...(m.call ? { call: m.call } : {}),
               ...(m.output ? { output: m.output } : {}),
             },
-            entries: library.cue.map((e) => ({ id: e.id, doc: `${e.name}: ${e.applies}` })),
+            entries: library.cue.map(scoreEntry),
           })),
         );
       // The wait is whatever the moment's budget still leaves.
@@ -1153,7 +1153,15 @@ const make = Effect.gen(function* () {
       return {
         moment: {
           reply,
-          candidates: library.cue.map((e) => Select.cueCandidate(e, selection.profile)),
+          libraryMinScore: config.libraryMinScore,
+          candidates: library.cue.map((e) =>
+            Select.cueCandidate(
+              e,
+              selection.profile,
+              reply.scores?.[e.id] ?? -Infinity,
+              config.libraryInlineMinScore,
+            ),
+          ),
         } satisfies CueMoment,
         owners: library.owners,
       };

@@ -23,6 +23,8 @@ export interface Candidate {
   readonly version: string;
   readonly key: string | null;
   readonly text: string;
+  /** Cue rendered a read instruction instead of the entry body. */
+  readonly pointerOnly?: boolean;
   readonly must_know: boolean;
   readonly rule: "pointer" | "inline" | "entry" | null;
   readonly target: string | null;
@@ -40,6 +42,10 @@ export interface Note {
   readonly entry?: string;
   readonly reason?: string;
 }
+
+/** Command and path rules govern the call itself, not recovery after it ran. */
+export const tooLateAfterAction = (c: Candidate) =>
+  c.must_know && c.key !== null && /^(?:command|path):/u.test(c.key);
 
 export interface Profile {
   readonly harness: string;
