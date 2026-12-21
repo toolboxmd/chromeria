@@ -27,7 +27,7 @@ import { openZipArchive } from "../zipArchive.ts";
 // Update version, sizes and hashes from each platform's full chrome zip in Chrome for Testing's
 // known-good-versions-with-downloads.json; sites fingerprint chrome-headless-shell as a bot. Never
 // pin below 156.0.8078.70: older builds lack the CRLSet that blocks compromised eMudhra intermediates.
-export const VERSION = "158.0.8127.88";
+const VERSION = "158.0.8127.88";
 const MAC_EXECUTABLE = "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
 const ARCHIVES = {
   linux64: {

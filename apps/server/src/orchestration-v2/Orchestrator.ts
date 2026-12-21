@@ -5194,8 +5194,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Stop's disposal so a later follow-up stays quiet.
     if (
       task.completionDelivery?.state === resolution.state &&
-      !(task.completionDelivery.state === "disposed" && task.completionDelivery.sharedRemoteResult) &&
-      !(task.completionDelivery.state === "disposed" && task.completionDelivery.disposedBy === "stop" && command.type !== "delegated_task.completion-delivery.acknowledge")
+      !(
+        task.completionDelivery.state === "disposed" && task.completionDelivery.sharedRemoteResult
+      ) &&
+      !(
+        task.completionDelivery.state === "disposed" &&
+        task.completionDelivery.disposedBy === "stop" &&
+        command.type !== "delegated_task.completion-delivery.acknowledge"
+      )
     ) {
       yield* emitEvent({
         type: "subagent.updated",
@@ -5574,7 +5580,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         if (
           state !== "claimed" ||
-          task.remoteChild === undefined ||
+          task.remoteChild?.threadId === undefined ||
           task.remoteResultRunId === undefined
         )
           continue;
@@ -14460,7 +14466,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Cancelling a wake can move delivery to a sibling between the follower's lookup
     // and this commit. Check who owns the answer now, under the parent lock.
     const owner =
-      command.remoteResultRunId === undefined
+      command.remoteResultRunId === undefined || remoteChild.threadId === undefined
         ? undefined
         : (yield* loadProjectionForCommand(command, ["subagents"], {
             subagentRemoteResult: {
@@ -14524,9 +14530,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       completedAt: task.completedAt ?? now,
       updatedAt: now,
     };
-    const {parentRun, ...deliveryRecords} = yield* readDelegatedCompletionPlanRecords(command.parentThreadId, task).pipe(mapDispatchError(command));
+    const { parentRun, ...deliveryRecords } = yield* readDelegatedCompletionPlanRecords(
+      command.parentThreadId,
+      task,
+    ).pipe(mapDispatchError(command));
     const plan = yield* planRunGroupCompletionDelivery({
-      parentProjection: task.runGroupId === undefined ? deliveryRecords : {...deliveryRecords, subagents: parentProjection.subagents},
+      parentProjection:
+        task.runGroupId === undefined
+          ? deliveryRecords
+          : { ...deliveryRecords, subagents: parentProjection.subagents },
       parentRun:
         followUp && parentRun?.delegatedCompletion !== undefined
           ? {

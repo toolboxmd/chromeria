@@ -43,6 +43,7 @@ import { settlementLayer, settleThread } from "./BrowserSettlement.testkit.ts";
 import * as PreviewBrowser from "./PreviewBrowser.ts";
 
 const fakeContextsLayer = Layer.succeed(ServerBrowser.ServerBrowserContextsProvider, {
+  grantPreviewPermissions: async () => {},
   presentAsChrome: async () => {},
   create: (options) => ({
     async contextFor(profileId: string, isolationKey?: string) {

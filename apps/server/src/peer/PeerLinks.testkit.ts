@@ -125,7 +125,7 @@ export const servePeer = <E, R, RoutesE = never, RoutesR = never>(
       getDescriptor: Ref.get(descriptor),
     });
     const authContext = yield* EnvironmentAuth.layer.pipe(
-      Layer.provide(ManagedPolicy.layerTest()),
+      Layer.provideMerge(ManagedPolicy.layerTest()),
       Layer.provideMerge(
         options?.settings === undefined
           ? ServerSettings.layerTest()

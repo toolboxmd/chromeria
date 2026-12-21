@@ -16451,13 +16451,14 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
               [...state.projections.values()].filter((p) => p.thread.deletedAt === null).length,
           ),
         ),
-      listActiveThreads: (projectId) =>
+      listActiveThreads: (projectId, _liveCandidatesOnly, threadId, archived = false) =>
         service.getShellSnapshot().pipe(
           Effect.map(({ threads }) =>
             threads
               .filter(
                 (thread) =>
-                  thread.archivedAt === null &&
+                  (thread.archivedAt !== null) === archived &&
+                  (threadId === undefined || thread.id === threadId) &&
                   (projectId === undefined || thread.projectId === projectId),
               )
               .map((thread): ActiveThreadListEntry => ({
@@ -16854,6 +16855,15 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
             );
         },
       ),
+      getRestoreIsolationThreads: (threadId, worktreePath) =>
+        service.getShellSnapshot().pipe(
+          Effect.map(({ threads }) => ({
+            threads,
+            peers: threads.filter(
+              (thread) => thread.id !== threadId && thread.worktreePath === worktreePath,
+            ),
+          })),
+        ),
       getThreadWorktreePaths: (options) =>
         Ref.get(replayState).pipe(
           Effect.map((state) =>
@@ -17229,6 +17239,14 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
                     !["cancelled", "interrupted"].includes(row.status) &&
                     row.completionDelivery?.state !== "disposed" &&
                     (row.childThreadId !== null || row.remoteChild?.threadId !== undefined))) &&
+                (filter?.subagentRemoteResult === undefined ||
+                  (row.remoteResultRunId === filter.subagentRemoteResult.runId &&
+                    row.remoteChild?.environmentId === filter.subagentRemoteResult.environmentId &&
+                    row.remoteChild.threadId === filter.subagentRemoteResult.threadId &&
+                    (filter.subagentRemoteResult.shared
+                      ? row.completionDelivery?.state === "disposed" &&
+                        row.completionDelivery.sharedRemoteResult
+                      : row.completionDelivery?.state !== "disposed"))) &&
                 (filter?.subagentIds === undefined || filter.subagentIds.includes(row.id)) &&
                 (filter?.subagentRunIds === undefined ||
                   (row.runId !== null && filter.subagentRunIds.includes(row.runId))) &&
