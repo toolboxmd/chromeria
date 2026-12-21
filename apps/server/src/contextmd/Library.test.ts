@@ -357,6 +357,20 @@ describe("Library sources and cache", () => {
       }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCryptoServices.layer))),
   );
 
+  it.effect("excludes changelogs from Cue without removing their exact keys", () =>
+    Effect.gen(function* () {
+      const d = temp();
+      NodeFS.writeFileSync(
+        NodePath.join(d, "ChAnGeS.md"),
+        "---\ncommand: deploy\nname: History\napplies: Deploying\n---\nLog.",
+      );
+      const library = yield* Store.load([d], new Map());
+      assert.lengthOf(library.entries, 1);
+      assert.isEmpty(library.cue);
+      NodeFS.rmSync(d, { recursive: true });
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCryptoServices.layer))),
+  );
+
   it.effect("keeps the known Unicode normalizer exception explicit (#69)", () =>
     Effect.gen(function* () {
       const d = temp();
@@ -384,7 +398,11 @@ describe("Library rendering", () => {
         emptyConfig,
         library,
       );
-      const candidate = cueCandidate(library.cue[0]!, selection.profile);
+      const e = library.cue[0]!;
+      const medium = cueCandidate(e, selection.profile, 2);
+      assert.notInclude(medium.text, body);
+      assert.include(medium.text, `Read ${e.self} and ${e.target} in full.`);
+      const candidate = cueCandidate(e, selection.profile, 2.5);
       assert.include(candidate.text, body);
       assert.isAtMost(
         Buffer.byteLength(candidate.text) + Buffer.byteLength(selection.profile.heads.context) + 2,

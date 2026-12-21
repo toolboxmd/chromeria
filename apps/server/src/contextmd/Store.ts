@@ -509,6 +509,11 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
           if (result instanceof EntryError) {
             return { type: "error" as const, file, reason: result.message };
           }
+          // Append-only history is not Cue guidance. Keep any explicit exact keys.
+          if (name.toLowerCase() === "changes.md") {
+            if (!result.exact) return null;
+            result = { ...result, name: null, applies: null };
+          }
           return { type: "entry" as const, file, self, result };
         }),
         { concurrency: FILE_CONCURRENCY },

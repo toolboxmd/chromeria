@@ -8,6 +8,7 @@ import * as NodeSqlite from "node:sqlite";
 import { assert, describe, it } from "@effect/vitest";
 
 import type { Candidate, MomentKind, Profile, Selection } from "./Selection.ts";
+import { cueCandidate } from "./Select.ts";
 import type { CueReply } from "./Cue.ts";
 import {
   DENY_BUDGET_BYTES,
@@ -1298,6 +1299,7 @@ const cueEntry = (id: string, text = `${id} applies when: x\nprocedure ${id}`): 
 });
 
 const cueOk = (scores: Record<string, number>, threshold = 0.5): CueMoment => ({
+  libraryMinScore: threshold,
   reply: { status: "ok", ms: 340, waitMs: 340, adapter: "q4b-w8a8c", threshold, scores },
   candidates: Object.keys(scores).map((id) => cueEntry(id)),
 });
@@ -1318,6 +1320,33 @@ describe("ServingState Cue", () => {
         "SELECT kind, holdout, cue_status, cue_adapter, cue_ms, cue_wait_ms FROM moments ORDER BY id",
       )
       .all() as Array<Record<string, unknown>>;
+
+  const libraryEntry = {
+    id: "research",
+    version: "c1",
+    file: "/repo/research.md",
+    self: "/repo/research.md",
+    name: "Research",
+    applies: "Investigating",
+    text: "Useful knowledge.",
+    long: false,
+    legacy: null,
+    target: null,
+  };
+
+  it("uses the service threshold for procedures and the Library floor for near misses", () => {
+    const h = makeHarness();
+    const { reply, candidates } = cueOk({ "agentsmd-check": 0.5625, low: 1.99, medium: 2 }, 0.5625);
+    h.fire({ kind: "user_message", session: sessionIn(false), cue: { reply, candidates } });
+    assert.deepStrictEqual(
+      scores(h.db).map((c) => [c.entry, c.outcome]),
+      [
+        ["low", "near_miss"],
+        ["agentsmd-check", "injected"],
+        ["medium", "injected"],
+      ],
+    );
+  });
 
   it("serves fires at the user message and omits below_threshold noise rows", () => {
     const h = makeHarness();
@@ -1394,7 +1423,7 @@ describe("ServingState Cue", () => {
     const h = makeHarness();
     const scope = { session: sessionIn(false, profile.harness), profile };
     const target = "/repo/research.md";
-    const cue = { ...cueOk({ research: 1 }), candidates: [{ ...cueEntry("research"), target }] };
+    const cue = { ...cueOk({ research: 1 }), candidates: [cueCandidate(libraryEntry, profile, 1)] };
     h.fire({
       ...scope,
       kind: "user_message",
@@ -1439,7 +1468,7 @@ describe("ServingState Cue", () => {
       kind: "tool_failure",
       cue: {
         ...cueOk({ research: 1 }),
-        candidates: [{ ...cueEntry("research"), target, version: exact.version }],
+        candidates: [{ ...cueCandidate(libraryEntry, GROK, 1), version: exact.version }],
       },
     });
     assert.deepStrictEqual(h.outcomes("research"), ["carried", "suppressed"]);

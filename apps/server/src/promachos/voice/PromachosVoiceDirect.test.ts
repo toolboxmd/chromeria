@@ -634,7 +634,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
                   body: JSON.stringify({
                     adapter: "test",
                     threshold: 0.5,
-                    scores: { "cue-mail-rule": 0.91 },
+                    scores: { "cue-mail-rule": 2.5 },
                   }),
                 };
               }
@@ -2441,7 +2441,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
               const parsed = JSON.parse(body ?? "{}") as { entries?: Array<{ id: string }> };
               const scores: Record<string, number> = {};
               for (const entry of parsed.entries ?? []) {
-                scores[entry.id] = entry.id === "cue-calendar-tool" ? 0.92 : 0.01;
+                scores[entry.id] = entry.id === "cue-calendar-tool" ? 2.5 : 0.01;
               }
               Deferred.doneUnsafe(cueScoredDeferred, Exit.void);
               return {
@@ -2794,13 +2794,13 @@ describe("Direct Promachos voice agent (#1272)", () => {
               Deferred.doneUnsafe(cue1Entered, Exit.void);
               await cue1Release.promise;
               for (const entry of parsed.entries ?? []) {
-                scores[entry.id] = entry.id === "cue-calendar-buffered" ? 0.95 : 0.01;
+                scores[entry.id] = entry.id === "cue-calendar-buffered" ? 2.5 : 0.01;
               }
             } else if (callNum === 2) {
               Deferred.doneUnsafe(cue2Entered, Exit.void);
               await cue2Release.promise;
               for (const entry of parsed.entries ?? []) {
-                scores[entry.id] = entry.id === "cue-deploy-reconnect" ? 0.95 : 0.01;
+                scores[entry.id] = entry.id === "cue-deploy-reconnect" ? 2.5 : 0.01;
               }
             } else {
               if (callNum === 3) {
@@ -2809,7 +2809,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
                 Deferred.doneUnsafe(cue3Returned, Exit.void);
               }
               for (const entry of parsed.entries ?? []) {
-                scores[entry.id] = entry.id === "cue-checkpoint-race" ? 0.95 : 0.01;
+                scores[entry.id] = entry.id === "cue-checkpoint-race" ? 2.5 : 0.01;
               }
             }
             return {

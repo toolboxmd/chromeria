@@ -5,8 +5,8 @@
  */
 import type * as NodeSqlite from "node:sqlite";
 
-import type { CueReply } from "./Cue.ts";
-import type { Candidate, Selection } from "./Selection.ts";
+import { fireThreshold, isProcedure, type CueReply } from "./Cue.ts";
+import { tooLateAfterAction, type Candidate, type Selection } from "./Selection.ts";
 
 export const SERVE_BUDGET_BYTES = 8_000;
 export const DENY_BUDGET_BYTES = 2_000;
@@ -102,6 +102,7 @@ const ADDED_COLUMNS: ReadonlyArray<readonly [table: string, column: string, type
 /** Cue's part of one moment: its reply, and the candidate each scored entry would be. */
 export interface CueMoment {
   readonly reply: CueReply;
+  readonly libraryMinScore?: number | undefined;
   readonly candidates: ReadonlyArray<Candidate>;
 }
 
@@ -1726,16 +1727,14 @@ export class ServingState {
    * keyed on an error only exist after the call and stay.
    */
   private dropAfterAction(sel: Selection, momentId: number): Selection {
-    const late = (c: Candidate) =>
-      c.must_know && c.key !== null && /^(?:command|path):/u.test(c.key);
-    for (const c of sel.candidates.filter(late)) {
+    for (const c of sel.candidates.filter(tooLateAfterAction)) {
       this.insertCandidate(momentId, {
         ...this.base(c),
         outcome: "suppressed",
         reason: "after_action",
       });
     }
-    return { ...sel, candidates: sel.candidates.filter((c) => !late(c)) };
+    return { ...sel, candidates: sel.candidates.filter((c) => !tooLateAfterAction(c)) };
   }
 
   private base(c: Pick<Candidate, "matcher" | "entry" | "version" | "key" | "score">) {
@@ -1764,7 +1763,7 @@ export class ServingState {
         continue;
       }
       const scored = { ...c, score };
-      if (score < threshold) {
+      if (score < fireThreshold(c.entry, threshold, cue.libraryMinScore)) {
         if (score >= 0.2) misses.push(scored);
       } else if (holdout) {
         this.insertCandidate(momentId, { ...this.base(scored), outcome: "holdout" });
@@ -1777,9 +1776,7 @@ export class ServingState {
     }
     // Library scores are not calibrated against procedure scores yet.
     return fires.sort(
-      (a, b) =>
-        Number(b.entry.startsWith("agentsmd-")) - Number(a.entry.startsWith("agentsmd-")) ||
-        b.score - a.score,
+      (a, b) => Number(isProcedure(b.entry)) - Number(isProcedure(a.entry)) || b.score - a.score,
     );
   }
 

@@ -14,6 +14,7 @@ import * as Hex from "effect/encoding/Hex";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isProcedure } from "./Cue.ts";
 import { HARNESSES, type Harness } from "./Harnesses.ts";
 import { extract, firstMatch, Unsupported } from "./Matcher.ts";
 import { reads } from "./Reads.ts";
@@ -59,6 +60,8 @@ const ServingConfigFile = Schema.fromJsonString(
     ),
     cue: Schema.optional(Schema.Array(Schema.String)),
     cue_url: Schema.optional(Schema.String),
+    library_min_score: Schema.optional(Schema.Finite),
+    library_inline_min_score: Schema.optional(Schema.Finite),
     cue_pre_tool: Schema.optional(Schema.Boolean),
     great_library: Schema.optional(Schema.String),
   }),
@@ -75,6 +78,8 @@ export interface ServingConfig {
   readonly cueUrl: string | null;
   /** Opt-in for speculative `pre_tool` -> `tool_result` Cue scoring (default off). */
   readonly cuePreTool?: boolean;
+  readonly libraryMinScore?: number;
+  readonly libraryInlineMinScore?: number;
   readonly greatLibrary?: string;
 }
 
@@ -205,6 +210,10 @@ export const loadConfig = Effect.fn("contextmd.loadConfig")(function* (
     })),
     cue: raw.cue ?? [],
     cueUrl: raw.cue_url ?? null,
+    ...(raw.library_min_score === undefined ? {} : { libraryMinScore: raw.library_min_score }),
+    ...(raw.library_inline_min_score === undefined
+      ? {}
+      : { libraryInlineMinScore: raw.library_inline_min_score }),
     ...(raw.cue_pre_tool === undefined ? {} : { cuePreTool: raw.cue_pre_tool }),
     ...(greatLibrary === undefined ? {} : { greatLibrary }),
   };
@@ -265,7 +274,7 @@ const cutDisplay = (value: string, bytes: number) => {
   }
   return out.replace(/\s+\S*$/u, "") + " [...]";
 };
-const cueText = (e: Store.CueEntry, room: number) => {
+const cueText = (e: Store.CueEntry, room: number, inline: boolean) => {
   const chars = [...e.applies];
   let applies =
     chars.length <= 600
@@ -275,7 +284,7 @@ const cueText = (e: Store.CueEntry, room: number) => {
           .join("")
           .replace(/\s+\S*$/u, "") + " [...]";
   let name = e.name;
-  let body = contextText(e, room);
+  let body = inline ? contextText(e, room) : `Read ${pointer(e)} in full.`;
   const render = () =>
     `${name} applies when: ${applies}\nCue judged that this holds now; if it does not, ignore this. ${body}`;
   applies = cutDisplay(
@@ -291,15 +300,24 @@ const cueText = (e: Store.CueEntry, room: number) => {
 };
 
 /** Display metadata may shrink; the document sent to Cue keeps its complete scored text. */
-export const cueCandidate = (e: Store.CueEntry, profile: Profile): Candidate => ({
+export const cueCandidate = (
+  e: Store.CueEntry,
+  profile: Profile,
+  score: number,
+  libraryInlineMinScore = 2.5,
+): Candidate => ({
   matcher: "intent",
   entry: e.id,
   version: e.version,
   key: null,
-  text: cueText(e, profile.limit_bytes - Buffer.byteLength(profile.heads.context, "utf8") - 2),
+  text: cueText(
+    e,
+    profile.limit_bytes - Buffer.byteLength(profile.heads.context, "utf8") - 2,
+    isProcedure(e.id) || score >= libraryInlineMinScore,
+  ),
   must_know: false,
   rule: null,
-  target: e.target,
+  target: e.target ?? e.self,
 });
 
 const denyCandidate = (e: Store.Entry, harness: Harness) => {

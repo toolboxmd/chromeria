@@ -450,10 +450,7 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
     const request: Cue.CueRequest = {
       items: recentItems,
       moment: { kind: "user_message" },
-      entries: loaded.library.cue.map((entry) => ({
-        id: entry.id,
-        doc: `${entry.name}: ${entry.applies}`,
-      })),
+      entries: loaded.library.cue.map(Cue.scoreEntry),
     };
 
     const replyOpt = yield* Effect.promise(() => client.score(request, CUE_TIMEOUT_MS)).pipe(
@@ -471,7 +468,8 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
     const hits = loaded.library.cue
       .filter(
         (entry) =>
-          (scores[entry.id] ?? Number.NEGATIVE_INFINITY) >= threshold &&
+          (scores[entry.id] ?? Number.NEGATIVE_INFINITY) >=
+            Cue.fireThreshold(entry.id, threshold, loaded.config.libraryMinScore) &&
           servedEntries.get(entry.id) !== entry.version,
       )
       .map((entry) => ({ entry, score: scores[entry.id]! }))
@@ -484,8 +482,13 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
     const chosenTexts: string[] = [];
     let totalBytes = 0;
 
-    for (const { entry } of hits) {
-      const candidate = Select.cueCandidate(entry, VOICE_CONTEXTMD_PROFILE);
+    for (const { entry, score } of hits) {
+      const candidate = Select.cueCandidate(
+        entry,
+        VOICE_CONTEXTMD_PROFILE,
+        score,
+        loaded.config.libraryInlineMinScore,
+      );
       const entryBytes = Buffer.byteLength(candidate.text, "utf8");
       if (chosenTexts.length > 0 && totalBytes + entryBytes + 2 > MAX_CUE_INJECTION_BYTES) {
         break;

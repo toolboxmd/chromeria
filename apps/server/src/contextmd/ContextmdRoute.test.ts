@@ -1552,6 +1552,27 @@ describe("contextmd routes", () => {
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 
+  it.live("asks Cue on failure only when no exact rule survives after the action", () =>
+    Effect.gen(function* () {
+      const cue = yield* fakeCue({ "agentsmd-research": 0.7 });
+      const s = yield* serve(
+        Effect.all([
+          insertAttempt({ attempt: "a", run: "run-1", status: "running", native: servedSession }),
+          projectUserMessage("Look at the logs"),
+        ]).pipe(Effect.asVoid),
+        { cueUrl: cue.url },
+      );
+      const fail = (command: string) =>
+        s.moment(claude("PostToolUseFailure", servedSession, command));
+      assert.include((yield* fail("echo a")).body, "rule a");
+      assert.lengthOf(cue.requests, 0);
+      const recovery = yield* fail("gh pr create");
+      assert.lengthOf(cue.requests, 1);
+      assert.include(recovery.body, "AgentsMD: follow the research procedure.");
+      assert.notInclude(recovery.body, "rule pr");
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   it.live("serves a Cue fire at the user message, scored on the thread's transcript", () =>
     Effect.gen(function* () {
       const cue = yield* fakeCue({ "agentsmd-research": 2.5 });
@@ -1582,6 +1603,7 @@ describe("contextmd routes", () => {
       assert.deepStrictEqual(request!["entries"], [
         {
           id: "agentsmd-research",
+          pinned: true,
           doc: "Research: The request asks for facts beyond what is at hand.",
         },
       ]);
