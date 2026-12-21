@@ -1517,11 +1517,12 @@ export class ServingState {
     };
   }
 
-  private settledIn(runId: string, epoch: number, entry: string, version: string) {
+  private settledIn(sel: Selection, epoch: number, entry: string, version: string) {
     return (
       this.get(
-        "SELECT 1 FROM claims WHERE run_id = ? AND epoch = ? AND entry = ? AND version = ? AND settled = 1",
-        runId,
+        "SELECT 1 FROM claims WHERE harness = ? AND session = ? AND epoch = ? AND entry = ? AND version = ? AND settled = 1",
+        sel.profile.harness,
+        sel.moment.session,
         epoch,
         entry,
         version,
@@ -2389,7 +2390,7 @@ export class ServingState {
     this.appendCarries(sel.profile.harness, sel, epoch, momentId, runId, out, claims);
     for (const c of sel.candidates) {
       if (claims.some((claim) => claim.entry === c.entry && claim.version === c.version)) continue;
-      if (this.settledIn(runId, epoch, c.entry, c.version)) {
+      if (this.settledIn(sel, epoch, c.entry, c.version)) {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped" });
         continue;
       }
@@ -2438,7 +2439,7 @@ export class ServingState {
     now: number,
   ) {
     for (const c of sel.candidates) {
-      if (this.settledIn(runId, epoch, c.entry, c.version)) {
+      if (this.settledIn(sel, epoch, c.entry, c.version)) {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped" });
         continue;
       }
@@ -2555,7 +2556,7 @@ export class ServingState {
       if (freshFiles.some((c) => c.entry === w.entry && c.version === w.version)) continue;
       if (claims.some((c) => c.entry === w.entry && c.version === w.version)) continue;
       if (
-        this.settledIn(runId, epoch, w.entry, w.version) ||
+        this.settledIn(sel, epoch, w.entry, w.version) ||
         (w.matcher === "great_library" &&
           !this.greatLibraryOwed(harness, sel.moment.session, epoch))
       ) {

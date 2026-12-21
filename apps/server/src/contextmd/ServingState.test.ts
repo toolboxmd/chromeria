@@ -1363,7 +1363,7 @@ describe("ServingState Cue", () => {
     assert.strictEqual(big.status, 200);
   });
 
-  it("serves a collected fire beside the tool result with the exact-key matches, once per run", () => {
+  it("serves a collected fire beside the tool result with the exact-key matches, once per version and session epoch", () => {
     const h = makeHarness();
     const session = sessionIn(false);
     const first = h.fire({
@@ -1375,9 +1375,18 @@ describe("ServingState Cue", () => {
     assert.include(h.text(first)!, "rule a");
     assert.include(h.text(first)!, "procedure research");
     h.fire({ kind: "tool_result", session, cue: cueOk({ research: 2 }) });
+    const turn = { kind: "user_message", session, run: "run-2" } as const;
+    assert.equal(h.fire({ ...turn, cue: cueOk({ research: 2 }) }).status, 204);
+    const edited = {
+      ...cueOk({ research: 2 }),
+      candidates: [{ ...cueEntry("research", "updated procedure"), version: "c2" }],
+    };
+    assert.include(h.text(h.fire({ ...turn, cue: edited }))!, "updated procedure");
+    h.fire({ kind: "session_start", source: "compact", session, run: turn.run });
+    assert.include(h.text(h.fire({ ...turn, cue: edited }))!, "updated procedure");
     assert.deepStrictEqual(
       scores(h.db).map((c) => c.outcome),
-      ["injected", "deduped"],
+      ["injected", "deduped", "deduped", "injected", "injected"],
     );
   });
 
