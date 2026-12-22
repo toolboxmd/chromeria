@@ -81,6 +81,8 @@ export const waitForRecovery = <E>(
     readonly readRuns: Effect.Effect<ReadonlyArray<OrchestrationV2Run>, E>;
     readonly latest: (runs: ReadonlyArray<OrchestrationV2Run>) => OrchestrationV2Run | undefined;
     readonly events: Stream.Stream<OrchestrationV2StoredEvent, E>;
+    /** Changes with no stored event that can still settle `result`. */
+    readonly rechecks?: Stream.Stream<void>;
     readonly missing: (runId: RunId) => E;
     readonly loadError: (cause: unknown) => E;
     readonly result?: Effect.Effect<OrchestrationV2Run | undefined, E>;
@@ -114,7 +116,7 @@ export const waitForRecovery = <E>(
         resultRunId?: RunId,
       ) {
         let current = snapshot ?? (yield* input.readRuns);
-        let currentRunId = resultRunId ?? selectedRunId;
+        let currentRunId = resultRunId ?? input.runId ?? selectedRunId;
         const seen = new Set<RunId>();
         for (;;) {
           let run = current.find((candidate) => candidate.id === currentRunId);
@@ -201,12 +203,17 @@ export const waitForRecovery = <E>(
                   input.result !== undefined ||
                   (event.type !== "run.updated" && event.type !== "run.created") ||
                   event.payload.id === selectedRunId ||
+                  (input.runId !== undefined &&
+                    event.payload.userMessageId === selected.userMessageId) ||
                   event.payload.restartContinuationOfRunId === selectedRunId ||
                   event.payload.forkPrismContinuationSourceRunId === selectedRunId
                 );
               }),
             ),
-            changes.pipe(Stream.filter((threadId) => threadId === input.threadId)),
+            Stream.merge(
+              changes.pipe(Stream.filter((threadId) => threadId === input.threadId)),
+              input.rechecks ?? Stream.empty,
+            ),
           ).pipe(Stream.mapEffect(() => evaluate())),
         ).pipe(
           Stream.switchMap((state) =>

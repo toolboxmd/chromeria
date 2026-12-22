@@ -4308,7 +4308,11 @@ export default function ChatView(props: ChatViewProps) {
               activeThreadBare={serverProjection?.thread.bare !== undefined}
               activeProject={activeProject ?? null}
               originTitle={originLink?.title ?? null}
-              originDescription={originLink?.description ?? null}
+              originDescription={
+                origin?.kind === "subagent" && activeThread?.lineage.parentThreadId != null
+                  ? null
+                  : (originLink?.description ?? null)
+              }
               onOpenOrigin={openOriginStable}
               rightPanelOpen={inlineRightPanelOwnsTitleBar}
               // A pop-out is pinned to its thread, so its project is a label there.
