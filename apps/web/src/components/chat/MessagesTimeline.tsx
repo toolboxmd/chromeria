@@ -32,7 +32,11 @@ import {
   promachosTimelineRows,
   resolvePromachosTimelineDisclosures,
 } from "../promachos/promachosTimeline";
-import { presentAssistantReply, presentCodeViewAssistantReply } from "@t3tools/shared/noReply";
+import {
+  canHideNoReplyMarker,
+  presentAssistantReply,
+  presentCodeViewAssistantReply,
+} from "@t3tools/shared/noReply";
 import { useStreamingAssistantReplyHidden } from "../../state/entities";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext } from "./markdownFindContext";
@@ -852,7 +856,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
         streamingAssistantRow,
         promachosReplyRunFacts,
       );
-      return opts.runHasUser === false && !opts.runHasFailedSendToUser && !opts.hasAttachments;
+      return canHideNoReplyMarker(opts);
     })();
   const streamingAssistantHidden = useStreamingAssistantReplyHidden(
     streamingAssistantCanHide ? citationThreadRef : null,

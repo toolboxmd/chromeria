@@ -12,6 +12,7 @@ import {
 import {
   deriveAssistantReplyRunFacts,
   isFailedSendToUserToolItem,
+  isRunActionTurnItem,
   presentAssistantReply,
   type AssistantReplyRunFactEntry,
   type AssistantReplyRunFacts,
@@ -90,6 +91,10 @@ export function derivePromachosTimelineRunFacts(
           runId: item?.runId ?? null,
           itemId: projectedItem?.sourceItemId ?? item?.id ?? entry.id,
           ordinal: item?.ordinal,
+          isActionItem:
+            item !== undefined
+              ? isRunActionTurnItem(item)
+              : entry.entry.itemType !== "reasoning" && entry.entry.itemType !== "error",
           isFailedSendToUser: item !== undefined && isFailedSendToUserToolItem(item),
         });
         break;
@@ -99,15 +104,16 @@ export function derivePromachosTimelineRunFacts(
           runId: entry.projectedItem.item.runId,
           itemId: entry.projectedItem.sourceItemId,
           ordinal: entry.projectedItem.item.ordinal,
+          isActionItem: isRunActionTurnItem(entry.projectedItem.item),
         });
         break;
       case "html-render":
       case "home-widget":
       case "sent-message":
-        factEntries.push({ runId: entry.runId, itemId: entry.id });
+        factEntries.push({ runId: entry.runId, itemId: entry.id, isActionItem: true });
         break;
       case "mcp-app":
-        factEntries.push({ runId: entry.runId, itemId: entry.itemId });
+        factEntries.push({ runId: entry.runId, itemId: entry.itemId, isActionItem: true });
         break;
       case "proposed-plan":
         break;
@@ -147,6 +153,10 @@ function deriveRunFactsFromTimelineRows(
             runId: item?.runId ?? null,
             itemId: projectedItem?.sourceItemId ?? item?.id ?? entry.id,
             ordinal: item?.ordinal,
+            isActionItem:
+              item !== undefined
+                ? isRunActionTurnItem(item)
+                : entry.itemType !== "reasoning" && entry.itemType !== "error",
             isFailedSendToUser: item !== undefined && isFailedSendToUserToolItem(item),
           });
         }
@@ -159,6 +169,10 @@ function deriveRunFactsFromTimelineRows(
             runId: item?.runId ?? null,
             itemId: projectedItem?.sourceItemId ?? item?.id ?? entry.id,
             ordinal: item?.ordinal,
+            isActionItem:
+              item !== undefined
+                ? isRunActionTurnItem(item)
+                : entry.itemType !== "reasoning" && entry.itemType !== "error",
             isFailedSendToUser: item !== undefined && isFailedSendToUserToolItem(item),
           });
         }
@@ -168,6 +182,7 @@ function deriveRunFactsFromTimelineRows(
           runId: row.projectedItem.item.runId,
           itemId: row.projectedItem.sourceItemId,
           ordinal: row.projectedItem.item.ordinal,
+          isActionItem: isRunActionTurnItem(row.projectedItem.item),
         });
         break;
       case "turn-fold":
@@ -200,6 +215,7 @@ export function assistantReplyOptionsForTimelineRow(
     row.projectedItem.item.textOmitted === true;
   return {
     runHasUser: facts?.runHasUser,
+    runHasActionItem: facts?.runHasActionItem,
     runHasFailedSendToUser: facts?.runHasFailedSendToUser ?? false,
     hasAttachments,
     textOmitted,

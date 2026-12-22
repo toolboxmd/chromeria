@@ -10,6 +10,7 @@ import {
   deriveAssistantReplyRunFacts,
   completedReplyNeedsRunFacts,
   isFailedSendToUserToolItem,
+  isRunActionTurnItem,
   presentAssistantReply,
   type AssistantReplyRunFactEntry,
   type AssistantReplyRunFacts,
@@ -23,7 +24,7 @@ function excerpt(text: string): string {
   return `${trimmed.slice(0, MAX_NARRATION_TEXT_CHARS - 3).trimEnd()}...`;
 }
 
-/** Derives per-run user and failed `send_to_user` facts from a thread's turn items. */
+/** Derives per-run user, action, and failed `send_to_user` facts from a thread's turn items. */
 export function deriveVoiceTurnItemRunFacts(
   items: ReadonlyArray<OrchestrationV2TurnItem>,
 ): ReadonlyMap<string, AssistantReplyRunFacts> {
@@ -33,6 +34,7 @@ export function deriveVoiceTurnItemRunFacts(
     ordinal: item.ordinal,
     isUserCreatedMessage: item.type === "user_message" && item.createdBy === "user",
     isTurnStart: item.type === "user_message" && item.inputIntent === "turn_start",
+    isActionItem: isRunActionTurnItem(item),
     isFailedSendToUser: isFailedSendToUserToolItem(item),
   }));
   return deriveAssistantReplyRunFacts(entries);
@@ -46,6 +48,7 @@ export interface PromachosVoiceNarrationState {
   readonly seenRunStatuses: Map<string, string>;
   readonly observedRunStarts: Set<string>;
   readonly runsWithUserMessage: Set<string>;
+  readonly runsWithActionItem: Set<string>;
   readonly runsWithFailedSendToUser: Set<string>;
   readonly runsWithRealReply: Set<string>;
   readonly runsWithMarkerOnlyReply: Set<string>;
@@ -64,6 +67,7 @@ export function createNarrationState(
     seenRunStatuses: new Map(),
     observedRunStarts: new Set(),
     runsWithUserMessage: new Set(),
+    runsWithActionItem: new Set(),
     runsWithFailedSendToUser: new Set(),
     runsWithRealReply: new Set(),
     runsWithMarkerOnlyReply: new Set(),
@@ -82,6 +86,7 @@ function rememberRunFacts(
     state.observedRunStarts.add(item.runId);
     if (item.type === "user_message" && item.createdBy === "user")
       state.runsWithUserMessage.add(item.runId);
+    if (isRunActionTurnItem(item)) state.runsWithActionItem.add(item.runId);
     if (isFailedSendToUserToolItem(item)) state.runsWithFailedSendToUser.add(item.runId);
   }
 }
@@ -141,6 +146,9 @@ function formatTurnItemForNarration(
 ): string | null {
   const dedupeKey = `${item.id}:${item.status}`;
   if (state.seenItemStates.get(item.id) === dedupeKey) return null;
+  if (item.runId !== null && isRunActionTurnItem(item)) {
+    state.runsWithActionItem.add(item.runId);
+  }
 
   switch (item.type) {
     case "user_message": {
@@ -157,22 +165,30 @@ function formatTurnItemForNarration(
 
     case "assistant_message": {
       if (item.status !== "completed") return null;
+      const runObservedFromStart =
+        item.runId !== null &&
+        (state.seededFromSnapshot ||
+          state.initialCursor === 0 ||
+          state.observedRunStarts.has(item.runId));
       const runHasUser =
         item.runId === null
           ? undefined
           : state.runsWithUserMessage.has(item.runId)
             ? true
-            : state.seededFromSnapshot ||
-                state.initialCursor === 0 ||
-                state.observedRunStarts.has(item.runId)
+            : runObservedFromStart
               ? false
               : undefined;
+      const runHasActionItem =
+        item.runId === null || !runObservedFromStart
+          ? undefined
+          : state.runsWithActionItem.has(item.runId);
       const runHasFailedSendToUser =
         item.runId !== null && state.runsWithFailedSendToUser.has(item.runId);
       const hasAttachments = (item.attachments?.length ?? 0) > 0;
       const presented = presentAssistantReply(item.text, {
         streaming: false,
         runHasUser,
+        runHasActionItem,
         runHasFailedSendToUser,
         hasAttachments,
         textOmitted: item.textOmitted === true,
@@ -288,7 +304,6 @@ export function makeThreadNarrator(
         runId !== null &&
         cursor > 0 &&
         !state.observedRunStarts.has(runId) &&
-        !state.runsWithUserMessage.has(runId) &&
         !state.runsWithFailedSendToUser.has(runId)
       ) {
         const records = yield* projections

@@ -221,6 +221,8 @@ export const listTaskRuns = Effect.fn("ScheduledTaskRuns.list")(
         streaming: false,
         runHasUser:
           row.run_id === null ? undefined : (runFacts?.runsWithUser.has(row.run_id) ?? false),
+        runHasActionItem:
+          row.run_id === null ? undefined : (runFacts?.runsWithActionItem.has(row.run_id) ?? false),
         runHasFailedSendToUser:
           row.run_id !== null && (runFacts?.runsWithFailedSendToUser.has(row.run_id) ?? false),
         hasAttachments:

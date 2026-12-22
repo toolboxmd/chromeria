@@ -5,7 +5,12 @@ import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
 import { makeTurnInstallationWait } from "./turnInstallationWait.ts";
 import { TurnInstallationWait } from "../provider/ProviderInstallationGate.ts";
 import * as StreamClock from "../prism/streamClock.ts";
-import { isFailedSendToUserToolItem, trimAsciiWhitespace } from "@t3tools/shared/noReply";
+import {
+  isFailedSendToUserToolItem,
+  isRunActionTurnItem,
+  NON_ACTION_TURN_ITEM_TYPES,
+  trimAsciiWhitespace,
+} from "@t3tools/shared/noReply";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -148,25 +153,7 @@ const backgroundCapableTurnItemTypes: ReadonlySet<OrchestrationV2TurnItem["type"
   "subagent",
 ]);
 
-const NON_ACTION_TURN_ITEM_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> = new Set([
-  "user_message",
-  "assistant_message",
-  "reasoning",
-  "checkpoint",
-  "error",
-  "system_notice",
-  "run_interrupt_request",
-  "run_interrupt_result",
-  "notification",
-  "inbound_message",
-  "handoff",
-]);
-
-export function isRunActionTurnItem(item: OrchestrationV2TurnItem): boolean {
-  if (NON_ACTION_TURN_ITEM_TYPES.has(item.type)) return false;
-  if (item.type === "dynamic_tool" && isFailedSendToUserToolItem(item)) return false;
-  return true;
-}
+export { isRunActionTurnItem };
 
 function runOwesAnswer(
   input: Pick<RunExecutionServiceV2StartRootRunInput, "appThread" | "message" | "run">,
