@@ -15163,7 +15163,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const completionPlan =
       planRecords?.parentRun !== undefined && hasLiveRun({ runs: [planRecords.parentRun] })
         ? yield* planRunGroupCompletionDelivery({
-            parentProjection: planRecords,
+            parentProjection:
+              task.runGroupId === undefined
+                ? planRecords
+                : {
+                    ...planRecords,
+                    subagents: (yield* projectionStore
+                      .getThreadRecords(parentThreadId, ["subagents"])
+                      .pipe(mapDispatchError(command))).subagents,
+                  },
             parentRun: planRecords.parentRun,
             task: updatedTask,
             updatedTask,

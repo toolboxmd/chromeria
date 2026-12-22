@@ -115,7 +115,7 @@ export const waitForRecovery = <E>(
         resultRunId?: RunId,
       ) {
         let current = snapshot ?? (yield* input.readRuns);
-        let currentRunId = resultRunId ?? selectedRunId;
+        let currentRunId = resultRunId ?? input.runId ?? selectedRunId;
         const seen = new Set<RunId>();
         for (;;) {
           let run = current.find((candidate) => candidate.id === currentRunId);
@@ -202,6 +202,8 @@ export const waitForRecovery = <E>(
                   input.result !== undefined ||
                   (event.type !== "run.updated" && event.type !== "run.created") ||
                   event.payload.id === selectedRunId ||
+                  (input.runId !== undefined &&
+                    event.payload.userMessageId === selected.userMessageId) ||
                   event.payload.restartContinuationOfRunId === selectedRunId ||
                   event.payload.forkPrismContinuationSourceRunId === selectedRunId
                 );

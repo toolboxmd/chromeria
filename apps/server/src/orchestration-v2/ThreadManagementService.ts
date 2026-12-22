@@ -1678,9 +1678,11 @@ const make = Effect.gen(function* () {
       // A kept run from the result on whose restart continuation is pending still holds the work.
       const resultRun = progress.resultRun;
       const pending = (yield* Effect.forEach(
-        records.runs.filter(
+        all.runs.filter(
           (run) =>
-            (run.id === resultRun.id || runRanAfter(run, resultRun)) &&
+            (dropped.has(run.id)
+              ? carriesKeptWork(run)
+              : run.id === resultRun.id || runRanAfter(run, resultRun)) &&
             isTerminalRunStatus(run.status),
         ),
         (run) => orchestrator.restartContinuationPending(run).pipe(Effect.mapError(loadError)),
@@ -1695,15 +1697,33 @@ const make = Effect.gen(function* () {
     // Send now cancels a queued run and moves its message into the running turn, which then
     // answers for it, so the wait follows that run, also when the move lands mid-wait.
     let steeredIntoRunId: RunId | undefined;
+    let unreadSteer: { messageId: MessageId; runId: RunId } | undefined;
     const readRuns = Effect.gen(function* () {
       const { runs } = yield* getProjectThreadRecords(input, ["runs"]);
-      if (steeredIntoRunId !== undefined || input.runId === undefined) return runs;
+      if (input.runId === undefined) return runs;
       const requested = runs.find((run) => run.id === input.runId);
       if (requested?.status !== "cancelled") return runs;
       const movedTo = (yield* getProjectThreadRecords(input, ["messages"], {
         messageIds: [requested.userMessageId],
       })).messages?.find((message) => message.id === requested.userMessageId)?.runId;
-      if (movedTo != null && movedTo !== requested.id) steeredIntoRunId = movedTo;
+      steeredIntoRunId = movedTo != null && movedTo !== requested.id ? movedTo : undefined;
+      const host = runs.find((run) => run.id === steeredIntoRunId);
+      unreadSteer = undefined;
+      if (
+        host !== undefined &&
+        host.userMessageId !== requested.userMessageId &&
+        isTerminalRunStatus(host.status) &&
+        (input.untilStarted !== true || input.untilDelegatedWorkSettled)
+      ) {
+        const messageId = requested.userMessageId;
+        const unread = yield* orchestrator
+          .hasUnreadSteer(input.threadId, messageId)
+          .pipe(Effect.mapError(loadError));
+        const latest = (yield* getProjectThreadRecords(input, ["messages"], {
+          messageIds: [messageId],
+        })).messages[0];
+        if (unread || latest?.runId !== host.id) unreadSteer = { messageId, runId: host.id };
+      }
       return runs;
     });
     const { questionCursor } = input;
@@ -1711,6 +1731,7 @@ const make = Effect.gen(function* () {
     const questionsChanged = Effect.fnUntraced(function* () {
       if (questionCursor === undefined) return undefined;
       const runs = yield* readRuns;
+      if (unreadSteer !== undefined) return undefined;
       const requestedRunId = steeredIntoRunId ?? input.runId;
       const selected =
         requestedRunId === undefined
@@ -1779,6 +1800,44 @@ const make = Effect.gen(function* () {
             Stream.runHead,
             Effect.flatMap(Option.match({ onNone: () => Effect.never, onSome: Effect.succeed })),
           );
+    let watchedHost: RunId | undefined;
+    const awaitSteer = Effect.fn("ThreadManagementService.awaitSteer")(function* (delivery: {
+      messageId: MessageId;
+      runId: RunId;
+    }) {
+      const cursor = yield* orchestrator
+        .getThreadEventSequence(input.threadId)
+        .pipe(Effect.mapError(loadError));
+      if (
+        !(yield* orchestrator
+          .hasUnreadSteer(input.threadId, delivery.messageId)
+          .pipe(Effect.mapError(loadError)))
+      )
+        return;
+      const changed = orchestrator
+        .streamStoredEventsFrom({
+          threadId: input.threadId,
+          afterSequence: cursor,
+          eventType: "turn-item.updated",
+        })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "turn-item.updated" &&
+              event.payload.type === "user_message" &&
+              event.payload.messageId === delivery.messageId,
+          ),
+          Stream.runHead,
+          Effect.mapError(loadError),
+          Effect.asVoid,
+        );
+      if (watchedHost === delivery.runId) return yield* changed;
+      watchedHost = delivery.runId;
+      yield* Effect.raceFirst(
+        changed,
+        orchestrator.awaitActiveSteerDelivery(input.threadId, delivery),
+      );
+    });
     return yield* waitForRecovery<ThreadManagementError>(
       {
         ...input,
@@ -1834,13 +1893,15 @@ const make = Effect.gen(function* () {
         // A completed run that still owes its requested output waits like a pending continuation;
         // its run.output-submitted event re-evaluates the wait.
         pending: (run) =>
-          owesOutput(run)
+          unreadSteer !== undefined || owesOutput(run)
             ? Effect.succeed(true)
             : orchestrator.restartContinuationPending(run).pipe(Effect.mapError(loadError)),
         await: (run) =>
-          owesOutput(run)
-            ? Effect.never
-            : orchestrator.awaitRestartContinuation(run).pipe(Effect.mapError(loadError)),
+          unreadSteer !== undefined
+            ? awaitSteer(unreadSteer)
+            : owesOutput(run)
+              ? Effect.never
+              : orchestrator.awaitRestartContinuation(run).pipe(Effect.mapError(loadError)),
       },
     ).pipe(Effect.raceFirst(questionWatch));
   });
