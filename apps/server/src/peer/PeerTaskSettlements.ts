@@ -14,6 +14,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type { ProjectionStoreV2Shape } from "../orchestration-v2/ProjectionStore.ts";
 import { readRecoveryState } from "../prism/RecoveryHistory.ts";
 
+export const MAX_PEER_TASK_THREADS = 256;
+
 export const remoteWork = (task: OrchestrationV2Subagent) => {
   const remote = task.remoteChild;
   if (remote === undefined) return undefined;
@@ -61,7 +63,6 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
     const queue = new Set([root]);
     let result: RunId | undefined;
     for (const id of queue) {
-      if (queue.size >= 256) return;
       const records = yield* projections.getThreadRecords(
         id,
         ["runs", "subagents", "messages", "providerThreads"],
@@ -110,7 +111,10 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
         if (!result) return;
       }
       for (const task of records.subagents) {
-        if (task.childThreadId !== null && task.result !== null) queue.add(task.childThreadId);
+        if (task.childThreadId === null || task.result === null || queue.has(task.childThreadId))
+          continue;
+        if (queue.size >= MAX_PEER_TASK_THREADS) return;
+        queue.add(task.childThreadId);
       }
     }
     if (result) yield* sql`INSERT OR IGNORE INTO peer_task_settlements(run_id) VALUES (${result})`;

@@ -1461,6 +1461,63 @@ it.live.each(["child", "grandchild"])(
     ).pipe(Effect.provide(lifecycleServices)),
 );
 
+it.live("retains a settled result at the 256-thread observation limit", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { b, childId, observe } = yield* observedJob("full-tree");
+      const original = yield* activate(b, childId);
+      const receipt = yield* nativeCall(b, childId, "delegate_task", {
+        task: "Leaf work",
+        target: { providerInstanceId: instanceId, model: selection.model },
+        clientRequestId: "leaf-at-limit",
+      });
+      const { taskId } = yield* decodeTaskReceipt(receipt.structuredContent);
+      const leaf = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!
+        .childThreadId!;
+      yield* finishLifecycleRun(b, leaf, "leaf-result");
+      yield* nestedCompleted(b, childId, taskId);
+      yield* nativeCall(b, childId, "task_status", { taskId });
+      const task = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!;
+      const { thread } = yield* b.threads.getThreadRecords(leaf, []);
+      const occurredAt = yield* DateTime.now;
+      // Archived siblings count toward the traversal limit without needing provider runs.
+      const archivedLeaf = (index: number) => {
+        const threadId = ThreadId.make(`archived-${index}`);
+        const id = NodeId.make(`leaf-${index}`);
+        return [
+          {
+            type: "thread.created" as const,
+            threadId,
+            id: EventId.make(`created-${index}`),
+            occurredAt,
+            payload: { ...thread, id: threadId, archivedAt: occurredAt },
+          },
+          {
+            type: "subagent.updated" as const,
+            threadId: childId,
+            id: EventId.make(`task-${index}`),
+            occurredAt,
+            payload: { ...task, id, childThreadId: threadId },
+          },
+        ];
+      };
+      yield* b.sink.write({
+        events: Array.from({ length: 254 }, (_, index) => archivedLeaf(index)).flat(),
+      });
+      yield* finishLifecycleRun(b, childId, "original", "completed", "original", original);
+      expect((yield* observe(0)).snapshot.workState).toBe("result_available");
+      const next = yield* directWork(b, childId, "after-limit");
+      const first = yield* observe(0);
+      expect(first.result?.runId).toBe(original);
+      expect((yield* observe(first.cursor)).result?.runId).toBe(next);
+      yield* b.sink.write({ events: archivedLeaf(254) });
+      const overLimit = yield* observe(first.cursor);
+      expect(overLimit.snapshot.incomplete).toBe(true);
+      expect(overLimit.result).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
+
 it.live("keeps the original result when a follow-up queues during a Monitor update", () =>
   Effect.scoped(
     Effect.gen(function* () {

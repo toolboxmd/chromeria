@@ -45,7 +45,7 @@ import { restartCutView } from "@t3tools/shared/restartCut";
 
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Events from "../orchestration-v2/EventStore.ts";
-import { remoteWork } from "./PeerTaskSettlements.ts";
+import { MAX_PEER_TASK_THREADS, remoteWork } from "./PeerTaskSettlements.ts";
 import { RecoveryWaitState } from "./recoveryWait.ts";
 
 export class PeerTaskLifecycle extends Context.Service<
@@ -215,13 +215,17 @@ const make = Effect.gen(function* () {
     // The same threads the job's snapshot sequence covers.
     const threadsOfJob = new Set<string>([rootThreadId]);
     const queue: Array<ThreadId> = [rootThreadId];
-    for (let index = 0; index < queue.length && threadsOfJob.size < 256; index++) {
+    for (
+      let index = 0;
+      index < queue.length && threadsOfJob.size < MAX_PEER_TASK_THREADS;
+      index++
+    ) {
       const records = yield* threads.getThreadRecords(queue[index]!, ["subagents"]);
       // Like `observe`, a retired descendant counts but its own work does not.
       if (index > 0 && (records.thread.archivedAt !== null || records.thread.deletedAt !== null))
         continue;
       for (const task of records.subagents) {
-        if (threadsOfJob.size >= 256) break;
+        if (threadsOfJob.size >= MAX_PEER_TASK_THREADS) break;
         if (task.childThreadId === null || threadsOfJob.has(task.childThreadId)) continue;
         threadsOfJob.add(task.childThreadId);
         queue.push(task.childThreadId);
@@ -537,10 +541,6 @@ const make = Effect.gen(function* () {
               const queue = [...child.subagents];
               const executionThreads = [pair.childThreadId];
               for (let index = 0; index < queue.length; index++) {
-                if (seen.size >= 256) {
-                  incomplete = true;
-                  break;
-                }
                 const task = queue[index]!;
                 if (
                   ["pending", "running", "waiting"].includes(task.status) ||
@@ -586,6 +586,10 @@ const make = Effect.gen(function* () {
                   continue;
                 }
                 if (seen.has(task.childThreadId)) continue;
+                if (seen.size >= MAX_PEER_TASK_THREADS) {
+                  incomplete = true;
+                  break;
+                }
                 seen.add(task.childThreadId);
                 executionThreads.push(task.childThreadId);
                 const nested = yield* threads.getThreadRecords(
