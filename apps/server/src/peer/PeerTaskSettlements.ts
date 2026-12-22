@@ -132,10 +132,7 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
       if (
         queuedRun === undefined &&
         event.type !== "thread.unarchived" &&
-        !(
-          event.type === "thread.metadata-updated" &&
-          event.payload.limitRecovery?.autoResume === true
-        ) &&
+        !("limitRecovery" in event.payload && event.payload.limitRecovery?.autoResume === true) &&
         !(event.type === "run.created" && event.payload.ordinal > 1) &&
         !(
           event.type === "subagent.updated" &&

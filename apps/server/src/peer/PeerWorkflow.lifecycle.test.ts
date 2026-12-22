@@ -1838,7 +1838,25 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       yield* setResume(false, "disarm-again");
       const catchup = yield* observe(surviving.cursor);
       expect(catchup.result?.runId).toBe(beforeRearm);
-      expect((yield* observe(catchup.cursor)).result?.runId).toBe(duringRearm);
+      const caughtUp = yield* observe(catchup.cursor);
+      expect(caughtUp.result?.runId).toBe(duringRearm);
+      const changeModel = (model: string) =>
+        b.threads.dispatch({
+          type: "thread.model-selection.set",
+          threadId: recovering,
+          commandId: CommandId.make(`switch-${model}`),
+          modelSelection: { ...selection, model },
+        });
+      yield* setResume(true, "wait-for-model");
+      yield* changeModel("gpt-5.3");
+      const away = yield* directWork(b, childId, "away");
+      expect((yield* observe(caughtUp.cursor)).result?.runId).toBe(away);
+      yield* changeModel(selection.model);
+      const back = yield* directWork(b, childId, "back");
+      yield* setResume(false, "end-model-wait");
+      const previous = yield* observe(caughtUp.cursor);
+      expect(previous.result?.runId).toBe(away);
+      expect((yield* observe(previous.cursor)).result?.runId).toBe(back);
 
       // Compaction keeps running events for usage history even after pruning terminal updates.
       const through = yield* b.threads.getThreadEventSequence(childId);
