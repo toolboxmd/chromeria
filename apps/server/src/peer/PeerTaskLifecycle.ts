@@ -22,6 +22,7 @@ import {
   type PeerTaskStopRefusal,
   type PeerTaskResult,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2StoredEvent,
   EventId,
   CommandId,
 } from "@t3tools/contracts";
@@ -255,6 +256,101 @@ const make = Effect.gen(function* () {
     }
     cacheDescendantRoot(rootThreadId, threadsOfJob);
     return threadsOfJob;
+  });
+  // A slow reader can miss several settlements. Rebuild the work tree immediately
+  // before each new root run, when all earlier runs still have their original state.
+  const priorSettlements = Effect.fn("PeerTaskLifecycle.priorSettlements")(function* (
+    root: ThreadId,
+    messages: ReadonlyMap<ThreadId, ReadonlyArray<OrchestrationV2ConversationMessage>>,
+    monitors: ReadonlySet<string | null>,
+    after: number,
+    throughSequence: number,
+  ) {
+    const history: OrchestrationV2StoredEvent[] = [];
+    const state = new Map<
+      ThreadId,
+      {
+        runs: Map<string, OrchestrationV2Run>;
+        subagents: Map<string, OrchestrationV2Subagent>;
+        providers: Map<string, OrchestrationV2ProviderThread>;
+        retired: boolean;
+      }
+    >();
+    for (const threadId of messages.keys()) {
+      state.set(threadId, {
+        runs: new Map(),
+        subagents: new Map(),
+        providers: new Map(),
+        retired: false,
+      });
+      for (const eventType of [
+        "run.created",
+        "run.updated",
+        "subagent.updated",
+        "provider-thread.updated",
+        "thread.archived",
+        "thread.unarchived",
+        "thread.deleted",
+      ] as const) {
+        yield* events.read({ threadId, eventType, throughSequence }).pipe(
+          Stream.runForEach((stored) =>
+            Effect.sync(() => {
+              history.push(stored);
+            }),
+          ),
+        );
+      }
+    }
+    const settled = new Set<string>();
+    const settledRun = () => {
+      const queue = new Set([root]);
+      let result: OrchestrationV2Run | undefined;
+      for (const id of queue) {
+        const thread = state.get(id);
+        if (!thread) return undefined;
+        if (thread.retired) continue;
+        const tasks = [...thread.subagents.values()];
+        if (tasks.some(remoteWorkPending)) return undefined;
+        const progress = delegatedTaskProgress({
+          runs: [...thread.runs.values()],
+          messages: messages.get(id)!,
+          subagents: tasks,
+          providerThreads: [...thread.providers.values()],
+        });
+        if (progress.state !== "result_available") return undefined;
+        if (id === root) result = progress.resultRun;
+        for (const task of tasks) {
+          if (task.childThreadId !== null && task.result !== null) queue.add(task.childThreadId);
+        }
+      }
+      return result;
+    };
+    for (const { event, sequence } of history.sort((a, b) => a.sequence - b.sequence)) {
+      const thread = state.get(event.threadId)!;
+      switch (event.type) {
+        case "thread.archived":
+        case "thread.deleted":
+        case "thread.unarchived":
+          thread.retired = event.type !== "thread.unarchived";
+          break;
+        case "subagent.updated":
+          thread.subagents.set(event.payload.id, event.payload);
+          break;
+        case "provider-thread.updated":
+          thread.providers.set(event.payload.id, event.payload);
+          break;
+        case "run.created":
+        case "run.updated":
+          if (event.threadId === root && monitors.has(event.payload.id)) break;
+          if (event.threadId === root && event.type === "run.created" && sequence > after) {
+            const previous = settledRun();
+            if (previous) settled.add(previous.id);
+          }
+          thread.runs.set(event.payload.id, event.payload);
+          break;
+      }
+    }
+    return settled;
   });
   // Result pages belong to a terminal commit, not today's mutable message projection.
   const resultAt = Effect.fn("PeerTaskLifecycle.resultAt", { attributes: routineSpan })(function* (
@@ -562,6 +658,7 @@ const make = Effect.gen(function* () {
               const seen = new Set([pair.childThreadId]);
               const queue = [...child.subagents];
               const executionThreads = [pair.childThreadId];
+              const jobMessages = new Map([[pair.childThreadId, child.messages]]);
               for (let index = 0; index < queue.length; index++) {
                 if (seen.size >= 256) {
                   incomplete = true;
@@ -630,6 +727,7 @@ const make = Effect.gen(function* () {
                     turnItemTypes: requestItemTypes,
                   },
                 );
+                jobMessages.set(task.childThreadId, nested.messages);
                 if (nested.thread.archivedAt !== null || nested.thread.deletedAt !== null) continue;
                 const nestedProgress = delegatedTaskProgress(nested);
                 queuedRuns += nested.runs.filter(
@@ -839,42 +937,17 @@ const make = Effect.gen(function* () {
                       runs: child.runs.filter((run) => !monitors.has(run.id)),
                     }).resultRun
                   : progress.resultRun;
-              // A disconnected or backpressured source can miss several separate settlements.
-              // Only reconstruct their boundaries when an older result is still unread.
-              const settledBeforeNextRun = new Set<string>();
-              if (rows.some((row) => row.run_id !== resultRun?.id && !monitors.has(row.run_id))) {
-                const runs = new Map<string, OrchestrationV2Run>();
-                const subagents = new Map<string, OrchestrationV2Subagent>();
-                const providerThreads = new Map<string, OrchestrationV2ProviderThread>();
-                yield* events
-                  .read({ threadId: pair.childThreadId, throughSequence: sequence })
-                  .pipe(
-                    Stream.runForEach(({ event, sequence: at }) =>
-                      Effect.sync(() => {
-                        if (event.type === "subagent.updated")
-                          subagents.set(event.payload.id, event.payload);
-                        if (event.type === "provider-thread.updated")
-                          providerThreads.set(event.payload.id, event.payload);
-                        if (event.type !== "run.created" && event.type !== "run.updated") return;
-                        if (monitors.has(event.payload.id)) return;
-                        if (event.type === "run.created" && at > operation.after) {
-                          const tasks = [...subagents.values()];
-                          if (!tasks.some(remoteWorkPending)) {
-                            const before = delegatedTaskProgress({
-                              runs: [...runs.values()],
-                              messages: child.messages,
-                              subagents: tasks,
-                              providerThreads: [...providerThreads.values()],
-                            });
-                            if (before.state === "result_available" && before.resultRun)
-                              settledBeforeNextRun.add(before.resultRun.id);
-                          }
-                        }
-                        runs.set(event.payload.id, event.payload);
-                      }),
-                    ),
-                  );
-              }
+              const settledBeforeNextRun = rows.some(
+                (row) => row.run_id !== resultRun?.id && !monitors.has(row.run_id),
+              )
+                ? yield* priorSettlements(
+                    pair.childThreadId,
+                    jobMessages,
+                    monitors,
+                    operation.after,
+                    sequence,
+                  )
+                : new Set<string>();
               const predecessors = new Set(child.runs.map((run) => run.restartContinuationOfRunId));
               let cursor = operation.after;
               let result: PeerTaskResult | undefined;

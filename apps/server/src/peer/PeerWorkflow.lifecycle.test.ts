@@ -1282,7 +1282,7 @@ it.live(
     ),
 );
 
-const nestedCompleted = (b: Node, childId: ThreadId, nestedId: NodeId) =>
+const nestedCompleted = (b: Node, childId: ThreadId, nestedId: NodeId, followUp?: string) =>
   b.orchestrator
     .streamStoredEventsFrom({
       threadId: childId,
@@ -1294,7 +1294,10 @@ const nestedCompleted = (b: Node, childId: ThreadId, nestedId: NodeId) =>
         ({ event }) =>
           event.type === "subagent.updated" &&
           event.payload.id === nestedId &&
-          event.payload.status === "completed",
+          event.payload.status === "completed" &&
+          (followUp === undefined ||
+            (event.payload.followUpResult ?? event.payload.remoteChild?.latestResult?.text) ===
+              followUp),
       ),
       Stream.runHead,
     );
@@ -1369,6 +1372,23 @@ it.live("returns only the settled run for nested remote work and its follow-up",
         expect(settled.result).toMatchObject({ runId: final, text: `final-${label}` });
         cursor = settled.cursor;
         expect((yield* observe(cursor)).result).toBeUndefined();
+        if (label === "follow-up") {
+          yield* startDirectWork(b, nested.childThreadId!, "local-resumed");
+          yield* directWork(b, childId, "outer-partial");
+          yield* directWork(b, childId, "outer-last");
+          const held = yield* observe(cursor);
+          expect(held.snapshot.workState).toBe("waiting_for_children");
+          expect(held.result).toBeUndefined();
+          yield* finishLifecycleRun(b, nested.childThreadId!, "local-done");
+          yield* nestedCompleted(b, childId, nestedId, "local-done");
+          yield* startDirectWork(b, childId, "read-local");
+          const reader = yield* activate(b, childId);
+          yield* nativeCall(b, childId, "task_status", { taskId: nestedId });
+          yield* finishLifecycleRun(b, childId, "read-local-done", "completed", "done", reader);
+          const resumed = yield* observe(cursor);
+          expect(resumed.result?.runId).toBe(reader);
+          cursor = resumed.cursor;
+        }
       }
       // A slow reader still gets each separately settled request, even after a Monitor wake.
       const first = yield* directWork(b, childId, "backlog-first");
@@ -1432,6 +1452,15 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       const delayed = yield* observe(afterMonitor.cursor);
       expect(delayed.snapshot.workState).toBe("waiting_for_children");
       expect(delayed.result).toBeUndefined();
+      yield* finishLifecycleRun(c, inner.childId, "inner-done");
+      yield* nestedCompleted(b, childId, inner.taskId, "inner-done");
+      yield* startDirectWork(b, childId, "read-remote");
+      const reader = yield* activate(b, childId);
+      yield* nativeCall(b, childId, "task_status", { taskId: inner.taskId });
+      yield* finishLifecycleRun(b, childId, "outer-done", "completed", "done", reader);
+      const resumed = yield* observe(afterMonitor.cursor);
+      expect(resumed.result?.runId).toBe(reader);
+      expect((yield* observe(resumed.cursor)).result).toBeUndefined();
     }),
   ).pipe(Effect.provide(lifecycleServices)),
 );
