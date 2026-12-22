@@ -5,7 +5,12 @@ import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
-import { KnowledgeQuery, initClearFloors, recordClear } from "./KnowledgeQuery.ts";
+import {
+  KnowledgeQuery,
+  initClearFloors,
+  prepareKnowledgeQueryIndexes,
+  recordClear,
+} from "./KnowledgeQuery.ts";
 import { goalPlusLatest, messageText } from "./KnowledgeQueryText.ts";
 import { ServingState } from "./ServingState.ts";
 
@@ -17,8 +22,8 @@ const dispatch = {
   kind: "start",
   run: "r",
   attempt: "a",
-  root: "root",
-  turn: "t",
+  root: "node:run:r",
+  turn: null,
   messageId: "prompt",
 } as const;
 
@@ -31,11 +36,19 @@ function setup() {
   const db = new NodeSqlite.DatabaseSync(":memory:");
   db.exec(`CREATE TABLE ${items}(thread_id,turn_item_id TEXT PRIMARY KEY,run_id,node_id,provider_thread_id,provider_turn_id,type,status,ordinal INTEGER,payload_json);
    CREATE TABLE ${attempts}(thread_id,attempt_id,run_id,root_node_id,provider_thread_id,provider_turn_id,status,payload_json);
-   CREATE TABLE ${turns}(thread_id,provider_turn_id,run_attempt_id,provider_thread_id,node_id,payload_json);
-   CREATE TABLE ${runs}(thread_id,payload_json);
+   CREATE TABLE ${turns}(thread_id,provider_turn_id TEXT PRIMARY KEY,run_attempt_id,provider_thread_id,node_id,payload_json);
+   CREATE TABLE ${runs}(thread_id,payload_json,
+     run_id TEXT GENERATED ALWAYS AS (json_extract(payload_json,'$.id')) UNIQUE,
+     ordinal INTEGER GENERATED ALWAYS AS (json_extract(payload_json,'$.ordinal')));
+   CREATE INDEX item_key ON ${items}(thread_id,ordinal,turn_item_id);
+   CREATE INDEX item_type ON ${items}(thread_id,type,status);
+   CREATE INDEX item_run ON ${items}(run_id,ordinal);
+   CREATE INDEX turn_attempt ON ${turns}(run_attempt_id);
+   CREATE INDEX item_message ON ${items}(thread_id,json_extract(payload_json,'$.messageId'),ordinal)
+     WHERE type IN ('user_message','assistant_message') AND json_valid(payload_json);
    CREATE TABLE orchestration_events(aggregate_kind,stream_id,event_type,payload_json);
-   INSERT INTO ${attempts} VALUES('thread','a','r','root','p','t','running','{"nativeThreadId":"s"}');
-   INSERT INTO ${turns} VALUES ('thread','t','a','p','root','{}');
+   INSERT INTO ${attempts} VALUES('thread','a','r','node:run:r','p',null,'running','{"nativeThreadId":"s"}');
+   INSERT INTO ${turns} VALUES ('thread','t','a','p','node:run:r','{}');
    INSERT INTO ${runs} VALUES ('thread','{"id":"r","status":"running","ordinal":3,"activeAttemptId":"a","userMessageId":"prompt"}');`);
   initClearFloors(db);
   const statement = db.prepare(
@@ -60,7 +73,7 @@ function setup() {
     statement.run(
       ref,
       options.run ?? "r",
-      options.node ?? "root",
+      options.node ?? (turn ? "node:provider:p" : dispatch.root),
       "p",
       turn,
       type,
@@ -92,7 +105,7 @@ describe("W4 hook snapshots", () => {
     using f = setup();
     const { q, add } = f;
     add("prompt", 1);
-    const steer = { ...dispatch, kind: "steer", messageId: "steer" } as const;
+    const steer = { ...dispatch, kind: "steer", turn: "t", messageId: "steer" } as const;
     const capture = () => q.build(q.capture(user));
     expect(capture().query_status).toBe("no_current");
     q.register(steer);
@@ -119,6 +132,61 @@ describe("W4 hook snapshots", () => {
     q.register(dispatch);
     expect(capture().query).toBe("prompt");
   });
+  it("resolves a projected turn by attempt, accepting a turnless start but not a turnless steer", () => {
+    using f = setup();
+    const { db, q, add } = f;
+    add("prompt", 1);
+    q.register(dispatch);
+    expect(q.build(q.capture(user)).query).toBe("prompt");
+    prepareKnowledgeQueryIndexes(db);
+    add("prompt", 1, "user_message", { turn: "t" });
+    q.register(dispatch);
+    expect(q.build(q.capture(user)).query).toBe("prompt");
+    add("reply", 2, "assistant_message");
+    q.register({ ...dispatch, kind: "steer" });
+    expect(q.capture(user)).toMatchObject({ query_status: "no_current" });
+    expect(q.build(q.capture(tool))).toEqual({ query_status: "ok", query: "prompt\n\nreply" });
+    add("anchor", 3, "command_execution");
+    const snap = q.capture(tool);
+    expect(snap).toMatchObject({ cutoff_source: "tool_item" });
+    expect(q.build(snap).query).toBe("prompt\n\nreply");
+    db.exec(`UPDATE ${attempts} SET provider_turn_id='wrong'`);
+    expect(q.capture(tool)).toMatchObject({ query_status: "no_current" });
+    expect(q.build(snap).query_status).toBe("no_current");
+    db.exec(`UPDATE ${attempts} SET provider_turn_id=NULL;
+      INSERT INTO ${turns} VALUES ('thread','other','a','p','node:run:r','{}')`);
+    expect(q.capture(tool)).toMatchObject({ query_status: "no_current" });
+    expect(q.build(snap).query_status).toBe("no_current");
+  });
+  if (process.env.CONTEXTMD_QUERY_BENCH)
+    it("bounds capture and build separately on 5000 large projected messages", () => {
+      using f = setup();
+      const { db, add } = f;
+      const q = new KnowledgeQuery(db, db);
+      prepareKnowledgeQueryIndexes(db);
+      const text = "test message".repeat(1000);
+      add("prompt", 0);
+      performance.mark("small");
+      for (let i = 0; i < 100; i++) q.capture(tool);
+      const typicalMs = performance.measure("small captures", "small").duration / 100;
+      db.exec(`BEGIN; DELETE FROM ${items};`);
+      for (let i = 1; i <= 5000; i++)
+        add("large" + i, i, i === 1 ? "user_message" : "assistant_message", { text });
+      db.exec("COMMIT");
+      performance.mark("capture");
+      const snap = q.capture(tool);
+      performance.mark("build");
+      const result = q.build(snap);
+      const buildMs = performance.measure("build time", "build").duration;
+      const captureMs = performance.measure("capture time", "capture", "build").duration;
+      // oxlint-disable-next-line effecttsgo/global-console -- Opt-in benchmark reports timings, not payloads.
+      console.info({ typicalMs, captureMs, buildMs, status: result.query_status });
+      expect(snap).toMatchObject({ cutoff_source: "arrival", c: { ordinal: 5001 } });
+      expect(["ok", "partial"]).toContain(result.query_status);
+      expect(typicalMs).toBeLessThanOrEqual(1);
+      expect(captureMs).toBeLessThan(60);
+      expect(buildMs).toBeLessThan(60);
+    });
   it("isolates restarted attempts within a run even on a shared provider thread with reused tool ids", () => {
     using f = setup();
     const { db, q, add } = f;
@@ -155,7 +223,7 @@ describe("W4 hook snapshots", () => {
     const { db, q, add } = f;
     add("prompt", 1);
     db.exec(
-      `INSERT INTO ${attempts} VALUES ('thread','z','r','root','p','u','completed','{"nativeThreadId":"other"}')`,
+      `INSERT INTO ${attempts} VALUES ('thread','z','r','node:run:r','p','u','completed','{"nativeThreadId":"other"}')`,
     );
     q.register(dispatch);
     expect(q.capture(user)).toMatchObject({ query_status: "no_current" });
@@ -294,7 +362,12 @@ describe("W4 hook snapshots", () => {
     add("😀", 102, "user_message", { text: "goal" });
     add("\uE000", 102, "assistant_message", { text: "🧭".repeat(1600) });
     for (let i = 103; i < 703; i++) add("item" + i, i, "assistant_message", { text: "z" });
-    const result = q.build(q.capture(tool));
+    const snapshot = q.capture(tool);
+    const result = q.build(snapshot);
+    let elapsed = 0;
+    const slow = new KnowledgeQuery(f.db, f.db, () => elapsed++);
+    expect(slow.capture(tool)).toEqual({ query_status: "partial", query: null });
+    expect(slow.build(snapshot)).toEqual({ query_status: "partial", query: null });
     expect(result.query).toBe(
       "🧭".repeat(995) + "\n[…]\n" + "🧭".repeat(194) + "\n\ngoal" + "\n\nz".repeat(600),
     );
@@ -338,23 +411,40 @@ if (scratch && ao)
       JSON.parse(
         NodeFS.readFileSync(NodePath.join(scratch, "w4_observer_search", name), "utf8"),
       ) as {
-        context_sources: { ref: string }[];
+        context_sources: { ref: string | number }[];
         gold_doc_ids: string[];
         context_sha256: string;
+        source_group?: string;
       }[];
     const rows = [
       ...read("w4_dev.json").filter((r) => r.gold_doc_ids.length),
       ...read("w4_clean_negatives_dev.json"),
     ];
     expect(rows).toHaveLength(103);
+    const nativeDigests = [];
     for (const row of rows) {
       const texts = row.context_sources.map(({ ref }) => {
-        const source = byId.get(ref);
+        const source = byId.get(String(ref));
         expect(source?.status).toBe("ok");
         return messageText(source!.text);
       });
-      expect(digest(goalPlusLatest(texts[0]!, texts))).toBe(row.context_sha256);
+      const raw = digest(goalPlusLatest(texts[0]!, texts));
+      nativeDigests.push(raw);
+      // The supplementary missed-knowledge export masks numeric IDs and URLs
+      // before cropping. An organic row even uses the same native prompt
+      // without that mask. Never apply this fixture convention to live queries.
+      if (row.source_group === "missed_knowledge") {
+        const exported = texts.map((text) =>
+          text.replace(/\b[0-9]{12,}\b/gu, "[id]").replace(/https?:\/\/\S+/gu, "[url]"),
+        );
+        expect(digest(goalPlusLatest(exported[0]!, exported))).toBe(row.context_sha256);
+      } else expect(raw).toBe(row.context_sha256);
     }
+    // Independent Python 3.11 W4 extract -> clean -> goal-plus-latest oracle
+    // over all 513 native sources, in dev then control order, BEFORE export masks.
+    expect(digest(nativeDigests.join("\n"))).toBe(
+      "042a48ba728854a745e8ee8f51a7eb250e6f53e9ef5218fd949e94d86e6f5dbc",
+    );
   });
 if (projection)
   it("compares eligible projection messages with AO by native id", () => {

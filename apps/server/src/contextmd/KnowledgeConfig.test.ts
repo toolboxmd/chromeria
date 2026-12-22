@@ -60,6 +60,11 @@ it("keeps off as the default and decodes procedures, independent embedders and i
       { name: "runbook", root: "~/runbook", recursive: true },
     ],
   };
+  assert.strictEqual(read({ ...config, k: { ...config.k, tool_failure: 0 } })?.k.tool_failure, 0);
+  for (const key of ["user_message", "pre_tool", "voice"])
+    assert.throws(() => read({ ...config, k: { ...config.k, [key]: 0 } }));
+  for (const tool_failure of [-1, 33])
+    assert.throws(() => read({ ...config, k: { ...config.k, tool_failure } }));
   const loaded = read(config)!;
   assert.strictEqual(loaded.procedures.source, NodePath.join(home, "deck"));
   assert.strictEqual(loaded.sources[1]?.root, NodePath.join(home, "runbook"));

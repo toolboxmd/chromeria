@@ -28,7 +28,6 @@ it("masks either fragment of a winning 320-point window without changing the ori
     const body = "😀".repeat(position) + credential + "😀".repeat(90) + " needle";
     const card = cardFields(front + body, "stem");
     expect(card.card_applies).toBe("use [redacted]");
-    expect(card.reviewed).toBe(true);
     const hit = lexicalWindow(card, position === 241 ? "needle" : "😀");
     const start = position === 241 ? 256 : 0;
     expect(hit.start).toBe(offset + start);

@@ -27,6 +27,55 @@ it("uses separate YAML retrieval and literal card titles, and path-specific pass
   }
 });
 
+// Python 3.11.18, PyYAML 6.0.5: safe_load, then str (per element for lists).
+it.each([
+  ["2024-01-02T00:00:00Z", "2024-01-02 00:00:00+00:00"],
+  ["2001-12-15 2:59:43.1 -5", "2001-12-15 02:59:43.100000-05:00"],
+  ["2024-01-02T00:00:00.1234567+02:00", "2024-01-02 00:00:00.123456+02:00"],
+  ["2024-02-29 12:15:00", "2024-02-29 12:15:00"],
+  [
+    "[0.00001, 0.0001, 1.5e-08, 10000000000000000.0, -0.0, .nan, -.inf]",
+    "1e-05, 0.0001, 1.5e-08, 1e+16, -0.0, nan, -inf",
+  ],
+  [
+    `{foo: [yes, null, x], nested: {name: "it's ok", note: "line\\nnext"}, date: 2020-12-31}`,
+    `{'foo': [True, None, 'x'], 'nested': {'name': "it's ok", 'note': 'line\\nnext'}, 'date': datetime.date(2020, 12, 31)}`,
+  ],
+  [
+    "[[2012-01-02T01:02:00+02:00, day], {x: 0.00001}]",
+    "[datetime.datetime(2012, 1, 2, 1, 2, tzinfo=datetime.timezone(datetime.timedelta(seconds=7200))), 'day'], {'x': 1e-05}",
+  ],
+  ["&v {v: *v}", "{'v': {...}}"],
+])("renders retrieval metadata like PyYAML: %s", (source, expected) => {
+  const item = record(`---\ntitle: ${source}\n---\nbody`);
+  assert.strictEqual(item.retrieval_title, expected);
+  assert.strictEqual(item.passages[0]?.title, expected);
+});
+
+it("requires validated authored applicability independently of literal routing cards", () => {
+  const read = (value: string) => record(`---\napplies: ${value}\n---\nbody`);
+  for (const value of [
+    "null",
+    "  ",
+    "# comment",
+    "|",
+    "[",
+    "''",
+    "'  '",
+    "false",
+    "[]",
+    "[null]",
+    "{x: y}",
+  ]) {
+    assert.isFalse(read(value).reviewed, value);
+  }
+  assert.strictEqual(read("null").card_applies, "null");
+  assert.strictEqual(read("[").card_applies, "[");
+  for (const value of ["deploy", "|\n  deploy", "[deploy, rollback]"]) {
+    assert.isTrue(read(value).reviewed, value);
+  }
+});
+
 it("keeps P2 LF-only regex anchors distinct from splitlines and normalizes tokens only", () => {
   const md =
     "# Alpha\r\n## Beta\rA\vB\fC\x1cD\x1dE\x1eF\x85G\u2028H\u2029I\r\n\r\n~~~js\n# inside\n~~~\nŁódź\u0345\u1c89ß";

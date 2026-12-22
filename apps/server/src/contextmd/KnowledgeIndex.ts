@@ -15,7 +15,13 @@ import {
   type Dense,
   type RankedDocument,
 } from "./KnowledgeRanking.ts";
-import { walkKnowledge, type KnowledgeSource, type WalkFile } from "./KnowledgeRecord.ts";
+import {
+  real,
+  walkKey,
+  walkKnowledge,
+  type KnowledgeSource,
+  type WalkFile,
+} from "./KnowledgeRecord.ts";
 
 interface Block extends RankedDocument {
   readonly texts: ReadonlyMap<string, string>;
@@ -44,6 +50,7 @@ export class KnowledgeIndex {
   #sources: readonly KnowledgeSource[];
   #sidecar: NodeSqlite.DatabaseSync | null = null;
   #signature = "";
+  #sidecarPending = false;
   #files = new Map<string, WalkFile>();
   #blocks = new Map<string, Block>();
   #ranking = new Ranking(this.#blocks);
@@ -87,13 +94,14 @@ export class KnowledgeIndex {
   }
   #refreshSidecar() {
     const signature = this.#sidecarStamp();
-    if (signature === this.#signature) return false;
+    if (signature === this.#signature) return this.#sidecarPending;
     const next = signature
       ? new NodeSqlite.DatabaseSync(this.#config.sidecar, { readOnly: true })
       : null;
     this.#sidecar?.close();
     this.#sidecar = next;
     this.#signature = signature;
+    this.#sidecarPending = true;
     return true;
   }
 
@@ -106,7 +114,11 @@ export class KnowledgeIndex {
       const id = record.canonical_id,
         old = this.#blocks.get(id);
       let block: Block;
-      if (!old || this.#files.get(record.file)?.record !== record || sidecarChanged) {
+      if (
+        !old ||
+        this.#files.get(walkKey(record.source, record.file))?.record !== record ||
+        sidecarChanged
+      ) {
         const { asks, asks_source, applies } = Database.expansion(
           this.#sidecar,
           record,
@@ -150,14 +162,15 @@ export class KnowledgeIndex {
         else model.pending.set(key, text);
       }
     }
+    this.#publish(blocks);
     this.#files = files;
+    this.#sidecarPending = false;
     this.lint = this.#models.has(this.#config.active_embedder)
       ? lint
       : [...lint, "embedder_contract"];
     this.regeneration = [...blocks]
       .filter(([, b]) => b.asks_source !== "exact")
       .map(([key]) => key);
-    this.#publish(blocks);
     if (this.#poll) this.#schedule();
   }
 
@@ -183,18 +196,19 @@ export class KnowledgeIndex {
     while (!this.#closed && !client.dense_degraded && pending.size) {
       const batch = [...pending].slice(0, 32);
       const vectors = await client.batch(batch.map(([, text]) => text));
-      if (this.#closed || client.dense_degraded) return;
+      if (this.#closed || client.dense_degraded || vectors.includes(null)) return;
       Database.transaction(this.db, () => {
         if (!Database.register(this.db, client)) throw new Error("embedder_contract");
         vectors.forEach((v, i) => {
-          if (v) Database.saveVector(this.db, client.id, batch[i]![0], client.config.dims, v);
+          if (v && v !== "over_length")
+            Database.saveVector(this.db, client.id, batch[i]![0], client.config.dims, v);
         });
       });
       for (const [i, [key]] of batch.entries()) {
         const vector = vectors[i];
         if (!pending.delete(key)) continue;
-        if (vector) model.vectors.set(key, vector);
-        else model.skipped.add(key);
+        if (vector === "over_length") model.skipped.add(key);
+        else if (vector) model.vectors.set(key, vector);
       }
       this.#publish(new Map(this.#blocks));
     }
@@ -289,8 +303,9 @@ export class KnowledgeIndex {
       ...this.#config.sources,
       ...roots.map((root) => ({ name: "project" as const, root, recursive: false })),
     ];
+    const retained = new Set(this.#sources.map((s) => real(s.root)));
     for (const [root, watcher] of this.#watchers)
-      if (!this.#sources.some((s) => s.root === root)) {
+      if (!retained.has(root)) {
         watcher.close();
         this.#watchers.delete(root);
       }
@@ -304,10 +319,11 @@ export class KnowledgeIndex {
     this.reconcile();
     this.#poll = setInterval(() => {
       try {
-        if (this.#signature !== this.#sidecarStamp()) this.#safeRefresh(new Set());
+        if (this.#sidecarPending || this.#signature !== this.#sidecarStamp())
+          this.#safeRefresh(new Set());
         else this.#schedule();
       } catch {
-        this.lint = ["sidecar_error"];
+        this.lint = [...this.lint, "sidecar_error"];
       }
     }, 5000).unref();
     this.#reconcile = setInterval(() => {

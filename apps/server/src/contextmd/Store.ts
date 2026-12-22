@@ -79,7 +79,6 @@ interface Provenance {
   readonly doc: string | null;
 }
 export interface Refresh {
-  readonly owners: Library["owners"];
   readonly names: Map<string, readonly string[]>;
   readonly dirty: ReadonlyMap<string, FileSystem.WatchEvent>;
 }
@@ -510,21 +509,20 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
   }
   const [ownerList, loaded] = yield* Effect.all(
     [
-      Effect.forEach(
-        existingRoots,
-        (root) =>
-          refresh?.names.has(root) &&
-          !Array.from(refresh.dirty.keys()).some((file) => path.dirname(file) === root)
-            ? Effect.succeed(refresh.owners[root] ?? null)
-            : headCommit(root),
-        { concurrency: FILE_CONCURRENCY },
-      ),
+      // A commit need not touch the watched directory.
+      Effect.forEach(existingRoots, (root) => headCommit(root), { concurrency: FILE_CONCURRENCY }),
       Effect.forEach(
         jobs,
         Effect.fnUntraced(function* ({ root, name, file }) {
           const mode = registered.has(root) ? "tolerant" : "strict";
           let hit = cache.get(file);
-          if (!hit?.[mode] || !refresh?.names.has(root) || refresh.dirty.has(file)) {
+          // A symlink can change contents or resolve elsewhere without a watch event.
+          if (
+            !hit?.[mode] ||
+            hit.self !== file ||
+            !refresh?.names.has(root) ||
+            refresh.dirty.has(file)
+          ) {
             const [stat, self] = yield* Effect.all(
               [
                 fs.stat(file).pipe(Effect.option),

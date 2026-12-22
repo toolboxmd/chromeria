@@ -133,10 +133,24 @@ const scope = (d: RankedDocument) =>
   d.record.source.startsWith("project:") ? d.record.source : "global";
 
 export class Ranking {
+  readonly #hidden = new Map<string, { ids: Set<string>; removed: Stats }>();
   readonly #stats = new Map<string, Stats>();
   readonly documents: ReadonlyMap<string, RankedDocument>;
   constructor(documents: ReadonlyMap<string, RankedDocument>, previous?: Ranking) {
     this.documents = documents;
+    const globals = new Map<string, RankedDocument>();
+    for (const doc of documents.values())
+      if (scope(doc) === "global") globals.set(doc.record.wire_id, doc);
+    for (const doc of documents.values()) {
+      const key = scope(doc);
+      if (key === "global") continue;
+      const shadowed = globals.get(doc.record.wire_id);
+      if (!shadowed) continue;
+      const hidden = this.#hidden.get(key) ?? { ids: new Set<string>(), removed: stats() };
+      hidden.ids.add(doc.record.wire_id);
+      adjust(hidden.removed, shadowed.lexical, 1);
+      this.#hidden.set(key, hidden);
+    }
     const dirty = new Set<string>();
     if (previous) for (const [key, value] of previous.#stats) this.#stats.set(key, value);
     const update = (doc: RankedDocument, sign: number) => {
@@ -155,19 +169,23 @@ export class Ranking {
       if (previous?.documents.get(id)?.lexical !== d.lexical) update(d, 1);
   }
   lexical(query: string, project?: string) {
-    const a = this.#stats.get("global") ?? stats(),
-      b = project?.startsWith("project:") ? this.#stats.get(project) : undefined;
-    const n = a.n + (b?.n ?? 0);
+    const hidden = project ? this.#hidden.get(project) : undefined;
+    // Subtract shadowed postings from this query's statistics only.
+    const a = this.#stats.get("global") ?? stats();
+    const removed = hidden?.removed;
+    const b = project?.startsWith("project:") ? this.#stats.get(project) : undefined;
+    const n = a.n + (b?.n ?? 0) - (removed?.n ?? 0);
     const norm = [0.25, 0.4, 0.75, 0.75].map(
-      (v, i) => v / ((a.totals[i]! + (b?.totals[i] ?? 0)) / n || 1),
+      (v, i) => v / ((a.totals[i]! + (b?.totals[i] ?? 0) - (removed?.totals[i] ?? 0)) / n || 1),
     );
     const weights = Array.from(terms(query), ([t, c]) => {
-      const df = (a.df.get(t) ?? 0) + (b?.df.get(t) ?? 0);
+      const df = (a.df.get(t) ?? 0) + (b?.df.get(t) ?? 0) - (removed?.df.get(t) ?? 0);
       return [t, (1 + Math.log(c)) * Math.log((n + 1) / (df + 0.5))] as const;
     });
     const out = [];
     for (const [id, doc] of this.documents) {
-      if (scope(doc) !== "global" && scope(doc) !== project) continue;
+      if (scope(doc) === "global" ? hidden?.ids.has(doc.record.wire_id) : scope(doc) !== project)
+        continue;
       const scores = new Float64Array(doc.lexical.n);
       for (const [term, weight] of weights) {
         for (const { ix, lengths: l, frequencies: f } of doc.lexical.index.get(term) ?? []) {

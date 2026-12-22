@@ -8,17 +8,15 @@ export { type EmbedderConfig, passage_format } from "./Embedder.canaries.ts";
 interface Response {
   status: number;
   body: string;
+  socket?: NodeNet.Socket;
   reconnected?: boolean;
 }
 type Transport = (url: URL, body: string | null, signal: AbortSignal) => Promise<Response>;
 
-function transport(agent: NodeHttp.Agent): Transport {
-  const sockets = new Set<NodeNet.Socket>();
-  let connected = false;
+export function transport(agent: NodeHttp.Agent): Transport {
   return (url, body, signal) =>
     new Promise((resolve, reject) => {
       const protocol = url.protocol === "https:" ? NodeHttps : NodeHttp;
-      let reconnected = false;
       const req = protocol.request(
         url,
         {
@@ -31,6 +29,9 @@ function transport(agent: NodeHttp.Agent): Transport {
               : { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
         },
         (res) => {
+          // A new connection after idle expiry is normal. Compare sockets only
+          // within a single three-request verification, not across user queries.
+          const socket = res.socket;
           let result = "";
           res.setEncoding("utf8");
           res.on("data", (data: string) => {
@@ -38,16 +39,9 @@ function transport(agent: NodeHttp.Agent): Transport {
             if (result.length > 8 * 1024 * 1024) res.destroy(new Error("oversized response"));
           });
           res.on("error", reject);
-          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: result, reconnected }));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: result, socket }));
         },
       );
-      req.on("socket", (socket) => {
-        if (sockets.has(socket)) return;
-        reconnected = connected && sockets.size === 0;
-        connected = true;
-        sockets.add(socket);
-        socket.once("close", () => sockets.delete(socket));
-      });
       req.on("error", reject);
       req.end(body ?? undefined);
     });
@@ -76,6 +70,8 @@ function vectors(body: string, count: number, dims: number) {
   }
   return result;
 }
+
+type BatchItem = Float32Array | "over_length" | null;
 
 export class Embedder {
   readonly id: string;
@@ -169,20 +165,33 @@ export class Embedder {
     }, 30_000).unref();
   }
 
-  private async check() {
+  private async check(retry = true): Promise<void> {
     if (!this.pin) return;
     const generation = this.generation;
+    let previous: Response | undefined;
+    const restart = () => {
+      if (!retry) return this.degrade("canary_error");
+      this.reason = "reconnect";
+      this.generation++;
+      return this.check(false);
+    };
     try {
       for (const { text, vector } of this.pin.canaries) {
         const response = await this.request([text]);
         if (!this.enabled || generation !== this.generation) return;
+        if (response.reconnected || (previous && response.socket !== previous.socket))
+          return restart();
         if (response.status !== 200) return this.degrade("canary_error");
         const [live] = vectors(response.body, 1, this.config.dims);
         const cosine = vector.reduce((sum, x, i) => sum + x * live![i]!, 0);
         if (cosine < 0.999) return this.degrade("canary_mismatch");
+        previous = response;
       }
       this.reason = null;
     } catch (error) {
+      if (!this.enabled || generation !== this.generation) return;
+      if (previous && error instanceof Error && error.message === "connect_failed")
+        return restart();
       this.degrade(
         error instanceof Error && error.message === "invalid_vector"
           ? "canary_mismatch"
@@ -243,7 +252,7 @@ export class Embedder {
     this.agent.destroy();
   }
 
-  private async embed(input: string[], background: boolean): Promise<(Float32Array | null)[]> {
+  private async embed(input: string[], background: boolean): Promise<BatchItem[]> {
     const empty = input.map(() => null);
     if (!input.length || !this.enabled || this.dense_degraded) return empty;
     try {
@@ -252,13 +261,25 @@ export class Embedder {
         this.reconnect();
         return empty;
       }
-      if (response.status === 400 && background) {
+      // Do not permanently skip a document for an unrelated 400, an
+      // interrupted generation, or an error applying to the batch as a whole.
+      if (
+        response.status === 400 &&
+        background &&
+        /(?:too long|too many tokens|context_length_exceeded|maximum context length is|exceed[^.]{0,80}(?:length|tokens|token[_ ]limit))/iu.test(
+          response.body,
+        )
+      ) {
         if (input.length === 1) {
           this.warn("over_length");
-          return empty;
+          return ["over_length"];
         }
-        const individual = [];
-        for (const text of input) individual.push((await this.embed([text], true))[0]!);
+        const individual: BatchItem[] = [];
+        for (const text of input) {
+          const [result] = await this.embed([text], true);
+          if (!result) return empty;
+          individual.push(result);
+        }
         return individual;
       }
       if (response.status !== 200) throw new Error("http_error");
@@ -283,18 +304,21 @@ export class Embedder {
   async query(text: string) {
     const generation = this.generation;
     const [vector] = await this.embed([this.config.query_prefix + text], false);
-    return generation === this.generation ? (vector ?? null) : null;
+    return generation === this.generation && vector instanceof Float32Array ? vector : null;
   }
 
   async batch(texts: readonly string[]) {
     if (texts.length > 32) throw new RangeError("At most 32 background inputs");
+    if (!texts.length || !this.enabled || this.dense_degraded) return texts.map(() => null);
+    await this.freshVerification();
+    if (this.dense_degraded) return texts.map(() => null);
     const generation = this.generation;
     const vectors = await this.embed(
       texts.map((text) => this.config.doc_prefix + text),
       true,
     );
     // Do not publish even a successful batch until the endpoint still proves its identity.
-    if (vectors.some(Boolean)) await this.freshVerification();
+    if (vectors.some((v) => v instanceof Float32Array)) await this.freshVerification();
     return generation === this.generation && !this.dense_degraded ? vectors : texts.map(() => null);
   }
 }

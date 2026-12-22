@@ -24,7 +24,12 @@ const embedder = Schema.Struct({
 const full = Schema.Struct({
   mode: Schema.Literals(["off", "log", "serve"]),
   procedures: Schema.Struct({ source: name, deck_id: name }),
-  k: Schema.Struct({ user_message: k, tool_failure: k, pre_tool: k, voice: k }),
+  k: Schema.Struct({
+    user_message: k,
+    tool_failure: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 32 })),
+    pre_tool: k,
+    voice: k,
+  }),
   matched_source: Schema.Literal("lexical_window"),
   section_hint: Schema.Literal(false),
   embedders: Schema.Record(name, embedder),

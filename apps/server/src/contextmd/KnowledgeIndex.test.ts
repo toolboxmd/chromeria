@@ -3,6 +3,11 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import { expect, it } from "@effect/vitest";
+import * as NodeCryptoServices from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { load } from "./Store.ts";
 import { Embedder } from "./Embedder.ts";
 import { contract } from "./Embedder.canaries.ts";
 import type { KnowledgeConfig } from "./KnowledgeConfig.ts";
@@ -213,10 +218,106 @@ it("reopens a replaced sidecar and drops stale approval without dropping the pat
     record: { reviewed: true, card_applies: "reviewed text" },
   });
   expect((await read()).score).toBeGreaterThan(0);
+  const writes = () => index.db.prepare("SELECT total_changes() n").get()?.n;
+  const count = writes();
+  index.reconcile(new Set());
+  expect(writes()).toBe(count);
   NodeFS.writeFileSync(path, "updated content");
   index.reconcile(new Set([path]));
   expect(await read()).toMatchObject({ asks_source: "path_stale", record: { reviewed: false } });
   expect(index.regeneration).toEqual(["runbook/one.md"]);
-  replace("rejected");
+  {
+    using lock = new NodeSqlite.DatabaseSync(cfg.index);
+    lock.exec("BEGIN IMMEDIATE");
+    expect(() => replace("rejected")).toThrow(/locked/u);
+    lock.exec("ROLLBACK");
+  }
+  expect((await read()).asks_source).toBe("path_stale");
+  index.reconcile(new Set());
   expect(await read()).toMatchObject({ asks_source: "none", score: 0 });
 });
+
+it("refreshes target aliases without changing the Markdown or mutating old snapshots", async () => {
+  using tmp = NodeFS.mkdtempDisposableSync(".target-");
+  const root = NodeFS.realpathSync(tmp.path);
+  const link = NodePath.join(root, "current");
+  NodeFS.writeFileSync(NodePath.join(root, "one.md"), "---\ntarget: current\n---\nalpha");
+  using index = new KnowledgeIndex(config(root), root);
+  const snapshots = [];
+  for (const name of ["first", "second", "third"]) {
+    const path = NodePath.join(root, name);
+    NodeFS.writeFileSync(path, "");
+    NodeFS.rmSync(link, { force: true });
+    NodeFS.symlinkSync(path, link);
+    index.reconcile(name === "second" ? new Set() : undefined);
+    snapshots.push((await index.shortlist("alpha", "voice")).candidates[0]!.record);
+    expect(index.db.prepare("SELECT target FROM record").get()?.target).toBe(path);
+  }
+  expect(snapshots.map((r) => NodePath.basename(r.target!))).toEqual(["first", "second", "third"]);
+});
+
+it("keeps overlapping Runbook and project records distinct across incremental walks", async () => {
+  using tmp = NodeFS.mkdtempDisposableSync(".overlap-");
+  const root = NodeFS.realpathSync(tmp.path);
+  const library = NodePath.join(root, "repo/library");
+  NodeFS.mkdirSync(library, { recursive: true });
+  const file = NodePath.join(library, "deploy.md");
+  NodeFS.writeFileSync(file, "alpha");
+  using index = new KnowledgeIndex(config(root), root);
+  index.setProjects([library]);
+  const read = async (value: KnowledgeIndex) => {
+    const source = value.db
+      .prepare("SELECT source FROM record WHERE source LIKE 'project:%' AND deleted_at IS NULL")
+      .get()?.source;
+    return (await value.shortlist("alpha", "voice", String(source))).candidates;
+  };
+  for (const changed of [new Set<string>(), new Set([file]), undefined]) {
+    if (changed?.size) NodeFS.writeFileSync(file, "alpha bravo");
+    index.reconcile(changed);
+    using cold = new KnowledgeIndex({ ...config(root), index: ":memory:" }, root);
+    cold.setProjects([library]);
+    const expected = await read(cold);
+    expect(expected).toHaveLength(2);
+    expect(await read(index)).toEqual(expected);
+  }
+});
+
+it.effect("gives a colliding project wire id Store precedence only in its own scope", () =>
+  Effect.gen(function* () {
+    using tmp = NodeFS.mkdtempDisposableSync(".scope-");
+    const root = NodeFS.realpathSync(tmp.path);
+    const library = NodePath.join(root, "promachos/library");
+    const project = NodePath.join(root, "repo/library");
+    for (const dir of [library, project]) {
+      NodeFS.mkdirSync(dir, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "deploy.md"),
+        "---\nname: Deploy\napplies: deployment\n---\n" + (dir === project ? "local" : "global"),
+      );
+    }
+    const store = yield* load([{ directory: project, registered: false }, library], new Map()).pipe(
+      Effect.provide(Layer.merge(NodeServices.layer, NodeCryptoServices.layer)),
+    );
+    expect(store.cue.map((e) => e.file)).toEqual([NodePath.join(project, "deploy.md")]);
+    using index = new KnowledgeIndex(
+      { ...config(root), sources: [{ name: "library", root: library, recursive: false }] },
+      root,
+    );
+    index.setProjects([project]);
+    const source = index.db
+      .prepare("SELECT source FROM record WHERE source LIKE 'project:%'")
+      .get()?.source;
+    const read = async (scope?: string) =>
+      (await index.shortlist("global", "voice", scope)).candidates.map((c) => [
+        c.record.wire_id,
+        c.record.file,
+      ]);
+    expect(yield* Effect.promise(() => read(String(source)))).toEqual([
+      ["deploy", store.cue[0]!.file],
+    ]);
+    for (const scope of [undefined, "project:other"])
+      expect(yield* Effect.promise(() => read(scope))).toEqual([
+        ["deploy", NodePath.join(library, "deploy.md")],
+      ]);
+  }),
+);

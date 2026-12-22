@@ -72,14 +72,16 @@ type Item = {
   type: string;
   status: string;
   ordinal: number;
-  started: unknown;
-  completed: unknown;
-  messageId: string | null;
-  nativeId: string | null;
-  valid: number;
-  hasText: number;
-  untimed: number;
-  scheduledTaskId: string | null;
+  payload_json: string;
+};
+type Payload = {
+  startedAt?: unknown;
+  completedAt?: unknown;
+  text?: string;
+  textOmitted?: boolean;
+  nativeItemRef?: { nativeId: string };
+  messageId?: string;
+  scheduledTaskId?: string;
 };
 const projection = "orchestration_v2_projection_";
 const items = projection + "turn_items";
@@ -98,36 +100,103 @@ function read<T>(db: NodeSqlite.DatabaseSync, fn: () => T) {
   }
 }
 
-function identities(db: NodeSqlite.DatabaseSync, thread: string) {
-  const members = db
-    .prepare(`SELECT ${attemptColumns} FROM ${attempts} WHERE thread_id=?`)
-    .all(thread) as Attempt[];
-  const turns = db
-    .prepare(`SELECT provider_turn_id id, provider_thread_id provider, run_attempt_id attempt, node_id node,
-    json_extract(payload_json, '$.nativeThreadRef.nativeId') session FROM ${projection}provider_turns WHERE thread_id=?`)
-    .all(thread) as Turn[];
-  const byId = new Map(members.map((a) => [a.id, a]));
+const tools =
+  "type IN ('dynamic_tool','command_execution','file_change','file_search','web_search','subagent')";
+const changes = "event_type IN ('run-attempt.created','run-attempt.updated')";
+const identityColumns =
+  "turn_item_id ref, run_id run, node_id node, provider_thread_id provider, provider_turn_id turn";
+const itemColumns = identityColumns + ", type, status, ordinal, payload_json";
+
+// Only timestamp and completeness affect ordering. Never store message bodies
+// in the index or pull them across the SQLite boundary just to sort positions.
+const completedMessages = "type IN ('user_message','assistant_message') AND status='completed'";
+const positionPayload = `CASE WHEN json_valid(payload_json) THEN json_object(
+  'startedAt',json_extract(payload_json,'$.startedAt'),
+  'completedAt',json_extract(payload_json,'$.completedAt'),
+  'text',CASE WHEN json_type(payload_json,'$.text')='text'
+    AND NOT coalesce(json_extract(payload_json,'$.textOmitted'),0) THEN '' END
+) ELSE '{}' END`;
+
+// Provision once off the hook path, not in the launcher or on a read-only projection.
+// Older projections also work: stream the existing typed and stream-id indexes below
+// with deadline checks between rows instead of filtering payloads inside SQLite.
+export function prepareKnowledgeQueryIndexes(db: NodeSqlite.DatabaseSync) {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS contextmd_message_position ON ${items}(
+      thread_id,ordinal,${positionPayload}) WHERE ${completedMessages};
+    CREATE INDEX IF NOT EXISTS contextmd_tool_id ON ${items}(
+      thread_id,json_extract(payload_json,'$.nativeItemRef.nativeId'))
+      WHERE ${tools} AND json_valid(payload_json);
+    CREATE INDEX IF NOT EXISTS contextmd_attempt_changes ON orchestration_events(stream_id)
+      WHERE aggregate_kind='thread' AND ${changes};
+  `);
+}
+
+type Check = () => void;
+const expired = Symbol("query timeout");
+
+function bounded<T>(now: () => number, fn: (check: Check) => T) {
+  const end = now() + 50;
+  const check = () => {
+    if (now() >= end) throw expired;
+  };
+  try {
+    const value = fn(check);
+    check();
+    return value;
+  } catch (e) {
+    if (e !== expired) throw e;
+    return partial;
+  }
+}
+
+function identities(db: NodeSqlite.DatabaseSync, thread: string, activeId: string, check: Check) {
+  const byId = new Map<string, Attempt>();
   const roots = new Map<string, Attempt | null>();
-  for (const a of members) {
+  const turns = new Map<string, Turn>();
+  const forAttempt =
+    db.prepare(`SELECT provider_turn_id id, provider_thread_id provider, run_attempt_id attempt, node_id node,
+    json_extract(payload_json, '$.nativeThreadRef.nativeId') session FROM ${projection}provider_turns
+    WHERE run_attempt_id=? AND thread_id=?`);
+  let invoking: string | undefined;
+  let ambiguous = false;
+  for (const row of db
+    .prepare(`SELECT ${attemptColumns} FROM ${attempts} WHERE thread_id=?`)
+    .iterate(thread)) {
+    check();
+    const a = row as Attempt;
+    byId.set(a.id, a);
     const key = JSON.stringify([a.run, a.root]);
     roots.set(key, roots.has(key) ? null : a);
+    for (const entry of forAttempt.iterate(a.id, thread)) {
+      check();
+      const t = entry as Turn;
+      turns.set(t.id, t);
+      if (a.id === activeId) {
+        if (invoking !== undefined) ambiguous = true;
+        invoking = t.id;
+      }
+    }
   }
   // Recovery may rewrite nativeThreadId in place. The attempt projection alone cannot
   // prove the destination of a turnless prompt (or a turn without its own native ref).
   const remapped = new Set<string>();
+  const indexed = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE name='contextmd_attempt_changes'")
+    .get();
   for (const event of db
-    .prepare(`SELECT DISTINCT json_extract(payload_json,'$.id') id,
-    json_extract(payload_json,'$.nativeThreadId') session FROM orchestration_events
-    WHERE aggregate_kind='thread' AND stream_id=? AND event_type IN ('run-attempt.created','run-attempt.updated')`)
-    .all(thread)) {
-    if (
-      typeof event.id === "string" &&
-      event.session != null &&
-      event.session !== byId.get(event.id)?.session
-    )
-      remapped.add(event.id);
+    .prepare(`SELECT CASE WHEN ${changes} THEN payload_json END payload
+    FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=? ${indexed ? "AND " + changes : ""}`)
+    .iterate(thread)) {
+    check();
+    if (typeof event.payload !== "string") continue;
+    const { id, nativeThreadId } = JSON.parse(event.payload) as {
+      id: string;
+      nativeThreadId?: string;
+    };
+    if (nativeThreadId != null && nativeThreadId !== byId.get(id)?.session) remapped.add(id);
   }
-  return { byId, roots, remapped, turns: new Map(turns.map((t) => [t.id, t])) };
+  return { byId, roots, remapped, turns, invoking, ambiguous };
 }
 type Identities = ReturnType<typeof identities>;
 
@@ -154,37 +223,30 @@ function owner(ids: Identities, item: Item) {
         ? ids.roots.get(JSON.stringify([item.run, item.node]))
         : null;
   if (!a?.session || a.run !== item.run || a.provider !== item.provider) return;
-  if (
-    item.turn === null
-      ? ids.remapped.has(a.id)
-      : item.node !== null && ids.turns.get(item.turn)?.node !== item.node
-  )
-    return;
+  if (item.turn === null && ids.remapped.has(a.id)) return;
   return a;
 }
 
-function metadata(db: NodeSqlite.DatabaseSync, thread: string, messagesOnly: boolean) {
-  return db
-    .prepare(`SELECT turn_item_id ref, run_id run, node_id node, provider_thread_id provider, provider_turn_id turn,
-    type, status, ordinal, json_valid(payload_json) valid,
-    CASE WHEN type IN ('user_message','assistant_message') AND json_valid(payload_json)
-      THEN json_type(payload_json,'$.text')='text' AND NOT coalesce(json_extract(payload_json,'$.textOmitted'),0) END hasText,
-    CASE WHEN json_valid(payload_json) THEN json_type(payload_json,'$.startedAt')='null'
-      AND json_type(payload_json,'$.completedAt')='null' END untimed,
-    CASE WHEN type='user_message' AND json_valid(payload_json) THEN json_extract(payload_json, '$.scheduledTaskId') END scheduledTaskId,
-    CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.startedAt') END started,
-    CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.completedAt') END completed,
-    CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.messageId') END messageId,
-    CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeItemRef.nativeId') END nativeId
-    FROM ${items} WHERE thread_id=? ${messagesOnly ? "AND type IN ('user_message','assistant_message')" : ""}`)
-    .all(thread) as Item[];
+function invokingAttempt(ids: Identities, id: string) {
+  const a = ids.byId.get(id);
+  if (!a || ids.ambiguous || (a.turn !== null && a.turn !== ids.invoking)) return;
+  if (ids.invoking !== undefined && turnOwner(ids, ids.invoking) !== a) return;
+  a.turn = ids.invoking ?? null;
+  return a;
 }
 
-function timestamp(item: Item) {
-  const time = item.started ?? item.completed;
-  if (!item.valid || (time !== null && typeof time !== "string")) return NaN;
-  if (time === null) return item.untimed ? null : NaN;
-  return Date.parse(time);
+function payload(item: Item): Payload {
+  try {
+    return (JSON.parse(item.payload_json) as Payload) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function timestamp(body: Payload) {
+  const time = body.startedAt ?? body.completedAt;
+  if (body.startedAt === null && body.completedAt === null) return null;
+  return typeof time === "string" ? Date.parse(time) : NaN;
 }
 
 type Position = Readonly<{ ts_ms: number; ordinal: number; ref: string | null }>;
@@ -207,25 +269,28 @@ type Capture = Snapshot & {
 };
 const noCurrent = { query_status: "no_current", query: null } as const;
 const partial = { query_status: "partial", query: null } as const;
-type CaptureResult = Capture | typeof noCurrent;
+type CaptureResult = Capture | typeof noCurrent | typeof partial;
 
-function current(snapshot: Snapshot, rows: Item[], dispatch: Dispatch) {
+function current(db: NodeSqlite.DatabaseSync, snapshot: Snapshot, dispatch: Dispatch) {
   const a = snapshot.active;
-  const matches = rows.filter(
-    (m) => m.type === "user_message" && m.messageId === dispatch.messageId,
-  );
+  const matches = db
+    .prepare(`SELECT ${itemColumns} FROM ${items}
+    WHERE thread_id=? AND type IN ('user_message','assistant_message') AND json_valid(payload_json)
+    AND json_extract(payload_json,'$.messageId')=? AND type='user_message' LIMIT 2`)
+    .all(snapshot.thread, dispatch.messageId) as Item[];
   const item = matches[0];
   if (
     matches.length !== 1 ||
     !item ||
     item.status !== "completed" ||
-    !item.hasText ||
     owner(snapshot.identities, item) !== a ||
-    (item.turn !== null && item.turn !== dispatch.turn) ||
+    (item.turn !== null && item.turn !== a.turn) ||
     (dispatch.kind === "steer" && item.turn !== dispatch.turn)
   )
     return;
-  const ts = timestamp(item);
+  const body = payload(item);
+  if (typeof body.text !== "string" || body.textOmitted) return;
+  const ts = timestamp(body);
   if (
     ts === null ||
     !Number.isFinite(ts) ||
@@ -238,53 +303,97 @@ function current(snapshot: Snapshot, rows: Item[], dispatch: Dispatch) {
 
 const ownerKey = (item: Item) => JSON.stringify([item.run, item.node, item.provider, item.turn]);
 
+// Only fresh runs can advance the boundary. Preserve the earliest prompt lookup
+// (including a side task later steered) without decoding the rest of the thread.
+function contextBoundary(db: NodeSqlite.DatabaseSync, thread: string, check: Check) {
+  const first = db.prepare(`SELECT ${itemColumns} FROM ${items} WHERE run_id=? ORDER BY ordinal`);
+  const fallback = db.prepare(`SELECT ${itemColumns} FROM ${items} WHERE thread_id=?
+    AND type IN ('user_message','assistant_message') AND json_valid(payload_json)
+    AND json_extract(payload_json,'$.messageId')=? AND type='user_message' LIMIT 1`);
+  let boundary = 0;
+  for (const row of db
+    .prepare(`SELECT payload_json FROM ${projection}runs WHERE thread_id=?
+    AND json_valid(payload_json) AND json_extract(payload_json,'$.freshContext') = 1`)
+    .iterate(thread)) {
+    check();
+    const run = JSON.parse(String(row.payload_json)) as OrchestrationV2Run;
+    let item: Item | undefined;
+    for (const entry of first.iterate(run.id)) {
+      check();
+      if (entry.type === "user_message") {
+        item = entry as Item;
+        break;
+      }
+    }
+    item ??= fallback.get(thread, run.userMessageId) as Item | undefined;
+    const turnItems: OrchestrationV2TurnItem[] = [];
+    if (item) {
+      const body = payload(item);
+      turnItems.push({
+        type: "user_message",
+        runId: item.run,
+        ordinal: item.ordinal,
+        messageId: body.messageId,
+        scheduledTaskId: body.scheduledTaskId ?? undefined,
+      } as OrchestrationV2TurnItem);
+    }
+    boundary = Math.max(boundary, contextBoundaryOrdinal({ runs: [run], turnItems }));
+  }
+  return boundary;
+}
+
 function capture(
   db: NodeSqlite.DatabaseSync,
   index: NodeSqlite.DatabaseSync,
   hook: Hook,
+  check: Check,
   dispatch?: Dispatch,
 ): CaptureResult {
   const running = db
     .prepare(`SELECT attempt_id, thread_id FROM ${attempts}
-    WHERE json_valid(payload_json) AND status='running' AND json_extract(payload_json,'$.nativeThreadId')=?`)
+    WHERE json_valid(payload_json) AND status='running' AND json_extract(payload_json,'$.nativeThreadId')=? LIMIT 2`)
     .all(hook.session);
   if (running.length !== 1) return noCurrent;
   const thread = String(running[0]!.thread_id);
-  const ids = identities(db, thread);
-  const active = ids.byId.get(String(running[0]!.attempt_id));
-  if (!active || (active.turn !== null && turnOwner(ids, active.turn) !== active)) return noCurrent;
-
-  const runs = db
-    .prepare(`SELECT payload_json FROM ${projection}runs WHERE thread_id=?`)
-    .all(thread)
-    .map((r) => JSON.parse(String(r.payload_json)) as OrchestrationV2Run);
-  const run = runs.find((r) => r.id === active.run);
-  if (!run || run.activeAttemptId !== active.id) return noCurrent;
-  const rows = metadata(db, thread, hook.kind === "user_message");
-  const turnItems = rows
-    .filter((item) => item.type === "user_message")
-    .map(
-      (item) =>
-        ({
-          type: "user_message",
-          runId: item.run,
-          ordinal: item.ordinal,
-          messageId: item.messageId,
-          scheduledTaskId: item.scheduledTaskId ?? undefined,
-        }) as OrchestrationV2TurnItem,
-    );
-  const boundary = contextBoundaryOrdinal({ runs, turnItems });
+  const id = String(running[0]!.attempt_id);
+  const ids = identities(db, thread, id, check);
+  const active = invokingAttempt(ids, id);
+  if (!active) return noCurrent;
+  const row = db
+    .prepare(`SELECT payload_json FROM ${projection}runs WHERE thread_id=? AND run_id=?`)
+    .get(thread, active.run);
+  if (!row) return noCurrent;
+  const run = JSON.parse(String(row.payload_json)) as OrchestrationV2Run;
+  if (run.activeAttemptId !== active.id) return noCurrent;
+  const boundary = contextBoundary(db, thread, check);
   if (run.ordinal < boundary) return noCurrent;
+  const runs = new Set<string>();
+  for (const r of db
+    .prepare(`SELECT run_id FROM ${projection}runs WHERE thread_id=? AND ordinal>=?`)
+    .iterate(thread, boundary)) {
+    check();
+    runs.add(String(r.run_id));
+  }
   const floor = index
     .prepare("SELECT clear_floor_ms FROM session_clear_floors WHERE harness=? AND session_id=?")
     .get(hook.harness, hook.session);
+  // Freeze ownership, never message payloads. SQLite's cursor yields one row per
+  // step, so even a large history is interruptible between small reads.
+  const owners = new Map<string, string>();
+  for (const m of db
+    .prepare(`SELECT ${identityColumns} FROM ${items}
+    WHERE thread_id=? AND type IN ('user_message','assistant_message')`)
+    .iterate(thread)) {
+    check();
+    owners.set(String(m.ref), ownerKey(m as Item));
+  }
   const snapshot: Snapshot = {
     active,
     thread,
     hook,
     identities: ids,
-    owners: new Map(rows.map((item) => [item.ref, ownerKey(item)])),
-    runs: new Set(runs.filter((r) => r.ordinal >= boundary).map((r) => r.id)),
+    owners,
+    runs,
     context_boundary_run_ordinal: boundary,
     clear_floor_ms: Number(floor?.clear_floor_ms ?? 0),
     captured_at: hook.arrival_ms,
@@ -295,40 +404,34 @@ function capture(
       dispatch.attempt !== active.id ||
       dispatch.run !== active.run ||
       dispatch.root !== active.root ||
-      dispatch.turn !== active.turn ||
+      (dispatch.turn !== null && dispatch.turn !== active.turn) ||
       (dispatch.kind === "start" ? dispatch.messageId !== run.userMessageId : !dispatch.turn)
     )
       return noCurrent;
-    const c = current(snapshot, rows, dispatch);
+    const c = current(db, snapshot, dispatch);
     return c ? { ...snapshot, c, dispatch, cutoff_source: "user_message" } : noCurrent;
   }
   if (!active.turn || !hook.toolUseId) return noCurrent;
   let anchor: Item | undefined;
-  let ordinal = 0;
-  for (const item of rows) {
-    if (item.run && !snapshot.runs.has(item.run)) continue;
-    const tool =
-      item.nativeId === hook.toolUseId &&
-      [
-        "dynamic_tool",
-        "command_execution",
-        "file_change",
-        "file_search",
-        "web_search",
-        "subagent",
-      ].includes(item.type);
+  const indexed = db.prepare("SELECT 1 FROM sqlite_master WHERE name='contextmd_tool_id'").get();
+  const candidates = db.prepare(`SELECT ${itemColumns} FROM ${items}
+    WHERE thread_id=? AND ${tools} ${indexed ? "AND json_valid(payload_json) AND json_extract(payload_json,'$.nativeItemRef.nativeId')=?" : ""}`);
+  for (const candidate of candidates.iterate(thread, ...(indexed ? [hook.toolUseId] : []))) {
+    check();
+    const item = candidate as Item;
+    if (item.run && !runs.has(item.run)) continue;
+    const body = payload(item);
+    if (body.nativeItemRef?.nativeId !== hook.toolUseId) continue;
     const a = owner(ids, item);
-    if (!a && tool) return noCurrent;
-    if (a?.session !== hook.session) continue;
-    const ts = timestamp(item);
+    if (!a) return noCurrent;
+    if (a !== active) continue;
+    const ts = timestamp(body);
     if (ts !== null && ts < snapshot.clear_floor_ms) continue;
-    ordinal = Math.max(ordinal, item.ordinal);
-    if (tool && a === active) {
-      if (anchor || item.turn !== active.turn || Number.isNaN(ts)) return noCurrent;
-      anchor = item;
-    }
+    if (anchor || item.turn !== active.turn || Number.isNaN(ts)) return noCurrent;
+    anchor = item;
+    owners.set(item.ref, ownerKey(item));
   }
-  const time = anchor && timestamp(anchor);
+  const time = anchor && timestamp(payload(anchor));
   if (anchor && time != null)
     return {
       ...snapshot,
@@ -336,6 +439,19 @@ function capture(
       anchorRef: anchor.ref,
       cutoff_source: "tool_item",
     };
+  let ordinal = 0;
+  for (const entry of db
+    .prepare(`SELECT ${itemColumns} FROM ${items}
+    WHERE thread_id=? ORDER BY ordinal DESC, turn_item_id DESC`)
+    .iterate(thread)) {
+    check();
+    const item = entry as Item;
+    if (!item.run || !runs.has(item.run) || owner(ids, item)?.session !== hook.session) continue;
+    const ts = timestamp(payload(item));
+    if (ts !== null && ts < snapshot.clear_floor_ms) continue;
+    ordinal = item.ordinal;
+    break;
+  }
   return {
     ...snapshot,
     c: { ts_ms: hook.arrival_ms, ordinal: ordinal + 1, ref: null },
@@ -346,17 +462,10 @@ function capture(
 
 type Result = { query_status: "ok" | "no_window" | "partial" | "no_current"; query: string | null };
 
-function build(db: NodeSqlite.DatabaseSync, snapshot: Capture, now: () => number): Result {
+function build(db: NodeSqlite.DatabaseSync, snapshot: Capture, check: Check): Result {
   const { thread, c, identities: ids, active, dispatch } = snapshot;
-  let spent = 0;
   let incomplete = false;
-  const timed = <T>(fn: () => T) => {
-    const start = now();
-    const result = fn();
-    spent += now() - start;
-    return result;
-  };
-  const latest = timed(() => identities(db, thread));
+  const latest = identities(db, thread, active.id, check);
   const stable = (a: Attempt, t: string | null) => {
     const next = latest.byId.get(a.id);
     return (
@@ -369,44 +478,42 @@ function build(db: NodeSqlite.DatabaseSync, snapshot: Capture, now: () => number
         (turnOwner(latest, t) === next && latest.turns.get(t)?.node === ids.turns.get(t)?.node))
     );
   };
-  if (spent >= 50) return partial;
-  if (!stable(active, active.turn)) return noCurrent;
+  if (!invokingAttempt(latest, active.id) || !stable(active, active.turn)) return noCurrent;
+  const byRef = db.prepare(
+    `SELECT ${itemColumns} FROM ${items} WHERE thread_id=? AND turn_item_id=?`,
+  );
   if (snapshot.anchorRef) {
-    const item = timed(() =>
-      db
-        .prepare(`SELECT run_id run, node_id node, provider_thread_id provider, provider_turn_id turn,
-       CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.nativeItemRef.nativeId') END nativeId
-       FROM ${items} WHERE thread_id=? AND turn_item_id=?`)
-        .get(thread, snapshot.anchorRef!),
-    ) as Item | undefined;
+    const item = byRef.get(thread, snapshot.anchorRef) as Item | undefined;
     if (
       !item ||
       ownerKey(item) !== snapshot.owners.get(snapshot.anchorRef) ||
       snapshot.hook.kind === "user_message" ||
-      item.nativeId !== snapshot.hook.toolUseId
+      payload(item).nativeItemRef?.nativeId !== snapshot.hook.toolUseId
     )
       return noCurrent;
   }
-  if (spent >= 50) return partial;
-  const rows = timed(() => metadata(db, thread, true));
-  if (spent >= 50) return partial;
   if (dispatch) {
-    const same = current(snapshot, rows, dispatch);
+    const same = current(db, snapshot, dispatch);
     if (!same || same.ref !== c.ref || same.ts_ms !== c.ts_ms || same.ordinal !== c.ordinal)
       return noCurrent;
   }
 
-  // Bind positions, not content, to the frozen membership. Keyset pages below
-  // fetch only the necessary message bodies from this build's read transaction.
-  const positions: [number, number, string, string][] = [];
-  for (const item of rows) {
-    if (
-      item.status !== "completed" ||
-      item.ordinal >= c.ordinal ||
-      !item.run ||
-      !snapshot.runs.has(item.run)
-    )
-      continue;
+  // Read only completed message rows in this transaction. Do not sort JSON or
+  // materialize all texts: keep compact positions and seek needed bodies by id.
+  const positions: { ts: number; ordinal: number; ref: string; type: string }[] = [];
+  const indexed = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE name='contextmd_message_position'")
+    .get();
+  const columns = indexed
+    ? identityColumns + ", type, ordinal, " + positionPayload + " AS payload_json"
+    : itemColumns;
+  for (const entry of db
+    .prepare(`SELECT ${columns} FROM ${items} ${indexed ? "INDEXED BY contextmd_message_position" : ""}
+      WHERE thread_id=? AND ${completedMessages} ${indexed ? "AND ordinal<?" : ""}`)
+    .iterate(thread, ...(indexed ? [c.ordinal] : []))) {
+    check();
+    const item = entry as Item;
+    if (item.ordinal >= c.ordinal || !item.run || !snapshot.runs.has(item.run)) continue;
     const previous = snapshot.owners.get(item.ref);
     if (previous !== undefined && previous !== ownerKey(item)) {
       if (dispatch && item.ref === c.ref) return noCurrent;
@@ -415,11 +522,13 @@ function build(db: NodeSqlite.DatabaseSync, snapshot: Capture, now: () => number
     }
     const a = owner(ids, item);
     if (a && a.session !== active.session) continue;
-    const ts = timestamp(item);
+    const body = payload(item);
+    const ts = timestamp(body);
     if (ts !== null && (ts < snapshot.clear_floor_ms || ts >= c.ts_ms)) continue;
     if (
       !a ||
-      !item.hasText ||
+      typeof body.text !== "string" ||
+      body.textOmitted ||
       !stable(a, item.turn) ||
       owner(latest, item)?.id !== a.id ||
       ts === null ||
@@ -429,93 +538,54 @@ function build(db: NodeSqlite.DatabaseSync, snapshot: Capture, now: () => number
       incomplete = true;
       continue;
     }
-    positions.push([ts, item.ordinal, item.ref, item.type]);
+    positions.push({ ts, ordinal: item.ordinal, ref: item.ref, type: item.type });
   }
-  if (spent >= 50) return partial;
-  let includedCurrent = !dispatch;
-  const eligible = JSON.stringify(positions);
-  function* scan(kind: "head" | "tie" | "tail", start: number) {
-    const desc = kind === "tail";
-    const direction = desc ? "DESC" : "ASC";
-    const size = desc ? 200 : 50;
-    const condition =
-      kind === "head"
-        ? "AND role='user_message'"
-        : kind === "tie"
-          ? "AND role='assistant_message' AND ts=$start"
-          : "";
-    const sql = db.prepare(`WITH positions AS (
-      SELECT value->>0 ts, value->>1 ordinal, value->>2 ref, value->>3 role FROM json_each($eligible)
-    ), page AS MATERIALIZED (
-      SELECT ts,ordinal,ref FROM positions
-      WHERE ts >= $start AND ts < $cutoff AND ordinal < $limitOrdinal ${condition}
-      AND ($cursor IS NULL OR (ts,ordinal,ref) ${desc ? "<" : ">"} ($cursor,$ordinal,$ref))
-      ORDER BY ts ${direction}, ordinal ${direction}, ref ${direction} LIMIT ${size}
-    )
-    SELECT page.*, payload_json FROM page JOIN ${items} i ON i.turn_item_id=page.ref
-    WHERE thread_id=$thread ORDER BY ts ${direction}, page.ordinal ${direction}, ref ${direction}`);
-    let cursor: number | null = null;
-    let ordinal = 0,
-      ref = "";
-    while (spent < 50) {
-      const page = timed(() =>
-        sql.all({
-          $eligible: eligible,
-          $thread: thread,
-          $start: start,
-          $cutoff: c.ts_ms,
-          $limitOrdinal: c.ordinal,
-          $cursor: cursor,
-          $ordinal: ordinal,
-          $ref: ref,
-        }),
-      );
-      if (spent >= 50) break;
-      for (const row of page) {
-        cursor = Number(row.ts);
-        ordinal = Number(row.ordinal);
-        ref = String(row.ref);
-        const body = JSON.parse(String(row.payload_json)) as { text: string };
-        const text = messageText(body.text);
-        if (ref === c.ref && text) includedCurrent = true;
-        if (text) yield { ts: cursor, ordinal, ref, text };
-      }
-      if (page.length < size) break;
+  positions.sort((a, b) => {
+    check();
+    return a.ts - b.ts || a.ordinal - b.ordinal || compare(a.ref, b.ref);
+  });
+  const clean = (ref: string) => {
+    check();
+    const row = byRef.get(thread, ref) as Item;
+    return messageText(payload(row).text!);
+  };
+  if (dispatch && c.ref && !clean(c.ref)) return noCurrent;
+  let firstUser: { ts: number; text: string } | undefined;
+  for (const pos of positions) {
+    check();
+    if (pos.type !== "user_message") continue;
+    const text = clean(pos.ref);
+    if (text) {
+      firstUser = { ts: pos.ts, text };
+      break;
     }
   }
-  const firstUser = scan("head", snapshot.clear_floor_ms).next().value;
-  if (spent >= 50) return partial;
   if (!firstUser && dispatch) return noCurrent;
   if (!firstUser) return incomplete ? partial : { query_status: "no_window", query: null };
-  const tie = scan("tie", firstUser.ts).next().value;
-  const first =
-    tie &&
-    (tie.ordinal < firstUser.ordinal ||
-      (tie.ordinal === firstUser.ordinal && compare(tie.ref, firstUser.ref) < 0))
-      ? tie
-      : firstUser;
+  let first = firstUser.text;
+  for (const pos of positions) {
+    check();
+    if (pos.ts < firstUser.ts) continue;
+    const text = clean(pos.ref);
+    if (text) {
+      first = text;
+      break;
+    }
+  }
   const tail: string[] = [];
   let length = 0;
-  for (const m of scan("tail", firstUser.ts)) {
-    length += Array.from(m.text).length + (tail.length > 0 ? 2 : 0);
-    tail.push(m.text);
+  for (let i = positions.length - 1; i >= 0; i--) {
+    const pos = positions[i]!;
+    if (pos.ts < firstUser.ts) break;
+    const text = clean(pos.ref);
+    if (!text) continue;
+    length += Array.from(text).length + (tail.length > 0 ? 2 : 0);
+    tail.push(text);
     if (length > 3000) break;
-  }
-  if (spent >= 50) return partial;
-  if (!includedCurrent) {
-    // A longer item with the same timestamp and ordinal can fill the tail first.
-    const row = timed(() =>
-      db
-        .prepare(`SELECT payload_json FROM ${items} WHERE turn_item_id=? AND thread_id=?`)
-        .get(c.ref, thread),
-    );
-    if (spent >= 50) return partial;
-    if (!row || !messageText((JSON.parse(String(row.payload_json)) as { text: string }).text))
-      return noCurrent;
   }
   return {
     query_status: incomplete ? "partial" : "ok",
-    query: goalPlusLatest(first.text, tail.reverse()),
+    query: goalPlusLatest(first, tail.reverse()),
   };
 }
 
@@ -547,11 +617,15 @@ export class KnowledgeQuery {
       if (pending?.length !== 1) return noCurrent;
     }
     return read(this.projection, () =>
-      capture(this.projection, this.index, { ...hook }, pending?.[0]),
+      bounded(this.now, (check) =>
+        capture(this.projection, this.index, { ...hook }, check, pending?.[0]),
+      ),
     );
   }
   build(snapshot: CaptureResult): Result {
     if ("query_status" in snapshot) return snapshot;
-    return read(this.projection, () => build(this.projection, snapshot, this.now));
+    return read(this.projection, () =>
+      bounded(this.now, (check) => build(this.projection, snapshot, check)),
+    );
   }
 }

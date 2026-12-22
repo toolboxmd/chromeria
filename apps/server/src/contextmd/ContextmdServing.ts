@@ -484,9 +484,7 @@ const make = Effect.gen(function* () {
     const library = yield* Store.load(
       sources,
       parsed,
-      fresh && hit.library.names
-        ? { owners: hit.library.owners, names: hit.library.names, dirty: changes }
-        : undefined,
+      fresh && hit.library.names ? { names: hit.library.names, dirty: changes } : undefined,
     );
     // An interrupted refresh must leave its edits dirty. Do not lose a newer
     // notification for the same path or overwrite a concurrent refresh.

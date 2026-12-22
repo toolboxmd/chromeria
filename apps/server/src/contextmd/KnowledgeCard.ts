@@ -170,7 +170,7 @@ export function cardFields(md: string, stem: string) {
     field && applies
       ? masked([{ text: applies, offset: field.offset + field.text.indexOf(applies) }], spans)
       : masked(lead, spans, 450) || masked(headings, spans) || card_title;
-  return { card_title, card_applies, reviewed: Boolean(applies), body, bodyOffset, spans };
+  return { card_title, card_applies, body, bodyOffset, spans };
 }
 
 const words = new RegExp(`[${WORD}]{3,}`, "gu");

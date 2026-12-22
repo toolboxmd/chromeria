@@ -1,5 +1,5 @@
 import type * as NodeSqlite from "node:sqlite";
-import type { KnowledgeRecord, WalkFile } from "./KnowledgeRecord.ts";
+import { walkKey, type KnowledgeRecord, type WalkFile } from "./KnowledgeRecord.ts";
 import { passage_format, type Embedder } from "./Embedder.ts";
 import { initClearFloors } from "./KnowledgeQuery.ts";
 
@@ -156,12 +156,13 @@ export function persist(
     const passage = db.prepare("INSERT OR REPLACE INTO passage VALUES(?,?,?,?,?,?,?,?)");
     const stamp = db.prepare("INSERT OR REPLACE INTO stamp VALUES(?,?,?,?,?,?)");
     for (const r of records) {
-      const item = files.get(r.file)!;
+      const key = walkKey(r.source, r.file);
+      const item = files.get(key)!;
       const { mtime_ns, size, ino } = item.stamp;
       const same = existing.get(r.canonical_id) === r.blob_sha;
-      if (!same || item !== previous.get(r.file))
+      if (!same || item !== previous.get(key))
         stamp.run(r.source, r.rel_path, mtime_ns, size, ino, r.blob_sha);
-      if (same && previous.get(r.file)?.record === r) continue;
+      if (same && previous.get(key)?.record === item.record) continue;
       const keys = [r.source, r.rel_path, r.blob_sha];
       save.run(
         ...keys,

@@ -1,5 +1,7 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Exercise real keep-alive sockets on loopback.
+import * as NodeHttp from "node:http";
 import { expect, it, vi } from "vite-plus/test";
-import { Embedder, type EmbedderConfig } from "./Embedder.ts";
+import { Embedder, type EmbedderConfig, transport } from "./Embedder.ts";
 import { contract, contractSha } from "./Embedder.canaries.ts";
 
 const id = "bge-m3-cls-v1";
@@ -37,7 +39,10 @@ function setup(url = config.url) {
       if (state.failure === "timeout")
         return new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject()));
       if (state.failure === "error") return { status: 500, body: "" };
-      if (input.includes("long")) return { status: 400, body: "" };
+      if (input.includes("long"))
+        return { status: 400, body: '{"detail":"Input exceeds max_length"}' };
+      if (input.includes("bad")) return { status: 400, body: "model unavailable" };
+      if (input.includes("interrupt")) state.failure = "post_batch";
       const data = input.map((text, index) => {
         const expected = fixture.canaries.find((row) => row.text === text);
         let embedding = expected?.vector ?? [3, 4, ...new Array<number>(1022).fill(0)];
@@ -46,7 +51,9 @@ function setup(url = config.url) {
         if (state.failure === "mismatch" && expected) embedding = embedding.map((x) => -x);
         return { embedding, index };
       });
-      const reconnected = state.failure === "reconnect";
+      const interrupted = state.failure === "post_batch" && input[0] === fixture.canaries[1]!.text;
+      if (interrupted) state.failure = "";
+      const reconnected = interrupted || state.failure === "reconnect";
       return { status: 200, body: JSON.stringify({ data: data.reverse() }), reconnected };
     },
     (reason) => warnings.push(reason),
@@ -84,7 +91,8 @@ it("checks three singleton canaries, normalizes float32 outputs, and isolates ov
     expect(client.dense_degraded).toBe(false);
     const [ok, long] = await client.batch(["ok", "long"]);
     expect(ok?.slice(0, 2)).toEqual(Float32Array.from([0.6, 0.8]));
-    expect(long).toBeNull();
+    expect(long).toBe("over_length");
+    expect(calls.slice(3, 6)).toEqual(calls.slice(0, 3));
     expect(warnings).toEqual(["over_length"]);
     expect(calls.slice(-3)).toEqual(calls.slice(0, 3));
     expect((await client.query("ready"))?.length).toBe(1024);
@@ -161,5 +169,109 @@ it("applies the local and remote deadlines then retries exactly once, with canar
     }
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it("never marks aborted or unrelated 400 batches as over-length", async () => {
+  const { client, warnings } = setup();
+  try {
+    await client.start();
+    expect(await client.batch(["ok", "interrupt"])).toEqual([null, null]);
+    expect(client.dense_degraded).toBe(false);
+    expect((await client.batch(["ok"]))[0]).toBeInstanceOf(Float32Array);
+    expect(await client.batch(["ok", "bad"])).toEqual([null, null]);
+    expect(client.dense_reason).toBe("http_error");
+    expect(warnings).toEqual(["http_error"]);
+  } finally {
+    client.close();
+  }
+});
+
+async function loopback(mode: "idle" | "replace" | "reset" | "unstable") {
+  const inputs: string[] = [];
+  const degraded: boolean[] = [];
+  const closed = Promise.withResolvers<void>();
+  const agent = new NodeHttp.Agent({ keepAlive: true, maxSockets: 2 });
+  const server = NodeHttp.createServer((request, response) => {
+    let body = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk: string) => {
+      body += chunk;
+    });
+    request.on("end", () => {
+      const {
+        input: [text],
+      } = JSON.parse(body) as { input: [string] };
+      inputs.push(text);
+      degraded.push(client.dense_degraded);
+      if (mode === "reset" && inputs.length === 2) {
+        request.socket.destroy();
+        return;
+      }
+      if ((mode === "replace" && inputs.length === 1) || mode === "unstable") {
+        response.setHeader("Connection", "close");
+      } else {
+        response.setHeader("Keep-Alive", "timeout=5");
+      }
+      const embedding =
+        fixture.canaries.find((c) => c.text === text)?.vector ?? fixture.canaries[0]!.vector;
+      if (mode === "idle" && inputs.length === 3) server.keepAliveTimeout = 30;
+      response.end(JSON.stringify({ data: [{ index: 0, embedding }] }));
+    });
+  });
+  if (mode === "idle") {
+    server.keepAliveTimeoutBuffer = 0;
+    agent.once("free", (socket) => socket.once("close", () => closed.resolve()));
+  }
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing port");
+  const warnings: string[] = [];
+  const client = new Embedder(
+    id,
+    { ...config, url: "http://127.0.0.1:" + address.port + "/v1" },
+    transport(agent),
+    (reason) => warnings.push(reason),
+  );
+  return {
+    client,
+    inputs,
+    degraded,
+    warnings,
+    closed: closed.promise,
+    async [Symbol.asyncDispose]() {
+      client.close();
+      agent.destroy();
+      await server[Symbol.asyncDispose]();
+    },
+  };
+}
+
+it("keeps sparse queries dense after a real HTTP keep-alive idle timeout", async () => {
+  await using http = await loopback("idle");
+  await http.client.start();
+  await http.closed;
+  expect(await http.client.query("after idle")).toHaveLength(config.dims);
+  expect(http.inputs).toEqual([...fixture.canaries.map((c) => c.text), "after idle"]);
+  expect(http.client.dense_degraded).toBe(false);
+});
+
+it("restarts at C1 on socket replacement or reset mid-verification and bounds retries", async () => {
+  const trio = fixture.canaries.map((c) => c.text);
+  for (const mode of ["replace", "reset", "unstable"] as const) {
+    await using http = await loopback(mode);
+    await http.client.start();
+    expect(http.degraded.every(Boolean)).toBe(true);
+    if (mode === "unstable") {
+      expect(http.inputs.length).toBeLessThanOrEqual(6);
+      expect(http.warnings).toEqual(["canary_error"]);
+      expect(http.client.dense_degraded).toBe(true);
+    } else {
+      expect(http.inputs).toEqual([...trio.slice(0, 2), ...trio]);
+      expect(http.client.dense_degraded).toBe(false);
+    }
   }
 });

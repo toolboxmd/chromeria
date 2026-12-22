@@ -2,11 +2,12 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as DateTime from "effect/DateTime";
 import { parseDocument, isMap } from "yaml";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { cardFields } from "./KnowledgeCard.ts";
 import { MAX_ENTRY_BYTES, EntryError, parseBytes } from "./Store.ts";
-import { casefold, compare, SPACE, splitlines, strip } from "./Unicode.ts";
+import { casefold, compare, SPACE, splitlines, strip, UNASSIGNED } from "./Unicode.ts";
 
 const digest = (text: string | Uint8Array) =>
   NodeCrypto.createHash("sha256").update(text).digest("hex");
@@ -15,6 +16,51 @@ const front = /^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)/su;
 const h1 = new RegExp(`(?:^|(?<=\\n))#[${SPACE}]+([^\\n]+)`, "u");
 const heading = new RegExp(`^ {0,3}(#{1,6})[${SPACE}]+([^\\n]+)`, "u");
 const space = new RegExp(`[${SPACE}]`, "u");
+
+// Date loses both the source offset and sub-millisecond precision. Keep
+// PyYAML's distinction between a date and a midnight datetime, even in repr.
+const timestamp =
+  /^(\d{4})-(\d\d?)-(\d\d?)(?:(?<=-\d\d-\d\d)|(?:[Tt]|[ \t]+)(\d\d?):(\d\d):(\d\d)(?:\.(\d*))?(?:[ \t]*(Z|([+-])(\d\d?)(?::(\d\d))?))?)$/u;
+const two = (n: number) => String(n).padStart(2, "0");
+
+class Timestamp {
+  readonly text: string;
+  readonly repr: string;
+
+  constructor(source: string) {
+    const [, year, month, day, hour, minute, second, fraction = "", zone, sign, zh, zm] =
+      timestamp.exec(source)!;
+    const date = `${year}-${two(Number(month))}-${two(Number(day))}`;
+    if (!Number(year) || DateTime.formatIsoDateUtc(DateTime.makeUnsafe(date)) !== date)
+      throw new Error("invalid date");
+    const parts = [year, month, day].map(Number);
+    if (!hour) {
+      this.text = date;
+      this.repr = `datetime.date(${parts.join(", ")})`;
+      return;
+    }
+    const micros = Number(fraction.slice(0, 6).padEnd(6, "0"));
+    const offset = Number(zh ?? 0) * 60 + Number(zm ?? 0);
+    if (Number(hour) > 23 || Number(minute) > 59 || Number(second) > 59 || offset >= 1440)
+      throw new Error("invalid time");
+    parts.push(Number(hour), Number(minute));
+    if (Number(second) || micros) parts.push(Number(second));
+    if (micros) parts.push(micros);
+    let text = `${date} ${two(Number(hour))}:${minute}:${second}`;
+    if (micros) text += "." + String(micros).padStart(6, "0");
+    let tz = "";
+    if (zone) {
+      const negative = sign === "-" && offset > 0;
+      text += `${negative ? "-" : "+"}${two(Math.floor(offset / 60))}:${two(offset % 60)}`;
+      const delta = negative
+        ? `days=-1, seconds=${(1440 - offset) * 60}`
+        : `seconds=${offset * 60}`;
+      tz = ", tzinfo=datetime.timezone" + (offset ? `(datetime.timedelta(${delta}))` : ".utc");
+    }
+    this.text = text;
+    this.repr = `datetime.datetime(${parts.join(", ")}${tz})`;
+  }
+}
 
 function metadata(header: string): Map<unknown, unknown> | null {
   try {
@@ -26,12 +72,19 @@ function metadata(header: string): Map<unknown, unknown> | null {
       customTags: (tags) =>
         tags.map((tag) => {
           if (typeof tag === "string" || !tag.test) return tag;
+          if (tag.tag.endsWith(":timestamp"))
+            return { ...tag, test: timestamp, resolve: (source: string) => new Timestamp(source) };
           if (tag.tag.endsWith(":bool"))
             return { ...tag, test: new RegExp(`^(?![YyNn]$)${tag.test.source}`, "u") };
           if (tag.tag.endsWith(":int") && !tag.format)
             return { ...tag, test: /^[-+]?(?:0|[1-9][0-9_]*)$/u };
           if (tag.tag.endsWith(":float") && tag.format === "EXP")
-            return { ...tag, test: /^[-+]?[0-9][0-9_]*\.[0-9_]*[eE][-+][0-9]+$/u };
+            return {
+              ...tag,
+              test: /^(?:[-+]?[0-9][0-9_]*\.[0-9_]*|\.[0-9][0-9_]*)[eE][-+][0-9]+$/u,
+            };
+          if (tag.tag.endsWith(":float") && tag.test.test("1.0"))
+            return { ...tag, test: /^(?:[-+]?[0-9][0-9_]*\.[0-9_]*|\.[0-9][0-9_]*)$/u };
           return tag;
         }),
     });
@@ -42,20 +95,60 @@ function metadata(header: string): Map<unknown, unknown> | null {
   }
 }
 
-function scalar(value: unknown): string {
+const nonprintable = new RegExp(`[\\p{C}\\p{Z}${UNASSIGNED}]`, "u");
+
+function quoted(text: string) {
+  const quote = text.includes("'") && !text.includes('"') ? '"' : "'";
+  let out = quote;
+  for (const c of text) {
+    if (c === quote || c === "\\") out += "\\" + c;
+    else if (c === "\n") out += "\\n";
+    else if (c === "\r") out += "\\r";
+    else if (c === "\t") out += "\\t";
+    else if (c !== " " && nonprintable.test(c)) {
+      const hex = c.codePointAt(0)!.toString(16);
+      out +=
+        hex.length <= 2
+          ? "\\x" + hex.padStart(2, "0")
+          : hex.length <= 4
+            ? "\\u" + hex.padStart(4, "0")
+            : "\\U" + hex.padStart(8, "0");
+    } else out += c;
+  }
+  return out + quote;
+}
+
+function scalar(value: unknown, parents?: Set<unknown>): string {
   if (value === null) return "None";
   if (typeof value === "boolean") return value ? "True" : "False";
-  if (value instanceof Date)
-    return value
-      .toISOString()
-      .replace(/T00:00:00\.000Z$/u, "")
-      .replace("T", " ")
-      .replace(/\.000Z$/u, "");
+  if (typeof value === "string") return parents ? quoted(value) : value;
+  if (value instanceof Timestamp) return parents ? value.repr : value.text;
   if (typeof value === "number") {
     if (!Number.isFinite(value)) return Number.isNaN(value) ? "nan" : value < 0 ? "-inf" : "inf";
-    if (Number.isInteger(value) && Math.abs(value) < 1e16) return value.toFixed(1);
+    if (Object.is(value, -0)) return "-0.0";
+    if (Math.abs(value) >= 1e16 || (value !== 0 && Math.abs(value) < 1e-4))
+      return value.toExponential().replace(/e-(\d)$/u, "e-0$1");
+    if (Number.isInteger(value)) return String(value) + ".0";
+  }
+  if (Array.isArray(value) || value instanceof Map) {
+    const stack = parents ?? new Set<unknown>();
+    if (stack.has(value)) return Array.isArray(value) ? "[...]" : "{...}";
+    stack.add(value);
+    const repr = (item: unknown) => scalar(item, stack);
+    const text = Array.isArray(value)
+      ? `[${value.map(repr).join(", ")}]`
+      : `{${Array.from(value, ([k, v]) => `${repr(k)}: ${repr(v)}`).join(", ")}}`;
+    stack.delete(value);
+    return text;
   }
   return String(value);
+}
+
+function authoredApplies(value: unknown) {
+  const values = Array.isArray(value) ? value : [value];
+  return (
+    values.length > 0 && values.every((item) => typeof item === "string" && strip(item) !== "")
+  );
 }
 
 export interface Passage {
@@ -214,7 +307,7 @@ export function knowledgeRecord(
     return value == null
       ? ""
       : Array.isArray(value)
-        ? value.map(scalar).join(", ")
+        ? value.map((item) => scalar(item)).join(", ")
         : strip(scalar(value));
   };
   const parsed = parseBytes(name, raw, version12, source === "library");
@@ -248,7 +341,7 @@ export function knowledgeRecord(
     card,
     card_title: card.card_title,
     card_applies: card.card_applies,
-    reviewed: card.reviewed,
+    reviewed: authoredApplies(meta?.get("applies")),
     file,
     self: self || file,
     target: target ? NodePath.resolve(NodePath.dirname(file), expandHomePath(target, home)) : null,
@@ -271,13 +364,19 @@ export interface KnowledgeSource {
   readonly recursive: boolean;
 }
 
+// Source-specific metadata cannot be shared when a project lives under a Runbook.
+export function walkKey(source: string, file: string) {
+  return source + "\0" + file;
+}
+
 export interface WalkFile {
+  readonly lexicalTarget?: string;
   readonly stamp: { readonly mtime_ns: bigint; readonly size: bigint; readonly ino: bigint };
   readonly record: KnowledgeRecord | null;
   readonly lint?: string;
 }
 
-function real(file: string) {
+export function real(file: string) {
   try {
     return NodeFS.realpathSync(file);
   } catch {
@@ -337,7 +436,7 @@ function readRecord(
   );
   if (!record) return { stamp, record: null, lint: "reserved_namespace" };
   if (Array.from(record.wire_id).length > 120) return { stamp, record: null, lint: "id_too_long" };
-  return { stamp, record: record.target ? { ...record, target: real(record.target) } : record };
+  return record.target ? { stamp, record, lexicalTarget: record.target } : { stamp, record };
 }
 
 export function walkKnowledge(
@@ -361,7 +460,11 @@ export function walkKnowledge(
     visited.add(root);
     const source = name === "project" ? `project:${digest(root).slice(0, 12)}` : name;
     // Separate projects are never in the same scope and cannot shadow each other.
-    const ids = name === "project" ? new Set(globals) : globals;
+    const ids = name === "project" ? new Set<string>() : globals;
+    const prefix = walkKey(source, "");
+    const priorPaths = [...previous.keys()]
+      .filter((k) => k.startsWith(prefix))
+      .map((k) => k.slice(prefix.length));
     const deep = name === "runbook" && recursive;
     const candidates = new Set<string>();
     const add = (file: string) => {
@@ -392,17 +495,18 @@ export function walkKnowledge(
       delta.some(
         (file) =>
           !file.endsWith(".md") ||
-          [...previous.keys()].some((path) => path.startsWith(file + NodePath.sep)) ||
+          priorPaths.some((path) => path.startsWith(file + NodePath.sep)) ||
           NodeFS.lstatSync(file, { throwIfNoEntry: false })?.isDirectory(),
       );
     if (reconcile) list(root);
     else {
-      for (const file of previous.keys()) add(file);
+      for (const file of priorPaths) add(file);
       for (const file of delta) add(file);
     }
     for (const file of [...candidates].sort(compare)) {
       let item: WalkFile | undefined;
-      const prior = previous.get(file);
+      const key = walkKey(source, file);
+      const prior = previous.get(key);
       try {
         item =
           !reconcile && prior && !changed?.has(file)
@@ -412,7 +516,12 @@ export function walkKnowledge(
         lint.push(`${file}: unreadable`);
       }
       if (!item) continue;
-      files.set(file, item);
+      // Even unchanged files can name an alias outside every watched directory.
+      if (item.lexicalTarget && item.record) {
+        const target = real(item.lexicalTarget);
+        if (target !== item.record.target) item = { ...item, record: { ...item.record, target } };
+      }
+      files.set(key, item);
       const record = item.record;
       if (item.lint || record?.lint) lint.push(`${file}: ${item.lint ?? record?.lint}`);
       if (!record) continue;
