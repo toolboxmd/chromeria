@@ -13,6 +13,7 @@ import {
   EnvironmentId,
   EventId,
   IsoDateTime,
+  NonNegativeInt,
   ProjectId,
   ScheduledTaskId,
   ThreadId,
@@ -46,11 +47,13 @@ import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 
 import type * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import * as ServerConfig from "../../config.ts";
+import { Stage1 } from "../../contextmd/Stage1.ts";
 import type * as Cue from "../../contextmd/Cue.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ResourceWebSocketServer from "../../http/ResourceWebSocketServer.ts";
@@ -93,7 +96,7 @@ import * as SessionRead from "../../webResearch/SessionRead.ts";
 import * as WebResearch from "../../webResearch/WebResearch.ts";
 import { buildGeminiLiveSetupPayload, parseGeminiLiveServerMessage } from "./GeminiLiveClient.ts";
 import * as PromachosVoiceConfig from "./PromachosVoiceConfig.ts";
-import { createPromachosVoiceContextmdSession } from "./PromachosVoiceContextmd.ts";
+import { createPromachosVoiceContextmdSession, voiceWindow } from "./PromachosVoiceContextmd.ts";
 import * as PromachosVoiceMcpBridge from "./PromachosVoiceMcpBridge.ts";
 import {
   MAX_PROMACHOS_VOICE_SYSTEM_INSTRUCTION_CHARS,
@@ -510,7 +513,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
       ),
   );
 
-  const voiceCue = Effect.fnUntraced(function* (scores: Record<string, number>) {
+  const voiceCue = Effect.fnUntraced(function* (scores: Record<string, number>, stage1?: Stage1) {
     const dir = yield* withTempDir;
     const configPath = NodePath.join(dir, "serving.json");
     NodeFS.writeFileSync(
@@ -520,10 +523,18 @@ describe("Direct Promachos voice agent (#1272)", () => {
     const session = yield* createPromachosVoiceContextmdSession({
       workspaceRoot: null,
       configPath,
+      stage1,
+      callId: "call-voice",
+      callScope: yield* Scope.Scope,
       cueTransportFactory: () => async () => ({
         kind: "reply",
         status: 200,
-        body: JSON.stringify({ adapter: "test", threshold: 0.5625, scores }),
+        body: JSON.stringify({
+          adapter: "test",
+          threshold: 0.5625,
+          scores,
+          ...(stage1 ? { card_v1: true, scored_ids: Object.keys(scores) } : {}),
+        }),
       }),
     }).pipe(
       Effect.provide(
@@ -550,6 +561,154 @@ describe("Direct Promachos voice agent (#1272)", () => {
     };
   });
 
+  const voiceEntry = (
+    id: string,
+    text: string,
+    ordinal: number | null = 2,
+    speaker: "user" | "assistant" = "user",
+  ) => ({
+    id,
+    text,
+    speaker,
+    timestamp: IsoDateTime.make("2026-12-11T10:00:00.000Z"),
+    freshContextOrdinal: ordinal === null ? null : NonNegativeInt.make(ordinal),
+  });
+  it("binds the whole finalized voice prefix by id and append order across a clear", () => {
+    const entries = [
+      voiceEntry("old", "old", 1),
+      voiceEntry("unknown", "unknown", null),
+      voiceEntry("goal", "goal"),
+      ...Array.from({ length: 13 }, (_, i) => voiceEntry("a" + i, "step" + i, 2, "assistant")),
+      voiceEntry("first", "again"),
+      voiceEntry("last", "again"),
+      voiceEntry("future", "later"),
+    ];
+    const window = voiceWindow(entries, "last", 2)!;
+    assert.deepEqual(window.c, {
+      ref: "last",
+      ts_ms: Date.parse(entries[0]!.timestamp) + 1,
+      ordinal: 19,
+    });
+    assert.equal(
+      window.build().query,
+      entries
+        .slice(2, -1)
+        .map((e) => e.text)
+        .join("\n\n"),
+    );
+    assert.include(voiceWindow(entries, "first")!.build().query!, "unknown");
+    assert.isNull(voiceWindow(entries, "unknown", 2));
+    assert.isNull(voiceWindow(entries, "missing"));
+    assert.isNull(voiceWindow([{ ...entries[0]!, timestamp: "bad" as IsoDateTime }], "old"));
+  });
+
+  it.effect(
+    "shares hook shortlists, then confirms only surviving voice ids on the originating observation",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* withTempDir;
+        const projection = NodePath.join(dir, "projection.sqlite");
+        using db = new NodeSqlite.DatabaseSync(projection);
+        db.exec("CREATE TABLE moments(harness,session,received_at,kind,source)");
+        NodeFS.writeFileSync(NodePath.join(dir, "deploy.md"), "# Deploy\nHow to deploy.\n");
+        const stage1 = yield* Effect.acquireRelease(
+          Effect.sync(
+            () =>
+              new Stage1(
+                {
+                  mode: "serve",
+                  procedures: { source: dir, deck_id: "fixture" },
+                  k: { voice: 32, user_message: 32, tool_failure: 3, pre_tool: 32 },
+                  matched_source: "lexical_window",
+                  section_hint: false,
+                  embedders: {
+                    offline: {
+                      model: "fake",
+                      url: "http://127.0.0.1:1",
+                      dims: 2,
+                      pooling: "cls",
+                      query_prefix: "",
+                      doc_prefix: "",
+                      max_tokens: 100,
+                      timeout_ms: 150,
+                      canary: "offline",
+                    },
+                  },
+                  active_embedder: "offline",
+                  shadow_embedder: null,
+                  asks: { allowed_generators: [] },
+                  policy: null,
+                  sidecar: NodePath.join(dir, "asks.sqlite"),
+                  index: ":memory:",
+                  telemetry: {
+                    path: ":memory:",
+                    retention_days: 14,
+                    max_bytes: 536870912,
+                    pre_tool_sample: 1,
+                    log_stage2_sample: 0,
+                  },
+                  sources: [{ name: "library", root: dir, recursive: false }],
+                },
+                dir,
+                projection,
+                db,
+              ),
+          ),
+          (s) => Effect.sync(() => s.close()),
+        );
+        stage1.index.reconcile();
+        using _deck = vi.spyOn(stage1, "procedures").mockImplementation((lib) => lib.cue);
+        const { session, write } = yield* voiceCue({ "agentsmd-pin": 2, deploy: 3 }, stage1);
+        const pin = write("agentsmd-pin", "Policy");
+        const score = (id: string) =>
+          session.scoreUserSpeech({
+            entries: [voiceEntry(id, "Deploy now")],
+            entryId: id,
+            boundary: 2,
+            latestUserText: "Deploy now",
+          });
+        const first = yield* score("one");
+        const second = yield* score("two");
+        const hook = yield* Effect.promise(() =>
+          stage1.shortlist("Deploy now", "user_message", null, 0),
+        );
+        assert.deepEqual(first?.entryIds, [...hook.entries.map((e) => e.id), "agentsmd-pin"]);
+        assert.notEqual(first?.obs_id, second?.obs_id);
+        const rows = (obsId: string) =>
+          stage1.obs.db
+            .prepare(
+              "SELECT canonical_id,delivery_form,settlement_state FROM obs_delivery WHERE obs_id=? ORDER BY canonical_id",
+            )
+            .all(obsId);
+        assert.deepEqual(
+          rows(first!.obs_id!).map((r) => r.settlement_state),
+          ["pending", "pending"],
+        );
+        yield* session.recordFileRead(pin);
+        const formatted = yield* session.formatUnservedCueItems(first!.items);
+        assert.deepEqual(formatted?.entryIds, ["deploy"]);
+        yield* session.markEntriesServed(first!.obs_id, formatted!.entries);
+        assert.deepEqual(rows(first!.obs_id!), [
+          { canonical_id: "agentsmd-pin", delivery_form: "deduped", settlement_state: null },
+          {
+            canonical_id: "library/deploy.md",
+            delivery_form: "inline",
+            settlement_state: "settled",
+          },
+        ]);
+        assert.isNull(yield* session.formatUnservedCueItems(second!.items));
+        assert.deepEqual(
+          rows(second!.obs_id!).map((r) => r.settlement_state),
+          ["pending", "pending"],
+        );
+        yield* session.expirePending();
+        assert.deepEqual(
+          rows(second!.obs_id!).map((r) => r.settlement_state),
+          ["expired", "expired"],
+        );
+      }),
+  );
+
   it.effect("deduplicates Cue pointers without satisfying mandatory inline rules", () =>
     Effect.gen(function* () {
       const { dir, session, write, score } = yield* voiceCue({
@@ -565,7 +724,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
       assert.include(hit!.text, "medium.md in full.");
       assert.notInclude(hit!.text, "Check readiness.");
       const ready = yield* session.formatUnservedCueItems(hit!.items);
-      yield* session.markEntriesServed(ready!.entries);
+      yield* session.markEntriesServed(hit!.obs_id, ready!.entries);
       assert.isNull(yield* score());
       const result = yield* session.checkPreTool({
         tool: "run_command",
@@ -760,7 +919,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
               latestUserText: "Any new emails?",
             });
             assert.isNotNull(cueHitBeforeMark);
-            yield* contextmd.markEntriesServed(cueHit1!.items);
+            yield* contextmd.markEntriesServed(cueHit1!.obs_id, cueHit1!.items);
 
             const cueHit2 = yield* contextmd.scoreUserSpeech({
               entries: [],

@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 // oxlint-disable effecttsgo/node-builtin-import -- the test writes a ContextMD store on disk, reads the serving log and runs a fake Cue service.
 import { layerLoopbackServerTest } from "../testUtils/loopbackHttpServer.ts";
 import * as NodeFS from "node:fs";
+import * as NodeEvents from "node:events";
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 import * as NodePath from "node:path";
@@ -207,10 +208,10 @@ const projectCommand = (input: {
     });
     yield* sql`
       INSERT INTO orchestration_v2_projection_turn_items (
-        turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json
+        turn_item_id, thread_id, run_id, provider_thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json
       ) VALUES (
         ${input.itemId ?? `turn-item:provider:codex:native-item:${input.toolUseId}`}, 'thread-of-run-1', 'run-1',
-        1, 'command_execution', ${input.status}, '', ${payload}
+        'provider-thread', 'active-turn', 1, 'command_execution', ${input.status}, '', ${payload}
       )`;
   }).pipe(Effect.orDie);
 
@@ -1451,7 +1452,16 @@ describe("contextmd routes", () => {
     ({ tool, field, preField }) =>
       Effect.gen(function* () {
         const s = yield* serve(
-          insertAttempt({ attempt: "a", run: "run-1", status: "running", native: "S" }),
+          Effect.gen(function* () {
+            yield* insertAttempt({ attempt: "a", run: "run-1", status: "running", native: "S" });
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`INSERT INTO orchestration_v2_projection_runs
+              (run_id, thread_id, ordinal, provider, status, requested_at, payload_json) VALUES
+              ('run-1','thread-of-run-1',1,'codex','running','','{"activeAttemptId":"a"}')`;
+            yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
+              (provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,payload_json)
+              VALUES ('active-turn','thread-of-run-1','provider-thread','node','a',1,'running','{}')`;
+          }).pipe(Effect.orDie),
         );
         const codex = (event: string, command: string, toolUseId: string, response = "") => ({
           hook_event_name: event,
@@ -2150,3 +2160,46 @@ describe("contextmd routes", () => {
       ),
   );
 });
+
+it.each(["finish", "destroyed", "closed", "close", "error", "setup"] as const)(
+  "hands a reserved build to the next immediate only after a successful write: %s",
+  async (event) => {
+    const res = Object.assign(new NodeEvents.EventEmitter(), {
+      destroyed: event === "destroyed",
+      closed: event === "closed",
+      writableFinished: false,
+    });
+    const client = new CueClient(async () => ({ kind: "timeout" }));
+    const outcomes: string[] = [];
+    const cont = client.reserve(
+      "k",
+      async () => {
+        outcomes.push("build");
+        return { status: "ok", waitMs: 0, ms: 0 };
+      },
+      (reason) => outcomes.push(reason),
+    );
+    ContextmdRoute.afterWrite(() => {
+      if (event === "setup") throw new Error("no response");
+      return res as unknown as NodeHttp.ServerResponse;
+    }, cont);
+    if (res.destroyed || res.closed) assert.equal(res.listenerCount("finish"), 0);
+    if (event === "error") res.emit("error", new Error("write"));
+    if (event === "close") res.emit("close");
+    vi.useFakeTimers({ toFake: ["setImmediate"] });
+    try {
+      res.writableFinished = true;
+      res.emit("finish");
+      res.emit("close");
+      await Promise.resolve();
+      assert.notInclude(outcomes, "build");
+      vi.runAllTimers();
+    } finally {
+      vi.useRealTimers();
+    }
+    cont.cancel("pre_return_error");
+    cont.run();
+    assert.deepEqual(outcomes, [event === "finish" ? "build" : "reply_write_failed"]);
+    assert.equal((await client.collectReserved("k")).status, event === "finish" ? "ok" : "lost");
+  },
+);
