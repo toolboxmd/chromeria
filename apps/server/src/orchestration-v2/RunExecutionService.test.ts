@@ -4922,6 +4922,7 @@ it.effect(
           readonly delegated?: boolean;
           readonly messageId?: string;
           readonly senderThreadId?: ThreadId;
+          readonly notification?: ProviderAdapter.ProviderAdapterTurnMessage["notification"];
           readonly scheduledTaskId?: string;
           readonly forkPrismContinuationSourceRunId?: RunId;
           readonly hasPersistedRunActionItem?: () => Effect.Effect<boolean, never>;
@@ -5105,6 +5106,7 @@ it.effect(
                 ...(opts.senderThreadId === undefined
                   ? {}
                   : { senderThreadId: opts.senderThreadId }),
+                ...(opts.notification === undefined ? {} : { notification: opts.notification }),
                 ...(opts.scheduledTaskId === undefined
                   ? {}
                   : { scheduledTaskId: opts.scheduledTaskId as never }),
@@ -5385,6 +5387,34 @@ it.effect(
             events: (ids: BackgroundScenarioIds) => [
               streamedMessageEvent({
                 id: "msg-child-wake",
+                threadId: ids.threadId,
+                runId: ids.runId,
+                role: "assistant",
+                text: "\n",
+                streaming: false,
+              }),
+            ],
+          },
+        ],
+        [
+          "delegated-child-queued-child-notice",
+          {
+            createdBy: "agent" as const,
+            creationSource: "server" as const,
+            delegated: true,
+            senderThreadId: ThreadId.make("child:grandchild-notice"),
+            notification: {
+              source: {
+                kind: "subagent" as const,
+                childThreadId: ThreadId.make("child:grandchild-notice"),
+              },
+              outcome: "updated" as const,
+              summary: "The UI proof is ready.",
+              detail: "The UI proof is ready.",
+            },
+            events: (ids: BackgroundScenarioIds) => [
+              streamedMessageEvent({
+                id: "msg-child-notice-wake",
                 threadId: ids.threadId,
                 runId: ids.runId,
                 role: "assistant",

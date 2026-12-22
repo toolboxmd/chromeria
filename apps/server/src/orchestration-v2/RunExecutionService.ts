@@ -173,6 +173,7 @@ function runOwesAnswer(
 ): boolean {
   const { message, appThread, run } = input;
   if (message.scheduledTaskId !== undefined) return false;
+  if (message.notification !== undefined) return false;
   if (String(message.messageId).startsWith("keep-warm:")) return false;
   if (message.createdBy === "user") return true;
   if (
@@ -2447,7 +2448,7 @@ export const layer: Layer.Layer<
             event.type === "message.updated" &&
             event.message.role === "assistant" &&
             event.message.threadId === input.run.threadId &&
-            (event.message.runId === null || event.message.runId === input.run.id)
+            event.message.runId === input.run.id
           ) {
             rootAssistantReplies.set(event.message.id, {
               text: event.message.text,
@@ -2456,7 +2457,7 @@ export const layer: Layer.Layer<
           } else if (
             event.type === "turn_item.updated" &&
             event.turnItem.threadId === input.run.threadId &&
-            (event.turnItem.runId === null || event.turnItem.runId === input.run.id)
+            event.turnItem.runId === input.run.id
           ) {
             if (event.turnItem.type === "assistant_message") {
               const previous = rootAssistantReplies.get(event.turnItem.messageId);
