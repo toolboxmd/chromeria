@@ -238,6 +238,7 @@ import {
 } from "../../lib/clipboardWriteObserver";
 import { useDeadlinePassed } from "../../lib/clock";
 import { copyTextWithHaptic, tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { CopyConfirmationContext } from "../../lib/copyConfirmation";
 import { downloadAndShareAttachment } from "../../lib/attachmentDownload";
 import type { AttachPreviewFile } from "../../lib/mediaActionsSource";
 import { splitMarkdownDetails } from "../../lib/markdownDetails";
@@ -4173,6 +4174,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const showToast = useStableCallback((message: string) =>
     setToast({ message, until: Date.now() + 2_000 }),
   );
+  // Fork: show a transient "Copied" toast for code blocks and message copy menus (toolboxmd/chromeria#1495).
+  const notifyCopied = useStableCallback(() => showToast(gt`Copied`));
   const copyThought = async (text: string) => {
     if (await tryCopyTextWithHaptic(text)) showToast(gt`Copied`);
     else Dialog.alert(gt`Could not copy`, gt`Try again.`);
@@ -6100,7 +6103,9 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // Always wrapped, so the feed keeps its state when the chat turns out to be his.
   return (
     <ScopedVariables variables={promachosBubbleVariables ?? {}}>
-      <PromachosTimestampReveal>{feed}</PromachosTimestampReveal>
+      <CopyConfirmationContext value={notifyCopied}>
+        <PromachosTimestampReveal>{feed}</PromachosTimestampReveal>
+      </CopyConfirmationContext>
     </ScopedVariables>
   );
 });

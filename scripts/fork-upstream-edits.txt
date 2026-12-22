@@ -1159,3 +1159,7 @@ apps/desktop/src/preview/DesktopBrowserHost.test.ts
 apps/desktop/src/preview/DesktopBrowserHost.ts
 apps/server/src/preview/PreviewFrameWindow.test.ts
 apps/server/src/preview/PreviewFrameWindow.ts
+
+# Mobile copy confirmation (#1495)
+apps/mobile/src/lib/copyTextWithHaptic.ts
+apps/mobile/src/native/HighlightedCodeBlock.tsx
