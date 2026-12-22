@@ -20,13 +20,33 @@ export interface PresentAssistantReplyOptions {
   readonly streaming?: boolean | undefined;
   /**
    * Whether the run contains a user-created message.
-   * Only `false` allows hiding exact markers or streaming marker prefixes.
+   * Exact markers and streaming prefixes hide when `runHasUser === false` or
+   * `runHasActionItem === true`, unless `runHasFailedSendToUser` or `hasAttachments` is set.
    * Unknown history preserves streaming prefixes and shows `noReplyNote` for exact markers.
    */
   readonly runHasUser?: boolean | undefined;
+  /**
+   * Whether the run contains a non-trivial action item (e.g. tool call, subagent, delegated task)
+   * other than a failed `send_to_user`.
+   */
+  readonly runHasActionItem?: boolean | undefined;
   readonly runHasFailedSendToUser?: boolean | undefined;
   readonly hasAttachments?: boolean | undefined;
   readonly textOmitted?: boolean | undefined;
+}
+
+/** Whether an exact `[[no-reply]]` marker or streaming prefix may hide for this run. */
+export function canHideNoReplyMarker(
+  options: Pick<
+    PresentAssistantReplyOptions,
+    "runHasUser" | "runHasActionItem" | "runHasFailedSendToUser" | "hasAttachments"
+  >,
+): boolean {
+  return (
+    (options.runHasUser === false || options.runHasActionItem === true) &&
+    !options.runHasFailedSendToUser &&
+    !options.hasAttachments
+  );
 }
 
 export interface PresentCodeViewAssistantReplyOptions {
@@ -153,15 +173,14 @@ export function presentCodeViewAssistantReply(
 /**
  * Classifies and cleans an assistant reply against `NO_REPLY_MARKER`.
  * Completed blank replies without attachments or omitted text always hide; exact markers
- * and streaming prefixes hide when allowed (`runHasUser === false`, no failed `send_to_user`,
- * no attachments); standalone first/last lines strip; mid-text and code stay.
+ * and streaming prefixes hide when allowed (`runHasUser === false` or `runHasActionItem === true`,
+ * no failed `send_to_user`, no attachments); standalone first/last lines strip; mid-text and code stay.
  */
 export function presentAssistantReply(
   text: string,
   options: PresentAssistantReplyOptions = {},
 ): AssistantReplyPresentation {
-  const canHide =
-    options.runHasUser === false && !options.runHasFailedSendToUser && !options.hasAttachments;
+  const canHide = canHideNoReplyMarker(options);
   const trimmed = trimAsciiWhitespace(text);
 
   if (trimmed === NO_REPLY_MARKER) {
@@ -266,8 +285,45 @@ export function isFailedSendToUserToolItem(item: {
   );
 }
 
+const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
+
+/** Turn item types that do not count as an agent action for quiet-turn or empty-response checks. */
+export const NON_ACTION_TURN_ITEM_TYPES: ReadonlySet<string> = new Set([
+  "user_message",
+  "assistant_message",
+  "reasoning",
+  "todo_list",
+  "compaction",
+  "checkpoint",
+  "error",
+  "system_notice",
+  "run_interrupt_request",
+  "run_interrupt_result",
+  "notification",
+  "inbound_message",
+  "handoff",
+]);
+
+/**
+ * True when a projected turn item represents an agent action (tool, subagent, proposed plan, etc.),
+ * excluding workspace preparation commands and failed `send_to_user` calls.
+ */
+export function isRunActionTurnItem(item: {
+  readonly type: string;
+  readonly toolName?: string | null | undefined;
+  readonly status?: string | undefined;
+  readonly output?: unknown;
+  readonly input?: unknown;
+}): boolean {
+  if (NON_ACTION_TURN_ITEM_TYPES.has(item.type)) return false;
+  if (item.type === "command_execution" && item.input === WORKSPACE_PREPARATION_INPUT) return false;
+  if (item.type === "dynamic_tool" && isFailedSendToUserToolItem(item)) return false;
+  return true;
+}
+
 export interface AssistantReplyRunFacts {
   readonly runHasUser: boolean | undefined;
+  readonly runHasActionItem: boolean | undefined;
   readonly runHasFailedSendToUser: boolean;
 }
 
@@ -282,6 +338,7 @@ export interface AssistantReplyRunFactEntry {
   readonly ordinal?: number | undefined;
   readonly isUserCreatedMessage?: boolean | undefined;
   readonly isTurnStart?: boolean | undefined;
+  readonly isActionItem?: boolean | undefined;
   readonly isFailedSendToUser?: boolean | undefined;
   readonly isDeferredFold?: boolean | undefined;
 }
@@ -289,7 +346,8 @@ export interface AssistantReplyRunFactEntry {
 /**
  * Derives per-run facts needed by `presentAssistantReply` from ordered timeline/feed entries.
  * Any run clipped by `hasMoreHistory`, containing or directly adjacent to a history gap, or
- * carrying a deferred fold stays `runHasUser: undefined` unless a user message is visible in it.
+ * carrying a deferred fold stays `runHasUser: undefined` (unless a user message is visible in it)
+ * and `runHasActionItem: undefined` so a hidden failed `send_to_user` cannot be bypassed.
  */
 export function deriveAssistantReplyRunFacts(
   entries: ReadonlyArray<AssistantReplyRunFactEntry>,
@@ -300,6 +358,7 @@ export function deriveAssistantReplyRunFacts(
 ): ReadonlyMap<string, AssistantReplyRunFacts> {
   const seenRuns = new Set<string>();
   const runsWithUser = new Set<string>();
+  const runsWithActionItem = new Set<string>();
   const runsWithFailedSendToUser = new Set<string>();
   const incompleteRuns = new Set<string>();
   const firstEntryOfRun = new Map<string, AssistantReplyRunFactEntry>();
@@ -312,6 +371,7 @@ export function deriveAssistantReplyRunFacts(
     seenRuns.add(runId);
     if (!firstEntryOfRun.has(runId)) firstEntryOfRun.set(runId, entry);
     if (entry.isUserCreatedMessage) runsWithUser.add(runId);
+    if (entry.isActionItem) runsWithActionItem.add(runId);
     if (entry.isFailedSendToUser) runsWithFailedSendToUser.add(runId);
     if (entry.isDeferredFold) incompleteRuns.add(runId);
   }
@@ -368,13 +428,11 @@ export function deriveAssistantReplyRunFacts(
 
   const facts = new Map<string, AssistantReplyRunFacts>();
   for (const runId of seenRuns) {
-    const runHasUser = runsWithUser.has(runId)
-      ? true
-      : incompleteRuns.has(runId)
-        ? undefined
-        : false;
+    const isIncomplete = incompleteRuns.has(runId);
+    const runHasUser = runsWithUser.has(runId) ? true : isIncomplete ? undefined : false;
     facts.set(runId, {
       runHasUser,
+      runHasActionItem: isIncomplete ? undefined : runsWithActionItem.has(runId),
       runHasFailedSendToUser: runsWithFailedSendToUser.has(runId),
     });
   }

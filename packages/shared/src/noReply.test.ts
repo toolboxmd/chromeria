@@ -6,6 +6,7 @@ import {
   deriveAssistantReplyRunFacts,
   isExactNoReplyMarker,
   isFailedSendToUserToolItem,
+  isRunActionTurnItem,
   presentAssistantReply,
   presentCodeViewAssistantReply,
   type AssistantReplyPresentation,
@@ -253,11 +254,41 @@ describe("presentAssistantReply", () => {
       { kind: "text", text: "Real update" },
     ],
 
-    // Guardrails: never hide on user run, failed send_to_user, attachments, or unknown runHasUser
+    // Guardrails: never hide on zero-effect user run, failed send_to_user, attachments, or unknown history
     [
-      "user-started run shows noReplyNote",
+      "user-started run without action item shows noReplyNote",
       NO_REPLY_MARKER,
       { ...wake, runHasUser: true },
+      { kind: "noReplyNote" },
+    ],
+    [
+      "user-started run with action item hides exact marker",
+      NO_REPLY_MARKER,
+      { ...wake, runHasUser: true, runHasActionItem: true },
+      { kind: "hidden" },
+    ],
+    [
+      "user-started run with action item hides streaming prefix",
+      "[[no-",
+      { ...wake, streaming: true, runHasUser: true, runHasActionItem: true },
+      { kind: "hidden" },
+    ],
+    [
+      "user-started run with action item hides streaming exact marker",
+      NO_REPLY_MARKER,
+      { ...wake, streaming: true, runHasUser: true, runHasActionItem: true },
+      { kind: "hidden" },
+    ],
+    [
+      "user-started run with action item and failed send_to_user shows noReplyNote",
+      NO_REPLY_MARKER,
+      { ...wake, runHasUser: true, runHasActionItem: true, runHasFailedSendToUser: true },
+      { kind: "noReplyNote" },
+    ],
+    [
+      "user-started run with action item and attachments shows noReplyNote",
+      NO_REPLY_MARKER,
+      { ...wake, runHasUser: true, runHasActionItem: true, hasAttachments: true },
       { kind: "noReplyNote" },
     ],
     [
@@ -471,13 +502,49 @@ describe("isFailedSendToUserToolItem", () => {
   });
 });
 
+describe("isRunActionTurnItem", () => {
+  it("excludes non-action items, todo_list, workspace preparation commands, and failed send_to_user", () => {
+    expect(isRunActionTurnItem({ type: "user_message" })).toBe(false);
+    expect(isRunActionTurnItem({ type: "reasoning" })).toBe(false);
+    expect(isRunActionTurnItem({ type: "todo_list" })).toBe(false);
+    expect(isRunActionTurnItem({ type: "compaction" })).toBe(false);
+    expect(isRunActionTurnItem({ type: "command_execution", input: "Preparing workspace" })).toBe(
+      false,
+    );
+    expect(
+      isRunActionTurnItem({
+        type: "dynamic_tool",
+        toolName: "mcp__t3-code__send_to_user",
+        status: "failed",
+      }),
+    ).toBe(false);
+    expect(isRunActionTurnItem({ type: "command_execution", input: "pnpm test" })).toBe(true);
+    expect(
+      isRunActionTurnItem({
+        type: "dynamic_tool",
+        toolName: "mcp__t3-code__delegate_task",
+        status: "completed",
+      }),
+    ).toBe(true);
+    expect(isRunActionTurnItem({ type: "subagent" })).toBe(true);
+    expect(isRunActionTurnItem({ type: "proposed_plan" })).toBe(true);
+  });
+});
+
 describe("deriveAssistantReplyRunFacts", () => {
   it("marks cold-page split runs without turn_start as unknown while keeping later runs known", () => {
     const facts = deriveAssistantReplyRunFacts(
       [
-        { runId: "run-split", itemId: "item-1" },
+        { runId: "run-split", itemId: "item-1", isActionItem: true },
         { runId: "run-wake", itemId: "item-2" },
         { runId: "run-user", itemId: "item-3", isUserCreatedMessage: true, isTurnStart: true },
+        {
+          runId: "run-user-action",
+          itemId: "item-3b",
+          isUserCreatedMessage: true,
+          isTurnStart: true,
+        },
+        { runId: "run-user-action", itemId: "item-3c", isActionItem: true },
         { runId: "run-failed-send", itemId: "item-4", isFailedSendToUser: true },
       ],
       { hasMoreHistory: true },
@@ -485,18 +552,27 @@ describe("deriveAssistantReplyRunFacts", () => {
 
     expect(facts.get("run-split")).toEqual({
       runHasUser: undefined,
+      runHasActionItem: undefined,
       runHasFailedSendToUser: false,
     });
     expect(facts.get("run-wake")).toEqual({
       runHasUser: false,
+      runHasActionItem: false,
       runHasFailedSendToUser: false,
     });
     expect(facts.get("run-user")).toEqual({
       runHasUser: true,
+      runHasActionItem: false,
+      runHasFailedSendToUser: false,
+    });
+    expect(facts.get("run-user-action")).toEqual({
+      runHasUser: true,
+      runHasActionItem: true,
       runHasFailedSendToUser: false,
     });
     expect(facts.get("run-failed-send")).toEqual({
       runHasUser: false,
+      runHasActionItem: false,
       runHasFailedSendToUser: true,
     });
   });
@@ -516,6 +592,7 @@ describe("deriveAssistantReplyRunFacts", () => {
 
     expect(facts.get("run-scheduled")).toEqual({
       runHasUser: false,
+      runHasActionItem: false,
       runHasFailedSendToUser: false,
     });
   });
@@ -565,18 +642,22 @@ describe("deriveAssistantReplyRunFacts", () => {
 
     expect(facts.get("run-mid-gap")).toEqual({
       runHasUser: undefined,
+      runHasActionItem: undefined,
       runHasFailedSendToUser: false,
     });
     expect(facts.get("run-before-gap")).toEqual({
       runHasUser: undefined,
+      runHasActionItem: undefined,
       runHasFailedSendToUser: false,
     });
     expect(facts.get("run-clean-after-gap")).toEqual({
       runHasUser: false,
+      runHasActionItem: false,
       runHasFailedSendToUser: false,
     });
     expect(facts.get("run-gap-user")).toEqual({
       runHasUser: true,
+      runHasActionItem: undefined,
       runHasFailedSendToUser: false,
     });
   });
