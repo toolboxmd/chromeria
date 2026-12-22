@@ -327,7 +327,13 @@ const make = Effect.gen(function* () {
       if (source !== undefined) unfinished.add(source);
     }
     const settled = new Set<string>();
-    const settledRun = () => {
+    const requested = new Set(
+      jobMessages
+        .get(root)!
+        .filter((message) => message.role === "user" && message.notification === undefined)
+        .map((message) => message.id),
+    );
+    const settledRun = (promotingRequest: boolean) => {
       const queue = new Set([root]);
       let result: OrchestrationV2Run | undefined;
       for (const id of queue) {
@@ -337,7 +343,15 @@ const make = Effect.gen(function* () {
         const tasks = [...thread.subagents.values()];
         if (tasks.some(remoteWorkPending)) return undefined;
         const progress = delegatedTaskProgress({
-          runs: [...thread.runs.values()],
+          runs: [...thread.runs.values()].filter(
+            (run) =>
+              !(
+                promotingRequest &&
+                id === root &&
+                run.status === "queued" &&
+                requested.has(run.userMessageId)
+              ),
+          ),
           messages: jobMessages.get(id)!,
           subagents: tasks,
           providerThreads: [...thread.providers.values()],
@@ -358,13 +372,22 @@ const make = Effect.gen(function* () {
     };
     for (const { event, sequence } of history.sort((a, b) => a.sequence - b.sequence)) {
       const thread = state.get(event.threadId)!;
+      // A queued request starts after its creation. Check the preceding follow-up
+      // before promotion, ignoring only the queued requests themselves.
+      const promotingRequest =
+        event.threadId === root &&
+        event.type === "run.updated" &&
+        thread.runs.get(event.payload.id)?.status === "queued" &&
+        ["preparing", "starting", "running"].includes(event.payload.status) &&
+        requested.has(event.payload.userMessageId);
       if (
         sequence > after &&
-        (event.type === "run.created" ||
+        (promotingRequest ||
+          event.type === "run.created" ||
           (event.type === "subagent.updated" && remoteWorkPending(event.payload)))
       ) {
-        const previous = settledRun();
-        if (previous) settled.add(previous.id);
+        const previous = settledRun(promotingRequest);
+        if (previous && (!promotingRequest || previous.ordinal > 1)) settled.add(previous.id);
       }
       switch (event.type) {
         case "thread.metadata-updated":
@@ -635,7 +658,12 @@ const make = Effect.gen(function* () {
                   "providerTurns",
                   "runtimeRequests",
                 ],
-                { turnItemTypes: [...requestItemTypes, "run_interrupt_request"] },
+                {
+                  turnItemTypes:
+                    operation.type === "observe"
+                      ? [...requestItemTypes, "run_interrupt_request"]
+                      : requestItemTypes,
+                },
               );
               const monitors = new Set(
                 child.messages

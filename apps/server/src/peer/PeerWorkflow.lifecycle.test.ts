@@ -1482,6 +1482,23 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       const afterStop = yield* observe(stopped.cursor);
       expect(afterStop.result?.runId).toBe(next);
 
+      yield* startDirectWork(b, childId, "before-queued");
+      const preceding = yield* activate(b, childId);
+      const queuedSend = yield* nativeCall(a, parentId, "t3_thread_send", {
+        environmentId: b.environmentId,
+        threadId: childId,
+        message: "Queued request",
+        mode: "queue",
+        clientRequestId: "queued-request",
+      });
+      expect(queuedSend.isError, json(queuedSend.content)).not.toBe(true);
+      yield* finishLifecycleRun(b, childId, "preceding", "completed", "preceding", preceding);
+      const queuedResult = yield* finishLifecycleRun(b, childId, "queued-result");
+      const beforeQueue = yield* observe(afterStop.cursor);
+      expect(beforeQueue.result?.runId).toBe(preceding);
+      const afterQueue = yield* observe(beforeQueue.cursor);
+      expect(afterQueue.result?.runId).toBe(queuedResult);
+
       // A completed remote grandchild can be working again while its original result stays put.
       const c = yield* makeNode(descriptorOf("nested-results-c", "C"));
       yield* linkTo(b.links, c, "full-access");
@@ -1515,7 +1532,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
         );
       yield* finishLifecycleRun(b, childId, "outer-first", "completed", "partial", outer);
       yield* directWork(b, childId, "outer-second");
-      const delayed = yield* observe(afterStop.cursor);
+      const delayed = yield* observe(afterQueue.cursor);
       expect(delayed.snapshot.workState).toBe("waiting_for_children");
       expect(delayed.result).toBeUndefined();
       yield* finishLifecycleRun(c, inner.childId, "inner-done");
@@ -1524,7 +1541,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       const reader = yield* activate(b, childId);
       yield* nativeCall(b, childId, "task_status", { taskId: inner.taskId });
       yield* finishLifecycleRun(b, childId, "outer-done", "completed", "done", reader);
-      const resumed = yield* observe(afterStop.cursor);
+      const resumed = yield* observe(afterQueue.cursor);
       expect(resumed.result?.runId).toBe(reader);
       expect((yield* observe(resumed.cursor)).result).toBeUndefined();
       const recovering = localChildren[1]!;
