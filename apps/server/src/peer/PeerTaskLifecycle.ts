@@ -286,6 +286,7 @@ const make = Effect.gen(function* () {
     const historicalThreads = new Set([root]);
     const job = new Map(projections);
     const compactedRuns = new Map<string, OrchestrationV2Run>();
+    const purged = new Map<ThreadId, string | undefined>();
     for (const threadId of historicalThreads) {
       const records =
         job.get(threadId) ??
@@ -306,9 +307,10 @@ const make = Effect.gen(function* () {
         awaitingReset: undefined,
       };
       state.set(threadId, baseline);
-      // Purge leaves only usage anchors. The parent task still records when
-      // this child held completion, but its deleted runs cannot be replayed.
-      if (records.thread.deletedAt !== null && records.runs.length === 0) continue;
+      // Purge retains run starts for usage accounting. Their matching completions
+      // survive on the parent task, not in the deleted thread's projection.
+      if (records.thread.deletedAt !== null && records.runs.length === 0)
+        purged.set(threadId, undefined);
       for (const task of records.subagents)
         if (task.childThreadId !== null) historicalThreads.add(task.childThreadId);
       let firstRetirementChange = Number.POSITIVE_INFINITY;
@@ -323,6 +325,8 @@ const make = Effect.gen(function* () {
         "thread.unarchived",
         "thread.deleted",
       ] as const) {
+        if (purged.has(threadId) && eventType !== "run.updated" && !eventType.startsWith("thread."))
+          continue;
         yield* events.read({ threadId, eventType, throughSequence }).pipe(
           Stream.runForEach((stored) =>
             Effect.sync(() => {
@@ -364,7 +368,12 @@ const make = Effect.gen(function* () {
     const requested = new Set(
       job
         .get(root)!
-        .messages.filter((message) => message.role === "user" && message.notification === undefined)
+        .messages.filter(
+          (message) =>
+            message.role === "user" &&
+            message.notification === undefined &&
+            message.senderThreadId !== root,
+        )
         .map((message) => message.id),
     );
     const settledRun = (promotingRequest: boolean) => {
@@ -399,13 +408,30 @@ const make = Effect.gen(function* () {
           return undefined;
         if (id === root) result = progress.resultRun;
         for (const task of tasks) {
-          if (task.childThreadId !== null && task.result !== null) queue.add(task.childThreadId);
+          if (task.childThreadId === null || task.result === null) continue;
+          if (purged.has(task.childThreadId)) {
+            const started = purged.get(task.childThreadId);
+            if (
+              !state.get(task.childThreadId)?.retired &&
+              started !== undefined &&
+              started !== task.completionSource?.runId
+            )
+              return undefined;
+          } else queue.add(task.childThreadId);
         }
       }
       return result;
     };
     for (const { event, sequence } of history.sort((a, b) => a.sequence - b.sequence)) {
       const thread = state.get(event.threadId)!;
+      if (event.type === "run.updated" && purged.has(event.threadId)) {
+        if (event.payload.status === "running" && purged.get(event.threadId) !== event.payload.id) {
+          const previous = sequence > after ? settledRun(false) : undefined;
+          if (previous) settled.add(previous.id);
+          purged.set(event.threadId, event.payload.id);
+        }
+        continue;
+      }
       // A queued request starts after its creation. Check the preceding follow-up
       // before promotion, ignoring only the queued requests themselves.
       const promotingRequest =

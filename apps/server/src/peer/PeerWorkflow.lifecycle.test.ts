@@ -1352,6 +1352,10 @@ it.live("keeps separately settled results after a completed descendant is purged
       expect(initial.result?.runId).toBe(run);
       const first = yield* directWork(b, childId, "before-delete-first");
       const second = yield* directWork(b, childId, "before-delete-second");
+      yield* startDirectWork(b, deleted, "resume-before-purge");
+      yield* activate(b, deleted);
+      yield* directWork(b, childId, "intermediate-before-purge");
+      yield* directWork(b, childId, "final-before-purge");
       yield* b.threads.dispatch({
         type: "thread.delete",
         threadId: deleted,
@@ -1367,7 +1371,16 @@ it.live("keeps separately settled results after a completed descendant is purged
       expect((yield* b.threads.getThreadRecords(deleted, ["runs"])).runs).toHaveLength(0);
       const backlog = yield* observe(initial.cursor);
       expect(backlog.result?.runId).toBe(first);
-      expect((yield* observe(backlog.cursor)).result?.runId).toBe(second);
+      const next = yield* observe(backlog.cursor);
+      expect(next.result?.runId).toBe(second);
+      expect((yield* observe(next.cursor)).result).toBeUndefined();
+      yield* startDirectWork(b, childId, "read-deletion");
+      const final = yield* activate(b, childId);
+      yield* nativeCall(b, childId, "task_status", { taskId });
+      yield* finishLifecycleRun(b, childId, "after-purge", "completed", "done", final);
+      const settled = yield* observe(next.cursor);
+      expect(settled.result?.runId).toBe(final);
+      expect((yield* observe(settled.cursor)).result).toBeUndefined();
     }),
   ).pipe(Effect.provide(lifecycleServices)),
 );
@@ -1551,6 +1564,20 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       const afterQueue = yield* observe(beforeQueue.cursor);
       expect(afterQueue.result?.runId).toBe(queuedResult);
 
+      yield* startDirectWork(b, childId, "before-self");
+      const self = yield* activate(b, childId);
+      const queuedSelf = yield* nativeCall(b, childId, "t3_thread_send", {
+        threadId: childId,
+        message: "Continue myself",
+        mode: "queue",
+        clientRequestId: "self-request",
+      });
+      expect(queuedSelf.isError, json(queuedSelf.content)).not.toBe(true);
+      yield* finishLifecycleRun(b, childId, "self-partial", "completed", "partial", self);
+      const continued = yield* finishLifecycleRun(b, childId, "self-done");
+      const afterSelf = yield* observe(afterQueue.cursor);
+      expect(afterSelf.result?.runId).toBe(continued);
+
       // A completed remote grandchild can be working again while its original result stays put.
       const c = yield* makeNode(descriptorOf("nested-results-c", "C"));
       yield* linkTo(b.links, c, "full-access");
@@ -1584,7 +1611,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
         );
       yield* finishLifecycleRun(b, childId, "outer-first", "completed", "partial", outer);
       yield* directWork(b, childId, "outer-second");
-      const delayed = yield* observe(afterQueue.cursor);
+      const delayed = yield* observe(afterSelf.cursor);
       expect(delayed.snapshot.workState).toBe("waiting_for_children");
       expect(delayed.result).toBeUndefined();
       yield* finishLifecycleRun(c, inner.childId, "inner-done");
@@ -1593,7 +1620,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       const reader = yield* activate(b, childId);
       yield* nativeCall(b, childId, "task_status", { taskId: inner.taskId });
       yield* finishLifecycleRun(b, childId, "outer-done", "completed", "done", reader);
-      const resumed = yield* observe(afterQueue.cursor);
+      const resumed = yield* observe(afterSelf.cursor);
       expect(resumed.result?.runId).toBe(reader);
       expect((yield* observe(resumed.cursor)).result).toBeUndefined();
       const recovering = localChildren[1]!;
