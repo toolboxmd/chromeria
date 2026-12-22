@@ -68,6 +68,7 @@ function selectRecentVisibleMessages(
       const presented = presentAssistantReply(item.text, {
         streaming: false,
         runHasUser: facts?.runHasUser,
+        runHasActionItem: facts?.runHasActionItem,
         runHasFailedSendToUser: facts?.runHasFailedSendToUser ?? false,
         hasAttachments,
       });

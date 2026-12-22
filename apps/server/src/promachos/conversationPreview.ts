@@ -12,6 +12,8 @@ import { isAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContext
 import {
   completedReplyNeedsRunFacts,
   isFailedSendToUserToolItem,
+  isRunActionTurnItem,
+  NON_ACTION_TURN_ITEM_TYPES,
   presentAssistantReply,
   type PresentAssistantReplyOptions,
 } from "@t3tools/shared/noReply";
@@ -87,6 +89,7 @@ function buildPreviewSummary(
 
 export interface SqlReplyRunFacts {
   readonly runsWithUser: ReadonlySet<string>;
+  readonly runsWithActionItem: ReadonlySet<string>;
   readonly runsWithFailedSendToUser: ReadonlySet<string>;
   readonly attachedAssistantMessageIds: ReadonlySet<string>;
 }
@@ -95,13 +98,18 @@ const decodeJsonPayload = Schema.decodeUnknownOption(Schema.fromJsonString(Schem
 
 const EMPTY_REPLY_RUN_FACTS: SqlReplyRunFacts = {
   runsWithUser: new Set(),
+  runsWithActionItem: new Set(),
   runsWithFailedSendToUser: new Set(),
   attachedAssistantMessageIds: new Set(),
 };
 
+const SKIPPED_NON_ACTION_TYPES = [...NON_ACTION_TURN_ITEM_TYPES].filter(
+  (type) => type !== "user_message" && type !== "assistant_message",
+);
+
 /**
  * Loads run facts needed by `presentAssistantReply` for exact markers,
- * evaluating `isFailedSendToUserToolItem` in JS so SQL never duplicates tool/output parsing.
+ * evaluating `isFailedSendToUserToolItem` and `isRunActionTurnItem` in JS so SQL never duplicates tool/output parsing.
  */
 export const loadReplyRunFactsFromSql = Effect.fn("ConversationPreview.loadReplyRunFactsFromSql")(
   function* (
@@ -134,18 +142,28 @@ export const loadReplyRunFactsFromSql = Effect.fn("ConversationPreview.loadReply
         SELECT run_id, type, status, payload_json
         FROM orchestration_v2_projection_turn_items
         WHERE run_id IN ${sql.in(uniqueRunIds)}
-          AND type IN ('user_message', 'dynamic_tool', 'assistant_message')
+          AND type NOT IN ${sql.in(SKIPPED_NON_ACTION_TYPES)}
           AND json_valid(payload_json)
       `,
     ]);
 
     const runsWithUser = new Set(userMessageRuns.map((row) => row.run_id));
+    const runsWithActionItem = new Set<string>();
     const runsWithFailedSendToUser = new Set<string>();
     const attachedAssistantMessageIds = new Set<string>();
     const messageIdSet = new Set(uniqueMessageIds);
 
     for (const row of turnItemRows) {
       if (row.run_id === null) continue;
+      if (
+        row.type !== "user_message" &&
+        row.type !== "dynamic_tool" &&
+        row.type !== "command_execution" &&
+        row.type !== "assistant_message"
+      ) {
+        runsWithActionItem.add(row.run_id);
+        continue;
+      }
       const decoded = decodeJsonPayload(row.payload_json);
       if (Option.isNone(decoded) || !Predicate.isObject(decoded.value)) continue;
       const payload = decoded.value;
@@ -158,6 +176,10 @@ export const loadReplyRunFactsFromSql = Effect.fn("ConversationPreview.loadReply
         ) {
           runsWithUser.add(row.run_id);
         }
+      } else if (row.type === "command_execution") {
+        if (isRunActionTurnItem({ type: "command_execution", input: payload.input })) {
+          runsWithActionItem.add(row.run_id);
+        }
       } else if (row.type === "dynamic_tool") {
         if (
           isFailedSendToUserToolItem({
@@ -168,6 +190,8 @@ export const loadReplyRunFactsFromSql = Effect.fn("ConversationPreview.loadReply
           })
         ) {
           runsWithFailedSendToUser.add(row.run_id);
+        } else {
+          runsWithActionItem.add(row.run_id);
         }
       } else if (row.type === "assistant_message") {
         const messageId = typeof payload.messageId === "string" ? payload.messageId : null;
@@ -184,6 +208,7 @@ export const loadReplyRunFactsFromSql = Effect.fn("ConversationPreview.loadReply
 
     return {
       runsWithUser,
+      runsWithActionItem,
       runsWithFailedSendToUser,
       attachedAssistantMessageIds,
     } satisfies SqlReplyRunFacts;
@@ -213,6 +238,7 @@ export function conversationPreviewFromProjection(
   const { messages, runs, turnItems } = projection;
   const leftRunIds = new Set(runs.filter(leftConversation).map((run) => run.id));
   const runsWithUser = new Set<string>();
+  const runsWithActionItem = new Set<string>();
   const runsWithFailedSendToUser = new Set<string>();
   const attachedAssistantMessageIds = new Set<string>();
   for (const message of messages) {
@@ -231,6 +257,9 @@ export function conversationPreviewFromProjection(
     for (const item of turnItems) {
       if (item.runId !== null && item.type === "user_message" && item.createdBy === "user") {
         runsWithUser.add(item.runId);
+      }
+      if (item.runId !== null && isRunActionTurnItem(item)) {
+        runsWithActionItem.add(item.runId);
       }
       if (item.runId !== null && isFailedSendToUserToolItem(item)) {
         runsWithFailedSendToUser.add(item.runId);
@@ -254,6 +283,10 @@ export function conversationPreviewFromProjection(
     if (message.runId !== null && leftRunIds.has(message.runId)) continue;
     const classified = classifyPreviewMessage(message, {
       runHasUser: message.runId === null ? undefined : runsWithUser.has(message.runId),
+      runHasActionItem:
+        message.runId === null || turnItems === undefined
+          ? undefined
+          : runsWithActionItem.has(message.runId),
       runHasFailedSendToUser: message.runId !== null && runsWithFailedSendToUser.has(message.runId),
       hasAttachments:
         (message.attachments?.length ?? 0) > 0 || attachedAssistantMessageIds.has(message.id),
@@ -416,6 +449,8 @@ export const loadLatestConversationPreviewsFromSql = Effect.fn(
           { role: row.role, text },
           {
             runHasUser: row.run_id === null ? undefined : runFacts.runsWithUser.has(row.run_id),
+            runHasActionItem:
+              row.run_id === null ? undefined : runFacts.runsWithActionItem.has(row.run_id),
             runHasFailedSendToUser:
               row.run_id !== null && runFacts.runsWithFailedSendToUser.has(row.run_id),
             hasAttachments:
