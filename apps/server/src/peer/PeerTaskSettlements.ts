@@ -117,6 +117,7 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
           : undefined;
       if (
         promotion === undefined &&
+        event.type !== "thread.unarchived" &&
         !(event.type === "run.created" && event.payload.ordinal > 1) &&
         !(
           event.type === "subagent.updated" &&

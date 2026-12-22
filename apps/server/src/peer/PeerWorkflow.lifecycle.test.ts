@@ -1735,10 +1735,24 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       const descendant = (yield* b.threads.getThreadRecords(localChildren[0]!, ["subagents"]))
         .subagents[0]!.childThreadId!;
       yield* startDirectWork(b, descendant, "resume-compacted");
+      yield* b.threads.dispatch({
+        type: "thread.archive",
+        threadId: localChildren[0]!,
+        commandId: CommandId.make("hide-running-descendant"),
+      });
+      const whileArchived = yield* directWork(b, childId, "while-archived");
+      expect((yield* observe(secondFresh.cursor)).result?.runId).toBe(whileArchived);
+      yield* b.threads.dispatch({
+        type: "thread.unarchive",
+        threadId: localChildren[0]!,
+        commandId: CommandId.make("reveal-running-descendant"),
+      });
       yield* directWork(b, childId, "while-compacted-first");
       yield* directWork(b, childId, "while-compacted-second");
       yield* startDirectWork(b, localChildren[0]!, "refresh-link");
-      const duringResume = yield* observe(secondFresh.cursor);
+      const delayedArchive = yield* observe(secondFresh.cursor);
+      expect(delayedArchive.result?.runId).toBe(whileArchived);
+      const duringResume = yield* observe(delayedArchive.cursor);
       expect(duringResume.snapshot.workState).toBe("waiting_for_children");
       expect(duringResume.result).toBeUndefined();
     }),
