@@ -123,14 +123,13 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
         event.type === "run.updated" &&
         event.payload.status === "queued" &&
         event.payload.queueHeld === false;
-      const queuedRun =
+      const resumedRun =
         event.type === "run.updated" &&
-        (release || ["preparing", "starting", "running"].includes(event.payload.status)) &&
-        event.payload.ordinal > 1
+        (release || ["preparing", "starting", "running"].includes(event.payload.status))
           ? event.payload.id
           : undefined;
       if (
-        queuedRun === undefined &&
+        resumedRun === undefined &&
         event.type !== "thread.unarchived" &&
         !("limitRecovery" in event.payload && event.payload.limitRecovery?.autoResume === true) &&
         !(event.type === "run.created" && event.payload.ordinal > 1) &&
@@ -146,10 +145,10 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
       }>`WITH RECURSIVE ancestors(thread_id,payload) AS (
         SELECT thread_id,payload_json FROM orchestration_v2_projection_threads WHERE thread_id=${event.threadId}
           ${
-            queuedRun === undefined
+            resumedRun === undefined
               ? sql``
-              : sql`AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id=${queuedRun} AND status='queued'
-            ${release ? sql`AND json_extract(payload_json,'$.queueHeld')=1` : sql``})`
+              : sql`AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id=${resumedRun}
+                AND ${release ? sql`status='queued' AND json_extract(payload_json,'$.queueHeld')=1` : sql`status IN ('queued','failed','interrupted')`})`
           }
         UNION SELECT t.thread_id,t.payload_json FROM ancestors a JOIN orchestration_v2_projection_threads t
           ON t.thread_id=json_extract(a.payload,'$.lineage.parentThreadId') WHERE json_extract(a.payload,'$.lineage.relationshipToParent')='subagent'
@@ -158,7 +157,7 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
         yield* record(
           projections,
           root.thread_id,
-          !release && event.threadId === root.thread_id ? queuedRun : undefined,
+          !release && event.threadId === root.thread_id ? resumedRun : undefined,
         );
     }
   });

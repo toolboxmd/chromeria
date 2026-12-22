@@ -1590,6 +1590,50 @@ it.live("returns only the settled run for nested remote work and its follow-up",
           const latest = yield* observe(prior.cursor);
           expect(latest.result?.runId).toBe(afterRelease);
           cursor = latest.cursor;
+          yield* b.threads.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("prepare-local"),
+            messageId: MessageId.make("prepare-local"),
+            threadId: local,
+            text: "Prepare workspace",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            dispatchMode: {
+              type: "defer_start",
+              workspaceStrategy: { type: "worktree", baseRef: "HEAD", startFromOrigin: false },
+            },
+          });
+          const setup = (yield* b.threads.getThreadRecords(local, ["runs"])).runs.at(-1)!;
+          const failSetup = (key: string) =>
+            b.threads.dispatch({
+              type: "prepared-run.fail",
+              commandId: CommandId.make(key),
+              threadId: local,
+              runId: setup.id,
+              failure: {
+                class: "validation_error",
+                message: "Setup failed",
+                code: null,
+                retryable: false,
+              },
+            });
+          yield* failSetup("first-failure");
+          const beforeRetry = yield* directWork(b, childId, "before-retry");
+          expect((yield* observe(cursor)).result?.runId).toBe(beforeRetry);
+          yield* b.threads.dispatch({
+            type: "prepared-run.retry",
+            commandId: CommandId.make("retry-local"),
+            threadId: local,
+            runId: setup.id,
+          });
+          const duringRetry = yield* directWork(b, childId, "during-retry");
+          yield* failSetup("second-failure");
+          const earlier = yield* observe(cursor);
+          expect(earlier.result?.runId).toBe(beforeRetry);
+          const later = yield* observe(earlier.cursor);
+          expect(later.result?.runId).toBe(duringRetry);
+          cursor = later.cursor;
         }
       }
       // A slow reader still gets each separately settled request, even after a Monitor wake.
