@@ -1516,43 +1516,48 @@ it.effect(
           { format: "jpeg", quality: 50, maxWidth: 640, maxHeight: 400 },
         ]);
 
-        // Resizing while downscaled scales the full-frame baseline instead of clearing it,
-        // so 0.5x frames on the same 5 Mbps link cannot trigger false recovery.
-        yield* viewer.setFrameCap(1280, 801);
+        // Link improves (< 100 ms predictedFullMs), but minimum 2 s dwell has not elapsed yet.
+        for (let i = 4; i <= 8; i += 1) {
+          yield* emitAndAck(i, 30_000, 12, 100);
+        }
+        expect(viewer.isDownscaled?.()).toBe(true);
+        expect(screencastCalls()).toHaveLength(1);
+
+        // Advance past the 2 s dwell while still in motion so anti-oscillation and resize
+        // assertions below are not masked by the dwell timer.
+        for (let i = 9; i <= 20; i += 1) {
+          yield* emitAndAck(i, 30_000, 48, 150);
+        }
+        expect(viewer.isDownscaled?.()).toBe(true);
+        expect(screencastCalls()).toHaveLength(1);
+
+        // Width-only resize while downscaled preserves fullFrameSamples (neither clearing nor
+        // inflating by cap area): 5 Mbps 0.5x frames stay downscaled, and 15-25 Mbps frames
+        // (30 KB in 24 ms => predictedFullMs = 120 ms >= 100 ms) do not oscillate back to 1.0x.
+        yield* viewer.setFrameCap(2560, 800);
         yield* Effect.promise(() => vi.advanceTimersByTimeAsync(1));
         yield* Queue.clear(viewer.output);
         const callsAfterResize = screencastCalls().length;
-        for (let i = 4; i <= 8; i += 1) {
+        for (let i = 21; i <= 25; i += 1) {
           yield* emitAndAck(i, 30_000, 48, 100);
+        }
+        for (let i = 26; i <= 30; i += 1) {
+          yield* emitAndAck(i, 30_000, 24, 100);
         }
         expect(viewer.isDownscaled?.()).toBe(true);
         expect(screencastCalls()).toHaveLength(callsAfterResize);
 
-        // 15-25 Mbps anti-oscillation: small 0.5x frames (30 KB in 24 ms => predictedFullMs = 120 ms)
-        // look fast on raw transferMs but predictedFullMs >= 100 ms keeps 0.5x without oscillating.
-        for (let i = 9; i <= 12; i += 1) {
-          yield* emitAndAck(i, 30_000, 24, 100);
-        }
-        expect(screencastCalls()).toHaveLength(callsAfterResize);
-
-        // Link improves (< 100 ms predictedFullMs), but minimum 2 s dwell has not elapsed yet.
-        for (let i = 13; i <= 17; i += 1) {
+        // Past the 2 s dwell, 5 consecutive fast samples (< 100 ms predictedFullMs) recover to 1.0x
+        // even after the width-only resize (no cap-area inflation blocking recovery).
+        for (let i = 31; i <= 35; i += 1) {
           yield* emitAndAck(i, 30_000, 12, 100);
         }
-        expect(screencastCalls()).toHaveLength(callsAfterResize);
-
-        // Once >= 2 s dwell has elapsed, 5 consecutive fast samples recover to 1.0x.
-        yield* emitAndAck(18, 30_000, 12, 160);
-        yield* emitAndAck(19, 30_000, 12, 160);
-        yield* emitAndAck(20, 30_000, 12, 160);
-        yield* emitAndAck(21, 30_000, 12, 160);
-        yield* emitAndAck(22, 30_000, 12, 160);
         expect(viewer.isDownscaled?.()).toBe(false);
         expect(screencastCalls().at(-1)).toEqual({
           format: "jpeg",
           quality: 70,
-          maxWidth: 1280,
-          maxHeight: 801,
+          maxWidth: 2560,
+          maxHeight: 800,
         });
         const capturesBeforeSettle = session.send.mock.calls.filter(
           ([method]) => method === "Page.captureScreenshot",

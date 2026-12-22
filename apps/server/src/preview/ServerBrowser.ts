@@ -6060,17 +6060,9 @@ const make = Effect.gen(function* () {
           nextWidth = Math.max(1, Math.round(nextWidth));
           nextHeight = Math.max(1, Math.round(nextHeight));
           if (viewerClosed || (nextWidth === maxWidth && nextHeight === maxHeight)) return;
-          const previousArea = maxWidth * maxHeight;
           maxWidth = nextWidth;
           maxHeight = nextHeight;
-          if (motion && fullFrameSamples.length > 0 && previousArea > 0) {
-            const areaRatio = (nextWidth * nextHeight) / previousArea;
-            for (let i = 0; i < fullFrameSamples.length; i += 1) {
-              fullFrameSamples[i] = Math.max(1, Math.round(fullFrameSamples[i]! * areaRatio));
-            }
-          } else {
-            fullFrameSamples.length = 0;
-          }
+          if (!motion) fullFrameSamples.length = 0;
           if (streamPaused) return;
           const currentStreamGeneration = streamGeneration;
           const generationBeforeStart = liveFrameGeneration;
