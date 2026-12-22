@@ -67,10 +67,25 @@ export interface CueEntry {
   readonly legacy: string | null;
 }
 export interface Source {
+  readonly exactOnly?: boolean;
   readonly directory: string;
   readonly registered: boolean;
 }
+interface Provenance {
+  readonly root: string;
+  readonly registered: boolean;
+  readonly self: string;
+  readonly id: string;
+  readonly doc: string | null;
+}
+export interface Refresh {
+  readonly owners: Library["owners"];
+  readonly names: Map<string, readonly string[]>;
+  readonly dirty: ReadonlyMap<string, FileSystem.WatchEvent>;
+}
 export interface Library {
+  readonly provenance?: readonly Provenance[];
+  readonly names?: Map<string, readonly string[]>;
   readonly entries: ReadonlyArray<Entry>;
   readonly cue: ReadonlyArray<CueEntry>;
   readonly owners: Record<string, string | null>;
@@ -95,7 +110,12 @@ interface Parsed {
 }
 export type ParseCache = Map<
   string,
-  { readonly stamp: string; strict?: Parsed | EntryError; tolerant?: Parsed | EntryError }
+  {
+    readonly stamp: string;
+    readonly self: string;
+    strict?: Parsed | EntryError;
+    tolerant?: Parsed | EntryError;
+  }
 >;
 const trim = (v: string) => v.replace(/^[ \t]+|[ \t]+$/gu, "");
 
@@ -412,6 +432,7 @@ export const libraryDir = Effect.fn("contextmd.libraryDir")(function* (threadDir
 export const load = Effect.fn("contextmd.loadStore")(function* (
   sources: ReadonlyArray<Source | string>,
   cache: ParseCache,
+  refresh?: Refresh,
 ) {
   const home = yield* HostProcess.HomeDirectory;
   const fs = yield* FileSystem.FileSystem,
@@ -420,7 +441,7 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
   const normalized = yield* Effect.forEach(
     sources,
     (s) => {
-      const source = typeof s === "string" ? { directory: s, registered: true } : s;
+      const source: Source = typeof s === "string" ? { directory: s, registered: true } : s;
       const lexical = path.resolve(expandHomePath(source.directory, home));
       return fs.realPath(lexical).pipe(
         Effect.orElseSucceed(() => lexical),
@@ -430,6 +451,9 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
     { concurrency: FILE_CONCURRENCY },
   );
   const registered = new Set(normalized.filter((s) => s.registered).map((s) => s.directory));
+  const cueRoots = new Set(
+    normalized.filter((s) => s.registered && !s.exactOnly).map((s) => s.directory),
+  );
   const entries: Entry[] = [],
     cue: CueEntry[] = [],
     owners: Record<string, string | null> = {},
@@ -447,6 +471,16 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
     unique,
     Effect.fnUntraced(function* (source) {
       const root = source.directory;
+      const names = refresh?.names.get(root);
+      if (names && refresh) {
+        const list = new Set(names);
+        for (const [file, event] of refresh.dirty) {
+          if (path.dirname(file) !== root) continue;
+          if (event._tag === "Remove") list.delete(path.basename(file));
+          else list.add(path.basename(file));
+        }
+        return { type: "directory" as const, source, listed: Option.some([...list]) };
+      }
       const info = yield* fs.stat(root).pipe(Effect.option);
       if (Option.isNone(info) || info.value.type !== "Directory") {
         return { type: "missing" as const, source };
@@ -476,28 +510,40 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
   }
   const [ownerList, loaded] = yield* Effect.all(
     [
-      Effect.forEach(existingRoots, (root) => headCommit(root), { concurrency: FILE_CONCURRENCY }),
+      Effect.forEach(
+        existingRoots,
+        (root) =>
+          refresh?.names.has(root) &&
+          !Array.from(refresh.dirty.keys()).some((file) => path.dirname(file) === root)
+            ? Effect.succeed(refresh.owners[root] ?? null)
+            : headCommit(root),
+        { concurrency: FILE_CONCURRENCY },
+      ),
       Effect.forEach(
         jobs,
         Effect.fnUntraced(function* ({ root, name, file }) {
-          const [stat, self] = yield* Effect.all(
-            [
-              fs.stat(file).pipe(Effect.option),
-              fs.realPath(file).pipe(Effect.orElseSucceed(() => file)),
-            ],
-            { concurrency: 2 },
-          );
-          if (Option.isNone(stat)) {
-            return { type: "error" as const, file, reason: "unreadable" };
-          }
-          if (stat.value.type !== "File") return null;
-          const stamp = `${Option.match(stat.value.mtime, { onNone: () => 0, onSome: (d) => d.getTime() })}:${stat.value.size}:${self}`;
-          let hit = cache.get(file);
-          if (hit === undefined || hit.stamp !== stamp) {
-            hit = { stamp };
-            cache.set(file, hit);
-          }
           const mode = registered.has(root) ? "tolerant" : "strict";
+          let hit = cache.get(file);
+          if (!hit?.[mode] || !refresh?.names.has(root) || refresh.dirty.has(file)) {
+            const [stat, self] = yield* Effect.all(
+              [
+                fs.stat(file).pipe(Effect.option),
+                fs.realPath(file).pipe(Effect.orElseSucceed(() => file)),
+              ],
+              { concurrency: 2 },
+            );
+            if (Option.isNone(stat)) {
+              return { type: "error" as const, file, reason: "unreadable" };
+            }
+            if (stat.value.type !== "File") return null;
+            const stamp = `${Option.match(stat.value.mtime, { onNone: () => 0, onSome: (d) => d.getTime() })}:${stat.value.size}:${Option.getOrNull(stat.value.ino)}:${self}`;
+
+            if (hit === undefined || hit.stamp !== stamp) {
+              hit = { stamp, self };
+              cache.set(file, hit);
+            }
+          }
+          const self = hit.self;
           let result = hit[mode];
           if (result === undefined) {
             const raw = yield* fs.readFile(file).pipe(Effect.option);
@@ -513,18 +559,15 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
             if (changelog && result.reason === MISSING_FRONT_MATTER) return null;
             return { type: "error" as const, file, reason: result.message };
           }
-          // Append-only history is not Cue guidance. Keep any explicit exact keys.
-          if (changelog) {
-            if (!result.exact) return null;
-            result = { ...result, name: null, applies: null };
-          }
-          return { type: "entry" as const, file, self, result };
+          return { type: "entry" as const, file, self, result, changelog };
         }),
         { concurrency: FILE_CONCURRENCY },
       ),
     ],
     { concurrency: "unbounded" },
   );
+  const provenance: Provenance[] = [];
+  const names = new Map<string, readonly string[]>();
   let ownerIndex = 0;
   let loadedIndex = 0;
   const accepted: Array<(typeof loaded)[number] & { type: "entry" }> = [];
@@ -541,6 +584,7 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
       errors.push(`${root}: unreadable directory`);
       continue;
     }
+    names.set(root, directory.listed.value);
     const count = jobs.filter((job) => job.root === root).length;
     for (const item of loaded.slice(loadedIndex, loadedIndex + count)) {
       if (item === null) continue;
@@ -549,16 +593,33 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
         continue;
       }
       const { file, result } = item;
+      if (result.id.startsWith("agentsmd-")) {
+        provenance.push({
+          root,
+          registered: cueRoots.has(root),
+          self: item.self,
+          id: result.id,
+          doc:
+            result.name === null || result.applies === null
+              ? null
+              : result.name + ": " + result.applies,
+        });
+      }
+      // Append-only history contributes provenance but is not Cue guidance.
+      if (item.changelog && !result.exact) continue;
+      const isCue = !item.changelog && result.name !== null;
       const prior =
         (result.exact ? exactIds.get(result.id) : undefined) ??
-        (result.name !== null ? cueIds.get(result.id) : undefined);
+        (isCue ? cueIds.get(result.id) : undefined);
       if (prior !== undefined) {
         errors.push(`${file}: id '${result.id}' already used by ${prior}`);
         continue;
       }
       if (result.exact) exactIds.set(result.id, file);
-      if (result.name !== null) cueIds.set(result.id, file);
-      accepted.push(item);
+      if (isCue) cueIds.set(result.id, file);
+      accepted.push(
+        item.changelog ? { ...item, result: { ...result, name: null, applies: null } } : item,
+      );
     }
     loadedIndex += count;
   }
@@ -600,5 +661,5 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
     }
     if (result.legacy !== null) legacy.push(`${common.file}: ${result.legacy}`);
   }
-  return { entries, cue, owners, errors, legacy } satisfies Library;
+  return { entries, cue, owners, errors, legacy, provenance, names } satisfies Library;
 });

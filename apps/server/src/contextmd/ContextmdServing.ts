@@ -404,18 +404,23 @@ const make = Effect.gen(function* () {
   >();
   const storeCache = new Map<
     string,
-    { readonly library: Store.Library; readonly expiresAtMs: number }
+    {
+      readonly library: Store.Library;
+      readonly expiresAtMs: number;
+      readonly targetsAtMs: number;
+      readonly dirty: Map<string, FileSystem.WatchEvent>;
+    }
   >();
   const watchers = yield* FiberMap.make<string>();
   const recentJoinedRuns = new Map<
     string,
     { readonly runId: string; readonly threadId: string; readonly seenAtMs: number }
   >();
-  const pruneStore = Effect.fnUntraced(function* (changed?: string) {
+  const pruneStore = Effect.fnUntraced(function* () {
     const now = clock.currentTimeMillisUnsafe();
     const retained = new Set<string>();
     for (const [key, { library, expiresAtMs }] of storeCache) {
-      if (expiresAtMs <= now || (changed !== undefined && Object.hasOwn(library.owners, changed))) {
+      if (expiresAtMs <= now) {
         storeCache.delete(key);
       } else {
         for (const root of Object.keys(library.owners)) retained.add(root);
@@ -424,19 +429,21 @@ const make = Effect.gen(function* () {
     for (const file of parsed.keys()) {
       if (!retained.has(path.dirname(file))) parsed.delete(file);
     }
-    // The watcher that received the event ends itself after this first notification.
-    const obsolete = [...watchers].flatMap(([root, fiber]) =>
-      root === changed || retained.has(root) ? [] : [fiber],
-    );
+    const obsolete = [...watchers].flatMap(([root, fiber]) => (retained.has(root) ? [] : [fiber]));
     yield* Fiber.interruptAll(obsolete);
   });
   const watchStoreDir = (root: string) =>
     fileSystem.watch(root).pipe(
-      Stream.take(1),
-      Stream.runForEach(() => {
-        headCommitCache.delete(root);
-        return pruneStore(root);
-      }),
+      Stream.runForEach((event) =>
+        Effect.sync(() => {
+          headCommitCache.delete(root);
+          const file = path.resolve(root, event.path);
+          parsed.delete(file);
+          for (const hit of storeCache.values()) {
+            if (Object.hasOwn(hit.library.owners, root)) hit.dirty.set(file, event);
+          }
+        }),
+      ),
       Effect.ignore,
       FiberMap.run(watchers, root, { onlyIfMissing: true }),
     );
@@ -467,10 +474,26 @@ const make = Effect.gen(function* () {
   const cachedLoadStore = Effect.fnUntraced(function* (sources: ReadonlyArray<Store.Source>) {
     if (storeCacheTtlMs <= 0) return yield* Store.load(sources, new Map());
     const nowMs = clock.currentTimeMillisUnsafe();
-    const key = sources.map((s) => `${s.registered ? "1" : "0"}:${s.directory}`).join("\0");
+    const key = sources
+      .map((s) => `${s.exactOnly ? "2" : s.registered ? "1" : "0"}:${s.directory}`)
+      .join("\0");
     const hit = storeCache.get(key);
-    if (hit !== undefined && nowMs < hit.expiresAtMs) return hit.library;
-    const library = yield* Store.load(sources, parsed);
+    const fresh = hit && nowMs < hit.expiresAtMs;
+    if (fresh && !hit.dirty.size && nowMs < hit.targetsAtMs) return hit.library;
+    const changes = new Map(hit?.dirty);
+    const library = yield* Store.load(
+      sources,
+      parsed,
+      fresh && hit.library.names
+        ? { owners: hit.library.owners, names: hit.library.names, dirty: changes }
+        : undefined,
+    );
+    // An interrupted refresh must leave its edits dirty. Do not lose a newer
+    // notification for the same path or overwrite a concurrent refresh.
+    if (storeCache.get(key) !== hit) return library;
+    if (hit)
+      for (const [file, event] of changes)
+        if (hit.dirty.get(file) === event) hit.dirty.delete(file);
     storeCache.delete(key);
     if (storeCache.size >= 64) {
       const oldest = storeCache.keys().next().value;
@@ -478,7 +501,9 @@ const make = Effect.gen(function* () {
     }
     storeCache.set(key, {
       library,
-      expiresAtMs: clock.currentTimeMillisUnsafe() + storeCacheTtlMs,
+      expiresAtMs: fresh ? hit.expiresAtMs : clock.currentTimeMillisUnsafe() + 60_000,
+      targetsAtMs: clock.currentTimeMillisUnsafe() + storeCacheTtlMs,
+      dirty: hit?.dirty ?? new Map(),
     });
     yield* pruneStore();
     for (const root of Object.keys(library.owners)) {
@@ -1387,7 +1412,11 @@ const make = Effect.gen(function* () {
                   : yield* during("satrapy_discovery", cachedLibraryDir(directory));
               const sources = [
                 ...(project === null ? [] : [{ directory: project, registered: false }]),
-                ...config.exactKeys.map((directory) => ({ directory, registered: true })),
+                ...config.exactKeys.map((directory) => ({
+                  directory,
+                  registered: true,
+                  exactOnly: true,
+                })),
                 ...config.cue.map((directory) => ({ directory, registered: true })),
               ];
               const library = yield* during("library_load", cachedLoadStore(sources));

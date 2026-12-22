@@ -1,0 +1,222 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Real inode changes, SQLite and restart durability in a disposable directory.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import { expect, it } from "@effect/vitest";
+import { Embedder } from "./Embedder.ts";
+import { contract } from "./Embedder.canaries.ts";
+import type { KnowledgeConfig } from "./KnowledgeConfig.ts";
+import { expansion, loadVector, saveVector } from "./KnowledgeDatabase.ts";
+import { KnowledgeIndex } from "./KnowledgeIndex.ts";
+import { rank, Ranking, postings, type RankedDocument } from "./KnowledgeRanking.ts";
+import { knowledgeRecord } from "./KnowledgeRecord.ts";
+
+const id = "bge-m3-cls-v1";
+const model = {
+  model: "bge-m3",
+  url: "https://example.test/v1",
+  dims: 1024,
+  pooling: "cls",
+  query_prefix: "",
+  doc_prefix: "",
+  max_tokens: 8192,
+  timeout_ms: 200,
+  canary: id,
+};
+function config(root: string): KnowledgeConfig {
+  return {
+    mode: "log",
+    index: NodePath.join(root, "contextmd-index.sqlite"),
+    sidecar: NodePath.join(root, "sidecar.sqlite"),
+    procedures: { source: root, deck_id: "test" },
+    k: { user_message: 32, tool_failure: 3, pre_tool: 32, voice: 32 },
+    matched_source: "lexical_window",
+    section_hint: false,
+    embedders: { [id]: model },
+    active_embedder: id,
+    shadow_embedder: null,
+    asks: { allowed_generators: ["a", "b"] },
+    policy: null,
+    telemetry: {
+      path: "",
+      max_bytes: 1,
+      retention_days: 1,
+      pre_tool_sample: 1,
+      log_stage2_sample: 0,
+    },
+    sources: [{ name: "runbook", root, recursive: true }],
+  };
+}
+function sidecar(db: NodeSqlite.DatabaseSync) {
+  db.exec(`CREATE TABLE asks(source,rel_path,blob_sha,generator_id,asks_pl_json,asks_en_json,created_at,status);
+ CREATE TABLE approved_applies(source,rel_path,blob_sha,applies);`);
+  return (generator: string, sha: string, status: string, created: number, text: string) => {
+    db.prepare("INSERT INTO asks VALUES ('runbook','one.md',?,?,?,'[]',?,?)").run(
+      sha,
+      generator,
+      text,
+      created,
+      status,
+    );
+  };
+}
+it("filters status and generator in SQL before decoding, prioritizing exact then time and list order", () => {
+  using db = new NodeSqlite.DatabaseSync(":memory:");
+  const insert = sidecar(db);
+  const doc = { source: "runbook", rel_path: "one.md", blob_sha: "now" };
+  const lookup = () => expansion(db, doc, ["a", "b"]);
+  for (const sha of ["now", "old"]) {
+    insert("a", sha, "candidate", 99, "invalid");
+    insert("b", sha, "rejected", 99, "invalid");
+    insert("c", sha, "promoted", 99, "invalid");
+  }
+  expect(lookup().asks_source).toBe("none");
+  insert("a", "older", "promoted", 1, '["old"]');
+  insert("b", "old2", "promoted", 2, '["latest"]');
+  expect(lookup()).toMatchObject({ asks_source: "path_stale", asks: ["latest"] });
+  insert("a", "old2", "seed_v1_audited", 2, '["first"]');
+  expect(lookup().asks).toEqual(["first"]);
+  insert("b", "now", "promoted", 0, '["exact"]');
+  expect(lookup()).toMatchObject({ asks_source: "exact", asks: ["exact"] });
+  insert("a", "now", "promoted", -1, '["winner"]');
+  expect(lookup().asks).toEqual(["winner"]);
+  expect(expansion(db, doc, []).asks_source).toBe("none");
+});
+it("matches a full rebuild after each edit, delete, rename and reversion and keeps old versions", async () => {
+  using tmp = NodeFS.mkdtempDisposableSync(".index-");
+  const root = NodeFS.realpathSync(tmp.path);
+  const cfg = config(root);
+  using incremental = new KnowledgeIndex(cfg, root);
+  const results = async (index: KnowledgeIndex) =>
+    (await index.shortlist("żółty alpha beta", "voice")).candidates.map((c) => [
+      c.id,
+      c.score,
+      c.matched,
+    ]);
+  let seed = 1472;
+  const random = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed;
+  };
+  for (let i = 0; i < 60; i++) {
+    const file = NodePath.join(root, (random() % 6) + ".md");
+    const other = NodePath.join(root, (random() % 6) + ".md");
+    const changes = new Set([file]);
+    const op = random() % 5;
+    if (op === 0) NodeFS.rmSync(file, { force: true });
+    else if (op === 1 && NodeFS.existsSync(file)) {
+      NodeFS.renameSync(file, other);
+      changes.add(other);
+    } else
+      NodeFS.writeFileSync(file, op === 2 ? "alpha" : "## heading\n" + "beta żółty ".repeat(i + 1));
+    incremental.reconcile(changes);
+    using full = new KnowledgeIndex({ ...cfg, index: ":memory:" }, root);
+    full.reconcile();
+    expect(await results(incremental)).toEqual(await results(full));
+  }
+  const expected = await results(incremental);
+  for (let i = 0; i < 100; i++) expect(await results(incremental)).toEqual(expected);
+  expect(
+    incremental.db.prepare("SELECT count(*) n FROM record WHERE deleted_at IS NULL").get()?.n,
+  ).toBe(expected.length);
+  expect(
+    incremental.db.prepare("SELECT count(*) n FROM record WHERE deleted_at IS NOT NULL").get()?.n,
+  ).toBeGreaterThan(0);
+  using restarted = new KnowledgeIndex(cfg, root);
+  restarted.reconcile();
+  expect(await results(restarted)).toEqual(expected);
+});
+it("combines only the selected project with global IDF and uses exhaustive damped top two asks", () => {
+  const docs = new Map<string, RankedDocument>();
+  for (const [name, source, values] of [
+    ["one", "library", [0.1, 0.2, 0.9, 0.8]],
+    ["two", "project:one", [0.8]],
+    ["three", "project:two", []],
+  ] as const) {
+    const record = knowledgeRecord(source, name + ".md", Buffer.from("sample"))!;
+    const dense = { centroid: Float32Array.of(0.4), asks: values.map((x) => Float32Array.of(x)) };
+    docs.set(name, {
+      record,
+      lexical: postings(record, []),
+      dense: new Map([[id, dense]]),
+      asks_source: "exact",
+    });
+  }
+  const index = new Ranking(docs);
+  expect(index.lexical("sample")).toHaveLength(1);
+  const rows = rank(index.lexical("sample", "project:one"), id, Float32Array.of(1));
+  expect(rows.map((r) => r.id)).toEqual(["one", "two"]);
+  expect(rows[0]!.dense).toBeCloseTo(0.625);
+  expect(rows[1]!.dense).toBeCloseTo(0.4);
+});
+
+it("publishes only canary-verified vectors, reuses text, rejects store identity drift and corrupted dimensions", async () => {
+  using tmp = NodeFS.mkdtempDisposableSync(".vectors-");
+  const root = NodeFS.realpathSync(tmp.path);
+  const cfg = config(root);
+  NodeFS.writeFileSync(NodePath.join(root, "one.md"), "alpha");
+  NodeFS.writeFileSync(NodePath.join(root, "two.md"), "beta");
+  const fixture = contract(id, model)!;
+  const create = () =>
+    new Embedder(id, model, async (_, body) => {
+      const { input } = JSON.parse(body!) as { input: string[] };
+      const data = input.map((text, index) => ({
+        index,
+        embedding: (fixture.canaries.find((c) => c.text === text) ?? fixture.canaries[0]!).vector,
+      }));
+      return { status: 200, body: JSON.stringify({ data }) };
+    });
+  using index = new KnowledgeIndex(cfg, root, undefined, create);
+  await index.start();
+  await index.drain();
+  const result = await index.shortlist("alpha", "voice");
+  expect(result.dense_degraded).toBe(false);
+  expect(result.candidates.map((c) => c.dense)).toEqual([expect.closeTo(1), expect.closeTo(1)]);
+  const db = index.db;
+  expect(db.prepare("SELECT count(*) n FROM embedding").get()?.n).toBe(2);
+  expect(() => saveVector(db, id, "bad", 1792, new Float32Array(1024))).toThrow();
+  db.exec("UPDATE embedding SET vec=x'00' WHERE text_sha=(SELECT min(text_sha) FROM embedding)");
+  const key = String(db.prepare("SELECT min(text_sha) k FROM embedding").get()?.k);
+  expect(loadVector(db, id, key, 1024)).toBeNull();
+  db.exec("UPDATE embedder SET contract_sha='changed'");
+  using reopened = new KnowledgeIndex(cfg, root, undefined, create);
+  reopened.reconcile();
+  expect((await reopened.shortlist("alpha", "voice")).dense_reason).toBe("embedder_contract");
+});
+
+it("reopens a replaced sidecar and drops stale approval without dropping the path fallback", async () => {
+  using tmp = NodeFS.mkdtempDisposableSync(".sidecar-");
+  const root = NodeFS.realpathSync(tmp.path);
+  const cfg = config(root);
+  const path = NodePath.join(root, "one.md");
+  NodeFS.writeFileSync(path, "alpha");
+  using index = new KnowledgeIndex(cfg, root);
+  index.reconcile();
+  const read = async () => (await index.shortlist("bursztyn", "voice")).candidates[0]!;
+  const before = await read();
+  expect(before.asks_source).toBe("none");
+  function replace(status: string) {
+    const next = cfg.sidecar + ".new";
+    {
+      using db = new NodeSqlite.DatabaseSync(next);
+      sidecar(db)("a", before.record.blob_sha, status, 100, '["bursztyn"]');
+      db.prepare("INSERT INTO approved_applies VALUES('runbook','one.md',?,'reviewed text')").run(
+        before.record.blob_sha,
+      );
+    }
+    NodeFS.renameSync(next, cfg.sidecar);
+    index.reconcile(new Set());
+  }
+  replace("promoted");
+  expect(await read()).toMatchObject({
+    asks_source: "exact",
+    record: { reviewed: true, card_applies: "reviewed text" },
+  });
+  expect((await read()).score).toBeGreaterThan(0);
+  NodeFS.writeFileSync(path, "updated content");
+  index.reconcile(new Set([path]));
+  expect(await read()).toMatchObject({ asks_source: "path_stale", record: { reviewed: false } });
+  expect(index.regeneration).toEqual(["runbook/one.md"]);
+  replace("rejected");
+  expect(await read()).toMatchObject({ asks_source: "none", score: 0 });
+});
