@@ -1,12 +1,13 @@
 import { markdownToPlainText } from "@t3tools/shared/markdownPlainText";
 import { msg, useGT, useMessages } from "gt-react-native";
-import { memo, useState } from "react";
+import { memo, use, useState } from "react";
 import { Platform, Pressable, type ColorValue } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import * as Dialog from "../../components/ui/Dialog";
 import { Menu } from "../../components/ui/Menu";
 import { useDeadlinePassed } from "../../lib/clock";
+import { CopyConfirmationContext, runMessageCopy } from "../../lib/copyConfirmation";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { CopyTextButton } from "./CopyTextButton";
 
@@ -54,6 +55,7 @@ export const MessageCopyMenuButton = memo(function MessageCopyMenuButton(
 function IosMessageCopyMenu(props: MessageCopyMenuButtonProps) {
   const gt = useGT();
   const m = useMessages();
+  const notifyCopied = use(CopyConfirmationContext);
   const [copiedAtMs, setCopiedAtMs] = useState<number | null>(null);
   const feedbackEnded = useDeadlinePassed(
     copiedAtMs === null ? null : copiedAtMs + COPY_FEEDBACK_DURATION_MS,
@@ -62,12 +64,18 @@ function IosMessageCopyMenu(props: MessageCopyMenuButtonProps) {
   const label = copied ? gt`Copied` : gt`Copy message`;
 
   const copy = async (text: string) => {
-    props.onBeforeCopy?.();
-    if (!(await tryCopyTextWithHaptic(text))) {
-      Dialog.alert(gt`Could not copy`, gt`Try again.`);
-      return;
-    }
-    setCopiedAtMs(Date.now());
+    await runMessageCopy({
+      text,
+      onBeforeCopy: props.onBeforeCopy,
+      tryCopy: tryCopyTextWithHaptic,
+      onCopied: () => {
+        setCopiedAtMs(Date.now());
+        notifyCopied?.();
+      },
+      onFailed: () => {
+        Dialog.alert(gt`Could not copy`, gt`Try again.`);
+      },
+    });
   };
 
   return (
