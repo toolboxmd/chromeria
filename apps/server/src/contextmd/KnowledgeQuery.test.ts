@@ -280,16 +280,22 @@ describe("W4 hook snapshots", () => {
     db.exec(`INSERT INTO ${runs} VALUES ('thread','{"id":"earlier","ordinal":1}'),('thread','{"id":"side","ordinal":2,"freshContext":true,"userMessageId":"steer"}');
  INSERT INTO ${attempts} VALUES('thread','first','earlier','n1','p',null,'completed','{"nativeThreadId":"s"}')`);
     add("history", 1, "user_message", { node: "n1", run: "earlier" });
-    add("task", 2, "user_message", {
+    const sidePrompt = (body: object) =>
+      add("task", 2, "user_message", { run: "side", status: "failed", body });
+    sidePrompt({ inputIntent: "turn_start", scheduledTaskId: "daily" });
+    add("steer", 3, "user_message", {
       run: "side",
       status: "failed",
-      body: { scheduledTaskId: "daily" },
+      body: { inputIntent: "steer" },
     });
-    add("steer", 3, "user_message", { run: "side", status: "failed" });
     add("prompt", 4);
     const before = q.capture(tool);
     expect(q.build(before).query).toBe("history\n\nprompt");
-    add("task", 2, "user_message", { run: "side", status: "failed" });
+    sidePrompt({ inputIntent: "queued_turn", scheduledTaskId: "daily" });
+    expect(q.build(q.capture(tool)).query).toBe("history\n\nprompt");
+    sidePrompt({ inputIntent: "steer", scheduledTaskId: "daily" });
+    expect(q.build(q.capture(tool)).query).toBe("prompt");
+    sidePrompt({ inputIntent: "turn_start" });
     expect(q.build(q.capture(tool)).query).toBe("prompt");
     expect(q.build(before).query).toBe("history\n\nprompt");
   });

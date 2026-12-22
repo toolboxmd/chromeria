@@ -80,7 +80,7 @@ export class KnowledgeIndex {
       if (!id) continue;
       const client = create(id);
       if (!Database.register(this.db, client)) {
-        this.lint = [...this.lint, "embedder_contract"];
+        this.#addLint("embedder_contract");
         client.close();
         continue;
       }
@@ -219,7 +219,7 @@ export class KnowledgeIndex {
         .then(
           () => {},
           () => {
-            this.lint = [...this.lint, "embedding_batch"];
+            this.#addLint("embedding_batch");
           },
         )
         .finally(() => {
@@ -257,11 +257,15 @@ export class KnowledgeIndex {
     };
   }
 
+  #addLint(reason: string) {
+    if (!this.lint.includes(reason)) this.lint = [...this.lint, reason];
+  }
+
   #safeRefresh(paths?: ReadonlySet<string>) {
     try {
       this.reconcile(paths);
     } catch {
-      this.lint = [...this.lint, "reconcile_error"];
+      this.#addLint("reconcile_error");
     }
   }
   #watch() {
@@ -294,7 +298,7 @@ export class KnowledgeIndex {
           if (!this.#closed) this.#safeRefresh();
         });
       } catch {
-        this.lint = [...this.lint, "watch_error"];
+        this.#addLint("watch_error");
       }
     }
   }
@@ -323,7 +327,7 @@ export class KnowledgeIndex {
           this.#safeRefresh(new Set());
         else this.#schedule();
       } catch {
-        this.lint = [...this.lint, "sidecar_error"];
+        this.#addLint("sidecar_error");
       }
     }, 5000).unref();
     this.#reconcile = setInterval(() => {

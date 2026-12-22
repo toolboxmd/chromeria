@@ -76,6 +76,9 @@ function metadata(header: string): Map<unknown, unknown> | null {
             return { ...tag, test: timestamp, resolve: (source: string) => new Timestamp(source) };
           if (tag.tag.endsWith(":bool"))
             return { ...tag, test: new RegExp(`^(?![YyNn]$)${tag.test.source}`, "u") };
+          // PyYAML requires a nonzero first digit for sexagesimal integers, not floats.
+          if (tag.tag.endsWith(":int") && tag.format === "TIME")
+            return { ...tag, test: /^[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+$/u };
           if (tag.tag.endsWith(":int") && !tag.format)
             return { ...tag, test: /^[-+]?(?:0|[1-9][0-9_]*)$/u };
           if (tag.tag.endsWith(":float") && tag.format === "EXP")

@@ -81,6 +81,7 @@ type Payload = {
   textOmitted?: boolean;
   nativeItemRef?: { nativeId: string };
   messageId?: string;
+  inputIntent?: string;
   scheduledTaskId?: string;
 };
 const projection = "orchestration_v2_projection_";
@@ -334,6 +335,7 @@ function contextBoundary(db: NodeSqlite.DatabaseSync, thread: string, check: Che
         runId: item.run,
         ordinal: item.ordinal,
         messageId: body.messageId,
+        inputIntent: body.inputIntent,
         scheduledTaskId: body.scheduledTaskId ?? undefined,
       } as OrchestrationV2TurnItem);
     }

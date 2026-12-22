@@ -80,6 +80,8 @@ export class Embedder {
   private readonly pin: ReturnType<typeof contract>;
   private readonly agent: NodeHttp.Agent;
   private readonly send: Transport;
+  private readonly probeAgent: NodeHttp.Agent;
+  private readonly sendProbe: Transport;
   private readonly warn: (reason: string) => void;
   private readonly base: URL;
   private reason: string | null;
@@ -112,6 +114,9 @@ export class Embedder {
     const Client = https ? NodeHttps : NodeHttp;
     this.agent = new Client.Agent({ keepAlive: true, maxSockets: 2 });
     this.send = send ?? transport(this.agent);
+    // Keep all three canaries on one socket even when queries fill the regular pool.
+    this.probeAgent = new Client.Agent({ keepAlive: true, maxSockets: 1 });
+    this.sendProbe = send ?? transport(this.probeAgent);
     this.warn = warn;
     this.pin = contract(id, config);
     this.contract_sha = this.pin?.contract_sha ?? null;
@@ -125,7 +130,7 @@ export class Embedder {
     return this.reason !== null;
   }
 
-  private async request(input: string[] | null, background = false) {
+  private async request(input: string[] | null, background = false, send = this.send) {
     const url = new URL(input ? "embeddings" : "models", this.base);
     // The 32-document background batch alone measures 217 ms, above both query ceilings.
     const timeout = background
@@ -146,7 +151,7 @@ export class Embedder {
       expired.reject(new Error("timeout"));
     }, timeout);
     try {
-      return await Promise.race([this.send(url, body, controller.signal), expired.promise]);
+      return await Promise.race([send(url, body, controller.signal), expired.promise]);
     } catch {
       throw new Error(controller.signal.aborted ? "timeout" : "connect_failed");
     } finally {
@@ -177,7 +182,7 @@ export class Embedder {
     };
     try {
       for (const { text, vector } of this.pin.canaries) {
-        const response = await this.request([text]);
+        const response = await this.request([text], false, this.sendProbe);
         if (!this.enabled || generation !== this.generation) return;
         if (response.reconnected || (previous && response.socket !== previous.socket))
           return restart();
@@ -250,6 +255,7 @@ export class Embedder {
     if (this.backoff) clearTimeout(this.backoff);
     this.backoff = null;
     this.agent.destroy();
+    this.probeAgent.destroy();
   }
 
   private async embed(input: string[], background: boolean): Promise<BatchItem[]> {

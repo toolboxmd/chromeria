@@ -187,9 +187,11 @@ it("never marks aborted or unrelated 400 batches as over-length", async () => {
   }
 });
 
-async function loopback(mode: "idle" | "replace" | "reset" | "unstable") {
+async function loopback(mode: "idle" | "replace" | "reset" | "unstable" | "concurrent") {
   const inputs: string[] = [];
   const degraded: boolean[] = [];
+  const secondQuery = Promise.withResolvers<void>();
+  const releaseQuery = Promise.withResolvers<void>();
   const closed = Promise.withResolvers<void>();
   const agent = new NodeHttp.Agent({ keepAlive: true, maxSockets: 2 });
   const server = NodeHttp.createServer((request, response) => {
@@ -216,7 +218,12 @@ async function loopback(mode: "idle" | "replace" | "reset" | "unstable") {
       const embedding =
         fixture.canaries.find((c) => c.text === text)?.vector ?? fixture.canaries[0]!.vector;
       if (mode === "idle" && inputs.length === 3) server.keepAliveTimeout = 30;
-      response.end(JSON.stringify({ data: [{ index: 0, embedding }] }));
+      const reply = () => response.end(JSON.stringify({ data: [{ index: 0, embedding }] }));
+      if (text === "first") void secondQuery.promise.then(reply);
+      else if (text === "second") {
+        secondQuery.resolve();
+        void releaseQuery.promise.then(reply);
+      } else reply();
     });
   });
   if (mode === "idle") {
@@ -233,7 +240,7 @@ async function loopback(mode: "idle" | "replace" | "reset" | "unstable") {
   const client = new Embedder(
     id,
     { ...config, url: "http://127.0.0.1:" + address.port + "/v1" },
-    transport(agent),
+    mode === "idle" ? transport(agent) : undefined,
     (reason) => warnings.push(reason),
   );
   return {
@@ -242,6 +249,7 @@ async function loopback(mode: "idle" | "replace" | "reset" | "unstable") {
     degraded,
     warnings,
     closed: closed.promise,
+    releaseQuery: releaseQuery.resolve,
     async [Symbol.asyncDispose]() {
       client.close();
       agent.destroy();
@@ -257,6 +265,22 @@ it("keeps sparse queries dense after a real HTTP keep-alive idle timeout", async
   expect(await http.client.query("after idle")).toHaveLength(config.dims);
   expect(http.inputs).toEqual([...fixture.canaries.map((c) => c.text), "after idle"]);
   expect(http.client.dense_degraded).toBe(false);
+});
+
+it("keeps the canary socket while concurrent queries fill the pool", async () => {
+  await using http = await loopback("concurrent");
+  await http.client.start();
+  // With a shared two-socket pool the second query takes C1's socket before C2.
+  const batch = http.client.batch(["doc"]);
+  const first = http.client.query("first");
+  const second = http.client.query("second");
+  const result = await batch;
+  http.releaseQuery();
+  expect(await first).toHaveLength(config.dims);
+  expect(await second).toHaveLength(config.dims);
+  expect(result[0]).toHaveLength(config.dims);
+  const trio = fixture.canaries.map((c) => c.text);
+  expect(http.inputs.filter((text) => trio.includes(text))).toEqual([...trio, ...trio, ...trio]);
 });
 
 it("restarts at C1 on socket replacement or reset mid-verification and bounds retries", async () => {

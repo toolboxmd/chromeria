@@ -2,6 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import { vi } from "vite-plus/test";
 import { expect, it } from "@effect/vitest";
 import * as NodeCryptoServices from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -235,6 +236,31 @@ it("reopens a replaced sidecar and drops stale approval without dropping the pat
   expect((await read()).asks_source).toBe("path_stale");
   index.reconcile(new Set());
   expect(await read()).toMatchObject({ asks_source: "none", score: 0 });
+});
+
+it("bounds repeated sidecar and reconcile errors until recovery", async () => {
+  using tmp = NodeFS.mkdtempDisposableSync(".poll-");
+  const root = NodeFS.realpathSync(tmp.path);
+  const cfg = { ...config(root), sources: [], active_embedder: "" };
+  vi.useFakeTimers();
+  try {
+    using index = new KnowledgeIndex(cfg, root);
+    await index.start();
+    NodeFS.symlinkSync(cfg.sidecar, cfg.sidecar);
+    vi.advanceTimersByTime(10_000);
+    NodeFS.unlinkSync(cfg.sidecar);
+    using db = new NodeSqlite.DatabaseSync(cfg.sidecar);
+    sidecar(db);
+    using lock = new NodeSqlite.DatabaseSync(cfg.index);
+    lock.exec("BEGIN IMMEDIATE");
+    vi.advanceTimersByTime(10_000);
+    expect(index.lint).toEqual(["embedder_contract", "sidecar_error", "reconcile_error"]);
+    lock.exec("ROLLBACK");
+    vi.advanceTimersByTime(5000);
+    expect(index.lint).toEqual(["embedder_contract"]);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("refreshes target aliases without changing the Markdown or mutating old snapshots", async () => {

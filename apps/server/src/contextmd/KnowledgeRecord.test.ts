@@ -29,6 +29,7 @@ it("uses separate YAML retrieval and literal card titles, and path-specific pass
 
 // Python 3.11.18, PyYAML 6.0.5: safe_load, then str (per element for lists).
 it.each([
+  ["[00:05, 0:30, -01:30, 1:30, 1:60, 09:30.5]", "00:05, 0:30, -01:30, 90, 1:60, 570.5"],
   ["2024-01-02T00:00:00Z", "2024-01-02 00:00:00+00:00"],
   ["2001-12-15 2:59:43.1 -5", "2001-12-15 02:59:43.100000-05:00"],
   ["2024-01-02T00:00:00.1234567+02:00", "2024-01-02 00:00:00.123456+02:00"],
@@ -50,6 +51,17 @@ it.each([
   const item = record(`---\ntitle: ${source}\n---\nbody`);
   assert.strictEqual(item.retrieval_title, expected);
   assert.strictEqual(item.passages[0]?.title, expected);
+});
+
+it("keeps zero-prefixed times as strings in retrieval and authored applicability", () => {
+  const item = record(`---
+title: {start: 09:00, stop: 09:30}
+applies: [deploy, 09:00]
+---
+body`);
+  assert.strictEqual(item.retrieval_title, "{'start': '09:00', 'stop': '09:30'}");
+  assert.strictEqual(item.passages[0]?.header, "deploy, 09:00");
+  assert.isTrue(item.reviewed);
 });
 
 it("requires validated authored applicability independently of literal routing cards", () => {
