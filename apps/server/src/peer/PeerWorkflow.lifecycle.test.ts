@@ -1533,6 +1533,14 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       const reset = yield* observe(resumed.cursor);
       expect(reset.snapshot.recoveryWaiting).toBe(true);
       expect(reset.result).toBeUndefined();
+      yield* b.threads.dispatch({
+        type: "thread.archive",
+        threadId: recovering,
+        commandId: CommandId.make("archive-reset"),
+      });
+      const archived = yield* observe(resumed.cursor);
+      expect(archived.result?.text).toBe("still-waiting-for-reset");
+      expect((yield* observe(archived.cursor)).result).toBeUndefined();
     }),
   ).pipe(Effect.provide(lifecycleServices)),
 );

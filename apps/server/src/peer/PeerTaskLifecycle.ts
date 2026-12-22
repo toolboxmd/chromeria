@@ -275,6 +275,7 @@ const make = Effect.gen(function* () {
         subagents: Map<string, OrchestrationV2Subagent>;
         providers: Map<string, OrchestrationV2ProviderThread>;
         retired: boolean;
+        awaitingReset: string | undefined;
       }
     >();
     // Archiving a branch removes its descendants from the live snapshot, not its history.
@@ -292,12 +293,15 @@ const make = Effect.gen(function* () {
         subagents: new Map(),
         providers: new Map(),
         retired: false,
+        awaitingReset: undefined,
       });
       for (const eventType of [
         "run.created",
         "run.updated",
         "subagent.updated",
         "provider-thread.updated",
+        "thread.metadata-updated",
+        "thread.settled",
         "thread.archived",
         "thread.unarchived",
         "thread.deleted",
@@ -341,6 +345,7 @@ const make = Effect.gen(function* () {
         if (
           progress.state !== "result_available" ||
           !progress.resultRun ||
+          thread.awaitingReset === progress.resultRun.id ||
           unfinished.has(progress.resultRun.id)
         )
           return undefined;
@@ -354,6 +359,12 @@ const make = Effect.gen(function* () {
     for (const { event, sequence } of history.sort((a, b) => a.sequence - b.sequence)) {
       const thread = state.get(event.threadId)!;
       switch (event.type) {
+        case "thread.metadata-updated":
+        case "thread.settled":
+          thread.awaitingReset = event.payload.limitRecovery?.autoResume
+            ? event.payload.limitRecovery.runId
+            : undefined;
+          break;
         case "thread.archived":
         case "thread.deleted":
         case "thread.unarchived":
