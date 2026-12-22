@@ -17,6 +17,14 @@ import { readRecoveryState } from "../prism/RecoveryHistory.ts";
 
 export const MAX_PEER_TASK_THREADS = 256;
 
+// Retrying workspace preparation reuses the run ID and cancels the previous Stop.
+export const peerStopRequests = (turnItemRunIds: ReadonlyArray<RunId>) =>
+  ({
+    turnItemTypes: ["run_interrupt_request"],
+    turnItemStatuses: ["completed"],
+    turnItemRunIds,
+  }) as const;
+
 export const remoteWork = (task: OrchestrationV2Subagent) => {
   const remote = task.remoteChild;
   if (remote === undefined) return undefined;
@@ -125,10 +133,11 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
       if (restartCutView(run, runs)?.state === "continuation_pending") return;
       if (id === root && promotion && run.status === "interrupted") {
         // A provider hook can interrupt a settled request without a user Stop.
-        const { turnItems } = yield* projections.getThreadRecords(id, ["turnItems"], {
-          turnItemTypes: ["run_interrupt_request"],
-          turnItemRunIds: [run.id],
-        });
+        const { turnItems } = yield* projections.getThreadRecords(
+          id,
+          ["turnItems"],
+          peerStopRequests([run.id]),
+        );
         if (turnItems.length > 0) return;
       }
       if (run.status === "failed" || run.status === "interrupted") {

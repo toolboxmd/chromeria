@@ -1406,51 +1406,111 @@ const failAtQuota = Effect.fnUntraced(function* (b: Node, recovering: ThreadId) 
   return { sourceRunId, resetAt };
 });
 
-it.live("a workspace retry cannot reuse the failed attempt's settlement", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const { b, childId, observe } = yield* observedJob("retry-root");
-      const setup = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs[0]!;
-      const now = yield* DateTime.now;
-      // Workspace preparation retries reuse the original run ID.
-      for (const status of ["failed", "preparing", "starting"] as const) {
-        yield* b.sink.write({
-          events: [
-            {
-              id: EventId.make("setup-" + status),
-              type: "run.updated",
+const prepareWorktree = (b: Node, threadId: ThreadId, key: string) =>
+  b.threads.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make(key),
+    messageId: MessageId.make(key),
+    threadId,
+    text: "Prepare workspace",
+    attachments: [],
+    createdBy: "user",
+    creationSource: "web",
+    dispatchMode: {
+      type: "defer_start",
+      workspaceStrategy: { type: "worktree", baseRef: "HEAD", startFromOrigin: false },
+    },
+  });
+
+it.live.each(["failed original", "stopped follow-up"])(
+  "a workspace retry cannot reuse the prior attempt (%s)",
+  (attempt) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { b, childId, observe } = yield* observedJob("retry-root");
+        let cursor = 0;
+        if (attempt === "stopped follow-up") {
+          yield* finishLifecycleRun(b, childId, "initial");
+          cursor = (yield* observe(0)).cursor;
+          yield* prepareWorktree(b, childId, "prepare-retry");
+        }
+        const setup = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+        const now = yield* DateTime.now;
+        // Workspace preparation retries reuse the original run ID.
+        if (attempt === "stopped follow-up") {
+          yield* b.threads.dispatch({
+            type: "thread.stop",
+            threadId: childId,
+            commandId: CommandId.make("stop-preparation"),
+          });
+          yield* drainStops(b);
+          for (const type of ["prepared-run.retry", "prepared-run.release"] as const) {
+            yield* b.threads.dispatch({
+              type,
               threadId: childId,
               runId: setup.id,
-              occurredAt: now,
-              payload: { ...setup, status, completedAt: status === "failed" ? now : null },
+              commandId: CommandId.make(type),
+            });
+          }
+        } else {
+          for (const status of ["failed", "preparing", "starting"] as const) {
+            yield* b.sink.write({
+              events: [
+                {
+                  id: EventId.make("setup-" + status),
+                  type: "run.updated",
+                  threadId: childId,
+                  runId: setup.id,
+                  occurredAt: now,
+                  payload: { ...setup, status, completedAt: status === "failed" ? now : null },
+                },
+              ],
+            });
+          }
+        }
+        const run = yield* activate(b, childId);
+        expect(run).toBe(setup.id);
+        const receipt = yield* nativeCall(b, childId, "delegate_task", {
+          task: "Nested work",
+          target: { providerInstanceId: instanceId, model: selection.model },
+          clientRequestId: "retry-nested",
+          purposeIntent: {
+            version: 1,
+            intent: {
+              type: "reference",
+              reference: {
+                host: "github.com",
+                repository: "example/repo",
+                kind: "issue",
+                number: 1,
+              },
             },
-          ],
+          },
         });
-      }
-      const run = yield* activate(b, childId);
-      expect(run).toBe(setup.id);
-      const receipt = yield* nativeCall(b, childId, "delegate_task", {
-        task: "Nested work",
-        target: { providerInstanceId: instanceId, model: selection.model },
-        clientRequestId: "retry-nested",
-      });
-      expect(receipt.isError, json(receipt.content)).not.toBe(true);
-      const { taskId } = yield* decodeTaskReceipt(receipt.structuredContent);
-      yield* finishLifecycleRun(b, childId, "retry-partial", "completed", "partial", run);
-      const pending = yield* observe(0);
-      expect(pending.snapshot.workState).toBe("waiting_for_children");
-      expect(pending.result).toBeUndefined();
-      const leaf = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!
-        .childThreadId!;
-      yield* finishLifecycleRun(b, leaf, "nested-done");
-      yield* nestedCompleted(b, childId, taskId);
-      yield* startDirectWork(b, childId, "read-retry");
-      const reader = yield* activate(b, childId);
-      yield* nativeCall(b, childId, "task_status", { taskId });
-      yield* finishLifecycleRun(b, childId, "retry-final", "completed", "done", reader);
-      expect((yield* observe(pending.cursor)).result?.runId).toBe(reader);
-    }),
-  ).pipe(Effect.provide(lifecycleServices)),
+        expect(receipt.isError, json(receipt.content)).not.toBe(true);
+        const { taskId } = yield* decodeTaskReceipt(receipt.structuredContent);
+        yield* finishLifecycleRun(
+          b,
+          childId,
+          "retry-partial",
+          attempt === "stopped follow-up" ? "interrupted" : "completed",
+          "partial",
+          run,
+        );
+        const pending = yield* observe(cursor, attempt === "stopped follow-up");
+        expect(pending.snapshot.workState).toBe("waiting_for_children");
+        expect(pending.result).toBeUndefined();
+        const leaf = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!
+          .childThreadId!;
+        yield* finishLifecycleRun(b, leaf, "nested-done");
+        yield* nestedCompleted(b, childId, taskId);
+        yield* startDirectWork(b, childId, "read-retry");
+        const reader = yield* activate(b, childId);
+        yield* nativeCall(b, childId, "task_status", { taskId });
+        yield* finishLifecycleRun(b, childId, "retry-final", "completed", "done", reader);
+        expect((yield* observe(pending.cursor)).result?.runId).toBe(reader);
+      }),
+    ).pipe(Effect.provide(lifecycleServices)),
 );
 
 const upgradeDestination = Effect.fnUntraced(function* (b: Node) {
@@ -1989,20 +2049,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
           const latest = yield* observe(prior.cursor);
           expect(latest.result?.runId).toBe(afterRelease);
           cursor = latest.cursor;
-          yield* b.threads.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("prepare-local"),
-            messageId: MessageId.make("prepare-local"),
-            threadId: local,
-            text: "Prepare workspace",
-            attachments: [],
-            createdBy: "user",
-            creationSource: "web",
-            dispatchMode: {
-              type: "defer_start",
-              workspaceStrategy: { type: "worktree", baseRef: "HEAD", startFromOrigin: false },
-            },
-          });
+          yield* prepareWorktree(b, local, "prepare-local");
           const setup = (yield* b.threads.getThreadRecords(local, ["runs"])).runs.at(-1)!;
           const failSetup = (key: string) =>
             b.threads.dispatch({

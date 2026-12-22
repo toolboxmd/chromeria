@@ -45,7 +45,12 @@ import { restartCutView } from "@t3tools/shared/restartCut";
 
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Events from "../orchestration-v2/EventStore.ts";
-import { MAX_PEER_TASK_THREADS, peerTaskProgress, remoteWork } from "./PeerTaskSettlements.ts";
+import {
+  MAX_PEER_TASK_THREADS,
+  peerStopRequests,
+  peerTaskProgress,
+  remoteWork,
+} from "./PeerTaskSettlements.ts";
 import { RecoveryWaitState } from "./recoveryWait.ts";
 
 export class PeerTaskLifecycle extends Context.Service<
@@ -883,15 +888,20 @@ const make = Effect.gen(function* () {
               const interrupted = rows
                 .filter((row) => row.status === "interrupted")
                 .map((row) => row.run_id);
-              if (resultRun?.status === "interrupted" && !interrupted.includes(resultRun.id))
+              if (
+                resultRun &&
+                (resultRun.status === "interrupted" || snapshot.stopExecution) &&
+                !interrupted.includes(resultRun.id)
+              )
                 interrupted.push(resultRun.id);
               const interrupts =
                 interrupted.length === 0
                   ? []
-                  : (yield* threads.getThreadRecords(pair.childThreadId, ["turnItems"], {
-                      turnItemTypes: ["run_interrupt_request"],
-                      turnItemRunIds: interrupted,
-                    })).turnItems;
+                  : (yield* threads.getThreadRecords(
+                      pair.childThreadId,
+                      ["turnItems"],
+                      peerStopRequests(interrupted),
+                    )).turnItems;
               const stoppedByRequest = (run: OrchestrationV2Run) =>
                 run.status === "interrupted" && interrupts.some((item) => item.runId === run.id);
               let stoppedFollowUp = resultRun !== undefined && stoppedByRequest(resultRun);
@@ -937,7 +947,12 @@ const make = Effect.gen(function* () {
                   if (!followUp) break;
                   // A late provider update can replace a stopped follow-up's interrupted status.
                   if (!interruptedByStop && !stoppedFollowUp) {
-                    if (!snapshot.stopExecution || !resultRun) break;
+                    if (
+                      !snapshot.stopExecution ||
+                      !resultRun ||
+                      !interrupts.some((item) => item.runId === resultRun.id)
+                    )
+                      break;
                     const stopped = yield* sql`SELECT 1 FROM orchestration_events
                       WHERE command_id=${snapshot.stopExecution.commandId} AND stream_id=${pair.childThreadId}
                       AND event_type='turn-item.updated' AND json_extract(payload_json,'$.type')='run_interrupt_request'
