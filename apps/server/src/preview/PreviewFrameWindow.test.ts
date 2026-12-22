@@ -104,3 +104,66 @@ it("a link that gets slower goes back to one frame at a time once its acks say s
   link.stream(3_000);
   expect(link.stream(120_000).mostInFlight).toBe(1);
 });
+
+it("emits delivery samples only for frames with a fresh preceding probe", () => {
+  const window = makePreviewFrameWindow();
+
+  // First frame on an idle link is preceded by a probe -> emits delivery sample.
+  expect(window.idle()).toBe(true);
+  window.sent(0, true);
+  window.sent(0, false, 120_000);
+  expect(window.acked(10)).toEqual({ kind: "probe" });
+  expect(window.acked(22)).toEqual({
+    kind: "frame",
+    delivery: { bytes: 120_000, transferMs: 12 },
+  });
+
+  // Second fast frame switches the window to pipelining (fast = true).
+  expect(window.idle()).toBe(true);
+  window.sent(33, true);
+  window.sent(33, false, 100_000);
+  expect(window.acked(43)).toEqual({ kind: "probe" });
+  expect(window.acked(53)).toEqual({
+    kind: "frame",
+    delivery: { bytes: 100_000, transferMs: 10 },
+  });
+  expect(window.fast()).toBe(true);
+
+  // In pipelined mode, the first frame after idle has a probe; a pipelined follow-up does not.
+  window.sent(66, true);
+  window.sent(66, false, 110_000);
+  window.sent(99, false, 115_000);
+  expect(window.acked(110)).toEqual({ kind: "probe" });
+  expect(window.acked(120)).toEqual({
+    kind: "frame",
+    delivery: { bytes: 110_000, transferMs: 10 },
+  });
+  expect(window.acked(150)).toEqual({ kind: "frame" });
+});
+
+it("holds additional pipelined writes when socket buffer approaches 8 MiB", () => {
+  const maxBufferBytes = 8 * 1024 * 1024;
+  const window = makePreviewFrameWindow({ maxBufferBytes });
+
+  // Warm up into fast pipelining mode.
+  for (let i = 0; i < 2; i += 1) {
+    const t = i * 50;
+    window.sent(t, true);
+    window.sent(t, false, 100_000);
+    window.acked(t + 5);
+    window.acked(t + 10);
+  }
+  expect(window.fast()).toBe(true);
+
+  // First frame on an idle link can always send.
+  expect(window.canSend(100, 0, 200_000)).toBe(true);
+  window.sent(100, true);
+  window.sent(100, false, 200_000);
+
+  // Pipelined follow-up fits when under 8 MiB, but is held when approaching 8 MiB.
+  expect(window.canSend(133, 2 * 1024 * 1024, 500_000)).toBe(true);
+  expect(window.canSend(133, maxBufferBytes - 100_000, 200_000)).toBe(false);
+
+  // Once the socket buffer drains below the threshold, pipelining resumes.
+  expect(window.canSend(140, maxBufferBytes - 300_000, 200_000)).toBe(true);
+});

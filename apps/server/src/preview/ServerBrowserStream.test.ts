@@ -597,6 +597,10 @@ it.effect("pauses, resumes and resizes frame streaming over the wire for read-on
     const pausedCalls: boolean[] = [];
     const pauseEvents = yield* Queue.unbounded<boolean>();
     const frameCaps = yield* Queue.unbounded<readonly [number, number]>();
+    const deliveries = yield* Queue.unbounded<{
+      readonly bytes: number;
+      readonly transferMs: number;
+    }>();
     const ackedFrames = yield* Queue.unbounded<number>();
     const frame = (id: number): ServerBrowser.ServerBrowserViewerOutput => ({
       _tag: "frame",
@@ -621,6 +625,9 @@ it.effect("pauses, resumes and resizes frame streaming over the wire for read-on
                 pausedCalls.push(paused);
               }).pipe(Effect.andThen(Queue.offer(pauseEvents, paused)), Effect.asVoid),
             setFrameCap: (maxWidth, maxHeight) => Queue.offer(frameCaps, [maxWidth, maxHeight]),
+            reportDelivery: (sample) => {
+              Queue.offerUnsafe(deliveries, sample);
+            },
             input: () => Effect.die("read-only viewer must not forward page input"),
             enqueueInput: () => Effect.die("read-only viewer must not forward page input"),
           };
@@ -699,6 +706,7 @@ it.effect("pauses, resumes and resizes frame streaming over the wire for read-on
     yield* Queue.offer(output, frame(2));
     yield* Effect.promise(() => nextMessage.promise);
     expect(yield* Queue.take(ackedFrames)).toBe(2);
+    expect(yield* Queue.take(deliveries)).toEqual({ bytes: 1, transferMs: expect.any(Number) });
     expect(receivedFrames).toEqual([2]);
 
     // Pausing again suppresses subsequent frames on the wire.

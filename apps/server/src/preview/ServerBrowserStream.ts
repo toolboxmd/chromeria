@@ -858,7 +858,7 @@ const makeHandler = Effect.fn("ServerBrowserStream.makeHandler")(
         // the link is done with it. One frame is on the wire and only the newest waits behind
         // it, so replies never queue behind stale images on a slow link. Only a link measured
         // as fast carries several unacked frames.
-        const window = makePreviewFrameWindow();
+        const window = makePreviewFrameWindow({ maxBufferBytes: MAX_SOCKET_BUFFER_BYTES });
         let streamPaused = paused;
         let pending: Frame | null = null;
         // Chromium's ack for each unacked frame, or null once it has been released.
@@ -880,13 +880,15 @@ const makeHandler = Effect.fn("ServerBrowserStream.makeHandler")(
         const write = (data: Uint8Array | string) => writeAll([data]);
         // Clients older servers never told this keep reconnecting to change the cap.
         yield* write(FRAME_CAP_SUPPORTED);
+        const canSendFrame = (frame: Frame, now: number) =>
+          window.canSend(now, transport.writableLength, frame.data.byteLength + 14);
         // Frames are frequent and share the session span.
         const sendFrame = Effect.fnUntraced(function* (frame: Frame, now: number) {
           // Viewers ack every binary message and cannot decode an empty one, so it paints
           // nothing and its ack times the link without an image on it.
           const probing = window.idle();
           if (probing) window.sent(now, true);
-          window.sent(now, false);
+          window.sent(now, false, frame.data.byteLength);
           // On a fast link Chromium is released at once: waiting for the viewer would cap
           // capture at the frames Chromium leaves unacked per round trip.
           const release = window.fast();
@@ -904,7 +906,7 @@ const makeHandler = Effect.fn("ServerBrowserStream.makeHandler")(
                 }
                 // A waiting frame is older, so a newer one replaces it and never follows it.
                 const superseded = pending;
-                const sending = window.canSend(now);
+                const sending = canSendFrame(output, now);
                 pending = sending ? null : output;
                 // Never sent, but Chromium still waits for its ack.
                 return Effect.andThen(
@@ -964,8 +966,13 @@ const makeHandler = Effect.fn("ServerBrowserStream.makeHandler")(
               Effect.andThen(canOperate ? viewer.enqueueInput(message) : Effect.void),
             );
           return yield* Effect.flatMap(Clock.currentTimeMillis, (now) => {
-            const ack = window.acked(now) === "frame" ? held.shift() : null;
-            const next = !streamPaused && window.canSend(now) ? pending : null;
+            const acked = window.acked(now);
+            const ack = acked?.kind === "frame" ? held.shift() : null;
+            if (acked?.kind === "frame" && acked.delivery !== undefined) {
+              viewer.reportDelivery?.(acked.delivery);
+            }
+            const next =
+              !streamPaused && pending !== null && canSendFrame(pending, now) ? pending : null;
             if (next !== null) pending = null;
             // Forked: Chromium acks are paced and must not hold up input.
             return Effect.andThen(

@@ -3,16 +3,31 @@ const STALE_AFTER_MS = 2_000;
 const FRAME_INTERVAL_MS = 33;
 const FRAMES_TO_SWITCH = 2;
 
+export interface PreviewFrameDelivery {
+  readonly bytes: number;
+  readonly transferMs: number;
+}
+
+export type PreviewFrameAck =
+  | { readonly kind: "probe" }
+  | { readonly kind: "frame"; readonly delivery?: PreviewFrameDelivery };
+
 // Whether a viewer's link is fast: it carries a frame in less time than frames arrive, so
 // several can be unacked without one waiting behind another. An empty message sent ahead of
 // a frame on an idle link returns in the link's latency; what the frame takes beyond that is
 // its transfer time. Any other link gets one frame at a time, as before this existed.
-export const makePreviewFrameWindow = () => {
+export const makePreviewFrameWindow = (options?: { readonly maxBufferBytes?: number }) => {
+  const maxBufferBytes = options?.maxBufferBytes;
   let lastAckAt = Number.NEGATIVE_INFINITY;
   let latency = Number.POSITIVE_INFINITY;
   let fast = false;
   let contrary = 0;
-  const inFlight: Array<{ readonly sentAt: number; readonly probe: boolean }> = [];
+  const inFlight: Array<{
+    readonly sentAt: number;
+    readonly probe: boolean;
+    readonly bytes?: number;
+    readonly probed?: boolean;
+  }> = [];
 
   const forgetStale = (now: number) => {
     if (now - lastAckAt <= STALE_AFTER_MS) return;
@@ -25,16 +40,25 @@ export const makePreviewFrameWindow = () => {
     /** An idle link can be measured: send an empty message and report it before the frame. */
     idle: () => inFlight.length === 0,
     fast: () => fast,
-    canSend: (now: number) => {
+    canSend: (now: number, bufferedBytes = 0, nextFrameBytes = 0) => {
       forgetStale(now);
       if (inFlight.length === 0) return true;
+      if (maxBufferBytes !== undefined && bufferedBytes + nextFrameBytes > maxBufferBytes) {
+        return false;
+      }
       return fast && inFlight.filter((sent) => !sent.probe).length < MAX_FRAMES_IN_FLIGHT;
     },
-    sent: (now: number, probe: boolean) => {
-      inFlight.push({ sentAt: now, probe });
+    sent: (now: number, probe: boolean, bytes?: number) => {
+      const probed = !probe && inFlight.length === 1 && inFlight[0]!.probe;
+      inFlight.push({
+        sentAt: now,
+        probe,
+        ...(bytes === undefined ? {} : { bytes }),
+        ...(probed ? { probed: true } : {}),
+      });
     },
     /** Which of the sent messages the viewer's ack answers. */
-    acked: (now: number) => {
+    acked: (now: number): PreviewFrameAck | undefined => {
       const acked = inFlight.shift();
       if (acked === undefined) return undefined;
       forgetStale(now);
@@ -42,9 +66,10 @@ export const makePreviewFrameWindow = () => {
       const roundTrip = now - acked.sentAt;
       if (acked.probe) {
         latency = roundTrip;
-        return "probe" as const;
+        return { kind: "probe" };
       }
-      if (!Number.isFinite(latency)) return "frame" as const;
+      if (!Number.isFinite(latency)) return { kind: "frame" };
+      const transferMs = Math.max(0, roundTrip - latency);
       // One frame does not decide: a late ack is not a slow link, and an empty message
       // whose ack was held up until its image arrived makes a slow link look fast.
       if (roundTrip - latency <= FRAME_INTERVAL_MS === fast) {
@@ -53,7 +78,10 @@ export const makePreviewFrameWindow = () => {
         fast = !fast;
         contrary = 0;
       }
-      return "frame" as const;
+      if (acked.probed && acked.bytes !== undefined && acked.bytes > 0) {
+        return { kind: "frame", delivery: { bytes: acked.bytes, transferMs } };
+      }
+      return { kind: "frame" };
     },
   };
 };

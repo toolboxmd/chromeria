@@ -1153,3 +1153,7 @@ apps/server/testkit/fixtures/opencode2_command/opencode_transcript.ndjson
 apps/server/testkit/fixtures/opencode2_nested_background/opencode_transcript.ndjson
 apps/server/testkit/fixtures/opencode2_skill/opencode_transcript.ndjson
 apps/server/src/git/GitManager.ts
+
+# Live server-browser preview stream quality (#1489)
+apps/server/src/preview/PreviewFrameWindow.test.ts
+apps/server/src/preview/PreviewFrameWindow.ts

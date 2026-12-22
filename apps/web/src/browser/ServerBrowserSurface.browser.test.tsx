@@ -208,7 +208,7 @@ describe("ServerBrowserSurface frames", () => {
       { container },
     );
     await vi.waitFor(() => expect(mocks.createClient).toHaveBeenCalledTimes(1));
-    expect(mocks.createClient.mock.calls[0]?.[0]).toMatchObject({ paused: false });
+    expect(mocks.createClient.mock.calls[0]?.[0]).toMatchObject({ paused: false, quality: 82 });
     expect(mocks.stopClient).not.toHaveBeenCalled();
 
     using _timers = fakeTimers();
