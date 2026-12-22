@@ -264,6 +264,10 @@ const CAPTCHA_CHECKBOX_LINE =
 const CAPTCHA_OPEN_CHALLENGE =
   /\biframe\s+"[^"]*(?:recaptcha challenge|main content of the hcaptcha challenge)[^"]*"[^:\n]*:|\bbutton\s+"(?:get a new challenge|get an audio challenge|get a visual challenge)"/i;
 const INLINE_SNAPSHOT_REF = /\[ref=(t3-[0-9a-z]+-[0-9a-z]+-(?:f\d+)?e\d+)\]/;
+// A site's own text captcha, such as Apple's, is an image of characters above a textbox named
+// for them. Only a main-frame ref's box is in page coordinates, so frames are left alone.
+const TEXT_CAPTCHA_INPUT =
+  /^\s*- textbox "[^"\n]*(?:captcha|characters|the (?:image|picture))[^"\n]*"[^\n]*\[ref=t3-[0-9a-z]+-[0-9a-z]+-e\d+\][^\n]*\[box=-?\d+,(-?\d+),\d+,(\d+)\]/im;
 
 interface CaptchaAction {
   readonly operation: PreviewAutomationAction;
@@ -293,6 +297,15 @@ const findCaptchaCheckbox = (
 
 const hasOpenCaptchaChallenge = (tree: string | undefined): boolean =>
   tree !== undefined && CAPTCHA_OPEN_CHALLENGE.test(tree);
+
+/** Page-side code that scrolls a text captcha's box into view; true when it scrolled. */
+const textCaptchaIntoView = (tree: string | undefined): string | undefined => {
+  const match = tree === undefined ? null : TEXT_CAPTCHA_INPUT.exec(tree);
+  if (match === null) return undefined;
+  const top = Number(match[1]);
+  const height = Number(match[2]);
+  return `(() => { if (${top} >= 0 && ${top + height} <= innerHeight) return false; scrollBy(0, ${top} - Math.max(0, (innerHeight - ${height}) / 2)); return true; })()`;
+};
 
 // A tree line's element: Playwright keeps an element's native ref (`f2e9`) across snapshots,
 // while every snapshot, navigation or frame swap re-issues the `t3-<namespace>-<generation>-`
@@ -572,7 +585,7 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
         ),
       );
   });
-  const capturePage = Effect.fn("PreviewToolkit.solveCaptcha.capturePage")(function* () {
+  const snapshotPage = Effect.fn("PreviewToolkit.solveCaptcha.snapshotPage")(function* () {
     const remaining = yield* remainingWallMs();
     if (remaining <= 0) return null;
     const snapshotResult = yield* invokeRaw<PreviewAutomationSnapshot>(
@@ -585,6 +598,22 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     const image = "data" in snapshot.screenshot ? snapshot.screenshot : undefined;
     if (image === undefined) return null;
     return { image, tree: treeOf(snapshot) };
+  });
+  // The solver sees one viewport, so a text captcha below the fold is scrolled into it first.
+  const capturePage = Effect.fn("PreviewToolkit.solveCaptcha.capturePage")(function* () {
+    const page = yield* snapshotPage();
+    const expression = textCaptchaIntoView(page?.tree);
+    if (page === null || expression === undefined) return page;
+    const remaining = yield* remainingWallMs();
+    if (remaining <= 0) return page;
+    const scrolled = yield* invokeRaw<{ readonly value?: unknown }>(
+      "evaluate",
+      { expression, world: "isolated" },
+      Math.min(SOLVE_CAPTCHA_STEP_TIMEOUT_MS, Math.max(1, remaining)),
+    ).pipe(Effect.option);
+    return scrolled._tag === "Some" && scrolled.value.value === true
+      ? ((yield* snapshotPage()) ?? page)
+      : page;
   });
   // No screenshot to encode or send to a model: for settling the page and remapping refs.
   const readTree = Effect.fn("PreviewToolkit.solveCaptcha.readTree")(function* () {
@@ -603,6 +632,7 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
   let sawUncheckedCaptchaCheckbox = false;
   let solvedKind: CaptchaWidgetKind | undefined;
   let passesRun = 0;
+  let unseen = false;
   const isCheckboxSolved = (tree: string | undefined): boolean => {
     if (!acted || !sawUncheckedCaptchaCheckbox || hasOpenCaptchaChallenge(tree)) return false;
     const checkbox = findCaptchaCheckbox(tree);
@@ -733,6 +763,7 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
       if (answer.present !== true) {
         // A model that calls a still-open challenge gone has misread it; the tree decides.
         if (acted && !challengeOpen) return solveCaptchaOutcome(true, false, solvedKind, undefined);
+        unseen = !acted;
         break;
       }
       plan = captchaPlan(answer);
@@ -786,7 +817,10 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     false,
     yield* reveal(),
     undefined,
-    actionFailure ?? `The widget survived ${passesRun} passes.`,
+    actionFailure ??
+      (unseen
+        ? "The solver saw no captcha widget in the page capture."
+        : `The widget survived ${passesRun} passes.`),
   );
 });
 
