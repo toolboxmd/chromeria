@@ -854,7 +854,7 @@ const make = Effect.gen(function* () {
               const stoppedByRequest = (run: OrchestrationV2Run) =>
                 run.status === "interrupted" && interrupts.some((item) => item.runId === run.id);
               const predecessors = new Set(child.runs.map((run) => run.restartContinuationOfRunId));
-              let publishStoppedRun =
+              let stoppedFollowUp =
                 resultRun !== undefined && resultRun.ordinal > 1 && stoppedByRequest(resultRun);
               let cursor = operation.after;
               let result: PeerTaskResult | undefined;
@@ -891,29 +891,27 @@ const make = Effect.gen(function* () {
                   restartCutView(run, child.runs)?.state === "continuation_pending"
                 )
                   break;
-                // Until settlement a rollback can still make an earlier run the result.
-                // Stop disposes the wake but records its target while descendants wind down.
-                // A later receipt closes the preceding work even if a new turn is already active.
+                // A later receipt closes preceding work even if a new turn is already active.
                 const closed =
                   snapshot.workState === "result_available" ||
                   (row.settled_through !== null && row.sequence <= row.settled_through);
                 const interruptedByStop = stoppedByRequest(run);
-                if (!row.settled && !((run.ordinal > 1 || closed) && interruptedByStop)) {
-                  // A later Stop cannot advance the cursor past a held interruption.
-                  if (interruptedByStop && run.id !== resultRun?.id) break;
-                  if (!closed && !publishStoppedRun) {
-                    if (snapshot.stopExecution === undefined || resultRun === undefined) break;
+                if (!closed) {
+                  if (run.ordinal === 1) break;
+                  // A late provider update can replace a stopped follow-up's interrupted status.
+                  if (!interruptedByStop && !stoppedFollowUp) {
+                    if (!snapshot.stopExecution || !resultRun || resultRun.ordinal === 1) break;
                     const stopped = yield* sql`SELECT 1 FROM orchestration_events
                       WHERE command_id=${snapshot.stopExecution.commandId} AND stream_id=${pair.childThreadId}
                       AND event_type='turn-item.updated' AND json_extract(payload_json,'$.type')='run_interrupt_request'
                       AND json_extract(payload_json,'$.runId')=${resultRun.id} LIMIT 1`;
                     if (stopped.length === 0) break;
-                    publishStoppedRun = true;
+                    stoppedFollowUp = true;
                   }
-                  if (run.id !== resultRun?.id && !(row.legacy && closed)) {
-                    cursor = row.sequence;
-                    continue;
-                  }
+                }
+                if (!row.settled && !interruptedByStop && !row.legacy && run.id !== resultRun?.id) {
+                  cursor = row.sequence;
+                  continue;
                 }
                 const stored = yield* events
                   .read({
