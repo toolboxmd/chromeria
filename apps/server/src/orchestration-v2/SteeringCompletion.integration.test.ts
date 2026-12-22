@@ -85,6 +85,31 @@ const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "test-model" };
 
+function assistantReplyEvent(
+  turn: ProviderAdapter.ProviderAdapterTurnInput,
+  eventDriver: ProviderDriverKind,
+  occurredAt: DateTime.Utc,
+): ProviderAdapter.ProviderAdapterEvent {
+  return {
+    type: "message.updated",
+    driver: eventDriver,
+    message: {
+      id: MessageId.make(`reply:${turn.attemptId}`),
+      threadId: turn.threadId,
+      runId: turn.runId,
+      nodeId: turn.rootNodeId,
+      role: "assistant",
+      text: "Done.",
+      attachments: [],
+      streaming: false,
+      createdBy: "agent",
+      creationSource: "provider",
+      createdAt: occurredAt,
+      updatedAt: occurredAt,
+    },
+  };
+}
+
 it.effect.each(
   (
     [
@@ -168,6 +193,7 @@ it.effect.each(
               startTurn: (turn) =>
                 Effect.gen(function* () {
                   started.push(turn);
+                  yield* Queue.offer(events, assistantReplyEvent(turn, driver, now));
                   yield* Queue.offer(events, {
                     type: "provider_turn.updated",
                     driver,
@@ -641,6 +667,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
         const startTurn = (turn: ProviderAdapter.ProviderAdapterTurnInput) =>
           Effect.gen(function* () {
             started.push(turn);
+            yield* Queue.offer(events, assistantReplyEvent(turn, driver, now));
             yield* turnUpdated(turn, "running");
           });
         return {
