@@ -198,7 +198,7 @@ describe("Library sources and cache", () => {
       Effect.provide(Layer.merge(NodeServices.layer, NodeCryptoServices.layer)),
     ),
   );
-  it.effect("refreshes a file alias's bytes when size and mtime stay equal", () =>
+  it.effect("refreshes external aliases and owner commits without a Library event", () =>
     Effect.gen(function* () {
       const d = temp(),
         lib = NodePath.join(d, "library"),
@@ -209,21 +209,39 @@ describe("Library sources and cache", () => {
       const a = NodePath.join(records, "a.md"),
         b = NodePath.join(records, "b.md"),
         alias = NodePath.join(lib, "alias.md");
-      NodeFS.writeFileSync(a, "---\ncommand: x\n---\nBody.");
-      NodeFS.writeFileSync(b, "---\ncommand: y\n---\nBody.");
+      const branch = NodePath.join(d, ".git", "refs", "heads", "main");
+      NodeFS.mkdirSync(NodePath.dirname(branch), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(d, ".git", "HEAD"), "ref: refs/heads/main\n");
+      NodeFS.writeFileSync(branch, "a".repeat(40));
+      NodeFS.writeFileSync(a, "---\ncommand: x\n---\nOld.");
+      NodeFS.writeFileSync(b, "---\ncommand: y\n---\nNew.");
       for (const file of [a, b]) NodeFS.utimesSync(file, 1_700_000_000, 1_700_000_000);
-      NodeFS.symlinkSync(a, alias);
+      const current = NodePath.join(records, "current");
+      NodeFS.symlinkSync(a, current);
+      NodeFS.symlinkSync(current, alias);
       const cache: Store.ParseCache = new Map();
-      const before = (yield* Store.load([lib], cache)).entries[0]!;
+      const initial = yield* Store.load([lib], cache);
+      assert.strictEqual(initial.owners[lib], "a".repeat(40));
+      const before = initial.entries[0]!;
+      assert.strictEqual(before.self, a);
       assert.strictEqual(before.id, "alias");
       assert.deepStrictEqual(before.commands, [["x"]]);
-      NodeFS.unlinkSync(alias);
-      NodeFS.symlinkSync(b, alias);
-      const after = (yield* Store.load([lib], cache)).entries[0]!;
+      NodeFS.unlinkSync(current);
+      NodeFS.symlinkSync(b, current);
+      NodeFS.writeFileSync(branch, "b".repeat(40));
+      const refresh = { names: initial.names, dirty: new Map() };
+      const updated = yield* Store.load([lib], cache, refresh);
+      const after = updated.entries[0]!;
+      assert.strictEqual(after.text, "New.");
+      assert.strictEqual(updated.owners[lib], "b".repeat(40));
       assert.strictEqual(after.id, "alias");
       assert.deepStrictEqual(after.commands, [["y"]]);
       assert.notStrictEqual(after.version, before.version);
       assert.strictEqual(after.self, b);
+      NodeFS.renameSync(a, b);
+      const replaced = yield* Store.load([lib], cache, refresh);
+      assert.strictEqual(replaced.entries[0]?.text, "Old.");
+      assert.strictEqual(replaced.entries[0]?.self, b);
       NodeFS.unlinkSync(alias);
       yield* Store.load([lib], cache);
       assert.strictEqual(cache.size, 0);
