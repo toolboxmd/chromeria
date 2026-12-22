@@ -477,10 +477,26 @@ describe("preview stream control", () => {
       socket.dispatchEvent(Object.assign(new Event("close"), { code: 1012 }));
       vi.advanceTimersByTime(500);
       const params = new URL(FakeSocket.current.url).searchParams;
-      expect([params.get("maxWidth"), params.get("maxHeight")]).toEqual(["1600", "1200"]);
+      expect([params.get("maxWidth"), params.get("maxHeight"), params.get("quality")]).toEqual([
+        "1600",
+        "1200",
+        null,
+      ]);
       // Support is per connection.
       expect(client.setFrameCap(1800, 1300)).toBe(false);
       client.stop();
+
+      const customQuality = createPreviewStreamClient(
+        { ...target, quality: 82 },
+        {
+          onFrame: vi.fn(),
+          onViewport: vi.fn(),
+          onConnectedChange: vi.fn(),
+          onUnauthorized: vi.fn(),
+        },
+      );
+      expect(new URL(FakeSocket.current.url).searchParams.get("quality")).toBe("82");
+      customQuality.stop();
     } finally {
       vi.useRealTimers();
     }

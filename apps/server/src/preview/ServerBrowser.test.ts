@@ -1323,11 +1323,17 @@ it.effect("sends a settle still when a duplicate frame overlaps an in-flight fra
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
 
-      // Frame 1 stays unacked, so Chromium may drop the changed frame after the duplicate.
+      // Frame 1 stays unacked when Frame 2 arrives, so Chromium may drop the changed frame after the duplicate.
       const green = Buffer.from("green").toString("base64");
       session.emit("Page.screencastFrame", { data: green, sessionId: 1, metadata: {} });
+      const first = yield* Stream.fromQueue(viewer.output).pipe(
+        Stream.filter((entry) => entry._tag === "frame"),
+        Stream.runHead,
+      );
       session.emit("Page.screencastFrame", { data: green, sessionId: 2, metadata: {} });
-      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(205));
+      // Release Frame 1 after the overlap so settle can run once nothing is in flight.
+      if (Option.isSome(first)) yield* Effect.forkScoped(first.value.ack);
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(250));
 
       expect(session.send.mock.calls.some(([method]) => method === "Page.captureScreenshot")).toBe(
         true,
@@ -1399,58 +1405,7 @@ it.effect("caps oversized viewer stills to the viewer's negotiated bounds withou
   ).pipe(Effect.provide(layer)),
 );
 
-it.effect(
-  "downscales sustained non-scroll high-FPS motion and restores crisp quality on settle",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { browser, tabId } = yield* ready;
-        const viewer = yield* browser.attachViewer(viewerInput(tabId, false));
-        const session = contexts[0]!.sessions.at(-1)!;
-        yield* Stream.fromQueue(viewer.output).pipe(
-          Stream.filter((item) => item._tag === "frame"),
-          Stream.runHead,
-        );
-        session.send.mockClear();
-        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-        yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
-
-        for (const sessionId of [1, 2, 3, 4]) {
-          session.emit("Page.screencastFrame", {
-            data: Buffer.from(`anim-${sessionId}`).toString("base64"),
-            sessionId,
-            metadata: {},
-          });
-          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(33));
-        }
-
-        const screencastCalls = () =>
-          session.send.mock.calls
-            .filter(([method]) => method === "Page.startScreencast")
-            .map(([, params]) => params);
-        expect(screencastCalls()).toContainEqual({
-          format: "jpeg",
-          quality: 50,
-          maxWidth: 640,
-          maxHeight: 400,
-        });
-
-        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(205));
-        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(1));
-        expect(screencastCalls().at(-1)).toEqual({
-          format: "jpeg",
-          quality: 70,
-          maxWidth: 1280,
-          maxHeight: 800,
-        });
-        expect(
-          session.send.mock.calls.some(([method]) => method === "Page.captureScreenshot"),
-        ).toBe(true);
-      }),
-    ).pipe(Effect.provide(layer)),
-);
-
-it.effect("pushes a crisp still when motion exits on slowdown and the page goes idle", () =>
+it.effect("keeps full scale during sustained high-FPS motion on healthy or unknown links", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { browser, tabId } = yield* ready;
@@ -1465,9 +1420,13 @@ it.effect("pushes a crisp still when motion exits on slowdown and the page goes 
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
 
-      const emitAndAck = Effect.fnUntraced(function* (sessionId: number, advanceMs: number) {
+      const emitAndAck = Effect.fnUntraced(function* (
+        sessionId: number,
+        bytes: number,
+        transferMs?: number,
+      ) {
         session.emit("Page.screencastFrame", {
-          data: Buffer.from(`slowdown-${sessionId}`).toString("base64"),
+          data: Buffer.alloc(bytes, sessionId).toString("base64"),
           sessionId,
           metadata: {},
         });
@@ -1476,44 +1435,236 @@ it.effect("pushes a crisp still when motion exits on slowdown and the page goes 
           Stream.runHead,
         );
         if (Option.isSome(item)) yield* Effect.forkScoped(item.value.ack);
-        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(advanceMs));
+        if (transferMs !== undefined) viewer.reportDelivery?.({ bytes, transferMs });
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(33));
       });
 
-      // Enter downscaled motion with zero frames in flight so mayHaveDropped stays false.
-      yield* emitAndAck(1, 35);
-      yield* emitAndAck(2, 35);
-      yield* emitAndAck(3, 190);
-      yield* emitAndAck(4, 190);
+      // Unknown link (no delivery samples) during sustained motion: never downscales.
+      for (const sessionId of [1, 2, 3, 4, 5, 6]) {
+        yield* emitAndAck(sessionId, 150_000);
+      }
+      // Healthy 50-100 Mbps link (150 KB in 12-24 ms): never downscales.
+      for (const sessionId of [7, 8, 9, 10, 11, 12]) {
+        yield* emitAndAck(sessionId, 150_000, 18);
+      }
+
       const screencastCalls = () =>
         session.send.mock.calls
           .filter(([method]) => method === "Page.startScreencast")
           .map(([, params]) => params);
-      expect(screencastCalls()).toContainEqual({
-        format: "jpeg",
-        quality: 50,
-        maxWidth: 640,
-        maxHeight: 400,
-      });
+      expect(screencastCalls()).toEqual([]);
 
-      // Frame 5 arrives as motion slows (<= 2 frames in window), restoring scale=1 while still delivering a 0.5x frame.
-      yield* emitAndAck(5, 1);
-      expect(screencastCalls().at(-1)).toEqual({
-        format: "jpeg",
-        quality: 70,
-        maxWidth: 1280,
-        maxHeight: 800,
-      });
+      // Settling after healthy motion does not trigger a redundant still.
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(205));
       expect(session.send.mock.calls.some(([method]) => method === "Page.captureScreenshot")).toBe(
         false,
       );
-
-      // Page goes idle after frame 5: settle must still capture a crisp still.
-      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(205));
-      expect(session.send.mock.calls.some(([method]) => method === "Page.captureScreenshot")).toBe(
-        true,
-      );
     }),
   ).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "downscales on a 5 Mbps link, prevents 15-25 Mbps oscillation, and recovers cleanly",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { browser, tabId } = yield* ready;
+        const viewer = yield* browser.attachViewer(viewerInput(tabId, false));
+        const session = contexts[0]!.sessions.at(-1)!;
+        yield* Stream.fromQueue(viewer.output).pipe(
+          Stream.filter((item) => item._tag === "frame"),
+          Stream.runHead,
+        );
+        yield* Queue.clear(viewer.output);
+        session.send.mockClear();
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
+
+        const screencastCalls = () =>
+          session.send.mock.calls
+            .filter(([method]) => method === "Page.startScreencast")
+            .map(([, params]) => params);
+
+        const emitAndAck = Effect.fnUntraced(function* (
+          sessionId: number,
+          bytes: number,
+          transferMs: number,
+          advanceMs: number,
+        ) {
+          session.emit("Page.screencastFrame", {
+            data: Buffer.alloc(bytes, sessionId).toString("base64"),
+            sessionId,
+            metadata: {},
+          });
+          const item = yield* Stream.fromQueue(viewer.output).pipe(
+            Stream.filter((entry) => entry._tag === "frame"),
+            Stream.runHead,
+          );
+          if (Option.isSome(item)) yield* Effect.forkScoped(item.value.ack);
+          viewer.reportDelivery?.({ bytes, transferMs });
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(advanceMs));
+        });
+
+        // 5 Mbps link with 150 KB full-res frames (~240 ms > 175 ms): 3 consecutive slow frames enter 0.5x/Q50.
+        expect(viewer.isDownscaled?.()).toBe(false);
+        yield* emitAndAck(1, 150_000, 240, 40);
+        yield* emitAndAck(2, 150_000, 240, 40);
+        expect(screencastCalls()).toEqual([]);
+        yield* emitAndAck(3, 150_000, 240, 40);
+        expect(viewer.isDownscaled?.()).toBe(true);
+        expect(screencastCalls()).toEqual([
+          { format: "jpeg", quality: 50, maxWidth: 640, maxHeight: 400 },
+        ]);
+
+        // Link improves (< 100 ms predictedFullMs), but minimum 2 s dwell has not elapsed yet.
+        for (let i = 4; i <= 8; i += 1) {
+          yield* emitAndAck(i, 30_000, 12, 100);
+        }
+        expect(viewer.isDownscaled?.()).toBe(true);
+        expect(screencastCalls()).toHaveLength(1);
+
+        // Advance past the 2 s dwell while still in motion so anti-oscillation and resize
+        // assertions below are not masked by the dwell timer.
+        for (let i = 9; i <= 20; i += 1) {
+          yield* emitAndAck(i, 30_000, 48, 150);
+        }
+        expect(viewer.isDownscaled?.()).toBe(true);
+        expect(screencastCalls()).toHaveLength(1);
+
+        // Width-only resize while downscaled preserves fullFrameSamples (neither clearing nor
+        // inflating by cap area): 5 Mbps 0.5x frames stay downscaled, and 15-25 Mbps frames
+        // (30 KB in 24 ms => predictedFullMs = 120 ms >= 100 ms) do not oscillate back to 1.0x.
+        yield* viewer.setFrameCap(2560, 800);
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(1));
+        yield* Queue.clear(viewer.output);
+        const callsAfterResize = screencastCalls().length;
+        for (let i = 21; i <= 25; i += 1) {
+          yield* emitAndAck(i, 30_000, 48, 100);
+        }
+        for (let i = 26; i <= 30; i += 1) {
+          yield* emitAndAck(i, 30_000, 24, 100);
+        }
+        expect(viewer.isDownscaled?.()).toBe(true);
+        expect(screencastCalls()).toHaveLength(callsAfterResize);
+
+        // Past the 2 s dwell, 5 consecutive fast samples (< 100 ms predictedFullMs) recover to 1.0x
+        // even after the width-only resize (no cap-area inflation blocking recovery).
+        for (let i = 31; i <= 35; i += 1) {
+          yield* emitAndAck(i, 30_000, 12, 100);
+        }
+        expect(viewer.isDownscaled?.()).toBe(false);
+        expect(screencastCalls().at(-1)).toEqual({
+          format: "jpeg",
+          quality: 70,
+          maxWidth: 2560,
+          maxHeight: 800,
+        });
+        const capturesBeforeSettle = session.send.mock.calls.filter(
+          ([method]) => method === "Page.captureScreenshot",
+        ).length;
+
+        // Page goes idle after recovery: settle captures a crisp still.
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(205));
+        expect(
+          session.send.mock.calls.filter(([method]) => method === "Page.captureScreenshot").length,
+        ).toBeGreaterThan(capturesBeforeSettle);
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "resets slow streak across idle pauses and holds settle while frames remain in flight",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { browser, tabId } = yield* ready;
+        const viewer = yield* browser.attachViewer(viewerInput(tabId, false));
+        const session = contexts[0]!.sessions.at(-1)!;
+        yield* Stream.fromQueue(viewer.output).pipe(
+          Stream.filter((item) => item._tag === "frame"),
+          Stream.runHead,
+        );
+        yield* Queue.clear(viewer.output);
+        session.send.mockClear();
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
+
+        const screencastCalls = () =>
+          session.send.mock.calls
+            .filter(([method]) => method === "Page.startScreencast")
+            .map(([, params]) => params);
+
+        const emitFrame = Effect.fnUntraced(function* (sessionId: number, bytes: number) {
+          session.emit("Page.screencastFrame", {
+            data: Buffer.alloc(bytes, sessionId).toString("base64"),
+            sessionId,
+            metadata: {},
+          });
+          return yield* Stream.fromQueue(viewer.output).pipe(
+            Stream.filter((entry) => entry._tag === "frame"),
+            Stream.runHead,
+          );
+        });
+
+        // Idle-then-burst: 2 slow frames, then an idle settle, then 1 slow frame must NOT downscale.
+        for (const sessionId of [1, 2]) {
+          const item = yield* emitFrame(sessionId, 150_000);
+          if (Option.isSome(item)) yield* Effect.forkScoped(item.value.ack);
+          viewer.reportDelivery?.({ bytes: 150_000, transferMs: 240 });
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(40));
+        }
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(205));
+        const afterIdle = yield* emitFrame(3, 150_000);
+        if (Option.isSome(afterIdle)) yield* Effect.forkScoped(afterIdle.value.ack);
+        viewer.reportDelivery?.({ bytes: 150_000, transferMs: 240 });
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(40));
+        expect(screencastCalls()).toEqual([]);
+
+        // Stale delivery (null) between slow frames resets the slow streak.
+        const slowBeforeStale = yield* emitFrame(30, 150_000);
+        if (Option.isSome(slowBeforeStale)) yield* Effect.forkScoped(slowBeforeStale.value.ack);
+        viewer.reportDelivery?.({ bytes: 150_000, transferMs: 240 });
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(40));
+        viewer.reportDelivery?.(null);
+        const slowAfterStale = yield* emitFrame(31, 150_000);
+        if (Option.isSome(slowAfterStale)) yield* Effect.forkScoped(slowAfterStale.value.ack);
+        viewer.reportDelivery?.({ bytes: 150_000, transferMs: 240 });
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(40));
+        expect(screencastCalls()).toEqual([]);
+
+        // Desktop settle guard: trigger downscale, then hold an unacked frame in flight > 200 ms.
+        for (const sessionId of [4, 5]) {
+          const item = yield* emitFrame(sessionId, 150_000);
+          if (Option.isSome(item)) yield* Effect.forkScoped(item.value.ack);
+          viewer.reportDelivery?.({ bytes: 150_000, transferMs: 240 });
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(40));
+        }
+        expect(screencastCalls()).toEqual([
+          { format: "jpeg", quality: 50, maxWidth: 640, maxHeight: 400 },
+        ]);
+
+        // Emit frame 6 without acking it so framesInFlight stays > 0 past SCREENCAST_SETTLE_MS.
+        const heldFrame = yield* emitFrame(6, 30_000);
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(450));
+        expect(screencastCalls()).toHaveLength(1);
+        expect(
+          session.send.mock.calls.some(([method]) => method === "Page.captureScreenshot"),
+        ).toBe(false);
+
+        // Once acked and idle for 200 ms, settle fires, restores scale=1, and pushes a crisp still.
+        if (Option.isSome(heldFrame)) yield* Effect.forkScoped(heldFrame.value.ack);
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(250));
+        expect(screencastCalls().at(-1)).toEqual({
+          format: "jpeg",
+          quality: 70,
+          maxWidth: 1280,
+          maxHeight: 800,
+        });
+        expect(
+          session.send.mock.calls.some(([method]) => method === "Page.captureScreenshot"),
+        ).toBe(true);
+      }),
+    ).pipe(Effect.provide(layer)),
 );
 
 it.effect("falls back to the unshrunk still when isolated-world shrinking stalls", () =>
@@ -2183,9 +2334,11 @@ it.effect.each(["before-settle", "after-settle"] as const)(
           return item;
         });
 
-        // 4 rapid frames enter motion mode so settle will capture a crisp still.
-        for (let id = 1; id <= 4; id += 1) {
-          yield* emitAndAck(id, `motion-${id}`);
+        // 3 consecutive slow frames enter downscaled motion so settle will capture a crisp still.
+        for (let id = 1; id <= 3; id += 1) {
+          const label = `motion-${id}`;
+          yield* emitAndAck(id, label);
+          viewer.reportDelivery?.({ bytes: Buffer.byteLength(label), transferMs: 240 });
         }
         // Settle timer fires and begins the first crisp-recovery capture (blocked in shrink).
         yield* Effect.promise(() => vi.advanceTimersByTimeAsync(205));

@@ -562,6 +562,7 @@ export function ServerBrowserSurface(props: {
         ...(props.resource === undefined ? {} : { resource: props.resource }),
         maxWidth: cap.width,
         maxHeight: cap.height,
+        quality: 82,
         paused: getDocumentHidden(),
       },
       {
