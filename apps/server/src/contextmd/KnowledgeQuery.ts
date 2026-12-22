@@ -133,7 +133,6 @@ function statement(db: NodeSqlite.DatabaseSync, sql: string) {
   return stmt;
 }
 
-const prepared = new WeakSet<NodeSqlite.DatabaseSync>();
 const fresh = "json_valid(payload_json) AND json_extract(payload_json,'$.freshContext') = 1";
 
 const messageTypes = "type IN ('user_message','assistant_message')";
@@ -151,26 +150,19 @@ const boundaryColumns = `json_extract(payload_json,'$.status') status,
 const prompt = `type='user_message' AND json_valid(payload_json)
   AND json_extract(payload_json,'$.inputIntent') IN ('turn_start','queued_turn')`;
 const scheduled = "json_extract(payload_json,'$.scheduledTaskId') IS NOT NULL";
-const packedAttempt = `json_object('id',attempt_id,'run',run_id,'root',root_node_id,
-  'provider',provider_thread_id,'turn',provider_turn_id,'session',json_extract(payload_json,'$.nativeThreadId'))`;
-const packedTurn = `json_object('id',provider_turn_id,'attempt',run_attempt_id,'node',node_id,
-  'provider',provider_thread_id,'session',json_extract(payload_json,'$.nativeThreadRef.nativeId'))`;
-const packedEvent = `json_object('id',json_extract(payload_json,'$.id'),
-  'nativeThreadId',json_extract(payload_json,'$.nativeThreadId'))`;
+const packedAttempt = `json_array(attempt_id,run_id,root_node_id,provider_thread_id,provider_turn_id,
+  json_extract(payload_json,'$.nativeThreadId'))`;
+const packedTurn = `json_array(provider_turn_id,run_attempt_id,node_id,provider_thread_id,
+  json_extract(payload_json,'$.nativeThreadRef.nativeId'))`;
 const attemptEvents = `aggregate_kind='thread' AND ${changes} AND json_valid(payload_json)`;
 
 // A per-row group_concat alone exceeds the hook budget at 20k messages.
-// Keep full 32-ordinal blocks in a clustered index, updated transactionally
-// from the same covering index used for the two partial blocks at capture.
-const messageRange = "AND thread_id=? AND ordinal>=? AND ordinal<?";
-function ownerGroups(range: string) {
-  return `SELECT thread_id,ordinal >> 5 block,json_array(json_group_array(turn_item_id),${ownerColumns}) packet
-    FROM ${items} INDEXED BY contextmd_message_range WHERE ${messageTypes} ${range}
-    GROUP BY thread_id,ordinal >> 5,${ownerColumns}`;
-}
+// Keep 32-ordinal blocks in a clustered index, updated transactionally.
 function blockRows(range: string) {
   return `INSERT INTO contextmd_owner_blocks SELECT thread_id,block,group_concat(packet)
-    FROM (${ownerGroups(range)}) GROUP BY thread_id,block;`;
+    FROM (SELECT thread_id,ordinal >> 5 block,json_array(json_group_array(turn_item_id),${ownerColumns}) packet
+      FROM ${items} INDEXED BY contextmd_message_range WHERE ${messageTypes} ${range}
+      GROUP BY thread_id,ordinal >> 5,${ownerColumns}) GROUP BY thread_id,block;`;
 }
 function refreshBlock(row: "new" | "old") {
   const range = `AND thread_id=${row}.thread_id AND ordinal BETWEEN (${row}.ordinal & ~31) AND (${row}.ordinal | 31)`;
@@ -179,20 +171,25 @@ function refreshBlock(row: "new" | "old") {
 }
 
 function prepareOwnerBlocks(db: NodeSqlite.DatabaseSync) {
-  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='contextmd_owner_blocks'").get()) return;
   db.exec("SAVEPOINT contextmd_owners");
   try {
+    const complete = db
+      .prepare(`SELECT count(*) FROM sqlite_schema
+      WHERE (type='table' AND name='contextmd_owner_blocks') OR (type='trigger' AND tbl_name='${items}'
+        AND name IN ('contextmd_owner_insert','contextmd_owner_delete','contextmd_owner_update'))
+      HAVING count(*)=4`)
+      .get();
     db.exec(`
-      CREATE TABLE contextmd_owner_blocks (
+      CREATE TABLE IF NOT EXISTS contextmd_owner_blocks (
         thread_id TEXT NOT NULL, block INTEGER NOT NULL, ledger TEXT NOT NULL,
         PRIMARY KEY(thread_id,block)
       ) WITHOUT ROWID;
-      ${blockRows("")}
-      CREATE TRIGGER contextmd_owner_insert AFTER INSERT ON ${items} WHEN new.${messageTypes}
+      ${complete ? "" : `DELETE FROM contextmd_owner_blocks; ${blockRows("")}`}
+      CREATE TRIGGER IF NOT EXISTS contextmd_owner_insert AFTER INSERT ON ${items} WHEN new.${messageTypes}
         BEGIN ${refreshBlock("new")} END;
-      CREATE TRIGGER contextmd_owner_delete AFTER DELETE ON ${items} WHEN old.${messageTypes}
+      CREATE TRIGGER IF NOT EXISTS contextmd_owner_delete AFTER DELETE ON ${items} WHEN old.${messageTypes}
         BEGIN ${refreshBlock("old")} END;
-      CREATE TRIGGER contextmd_owner_update AFTER UPDATE ON ${items}
+      CREATE TRIGGER IF NOT EXISTS contextmd_owner_update AFTER UPDATE ON ${items}
         WHEN (old.${messageTypes} OR new.${messageTypes}) AND
           (old.thread_id,old.ordinal,old.type,old.turn_item_id,old.run_id,old.node_id,old.provider_thread_id,old.provider_turn_id)
           IS NOT (new.thread_id,new.ordinal,new.type,new.turn_item_id,new.run_id,new.node_id,new.provider_thread_id,new.provider_turn_id)
@@ -207,7 +204,6 @@ function prepareOwnerBlocks(db: NodeSqlite.DatabaseSync) {
 }
 
 export function prepareKnowledgeQueryIndexes(db: NodeSqlite.DatabaseSync) {
-  if (prepared.has(db)) return;
   try {
     db.exec(`
     CREATE INDEX IF NOT EXISTS contextmd_tool_anchor ON ${items}(
@@ -221,10 +217,11 @@ export function prepareKnowledgeQueryIndexes(db: NodeSqlite.DatabaseSync) {
     CREATE INDEX IF NOT EXISTS orchestration_v2_projection_run_attempts_native_idx
       ON ${attempts}(json_extract(payload_json,'$.nativeThreadId'), status)
       WHERE json_valid(payload_json);
-    CREATE INDEX IF NOT EXISTS contextmd_attempt_pack ON ${attempts}(thread_id,${packedAttempt});
-    CREATE INDEX IF NOT EXISTS contextmd_turn_pack ON ${projection}provider_turns(thread_id,${packedTurn});
-    CREATE INDEX IF NOT EXISTS contextmd_event_pack ON orchestration_events(stream_id,${packedEvent})
-      WHERE ${attemptEvents};
+    CREATE INDEX IF NOT EXISTS contextmd_attempt_tuple ON ${attempts}(thread_id,${packedAttempt});
+    CREATE INDEX IF NOT EXISTS contextmd_turn_tuple ON ${projection}provider_turns(thread_id,${packedTurn});
+    CREATE INDEX IF NOT EXISTS idx_orch_events_stream_sequence
+      ON orchestration_events(aggregate_kind,stream_id,sequence);
+    CREATE INDEX IF NOT EXISTS contextmd_visible_runs ON ${projection}runs(thread_id,ordinal,run_id);
     CREATE INDEX IF NOT EXISTS contextmd_root_owner ON ${attempts}(
       thread_id,run_id,root_node_id,provider_thread_id,attempt_id,json_extract(payload_json,'$.nativeThreadId'));
     CREATE INDEX IF NOT EXISTS contextmd_attempt_owner ON ${attempts}(
@@ -251,7 +248,6 @@ export function prepareKnowledgeQueryIndexes(db: NodeSqlite.DatabaseSync) {
     if (!(error && typeof error === "object" && "errcode" in error && error.errcode === 8))
       throw error;
   }
-  prepared.add(db);
 }
 
 type Check = () => void;
@@ -290,28 +286,32 @@ function pack(db: NodeSqlite.DatabaseSync, sql: string, thread: string) {
   return String(statement(db, sql).get(thread)?.ledger ?? "");
 }
 
+// Only the event log is append-only. Mutable projection identities must be
+// copied in this transaction even if they are outside the current item window.
 function freezeHistory(db: NodeSqlite.DatabaseSync, thread: string) {
   return {
-    maxRunOrdinal: Number(
-      statement(db, `SELECT MAX(ordinal) last FROM ${projection}runs WHERE thread_id=?`).get(thread)
-        ?.last,
+    maxEventSequence: Number(
+      statement(
+        db,
+        `SELECT COALESCE(MAX(sequence),0) last FROM orchestration_events
+        INDEXED BY idx_orch_events_stream_sequence WHERE aggregate_kind='thread' AND stream_id=?`,
+      ).get(thread)?.last,
     ),
     attempts: pack(
       db,
       `SELECT group_concat(${packedAttempt}) ledger FROM ${attempts}
-      INDEXED BY contextmd_attempt_pack WHERE thread_id=?`,
+      INDEXED BY contextmd_attempt_tuple WHERE thread_id=?`,
       thread,
     ),
     turns: pack(
       db,
       `SELECT group_concat(${packedTurn}) ledger FROM ${projection}provider_turns
-      INDEXED BY contextmd_turn_pack WHERE thread_id=?`,
+      INDEXED BY contextmd_turn_tuple WHERE thread_id=?`,
       thread,
     ),
-    events: pack(
+    messageOwners: pack(
       db,
-      `SELECT group_concat(${packedEvent}) ledger FROM orchestration_events
-      INDEXED BY contextmd_event_pack WHERE stream_id=? AND ${attemptEvents}`,
+      "SELECT group_concat(ledger) ledger FROM contextmd_owner_blocks WHERE thread_id=?",
       thread,
     ),
   };
@@ -336,7 +336,9 @@ function identities(
   const packed = activeOnly ? undefined : history;
   const params = activeOnly ? [thread, activeId] : [thread];
   const attemptRows = packed
-    ? unpack<Attempt>(packed.attempts)
+    ? unpack<[string, string, string, string, string | null, string | null]>(packed.attempts).map(
+        ([id, run, root, provider, turn, session]) => ({ id, run, root, provider, turn, session }),
+      )
     : statement(
         db,
         `SELECT ${attemptColumns} FROM ${attempts} WHERE thread_id=?
@@ -350,7 +352,9 @@ function identities(
     roots.set(key, roots.has(key) ? null : a);
   }
   const turnRows = packed
-    ? unpack<Turn>(packed.turns)
+    ? unpack<[string, string | null, string, string, string | null]>(packed.turns).map(
+        ([id, attempt, node, provider, session]) => ({ id, attempt, node, provider, session }),
+      )
     : statement(
         db,
         `SELECT provider_turn_id id, provider_thread_id provider, run_attempt_id attempt, node_id node,
@@ -384,15 +388,13 @@ function identities(
     )
       remapped.add(activeId);
   } else {
-    type Remap = { id: string; nativeThreadId?: string };
-    const events = packed
-      ? unpack<Remap>(packed.events)
-      : statement(
-          db,
-          `SELECT json_extract(payload_json,'$.id') id,
+    const events = statement(
+      db,
+      `SELECT ${packed ? "DISTINCT" : ""} json_extract(payload_json,'$.id') id,
         json_extract(payload_json,'$.nativeThreadId') nativeThreadId FROM orchestration_events
-        WHERE stream_id=? AND ${attemptEvents}`,
-        ).iterate(thread);
+        ${packed ? "INDEXED BY contextmd_attempt_native" : ""}
+        WHERE stream_id=? AND ${attemptEvents} ${packed ? "AND sequence <= ?" : ""}`,
+    ).iterate(thread, ...(packed ? [packed.maxEventSequence] : []));
     for (const { id, nativeThreadId } of events) {
       check();
       if (
@@ -465,9 +467,8 @@ type Snapshot = Readonly<{
   active: Attempt;
   thread: string;
   identities: Identities;
-  runs?: ReadonlySet<string>;
+  runs: ReadonlySet<string> | string;
   history?: History;
-  messageOwners?: string;
   context_boundary_run_ordinal: number;
   clear_floor_ms: number;
   captured_at: number;
@@ -571,18 +572,12 @@ const arrivals = `${registrationItem} INDEXED BY contextmd_arrival
             AND other.run_id=a.run_id AND other.root_node_id=a.root_node_id AND other.attempt_id<>a.attempt_id))))
   ORDER BY ordinal DESC, turn_item_id DESC`;
 
-function visibleRuns(
-  db: NodeSqlite.DatabaseSync,
-  thread: string,
-  boundary: number,
-  check: Check,
-  maxRunOrdinal = Number.MAX_SAFE_INTEGER,
-) {
+function visibleRuns(db: NodeSqlite.DatabaseSync, thread: string, boundary: number, check: Check) {
   const runs = new Set<string>();
   for (const r of statement(
     db,
-    `SELECT run_id FROM ${projection}runs WHERE thread_id=? AND ordinal BETWEEN ? AND ?`,
-  ).iterate(thread, boundary, maxRunOrdinal)) {
+    `SELECT run_id FROM ${projection}runs WHERE thread_id=? AND ordinal>=?`,
+  ).iterate(thread, boundary)) {
     check();
     runs.add(String(r.run_id));
   }
@@ -594,10 +589,10 @@ const hasRegistrationIndexes = (db: NodeSqlite.DatabaseSync) =>
     db,
     `SELECT count(*) FROM sqlite_schema WHERE name IN (
     'contextmd_owner_blocks','contextmd_owner_insert','contextmd_owner_update','contextmd_owner_delete',
-    'contextmd_attempt_native','contextmd_tool_anchor','contextmd_root_owner','contextmd_attempt_pack','contextmd_turn_pack','contextmd_event_pack','contextmd_turn_attempt',
+    'contextmd_attempt_native','contextmd_tool_anchor','contextmd_root_owner','contextmd_attempt_tuple','contextmd_turn_tuple','idx_orch_events_stream_sequence','contextmd_visible_runs','contextmd_turn_attempt',
     'contextmd_run_start','contextmd_start_id','contextmd_boundary','orchestration_v2_projection_run_attempts_native_idx',
     'contextmd_arrival','contextmd_message_range','contextmd_attempt_owner','contextmd_turn_owner'
-  ) HAVING count(*)=19`,
+  ) HAVING count(*)=20`,
   ).get();
 
 // Without indexes a large read-only projection cannot prove uniqueness in budget.
@@ -612,42 +607,6 @@ export function canRegisterTool(db: NodeSqlite.DatabaseSync) {
       "orchestration_events",
     ].every((table) => !statement(db, `SELECT 1 FROM ${table} LIMIT 1 OFFSET 32`).get())
   );
-}
-
-function freezeMessages(
-  db: NodeSqlite.DatabaseSync,
-  thread: string,
-  boundary: number,
-  cutoff: number,
-) {
-  const first =
-    boundary > 0
-      ? Number(
-          statement(
-            db,
-            `SELECT MIN(ordinal) first FROM ${items}
-    WHERE run_id=(SELECT run_id FROM ${projection}runs WHERE thread_id=? AND ordinal=?)`,
-          ).get(thread, boundary)?.first ?? 0,
-        )
-      : 0;
-  const edge = (lo: number, hi: number) =>
-    lo >= hi
-      ? ""
-      : String(
-          statement(
-            db,
-            `SELECT group_concat(packet) ledger FROM (${ownerGroups(messageRange)})`,
-          ).get(thread, lo, hi)?.ledger ?? "",
-        );
-  const start = Math.ceil(first / 32);
-  const end = Math.floor(cutoff / 32);
-  if (start >= end) return edge(first, cutoff);
-  const blocks = statement(
-    db,
-    `SELECT group_concat(ledger) ledger FROM contextmd_owner_blocks
-    WHERE thread_id=? AND block>=? AND block<?`,
-  ).get(thread, start, end)?.ledger;
-  return [edge(first, start * 32), blocks, edge(end * 32, cutoff)].filter(Boolean).join(",");
 }
 
 function capture(
@@ -699,7 +658,15 @@ function capture(
     hook,
     identities: ids,
     owners,
-    ...(runs ? { runs } : {}),
+    runs:
+      runs ??
+      String(
+        statement(
+          db,
+          `SELECT json_group_array(run_id) ids FROM ${projection}runs
+      INDEXED BY contextmd_visible_runs WHERE thread_id=? AND ordinal>=?`,
+        ).get(thread, boundary)?.ids,
+      ),
     context_boundary_run_ordinal: boundary,
     clear_floor_ms: Number(floor?.clear_floor_ms ?? 0),
     captured_at: hook.arrival_ms,
@@ -742,12 +709,7 @@ function capture(
     c,
     cutoff_source,
     ...(anchor ? { anchorRef: anchor.ref } : {}),
-    ...(scoped
-      ? {
-          history: freezeHistory(db, thread),
-          messageOwners: freezeMessages(db, thread, boundary, c.ordinal),
-        }
-      : {}),
+    ...(scoped ? { history: freezeHistory(db, thread) } : {}),
   });
   if (anchor && time != null)
     return finish({ ts_ms: time, ordinal: anchor.ordinal, ref: anchor.ref }, "tool_item");
@@ -792,12 +754,13 @@ function build(db: NodeSqlite.DatabaseSync, snapshot: Capture, check: Check): Re
   };
   if (!invokingAttempt(latest, active.id) || !stable(active, active.turn)) return noCurrent;
   const runs =
-    snapshot.runs ??
-    visibleRuns(db, thread, snapshot.context_boundary_run_ordinal, check, history?.maxRunOrdinal);
+    typeof snapshot.runs === "string"
+      ? new Set(JSON.parse(snapshot.runs) as string[])
+      : snapshot.runs;
   let owners = snapshot.owners;
-  if (snapshot.messageOwners) {
+  if (history?.messageOwners) {
     const frozen = new Map<string, string>();
-    for (const [refs, ...key] of unpack<[string[], ...(string | null)[]]>(snapshot.messageOwners)) {
+    for (const [refs, ...key] of unpack<[string[], ...(string | null)[]]>(history.messageOwners)) {
       check();
       const value = JSON.stringify(key);
       for (const ref of refs) frozen.set(ref, value);

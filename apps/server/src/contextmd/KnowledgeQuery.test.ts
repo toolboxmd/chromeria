@@ -33,8 +33,8 @@ const attempts = "orchestration_v2_projection_run_attempts";
 const turns = "orchestration_v2_projection_provider_turns";
 const runs = "orchestration_v2_projection_runs";
 
-function setup() {
-  const db = new NodeSqlite.DatabaseSync(":memory:");
+function setup(path = ":memory:") {
+  const db = new NodeSqlite.DatabaseSync(path);
   db.exec(`CREATE TABLE ${items}(thread_id,turn_item_id TEXT PRIMARY KEY,run_id,node_id,provider_thread_id,provider_turn_id,type,status,ordinal INTEGER,payload_json);
    CREATE TABLE ${attempts}(thread_id,attempt_id TEXT PRIMARY KEY,run_id,root_node_id,provider_thread_id,provider_turn_id,status,payload_json);
    CREATE TABLE ${turns}(thread_id,provider_turn_id TEXT PRIMARY KEY,run_attempt_id,provider_thread_id,node_id,payload_json);
@@ -48,7 +48,7 @@ function setup() {
    CREATE INDEX turn_attempt ON ${turns}(run_attempt_id);
    CREATE INDEX item_message ON ${items}(thread_id,json_extract(payload_json,'$.messageId'),ordinal)
      WHERE type IN ('user_message','assistant_message') AND json_valid(payload_json);
-   CREATE TABLE orchestration_events(aggregate_kind,stream_id,event_type,payload_json);
+   CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,aggregate_kind,stream_id,event_type,payload_json);
    INSERT INTO ${attempts} VALUES('thread','a','r','node:run:r','p',null,'running','{"nativeThreadId":"s"}');
    INSERT INTO ${turns} VALUES ('thread','t','a','p','node:run:r','{}');
    INSERT INTO ${runs} VALUES ('thread','{"id":"r","status":"running","ordinal":3,"activeAttemptId":"a","userMessageId":"prompt"}');`);
@@ -299,6 +299,92 @@ describe("W4 hook snapshots", () => {
     }
   });
 
+  it.each(["above cutoff", "before boundary"])(
+    "rejects a message reassigned from %s into the active turn",
+    (source) => {
+      for (const indexed of [false, true]) {
+        using f = setup();
+        const { db, q, add } = f;
+        const prior = source === "before boundary";
+        if (prior) {
+          db.exec(`INSERT INTO ${runs} VALUES ('thread','{"id":"old","ordinal":1}'),
+            ('thread','{"id":"fresh","ordinal":2,"freshContext":true,"status":"completed"}');
+            INSERT INTO ${attempts} VALUES ('thread','fp','fresh','fresh','p',null,'completed','{"nativeThreadId":"s"}')`);
+          add("fp", 40, "user_message", { run: "fresh", node: "fresh" });
+          add("moved", 3, "assistant_message", { run: "old", turn: "old", time: 65 });
+        } else {
+          foreignCommands(f, 1);
+          add("moved", 101, "assistant_message", { status: "pending", turn: "foreign1", time: 65 });
+        }
+        add("prompt", 50);
+        add("anchor", 99, "command_execution");
+        if (indexed) prepareKnowledgeQueryIndexes(db);
+        const snapshot = q.capture(tool);
+        expect(snapshot).toMatchObject({ context_boundary_run_ordinal: prior ? 2 : 0 });
+        const query = prior ? "fp\n\nprompt" : "prompt";
+        expect(q.build(snapshot)).toEqual({ query_status: "ok", query });
+        db.exec(`UPDATE ${items} SET ordinal=65,run_id='r',provider_turn_id='t',status='completed'
+          WHERE turn_item_id='moved'`);
+        expect(q.build(snapshot)).toEqual({ query_status: "partial", query });
+      }
+    },
+  );
+
+  it.each([
+    { from: 1, to: 3, query: "prompt" },
+    { from: 3, to: 5, query: "history\n\nprompt" },
+  ])("preserves run membership across ordinal move $from to $to", ({ from, to, query }) => {
+    for (const indexed of [false, true]) {
+      using f = setup();
+      const { db, q, add } = f;
+      db.exec(`UPDATE ${runs} SET payload_json=json_set(payload_json,'$.ordinal',4);
+        INSERT INTO ${runs} VALUES ('thread','{"id":"old","ordinal":${from}}'),
+          ('thread','{"id":"fresh","ordinal":2,"freshContext":true,"status":"completed"}');
+        INSERT INTO ${attempts} VALUES ('thread','old','old','old','p',null,'completed','{"nativeThreadId":"s"}')`);
+      add("history", 1, "user_message", { run: "old", node: "old" });
+      add("prompt", 4);
+      add("anchor", 9, "command_execution");
+      if (indexed) prepareKnowledgeQueryIndexes(db);
+      const snapshot = q.capture(tool);
+      expect(snapshot).toMatchObject({ context_boundary_run_ordinal: 2 });
+      expect(q.build(snapshot)).toEqual({ query_status: "ok", query });
+      db.exec(
+        `UPDATE ${runs} SET payload_json=json_set(payload_json,'$.ordinal',${to}) WHERE run_id='old'`,
+      );
+      expect(q.build(snapshot)).toEqual({ query_status: "ok", query });
+    }
+  });
+
+  it("classifies foreign turns using only remaps committed at capture", () => {
+    using f = setup();
+    foreignCommands(f, 1, { reuse: false });
+    f.add("prompt", 3);
+    f.add("foreign", 4, "assistant_message", { turn: "foreign1" });
+    f.add("anchor", 9, "command_execution");
+    prepareKnowledgeQueryIndexes(f.db);
+    const before = f.q.capture(tool);
+    f.db
+      .exec(`INSERT INTO orchestration_events VALUES (NULL,'thread','thread','run-attempt.updated',
+      '{"id":"foreign1","nativeThreadId":"original"}')`);
+    expect(f.q.build(before)).toEqual({ query_status: "ok", query: "prompt" });
+    expect(f.q.build(f.q.capture(tool))).toEqual({ query_status: "partial", query: "prompt" });
+  });
+
+  it("repairs and backfills owner blocks after losing a projection trigger", () => {
+    using f = setup();
+    prepareKnowledgeQueryIndexes(f.db);
+    f.add("pending", 2, "assistant_message", { status: "pending" });
+    f.db.exec("DROP TRIGGER contextmd_owner_insert");
+    f.add("prompt", 1);
+    f.add("anchor", 9, "command_execution");
+    prepareKnowledgeQueryIndexes(f.db);
+    const snapshot = f.q.capture(tool);
+    expect(snapshot).toHaveProperty("history");
+    f.add("prompt", 1, "user_message", { turn: "t" });
+    expect(f.q.build(snapshot)).toEqual({ query_status: "partial", query: null });
+    expect(f.q.build(f.q.capture(tool))).toEqual({ query_status: "ok", query: "prompt" });
+  });
+
   it("freezes pending owners across block moves and accepts late projections only in captured runs", () => {
     using dir = NodeFS.mkdtempDisposableSync("query-test-");
     const path = dir.path + "/projection.sqlite";
@@ -387,12 +473,20 @@ describe("W4 hook snapshots", () => {
 
   if (process.env.CONTEXTMD_QUERY_BENCH)
     it.each([
-      { workload: "distributed_328_runs", history: 328, messages: 1968, boundary: 0 },
-      { workload: "many_runs_3000", history: 2999, messages: 99, boundary: 0 },
-      { workload: "many_messages_20000", history: 15, messages: 19999, boundary: 0 },
-      { workload: "many_messages_20000", history: 15, messages: 19999, boundary: 9 },
-    ])("bounds $workload with boundary $boundary", ({ workload, history, messages, boundary }) => {
-      using f = setup();
+      ...[0, 3].flatMap((events) => [
+        { workload: "distributed_328_runs", history: 328, messages: 1968, boundary: 0, events },
+        { workload: "many_runs_3000", history: 2999, messages: 99, boundary: 0, events },
+        { workload: "many_messages_20000", history: 15, messages: 19999, boundary: 0, events },
+        { workload: "many_messages_20000", history: 15, messages: 19999, boundary: 9, events },
+      ]),
+      { workload: "many_runs_1500", history: 1499, messages: 99, boundary: 0, events: 10 },
+      { workload: "many_runs_3000", history: 2999, messages: 99, boundary: 0, events: 10 },
+    ])("bounds $workload with boundary $boundary and $events events per attempt", (fixture) => {
+      const { workload, history, messages, boundary, events } = fixture;
+      using dir = events ? NodeFS.mkdtempDisposableSync("query-bench-") : undefined;
+      const path = dir ? NodePath.join(dir.path, "projection.sqlite") : ":memory:";
+      using f = setup(path);
+      if (dir) expect(f.db.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode).toBe("wal");
       const { db, add } = f;
       const distributed = workload === "distributed_328_runs";
       const text = "x".repeat(4096);
@@ -439,29 +533,51 @@ describe("W4 hook snapshots", () => {
       }
       add("prompt", ++ordinal);
       add("anchor", ++ordinal, "command_execution");
+      const eventCount = events * (history + 1 + (distributed ? 30 : 0));
+      for (let i = 0; i < events; i++) {
+        db.prepare(`INSERT INTO orchestration_events
+          SELECT NULL,'thread',thread_id,?,json_set(payload_json,'$.id',attempt_id) FROM ${attempts}`).run(
+          i === 0 ? "run-attempt.created" : "run-attempt.updated",
+        );
+      }
       db.exec("COMMIT");
       prepareKnowledgeQueryIndexes(db);
-      const hooks = new HookCapture(db, db);
+      using reader = dir ? new NodeSqlite.DatabaseSync(path, { readOnly: true }) : undefined;
+      using index = new NodeSqlite.DatabaseSync(":memory:");
+      initClearFloors(index);
+      const hooks = new HookCapture(reader ?? db, index);
       const mutate = db.prepare(
         `UPDATE ${items} SET provider_turn_id=? WHERE turn_item_id='prompt'`,
       );
-      for (const cache of ["cold", "warm"]) {
-        for (let i = 0; i < 100; i++) hooks.capture(tool);
+      for (const cache of reader ? ["wal"] : ["cold", "warm"]) {
+        for (let i = 0; i < 100; i++) {
+          if (reader) mutate.run(i % 2 ? null : "t");
+          hooks.capture(tool);
+        }
         const samples = Array.from({ length: 1000 }, (_, i) => {
-          if (cache === "cold") mutate.run(i % 2 ? null : "t");
+          // Each standalone UPDATE autocommits before the read-only capture.
+          if (cache !== "warm") expect(mutate.run(i % 2 ? null : "t").changes).toBe(1);
           performance.mark("registration");
           const snapshot = hooks.capture(tool);
           const duration = performance.measure(workload, "registration").duration;
           expect(snapshot).toMatchObject({
             cutoff_source: "tool_item",
             context_boundary_run_ordinal: boundary,
+            history: { maxEventSequence: eventCount },
             c: { ref: "anchor", ordinal },
           });
           return duration;
         }).sort((a, b) => a - b);
         // oxlint-disable-next-line effecttsgo/global-console -- Opt-in benchmark reports timings, not payloads.
-        console.info({ workload, boundary, cache, p50Ms: samples[499], p99Ms: samples[989] });
-        expect(samples[989]).toBeLessThanOrEqual(distributed ? 0.5 : 1);
+        console.info({
+          workload,
+          boundary,
+          events,
+          cache,
+          p50Ms: samples[499],
+          p99Ms: samples[989],
+        });
+        expect(samples[989]).toBeLessThanOrEqual(distributed && !reader ? 0.5 : 1);
       }
     });
 
@@ -473,7 +589,7 @@ describe("W4 hook snapshots", () => {
     );
     const turn = db.prepare(`INSERT INTO ${turns} VALUES ('thread',?,?,'p','node','{}')`);
     const event = db.prepare(
-      `INSERT INTO orchestration_events VALUES ('thread','thread','run-attempt.updated',?)`,
+      `INSERT INTO orchestration_events VALUES (NULL,'thread','thread','run-attempt.updated',?)`,
     );
     db.exec("BEGIN");
     for (let i = 1; i <= 2000; i++) {
@@ -600,7 +716,7 @@ describe("W4 hook snapshots", () => {
     q.register(dispatch);
     expect(q.capture(user)).toMatchObject({ query_status: "no_current" });
     db.exec(`DELETE FROM ${attempts} WHERE attempt_id='z';
- INSERT INTO orchestration_events VALUES ('thread','thread','run-attempt.updated','{"id":"a","nativeThreadId":"original"}')`);
+ INSERT INTO orchestration_events VALUES (NULL,'thread','thread','run-attempt.updated','{"id":"a","nativeThreadId":"original"}')`);
     expect(q.capture(tool)).toMatchObject({ query_status: "no_current" });
     db.exec(`UPDATE ${turns} SET payload_json='{"nativeThreadRef":{"nativeId":"s"}}'`);
     q.register(dispatch);
