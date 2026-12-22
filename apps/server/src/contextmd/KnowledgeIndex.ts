@@ -24,6 +24,7 @@ import {
 } from "./KnowledgeRecord.ts";
 
 interface Block extends RankedDocument {
+  readonly asksHash: string;
   readonly texts: ReadonlyMap<string, string>;
   readonly passages: readonly string[];
   readonly asks: readonly string[];
@@ -131,7 +132,9 @@ export class KnowledgeIndex {
           return key;
         });
         const reviewed =
-          applies === null ? record : { ...record, reviewed: true, card_applies: redact(applies) };
+          applies === null
+            ? record
+            : { ...record, reviewed: true, displayApplies: applies, card_applies: redact(applies) };
         block = {
           record: reviewed,
           lexical: postings(record, asks),
@@ -140,6 +143,7 @@ export class KnowledgeIndex {
           texts,
           passages: record.passages.map((p) => p.text_sha),
           asks: keys,
+          asksHash: sha256(JSON.stringify([keys, applies])),
         };
       } else block = old;
       blocks.set(id, block);
@@ -227,15 +231,24 @@ export class KnowledgeIndex {
         });
   }
 
+  resolveRead(path: string) {
+    for (const { record } of this.#blocks.values())
+      if (record.self === path || record.file === path) return record;
+    return null;
+  }
+
   async shortlist(query: string, kind: keyof KnowledgeConfig["k"], project?: string) {
     const snapshot = this.#ranking;
+    const blocks = this.#blocks;
     const active = this.#config.active_embedder,
       shadow = this.#config.shadow_embedder;
     const client = this.#models.get(active)?.client;
+    const start = performance.now();
     const pending = client?.query(query);
     const other = shadow ? this.#models.get(shadow)?.client.query(query) : null;
     const rows = snapshot.lexical(query, project);
     const vector = (await pending) ?? null;
+    const embed_ms = performance.now() - start;
     const ranked = rank(rows, active, vector);
     const candidates = ranked.slice(0, this.#config.k[kind]).map(({ doc, ...row }) => ({
       ...row,
@@ -245,6 +258,12 @@ export class KnowledgeIndex {
     }));
     return {
       candidates,
+      embed_ms,
+      dictionary: rows.map(({ id, doc }) => ({
+        record: doc.record,
+        asks_source: doc.asks_source,
+        asks_hash: blocks.get(id)!.asksHash,
+      })),
       dense_degraded: !vector,
       dense_reason: client ? client.dense_reason : "embedder_contract",
       shadow: shadow

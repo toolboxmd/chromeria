@@ -5,6 +5,7 @@
  */
 import type * as NodeSqlite from "node:sqlite";
 
+import type { ObsSink } from "./ObsSink.ts";
 import { fireThreshold, isProcedure, type CueReply } from "./Cue.ts";
 import { tooLateAfterAction, type Candidate, type Selection } from "./Selection.ts";
 
@@ -47,7 +48,7 @@ CREATE TABLE IF NOT EXISTS deny_state (harness TEXT NOT NULL, session TEXT NOT N
   first_denied_at REAL, lifted_at REAL, PRIMARY KEY (harness, session, epoch, entry, version));
 CREATE TABLE IF NOT EXISTS reads (harness TEXT NOT NULL, session TEXT NOT NULL, epoch INTEGER NOT NULL,
   path TEXT NOT NULL, kind TEXT NOT NULL, moment_id INTEGER NOT NULL, read_at REAL NOT NULL,
-  pending_tool_use_id TEXT);
+  pending_tool_use_id TEXT, pending_run_id TEXT, pending_attempt_id TEXT, pending_provider_turn_id TEXT);
 CREATE INDEX IF NOT EXISTS reads_path ON reads(harness, session, epoch, path);
 CREATE TABLE IF NOT EXISTS carries (id INTEGER PRIMARY KEY, harness TEXT NOT NULL, session TEXT NOT NULL,
   run_id TEXT NOT NULL, entry TEXT NOT NULL, version TEXT NOT NULL, text TEXT NOT NULL,
@@ -75,6 +76,9 @@ CREATE TABLE IF NOT EXISTS installations (
 
 /** Columns added after a table first shipped: created on open when an older state file lacks them. */
 const ADDED_COLUMNS: ReadonlyArray<readonly [table: string, column: string, type: string]> = [
+  ["reads", "pending_run_id", "TEXT"],
+  ["reads", "pending_attempt_id", "TEXT"],
+  ["reads", "pending_provider_turn_id", "TEXT"],
   ["moments", "cue_status", "TEXT"],
   ["moments", "cue_ms", "REAL"],
   ["moments", "cue_wait_ms", "REAL"],
@@ -96,6 +100,7 @@ const ADDED_COLUMNS: ReadonlyArray<readonly [table: string, column: string, type
 
 /** Cue's part of one moment: its reply, and the candidate each scored entry would be. */
 export interface CueMoment {
+  readonly obsId?: string;
   readonly reply: CueReply;
   readonly libraryMinScore?: number | undefined;
   readonly candidates: ReadonlyArray<Candidate>;
@@ -114,6 +119,7 @@ export interface MomentInput {
   readonly pointerDelivery?: string;
   readonly selection: Selection;
   readonly join: RunJoin;
+  readonly readOwner?: ReadOwner | null;
   /** Projected exit status of earlier calls whose reads are pending (Codex). */
   readonly readChecks?: ReadonlyArray<ReadCheck>;
   /** Cue's reply for this moment, when Cue was asked. */
@@ -122,7 +128,9 @@ export interface MomentInput {
   readonly startedAt: number;
 }
 
-export type Reply = { readonly status: 200; readonly body: string } | { readonly status: 204 };
+export type Reply = ({ readonly status: 200; readonly body: string } | { readonly status: 204 }) & {
+  readonly momentId?: number;
+};
 
 /** Immutable bytes installed into a native Grok session, rather than a transient hook reply. */
 export interface SessionInstructions {
@@ -303,9 +311,18 @@ class Composer {
   };
 }
 
-/** Whether a call with pending reads finished successfully: null while unknown. */
-export interface ReadCheck {
+export interface ReadOwner {
+  readonly runId: string;
+  readonly attemptId: string;
+  readonly providerTurnId: string;
+}
+
+export interface PendingRead extends ReadOwner {
   readonly toolUseId: string;
+}
+
+/** Whether a call with pending reads finished successfully: null while unknown. */
+export interface ReadCheck extends PendingRead {
   readonly ok: boolean | null;
 }
 
@@ -394,7 +411,32 @@ export const PRUNE_OLD_SQL = {
    )`,
 } as const;
 
+type Observer = Pick<
+  ObsSink,
+  | "attach"
+  | "delivery"
+  | "settle"
+  | "createCarry"
+  | "reserveCarry"
+  | "endCarry"
+  | "read"
+  | "proof"
+  | "expireReads"
+>;
+
 export class ServingState {
+  private observer: Observer | undefined;
+  private notices: Array<(sink: Observer) => void> = [];
+  private deciding: { now: number; momentId: number; obsId: string | undefined } | undefined;
+
+  setObserver(observer: Observer) {
+    this.observer = observer;
+  }
+
+  private notify(event: (sink: Observer) => void) {
+    if (this.observer) this.notices.push(event);
+  }
+
   private readonly db: NodeSqlite.DatabaseSync;
   private readonly stmts = new Map<string, NodeSqlite.StatementSync>();
   private readonly recent204 = new Set<string>();
@@ -475,14 +517,29 @@ export class ServingState {
 
   private tx<A>(f: () => A): A {
     this.db.exec("BEGIN IMMEDIATE");
+    const notices = this.notices;
+    let result: A;
     try {
-      const a = f();
+      result = f();
       this.db.exec("COMMIT");
-      return a;
     } catch (cause) {
       this.db.exec("ROLLBACK");
       throw cause;
+    } finally {
+      this.notices = [];
+      this.deciding = undefined;
     }
+    const observer = this.observer;
+    if (observer) {
+      for (const event of notices) {
+        try {
+          event(observer);
+        } catch {
+          // A telemetry failure must not change a committed hook reply.
+        }
+      }
+    }
+    return result;
   }
 
   private get<T>(sql: string, ...params: Array<string | number | null>): T | undefined {
@@ -596,14 +653,14 @@ export class ServingState {
    * reservation now, the same way a missed settle deadline does. A settled,
    * already released, or unknown delivery is left alone.
    */
-  releaseReservation(delivery: string): boolean {
+  releaseReservation(delivery: string, now?: number): boolean {
     return this.tx(() => {
       const d = this.get<{ stage: string }>(
         "SELECT stage FROM deliveries WHERE delivery = ?",
         delivery,
       );
       if (d?.stage !== "reserved" || this.isPointerDelivery(delivery)) return false;
-      this.release(delivery);
+      this.release(delivery, now);
       return true;
     });
   }
@@ -615,8 +672,9 @@ export class ServingState {
         "SELECT delivery FROM deliveries WHERE stage = 'reserved' AND expires_at < ?",
         now,
       );
-      for (const { delivery } of stale) this.release(delivery);
+      for (const { delivery } of stale) this.release(delivery, now, "expired");
       this.expireChecks(now);
+      this.notify((sink) => sink.expireReads(now));
       this.run(
         "DELETE FROM reads WHERE pending_tool_use_id IS NOT NULL AND read_at < ?",
         now - CHECK_GIVE_UP_SECONDS,
@@ -643,7 +701,23 @@ export class ServingState {
     }
   }
 
-  private release(delivery: string) {
+  private notifySettlement(
+    delivery: string,
+    momentId: number,
+    state: "settled" | "released" | "expired",
+    now: number,
+  ) {
+    if (!this.observer) return;
+    const entries = this.all<{ entry: string }>(
+      `SELECT c.entry FROM claims c JOIN candidates k ON k.id = c.candidate_id
+       WHERE c.delivery = ? AND k.matcher = 'intent'`,
+      delivery,
+    );
+    for (const { entry } of entries)
+      this.notify((sink) => sink.settle(momentId, entry, state, now));
+  }
+
+  private release(delivery: string, now?: number, state: "released" | "expired" = "released") {
     const d = this.get<{
       run_id: string | null;
       serve_bytes: number;
@@ -662,6 +736,10 @@ export class ServingState {
         d.deny_bytes,
         d.run_id,
       );
+    }
+    if (this.observer) {
+      const at = now ?? this.get<{ now: number }>("SELECT unixepoch('subsec') AS now")!.now;
+      this.notifySettlement(delivery, d.moment_id, state, at);
     }
     this.run("DELETE FROM claims WHERE delivery = ?", delivery);
     this.run("UPDATE carries SET state = 'waiting', delivery = NULL WHERE delivery = ?", delivery);
@@ -688,7 +766,7 @@ export class ServingState {
       );
       if (!d || d.stage !== "reserved" || this.isPointerDelivery(delivery)) return false;
       if (d.expires_at < now) {
-        this.release(delivery);
+        this.release(delivery, now, "expired");
         return false;
       }
       this.run(
@@ -698,6 +776,7 @@ export class ServingState {
       );
       this.run("UPDATE claims SET settled = 1 WHERE delivery = ?", delivery);
       this.run("UPDATE carries SET state = 'printed' WHERE delivery = ?", delivery);
+      this.notifySettlement(delivery, d.moment_id, "settled", now);
       this.run(
         `UPDATE candidates SET stage = 'settled', served_at = ?,
            outcome = CASE WHEN outcome = 'reserved_truncated' THEN 'truncated' ELSE 'injected' END
@@ -1509,6 +1588,16 @@ export class ServingState {
     return Number(result.lastInsertRowid);
   }
 
+  currentEpoch(harness: string, session: string): number {
+    return (
+      this.get<{ epoch: number }>(
+        "SELECT epoch FROM sessions WHERE harness = ? AND session = ?",
+        harness,
+        session,
+      )?.epoch ?? 0
+    );
+  }
+
   epochAfter(harness: string, sel: Selection): number {
     const row = this.get<{ epoch: number }>(
       "SELECT epoch FROM sessions WHERE harness = ? AND session = ?",
@@ -1602,6 +1691,9 @@ export class ServingState {
       ...(ownersChanged ? { owners: sel.owners } : {}),
       cue: input.cue?.reply ?? null,
     });
+    const obsId = input.cue?.obsId;
+    this.deciding = { now, momentId, obsId };
+    if (obsId) this.notify((sink) => sink.attach(obsId, momentId, epoch));
     for (const note of sel.notes) {
       if (note.matcher === "exact_key" && note.outcome === "unsupported_key") continue;
       this.insertCandidate(momentId, {
@@ -1632,10 +1724,13 @@ export class ServingState {
           nativeField(m.transcript_path),
           nativeField(m.native_turn),
         );
-        return this.replayed(input.delivery, input.pointerDelivery)!;
+      } else {
+        this.remember204(input.delivery);
       }
-      this.remember204(input.delivery);
-      return this.replayed(input.delivery, input.pointerDelivery) ?? { status: 204 as const };
+      const result = this.replayed(input.delivery, input.pointerDelivery) ?? {
+        status: 204 as const,
+      };
+      return Object.defineProperty(result, "momentId", { value: momentId });
     };
     if (joined === null) {
       for (const c of sel.candidates) {
@@ -1693,7 +1788,7 @@ export class ServingState {
       this.applyReadChecks(harness, m.session, input.readChecks, momentId, now);
     }
     if ((m.kind === "tool_result" || m.kind === "tool_failure") && m.failed !== true) {
-      this.recordReads(harness, sel, epoch, momentId, now);
+      this.recordReads(harness, sel, epoch, momentId, now, input.readOwner ?? null);
     }
     const delivering = sel.profile.delivering.includes(m.kind);
     switch (m.kind) {
@@ -1806,6 +1901,7 @@ export class ServingState {
     epoch: number,
     momentId: number,
     now: number,
+    owner: ReadOwner | null,
   ) {
     // Without a failure signal a read waits for the projected exit code, which needs the
     // call's tool-use id; a read that can never be checked does not count at all.
@@ -1813,8 +1909,9 @@ export class ServingState {
     const pending = sel.moment.failed === null ? sel.moment.tool_use_id : null;
     for (const read of sel.moment.reads) {
       this.run(
-        `INSERT INTO reads (harness, session, epoch, path, kind, moment_id, read_at, pending_tool_use_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO reads (harness, session, epoch, path, kind, moment_id, read_at, pending_tool_use_id,
+         pending_run_id, pending_attempt_id, pending_provider_turn_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         harness,
         sel.moment.session,
         epoch,
@@ -1823,6 +1920,24 @@ export class ServingState {
         momentId,
         now,
         pending,
+        pending === null ? null : (owner?.runId ?? null),
+        pending === null ? null : (owner?.attemptId ?? null),
+        pending === null ? null : (owner?.providerTurnId ?? null),
+      );
+      this.notify((sink) =>
+        sink.read({
+          harness,
+          session: sel.moment.session,
+          epoch,
+          path: read.path,
+          kind: read.kind,
+          momentId,
+          readAt: now,
+          toolUseId: pending,
+          runId: owner?.runId ?? null,
+          attemptId: owner?.attemptId ?? null,
+          providerTurnId: owner?.providerTurnId ?? null,
+        }),
       );
       if (pending === null)
         this.liftOnRead(harness, sel.moment.session, epoch, read, momentId, now);
@@ -1884,14 +1999,16 @@ export class ServingState {
   }
 
   /** Calls whose reads wait for the projected exit status, newest first. */
-  pendingReads(harness: string, session: string): string[] {
-    return this.all<{ id: string }>(
-      `SELECT DISTINCT pending_tool_use_id AS id FROM reads
+  pendingReads(harness: string, session: string): PendingRead[] {
+    return this.all<PendingRead>(
+      `SELECT DISTINCT pending_tool_use_id AS toolUseId, pending_run_id AS runId,
+              pending_attempt_id AS attemptId, pending_provider_turn_id AS providerTurnId FROM reads
        WHERE harness = ? AND session = ? AND pending_tool_use_id IS NOT NULL
+         AND pending_run_id IS NOT NULL AND pending_attempt_id IS NOT NULL AND pending_provider_turn_id IS NOT NULL
        ORDER BY rowid DESC LIMIT 8`,
       harness,
       session,
-    ).map((r) => r.id);
+    );
   }
 
   /**
@@ -1906,34 +2023,43 @@ export class ServingState {
     momentId: number,
     now: number,
   ) {
-    {
-      for (const r of results) {
-        if (r.ok === false) {
-          this.run(
-            "DELETE FROM reads WHERE harness = ? AND session = ? AND pending_tool_use_id = ?",
-            harness,
-            session,
-            r.toolUseId,
-          );
-          continue;
-        }
-        if (r.ok === null) continue;
-        const proven = this.all<{ path: string; kind: string; epoch: number; read_at: number }>(
-          `SELECT path, kind, epoch, read_at FROM reads
-           WHERE harness = ? AND session = ? AND pending_tool_use_id = ?`,
-          harness,
-          session,
-          r.toolUseId,
-        );
-        this.run(
-          "UPDATE reads SET pending_tool_use_id = NULL WHERE harness = ? AND session = ? AND pending_tool_use_id = ?",
-          harness,
-          session,
-          r.toolUseId,
-        );
-        for (const read of proven)
-          this.liftOnRead(harness, session, read.epoch, read, momentId, now, read.read_at);
+    const key = "harness = ? AND session = ? AND pending_tool_use_id = ?";
+    const owned =
+      key + " AND pending_run_id = ? AND pending_attempt_id = ? AND pending_provider_turn_id = ?";
+    const cutoff = now - CHECK_GIVE_UP_SECONDS;
+    for (const r of results) {
+      this.run(
+        `DELETE FROM reads WHERE ${key} AND read_at < ?`,
+        harness,
+        session,
+        r.toolUseId,
+        cutoff,
+      );
+      const params = [harness, session, r.toolUseId, r.runId, r.attemptId, r.providerTurnId];
+      if (r.ok !== true) {
+        if (r.ok === false) this.run(`DELETE FROM reads WHERE ${owned}`, ...params);
+        this.notify((sink) => sink.proof(harness, session, r.toolUseId, now, r.ok, r));
+        continue;
       }
+      const proven = this.all<{
+        path: string;
+        kind: string;
+        epoch: number;
+        read_at: number;
+        moment_id: number;
+      }>(
+        `SELECT path, kind, epoch, read_at, moment_id FROM reads WHERE ${owned} AND read_at >= ?`,
+        ...params,
+        cutoff,
+      );
+      this.run(
+        `UPDATE reads SET pending_tool_use_id = NULL WHERE ${owned} AND read_at >= ?`,
+        ...params,
+        cutoff,
+      );
+      this.notify((sink) => sink.proof(harness, session, r.toolUseId, now, true, r, proven));
+      for (const read of proven)
+        this.liftOnRead(harness, session, read.epoch, read, momentId, now, read.read_at);
     }
   }
 
@@ -2180,12 +2306,19 @@ export class ServingState {
         c.probe ?? null,
         c.pointerOnly ? 1 : 0,
       );
-      if (c.carryId !== undefined) {
+      const carryId = c.carryId;
+      if (carryId !== undefined) {
         this.run(
           "UPDATE carries SET state = 'reserved', delivery = ? WHERE id = ?",
           delivery,
-          c.carryId,
+          carryId,
         );
+        if (this.deciding) {
+          const { momentId, now } = this.deciding;
+          this.notify((sink) =>
+            sink.reserveCarry(carryId, c.candidateId, momentId, delivery, epoch, now),
+          );
+        }
       }
     }
   }
@@ -2401,6 +2534,15 @@ export class ServingState {
     return [this.render(sel, "deny", text), { runId, serve: 0, deny: bytes }];
   }
 
+  private notifyDelivery(
+    c: Pick<Candidate, "matcher" | "entry">,
+    form: Parameters<Observer["delivery"]>[2],
+  ) {
+    if (c.matcher !== "intent" || !this.deciding?.obsId) return;
+    const { obsId, now } = this.deciding;
+    this.notify((sink) => sink.delivery(obsId, c.entry, form, now));
+  }
+
   private suppressReadCue(
     sel: Selection,
     epoch: number,
@@ -2464,13 +2606,21 @@ export class ServingState {
       sel.candidates.filter((c) => c.matcher === "exact_key"),
     );
     for (const c of sel.candidates) {
-      if (claims.some((claim) => claim.entry === c.entry && claim.version === c.version)) continue;
+      if (claims.some((claim) => claim.entry === c.entry && claim.version === c.version)) {
+        this.notifyDelivery(c, "deduped");
+        continue;
+      }
       if (this.settledIn(sel, epoch, c)) {
+        this.notifyDelivery(c, "deduped");
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped" });
         continue;
       }
-      if (this.suppressReadCue(sel, epoch, momentId, c)) continue;
+      if (this.suppressReadCue(sel, epoch, momentId, c)) {
+        this.notifyDelivery(c, "suppressed_read");
+        continue;
+      }
       if (!out.fits(c.text)) {
+        this.notifyDelivery(c, "cut_budget");
         this.insertCandidate(momentId, {
           ...this.base(c),
           seam: "context",
@@ -2495,6 +2645,7 @@ export class ServingState {
         candidateId: id,
         pointerOnly: c.pointerOnly === true,
       };
+      this.notifyDelivery(c, c.pointerOnly ? "pointer" : "inline");
       out.add(c.text, claim);
       claims.push(claim);
     }
@@ -2517,16 +2668,23 @@ export class ServingState {
   ) {
     for (const c of sel.candidates) {
       if (this.settledIn(sel, epoch, c)) {
+        this.notifyDelivery(c, "deduped");
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped" });
         continue;
       }
       if (this.suppressReadCue(sel, epoch, momentId, c)) {
-        this.run(
-          "UPDATE carries SET state = 'expired' WHERE harness = ? AND session = ? AND entry = ? AND state = 'waiting' AND matcher = 'intent'",
-          harness,
-          sel.moment.session,
-          c.entry,
-        );
+        this.notifyDelivery(c, "suppressed_read");
+        const waiting =
+          "harness = ? AND session = ? AND entry = ? AND state = 'waiting' AND matcher = 'intent'";
+        const key = [harness, sel.moment.session, c.entry];
+        if (this.observer) {
+          const stale = this.all<{ id: number; candidate_id: number }>(
+            `SELECT id,candidate_id FROM carries WHERE ${waiting}`,
+            ...key,
+          );
+          for (const carry of stale) this.notifyCarryEnd(carry, "expired");
+        }
+        this.run(`UPDATE carries SET state = 'expired' WHERE ${waiting}`, ...key);
         continue;
       }
       const older = this.all<{
@@ -2545,6 +2703,7 @@ export class ServingState {
           (o) => o.version === c.version && !(o.matcher === "intent" && c.matcher === "exact_key"),
         )
       ) {
+        this.notifyDelivery(c, "deduped");
         this.insertCandidate(momentId, { ...this.base(c), outcome: "deduped", reason: "carried" });
         continue;
       }
@@ -2554,7 +2713,7 @@ export class ServingState {
         seam: "carry",
         outcome: "carried",
       });
-      this.run(
+      const inserted = this.run(
         `INSERT INTO carries (harness, session, run_id, entry, version, text, candidate_id, state, created_at,
            matcher, score, target, pointer_only)
          VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?)`,
@@ -2571,11 +2730,37 @@ export class ServingState {
         c.target,
         c.pointerOnly ? 1 : 0,
       );
+      const obsId = this.deciding?.obsId;
+      if (obsId && c.matcher === "intent") {
+        this.notify((sink) =>
+          sink.createCarry(
+            obsId,
+            Number(inserted.lastInsertRowid),
+            id,
+            momentId,
+            c.entry,
+            c.version,
+            c.pointerOnly === true,
+            epoch,
+            now,
+          ),
+        );
+      }
     }
+  }
+
+  private notifyCarryEnd(
+    carry: { id: number; candidate_id: number },
+    state: "superseded" | "expired" | "cut_budget",
+  ) {
+    if (!this.deciding) return;
+    const { now } = this.deciding;
+    this.notify((sink) => sink.endCarry(carry.id, carry.candidate_id, state, now));
   }
 
   private supersedeCarry(carry: { id: number; candidate_id: number }) {
     this.run("UPDATE carries SET state = 'superseded' WHERE id = ?", carry.id);
+    this.notifyCarryEnd(carry, "superseded");
     this.run("UPDATE candidates SET outcome = 'superseded' WHERE id = ?", carry.candidate_id);
   }
 
@@ -2588,6 +2773,7 @@ export class ServingState {
     );
     for (const s of stale) {
       this.run("UPDATE carries SET state = 'expired' WHERE id = ?", s.id);
+      this.notifyCarryEnd(s, "expired");
       this.run("UPDATE candidates SET outcome = 'carry_expired' WHERE id = ?", s.candidate_id);
     }
   }
@@ -2696,6 +2882,7 @@ export class ServingState {
           !this.greatLibraryOwed(harness, sel.moment.session, epoch))
       ) {
         this.run("UPDATE carries SET state = 'expired' WHERE id = ?", w.id);
+        this.notifyCarryEnd(w, "expired");
         continue;
       }
       const base = {
@@ -2706,6 +2893,7 @@ export class ServingState {
       };
       if (this.suppressReadCue(sel, epoch, momentId, { ...base, key: null, target: w.target })) {
         this.run("UPDATE carries SET state = 'expired' WHERE id = ?", w.id);
+        this.notifyCarryEnd(w, "expired");
         continue;
       }
       // Direct guidance has no carry to retry if released. Keep the intent waiting until settlement.
@@ -2731,6 +2919,7 @@ export class ServingState {
             : out.exceedsLimitAlone(w.text)
         ) {
           this.run("UPDATE carries SET state = 'cut_budget' WHERE id = ?", w.id);
+          this.notifyCarryEnd(w, "cut_budget");
           this.run(
             "UPDATE candidates SET outcome = 'cut_budget', reason = 'moment' WHERE id = (SELECT candidate_id FROM carries WHERE id = ?)",
             w.id,

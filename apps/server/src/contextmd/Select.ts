@@ -263,7 +263,12 @@ const contextText = (e: Store.Entry | Store.CueEntry, room: number, inline = tru
   const text = e.text + (e.target ? ` Read ${e.target} in full.` : "");
   return inline && !e.long && Buffer.byteLength(text, "utf8") <= room
     ? { text, pointerOnly: false }
-    : { text: `Read ${pointer(e)} in full.`, pointerOnly: true };
+    : {
+        text:
+          `Read ${pointer(e)} in full.` +
+          ("section" in e && e.section ? ` Start at "${e.section}".` : ""),
+        pointerOnly: true,
+      };
 };
 
 const cutDisplay = (value: string, bytes: number) => {
@@ -288,7 +293,9 @@ const cueText = (e: Store.CueEntry, room: number, inline: boolean) => {
   let name = e.name;
   let body = contextText(e, room, inline);
   const render = () =>
-    `${name} applies when: ${applies}\nCue judged that this holds now; if it does not, ignore this. ${body.text}`;
+    !e.reviewed
+      ? `${name}\nCue judged that this may help now; if it does not, ignore this. ${body.text}`
+      : `${name} applies when: ${applies}\nCue judged that this holds now; if it does not, ignore this. ${body.text}`;
   applies = cutDisplay(
     applies,
     Math.max(0, Buffer.byteLength(applies, "utf8") + room - Buffer.byteLength(render(), "utf8")),

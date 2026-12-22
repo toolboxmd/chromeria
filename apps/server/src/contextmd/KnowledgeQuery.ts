@@ -91,7 +91,7 @@ const attemptColumns = `attempt_id id, run_id run, root_node_id root, provider_t
   provider_turn_id turn, json_extract(payload_json, '$.nativeThreadId') session`;
 
 // One snapshot per capture and per build. Respect a caller's enclosing read transaction.
-function read<T>(db: NodeSqlite.DatabaseSync, fn: () => T) {
+export function readSnapshot<T>(db: NodeSqlite.DatabaseSync, fn: () => T) {
   if (db.isTransaction) return fn();
   db.exec("BEGIN");
   try {
@@ -155,10 +155,6 @@ function identities(db: NodeSqlite.DatabaseSync, thread: string, activeId: strin
   const byId = new Map<string, Attempt>();
   const roots = new Map<string, Attempt | null>();
   const turns = new Map<string, Turn>();
-  const forAttempt =
-    db.prepare(`SELECT provider_turn_id id, provider_thread_id provider, run_attempt_id attempt, node_id node,
-    json_extract(payload_json, '$.nativeThreadRef.nativeId') session FROM ${projection}provider_turns
-    WHERE run_attempt_id=? AND thread_id=?`);
   let invoking: string | undefined;
   let ambiguous = false;
   for (const row of db
@@ -169,14 +165,20 @@ function identities(db: NodeSqlite.DatabaseSync, thread: string, activeId: strin
     byId.set(a.id, a);
     const key = JSON.stringify([a.run, a.root]);
     roots.set(key, roots.has(key) ? null : a);
-    for (const entry of forAttempt.iterate(a.id, thread)) {
-      check();
-      const t = entry as Turn;
-      turns.set(t.id, t);
-      if (a.id === activeId) {
-        if (invoking !== undefined) ambiguous = true;
-        invoking = t.id;
-      }
+  }
+  // One thread scan rather than one query per historical attempt.
+  for (const entry of db
+    .prepare(`SELECT provider_turn_id id, provider_thread_id provider, run_attempt_id attempt, node_id node,
+    json_extract(payload_json, '$.nativeThreadRef.nativeId') session FROM ${projection}provider_turns
+    WHERE thread_id=? AND run_attempt_id IS NOT NULL`)
+    .iterate(thread)) {
+    check();
+    const t = entry as Turn;
+    if (!t.attempt || !byId.has(t.attempt)) continue;
+    turns.set(t.id, t);
+    if (t.attempt === activeId) {
+      if (invoking !== undefined) ambiguous = true;
+      invoking = t.id;
     }
   }
   // Recovery may rewrite nativeThreadId in place. The attempt projection alone cannot
@@ -615,10 +617,10 @@ export class KnowledgeQuery {
   capture(hook: Hook): CaptureResult {
     const pending = this.pending.get(hook.session);
     if (hook.kind === "user_message") {
-      this.invalidate(hook.session);
+      this.pending.delete(hook.session);
       if (pending?.length !== 1) return noCurrent;
     }
-    return read(this.projection, () =>
+    return readSnapshot(this.projection, () =>
       bounded(this.now, (check) =>
         capture(this.projection, this.index, { ...hook }, check, pending?.[0]),
       ),
@@ -626,7 +628,7 @@ export class KnowledgeQuery {
   }
   build(snapshot: CaptureResult): Result {
     if ("query_status" in snapshot) return snapshot;
-    return read(this.projection, () =>
+    return readSnapshot(this.projection, () =>
       bounded(this.now, (check) => build(this.projection, snapshot, check)),
     );
   }

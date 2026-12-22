@@ -9,6 +9,7 @@ import { assert, describe, it } from "@effect/vitest";
 
 import type { Candidate, MomentKind, Profile, Selection } from "./Selection.ts";
 import { cueCandidate } from "./Select.ts";
+import { ObsSink } from "./ObsSink.ts";
 import type { CueReply } from "./Cue.ts";
 import {
   DENY_BUDGET_BYTES,
@@ -17,6 +18,8 @@ import {
   ServingState,
   isHoldout,
   type CueMoment,
+  type ReadOwner,
+  type ReadCheck,
   type Reply,
   type RunJoin,
 } from "./ServingState.ts";
@@ -81,6 +84,8 @@ const pointer = (id: string, target: string, text = `rule ${id}`) =>
 const inline = (id: string, text = `rule ${id}`) =>
   entry(id, text, { must_know: true, rule: "inline", deny_text: text });
 
+const owner: ReadOwner = { runId: "run-1", attemptId: "attempt-1", providerTurnId: "turn-1" };
+
 interface Fire {
   readonly kind: MomentKind;
   readonly candidates?: Candidate[];
@@ -95,7 +100,8 @@ interface Fire {
   readonly settle?: boolean;
   readonly deliveryMode?: "retained_startup";
   readonly greatLibrary?: Candidate;
-  readonly readChecks?: ReadonlyArray<{ readonly toolUseId: string; readonly ok: boolean | null }>;
+  readonly readChecks?: ReadonlyArray<ReadCheck>;
+  readonly readOwner?: ReadOwner | null;
   readonly toolUseId?: string | null;
   readonly cue?: CueMoment;
   readonly elapsedMs?: number;
@@ -143,6 +149,7 @@ const makeHarness = (file = ":memory:") => {
         profile,
       },
       join: f.join ?? { type: "run", runId: f.run ?? "run-1", threadId: "thread-1" },
+      readOwner: f.readOwner === undefined ? owner : f.readOwner,
       ...(f.readChecks === undefined ? {} : { readChecks: f.readChecks }),
       ...(f.cue === undefined ? {} : { cue: f.cue }),
       now,
@@ -263,7 +270,7 @@ describe("ServingState entry reads", () => {
         h.fire({
           kind: "pre_tool",
           candidates: [long("v2")],
-          readChecks: [{ toolUseId: "old-read", ok: true }],
+          readChecks: [{ ...owner, toolUseId: "old-read", ok: true }],
         }),
       ),
       "deny",
@@ -279,7 +286,7 @@ describe("ServingState entry reads", () => {
       h.fire({
         kind: "pre_tool",
         candidates: [long("v2")],
-        readChecks: [{ toolUseId: "new-read", ok: true }],
+        readChecks: [{ ...owner, toolUseId: "new-read", ok: true }],
       }).status,
       204,
     );
@@ -514,6 +521,63 @@ describe("ServingState deny lifts", () => {
     assert.strictEqual(h.decision(h.fire({ kind: "pre_tool", candidates: [rule] })), "deny");
   });
 
+  it.each([59, 60, 61])(
+    "checks the proof deadline at %i seconds even before cleanup",
+    (seconds) => {
+      const h = makeHarness();
+      const rule = pointer("vc", target);
+      h.fire({ kind: "pre_tool", candidates: [rule] });
+      h.fire({
+        kind: "tool_result",
+        failed: null,
+        toolUseId: "read",
+        reads: [{ path: target, kind: "shell_full" }],
+      });
+      h.advance(seconds * 1000);
+      const result = h.fire({
+        kind: "pre_tool",
+        candidates: [rule],
+        readChecks: [{ ...owner, toolUseId: "read", ok: true }],
+      });
+      assert.equal(h.decision(result), seconds <= 60 ? "none" : "deny");
+      assert.equal(
+        h.db.prepare("SELECT count(*) AS n FROM reads").get()?.["n"],
+        seconds <= 60 ? 1 : 0,
+      );
+    },
+  );
+
+  it("never promotes unowned or foreign-attempt reads sharing the same session and tool id", () => {
+    const h = makeHarness();
+    const rule = pointer("vc", target);
+    h.fire({ kind: "pre_tool", candidates: [rule] });
+    for (const readOwner of [
+      null,
+      { ...owner, attemptId: "other" },
+      { ...owner, providerTurnId: "other" },
+    ]) {
+      h.fire({
+        kind: "tool_result",
+        failed: null,
+        readOwner,
+        toolUseId: "read",
+        reads: [{ path: target, kind: "shell_full" }],
+      });
+    }
+    const result = h.fire({
+      kind: "pre_tool",
+      candidates: [rule],
+      readChecks: [{ ...owner, toolUseId: "read", ok: true }],
+    });
+    assert.equal(h.decision(result), "deny");
+    assert.equal(
+      h.db.prepare("SELECT count(*) AS n FROM reads WHERE pending_tool_use_id IS NULL").get()?.[
+        "n"
+      ],
+      0,
+    );
+  });
+
   it("holds a read without a failure signal (Codex) until the projection shows exit code 0", () => {
     const h = makeHarness();
     const rule = pointer("vc", target);
@@ -529,7 +593,7 @@ describe("ServingState deny lifts", () => {
         h.fire({
           kind: "pre_tool",
           candidates: [rule],
-          readChecks: [{ toolUseId: pending[0]!, ok: false }],
+          readChecks: [{ ...pending[0]!, ok: false }],
         }),
       ),
       "deny",
@@ -539,8 +603,7 @@ describe("ServingState deny lifts", () => {
     h.fire({ kind: "tool_result", failed: null, reads: [{ path: target, kind: "shell_full" }] });
     const [ok] = h.state.pendingReads("claude", "s1");
     assert.strictEqual(
-      h.fire({ kind: "pre_tool", candidates: [rule], readChecks: [{ toolUseId: ok!, ok: true }] })
-        .status,
+      h.fire({ kind: "pre_tool", candidates: [rule], readChecks: [{ ...ok!, ok: true }] }).status,
       204,
     );
     // The read lifted it; the cap did not (the cap logs outcome `lifted`, reason `not_read_capped`).
@@ -562,7 +625,7 @@ describe("ServingState deny lifts", () => {
       const next = h.fire({
         kind: "pre_tool",
         candidates: [rule],
-        readChecks: [{ toolUseId: id!, ok: true }],
+        readChecks: [{ ...id!, ok: true }],
       });
       assert.strictEqual(h.decision(next), "deny", kind);
       assert.notInclude(h.outcomes("vc"), "lifted", kind);
@@ -573,8 +636,7 @@ describe("ServingState deny lifts", () => {
     h.fire({ kind: "tool_result", failed: null, reads: [{ path: target, kind: "shell_full" }] });
     const [id] = h.state.pendingReads("claude", "s1");
     assert.strictEqual(
-      h.fire({ kind: "pre_tool", candidates: [rule], readChecks: [{ toolUseId: id!, ok: true }] })
-        .status,
+      h.fire({ kind: "pre_tool", candidates: [rule], readChecks: [{ ...id!, ok: true }] }).status,
       204,
     );
     assert.deepStrictEqual(h.outcomes("vc"), ["injected", "lifted", "passed"]);
@@ -1309,6 +1371,284 @@ const sessionIn = (holdout: boolean, harness = "claude") => {
   for (let i = 0; ; i++) if (isHoldout(harness, `s${i}`) === holdout) return `s${i}`;
 };
 
+describe("ServingState committed observation lifecycle", () => {
+  const identity = { canonical_id: "library:research", blob_sha: "A" };
+  const read = { path: "/research", kind: "shell_full" } as const;
+  const cue = {
+    ...cueOk({ research: 3 }),
+    obsId: "origin",
+    candidates: [{ ...cueEntry("research"), target: read.path, pointerOnly: true }],
+  };
+  const observed = (profile: Profile) => {
+    const h = makeHarness();
+    const scope = { profile, session: sessionIn(false, profile.harness) };
+    const sink = new ObsSink(":memory:", () => identity);
+    h.state.setObserver(sink);
+    sink.insertMoment(
+      {
+        obs_id: "origin",
+        source_kind: "hook",
+        host: "host",
+        session_id: scope.session,
+        harness: profile.harness,
+        kind: "user_message",
+        mode: "serve",
+        holdout: 0,
+        received_at: h.now(),
+        exclusive_cutoff_ordinal: 1,
+        exclusive_cutoff_ts: h.now(),
+        query_builder_version: "v1",
+        query_status: "ok",
+        query_hash: "hash",
+        query_chars: 1,
+        snapshot_fingerprint: "snapshot",
+        embedder_id: "model",
+        dense_degraded: 0,
+        k: 1,
+        matched_source: "lexical_window",
+        cand_codec: "packed-v1",
+        cand_count: 1,
+        cand_blob: Buffer.alloc(14),
+      },
+      Buffer.from(JSON.stringify({ docs: [{ ...identity, wire_id: "research" }] })),
+    );
+    const carry = () => sink.db.prepare("SELECT * FROM obs_carry").get()!;
+    const delivery = () => sink.db.prepare("SELECT * FROM obs_delivery").get()!;
+    const create = () =>
+      h.fire({ ...scope, kind: "user_message", cue, deliveryMode: "retained_startup" });
+    return { ...h, scope, sink, create, carry, delivery };
+  };
+
+  it.each(["settled", "released", "expired"])(
+    "observes direct delivery %s without card metadata in the serving log",
+    (state) => {
+      const h = observed(PROFILE);
+      using sink = h.sink;
+      const detail = { attention: "flex", tokens: 42 };
+      const reply = {
+        ...cue.reply,
+        detail,
+        backend: "flex",
+        instruction_sha: "a".repeat(64),
+        cardMeta: {
+          card_v1: true,
+          pack_tokens: 42,
+          cards_admitted: 1,
+          cards_capped: 0,
+          card_meta: [],
+          stage2_contract: "v1",
+          policies: [],
+        },
+      };
+      const reserved = h.fire({
+        ...h.scope,
+        kind: "tool_result",
+        cue: { ...cue, reply },
+        settle: false,
+      });
+      assert.equal(
+        h.db.prepare("SELECT cue_json FROM moments").get()?.["cue_json"],
+        JSON.stringify(detail),
+      );
+      assert.equal(sink.db.prepare("SELECT moment_id FROM obs_moment").get()?.["moment_id"], 1);
+      assert.include(h.delivery(), {
+        delivery_form: "pointer",
+        via_carry: 0,
+        settlement_state: "pending",
+      });
+      h.advance(state === "expired" ? SETTLE_MS + 1 : 100);
+      if (state === "settled") h.state.settle(reserved.delivery, h.now());
+      else if (state === "released") h.state.releaseReservation(reserved.delivery, h.now());
+      else h.state.releaseStale(h.now());
+      assert.include(h.delivery(), { settlement_state: state, updated_at: h.now() });
+    },
+  );
+
+  it("retries a released carry across compaction, attributing only reads after settlement to the origin", () => {
+    const h = observed(GROK);
+    using sink = h.sink;
+    h.create();
+    const print = () => h.fire({ ...h.scope, kind: "pre_tool", settle: false });
+    const first = print();
+    assert.include(h.carry(), {
+      origin_epoch: 0,
+      state: "reserved",
+      delivery_epoch: 0,
+      attempts: 1,
+      print_delivery: first.delivery,
+    });
+    h.state.releaseReservation(first.delivery, h.now());
+    assert.include(h.carry(), {
+      state: "waiting",
+      delivery_epoch: null,
+      settled_at: null,
+      print_delivery: null,
+      print_candidate_id: null,
+      print_moment_id: null,
+    });
+    assert.equal(h.delivery()["settlement_state"], "pending");
+    h.fire({ ...h.scope, kind: "session_start", source: "compact" });
+    const second = print();
+    assert.include(h.carry(), {
+      origin_epoch: 0,
+      delivery_epoch: 1,
+      attempts: 2,
+      print_delivery: second.delivery,
+    });
+    const readNow = () => h.fire({ ...h.scope, kind: "tool_result", reads: [read] });
+    readNow();
+    h.advance(500);
+    h.state.settle(second.delivery, h.now());
+    assert.include(h.carry(), {
+      obs_id: "origin",
+      state: "printed",
+      settled_at: h.now(),
+      origin_epoch: 0,
+      delivery_epoch: 1,
+    });
+    assert.include(h.delivery(), {
+      via_carry: 1,
+      settlement_state: "settled",
+      updated_at: h.now(),
+    });
+    h.advance(1000);
+    readNow();
+    assert.deepEqual(
+      sink.db
+        .prepare("SELECT epoch,attributed_obs_id,delay_s,read_kind FROM obs_read ORDER BY read_at")
+        .all(),
+      [
+        { epoch: 1, attributed_obs_id: null, delay_s: null, read_kind: "organic" },
+        { epoch: 1, attributed_obs_id: "origin", delay_s: 1, read_kind: "post_injection" },
+      ],
+    );
+  });
+
+  it.each(["supersede", "release then supersede", "run change", "cut"])(
+    "ends carry on %s",
+    (event) => {
+      const h = observed(GROK);
+      using _sink = h.sink;
+      h.create();
+      if (event === "run change") {
+        h.fire({ ...h.scope, kind: "pre_tool", run: "next" });
+        assert.equal(h.carry()["state"], "expired");
+        assert.equal(h.delivery()["settlement_state"], "expired");
+      } else if (event === "cut") {
+        h.fire({ ...h.scope, kind: "pre_tool", profile: { ...GROK, limit_bytes: 1 } });
+        assert.equal(h.carry()["state"], "cut_budget");
+        assert.include(h.delivery(), { delivery_form: "cut_budget", settlement_state: null });
+      } else {
+        if (event === "release then supersede") {
+          const print = h.fire({ ...h.scope, kind: "pre_tool", settle: false });
+          h.state.releaseReservation(print.delivery, h.now());
+        }
+        h.fire({
+          ...h.scope,
+          kind: "tool_failure",
+          candidates: [entry("research", "new", { version: "next" })],
+        });
+        assert.equal(h.carry()["state"], "superseded");
+        assert.equal(h.delivery()["settlement_state"], "superseded");
+      }
+    },
+  );
+
+  it.each(["read at carry", "read at print", "already served"])(
+    "publishes expiry only on commit: %s",
+    (event) => {
+      const h = observed(event === "read at carry" ? GROK : PROFILE);
+      using _sink = h.sink;
+      h.create();
+      if (event === "already served")
+        h.fire({
+          ...h.scope,
+          kind: "user_message",
+          candidates: [entry("research", "exact", { version: "c1" })],
+        });
+      if (event === "read at carry") h.fire({ ...h.scope, kind: "tool_result", reads: [read] });
+      const expire = () => {
+        if (event === "read at carry")
+          h.fire({
+            ...h.scope,
+            kind: "user_message",
+            cue: { ...cueOk({ research: 3 }), candidates: cue.candidates },
+          });
+        else if (event === "read at print")
+          h.fire({ ...h.scope, kind: "tool_result", reads: [read] });
+        else h.fire({ ...h.scope, kind: "pre_tool" });
+      };
+      h.db.exec(`PRAGMA foreign_keys=ON;
+      CREATE TABLE violations (invalid INTEGER REFERENCES carries(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER abort_expiry AFTER UPDATE OF state ON carries WHEN NEW.state='expired'
+      BEGIN INSERT INTO violations VALUES (-1); END;`);
+      assert.throws(expire, /FOREIGN KEY/);
+      assert.equal(h.carry()["state"], "waiting");
+      assert.equal(h.db.prepare("SELECT state FROM carries").get()?.["state"], "waiting");
+      h.db.exec("DROP TRIGGER abort_expiry");
+      expire();
+      assert.equal(h.carry()["state"], "expired");
+      assert.equal(h.delivery()["settlement_state"], "expired");
+    },
+  );
+
+  it.each([
+    { delay: 59, ok: true },
+    { delay: 61, ok: true },
+    { delay: 10, ok: false },
+  ])("publishes only committed, in-time read proof at $delay seconds", ({ delay, ok }) => {
+    const h = makeHarness();
+    let blob = "A";
+    using sink = new ObsSink(":memory:", () => ({ ...identity, blob_sha: blob }));
+    h.state.setObserver(sink);
+    const toolUseId = "pending";
+    h.fire({
+      kind: "tool_result",
+      failed: null,
+      toolUseId,
+      reads: [{ ...read, kind: "shell_partial" }, read],
+    });
+    const pending = () => sink.db.prepare("SELECT * FROM obs_read_pending").get();
+    const verified = () => sink.db.prepare("SELECT * FROM obs_read").get();
+    assert.include(pending()!, {
+      epoch: 0,
+      blob_sha: "A",
+      run_id: owner.runId,
+      attempt_id: owner.attemptId,
+      provider_turn_id: owner.providerTurnId,
+    });
+    assert.isUndefined(verified());
+    h.advance(5000);
+    blob = "B";
+    h.fire({ kind: "session_start", source: "compact" });
+    h.advance((delay - 5) * 1000);
+    const prove = () => h.fire({ kind: "pre_tool", readChecks: [{ ...owner, toolUseId, ok }] });
+    if (ok && delay === 59) {
+      h.db.exec(
+        "CREATE TRIGGER abort_proof AFTER UPDATE ON reads BEGIN SELECT RAISE(ABORT,'rollback'); END",
+      );
+      assert.throws(prove, /rollback/);
+      assert.isDefined(pending());
+      assert.isUndefined(verified());
+      h.db.exec("DROP TRIGGER abort_proof");
+    }
+    prove();
+    assert.isUndefined(pending());
+    if (ok && delay <= 60)
+      assert.include(verified()!, {
+        epoch: 0,
+        blob_sha: "A",
+        full_read: 1,
+        read_at: 1000,
+        verified_by: "exit_code",
+      });
+    else {
+      assert.isUndefined(verified());
+      assert.equal(sink.counters.get(ok ? "read_expired" : "read_rejected"), 1);
+    }
+  });
+});
+
 describe("ServingState Cue", () => {
   const scores = (db: NodeSqlite.DatabaseSync) =>
     db
@@ -1322,6 +1662,7 @@ describe("ServingState Cue", () => {
       .all() as Array<Record<string, unknown>>;
 
   const libraryEntry = {
+    reviewed: true,
     id: "research",
     version: "c1",
     file: "/repo/research.md",

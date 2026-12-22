@@ -1,5 +1,14 @@
 import { expect, it } from "@effect/vitest";
-import { cardFields, lexicalWindow, redact } from "./KnowledgeCard.ts";
+import { knowledgeEntry } from "./Stage1.ts";
+import { knowledgeRecord } from "./KnowledgeRecord.ts";
+import { cueCandidate } from "./Select.ts";
+import {
+  invalidWireText,
+  prepareCard,
+  cardFields,
+  lexicalWindow,
+  redact,
+} from "./KnowledgeCard.ts";
 
 it("merges overlapping SECRET branches and iterates marker-containing matches to stability", () => {
   for (const [source, expected] of [
@@ -56,4 +65,78 @@ it("masks through heading removal and the 450-point lead, including across lines
     card_title: "first line next",
     card_applies: "body",
   });
+});
+
+it("stabilizes every full card field and fallback before clipping, preserving boundary spaces", () => {
+  for (const [field, n] of [
+    ["title", 140],
+    ["scope", 120],
+    ["applies", 360],
+    ["matched", 240],
+  ] as const) {
+    for (const text of [
+      "😀".repeat(n - 1) + " x",
+      "😀".repeat(n) + " x",
+      "😀".repeat(n),
+      "😀".repeat(n + 1),
+    ]) {
+      const { card } = prepareCard("library", text, text, text, text);
+      expect(Array.from(card[field])).toEqual(Array.from(text).slice(0, n + 1));
+      expect(Array.from(card[field].trimEnd()).slice(0, n)).toEqual(Array.from(text).slice(0, n));
+    }
+    const prefix = "😀".repeat(n - 10);
+    const secret = prefix + "password=eyJabcdefghij.abcdefghij.abcdefghij";
+    const { card, doc } = prepareCard("runbook", secret, secret, secret, secret);
+    expect(card[field]).toBe(prefix + "[redacted]");
+    expect(doc).toBe(prefix + "[redacted]: " + prefix + "[redacted]");
+  }
+  const value = "a".repeat(2500);
+  const { card, doc } = prepareCard("library", value, value, value, value);
+  expect(card.title.length + card.scope.length + card.applies.length + card.matched.length).toBe(
+    864,
+  );
+  expect(doc.length).toBe(2000);
+  expect(invalidWireText("😀\t\n\r")).toBe(false);
+  for (const bad of ["\x00", "\x7f", "\x9f", "\ud800", "\u2028", "\u2029"]) {
+    expect(invalidWireText(bad)).toBe(true);
+    expect(prepareCard("library", "a" + bad + "  b", "", "", "").card.title).toBe("a b");
+  }
+});
+
+it("displays authored YAML instead of the lossy routing value and keeps section hints outside the pointer", () => {
+  const profile = {
+    harness: "cli",
+    delivering: [],
+    carry_to: null,
+    limit_bytes: 2000,
+    settle_within_ms: 0,
+    session_start_limit_bytes: 0,
+    new_epoch_sources: [],
+    templates: { context: null, deny: null },
+    heads: { context: "", deny: "" },
+  };
+  const record = knowledgeRecord(
+    "runbook",
+    "ops/test.md",
+    Buffer.from(
+      "---\nname: Publish\napplies: |\n  Before launch\n  or rollback\n---\n## Deploy\nPerform checks.",
+    ),
+    "/root",
+    "/real",
+  )!;
+  expect(record.card_applies).toBe("|");
+  const entry = knowledgeEntry(record, "Perform checks.", record.passages[0]!.start, true);
+  expect(entry.card?.scope).toBe("runbook/ops");
+  const text = cueCandidate(entry, profile, 3).text;
+  expect(text).toContain("Publish applies when: Before launch\nor rollback");
+  expect(text).toContain('Read /real in full. Start at "Deploy".');
+  const unreviewed = knowledgeEntry(
+    knowledgeRecord("library", "README.md", Buffer.from("# Deploy\nChecks"))!,
+    "",
+    0,
+    false,
+  );
+  expect(cueCandidate(unreviewed, profile, 3).text).toBe(
+    "Deploy\nCue judged that this may help now; if it does not, ignore this. # Deploy\nChecks",
+  );
 });

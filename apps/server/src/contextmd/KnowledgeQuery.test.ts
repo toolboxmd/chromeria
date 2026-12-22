@@ -11,6 +11,7 @@ import {
   prepareKnowledgeQueryIndexes,
   recordClear,
 } from "./KnowledgeQuery.ts";
+import { HookCapture } from "./HookCapture.ts";
 import { goalPlusLatest, messageText } from "./KnowledgeQueryText.ts";
 import { ServingState } from "./ServingState.ts";
 
@@ -101,6 +102,58 @@ function setup() {
 }
 
 describe("W4 hook snapshots", () => {
+  it("binds the confirmed start, then consumes pre-submission steer requests even on missing or pending inputs", () => {
+    using f = setup();
+    const { db, add } = f;
+    db.exec(`ALTER TABLE ${runs} ADD status DEFAULT 'running';
+      ALTER TABLE ${turns} ADD status DEFAULT 'running';
+      CREATE TABLE orchestration_v2_effect_outbox(effect_id,thread_id,effect_type,status,attempt_count,payload_json);`);
+    const q = new HookCapture(db, db);
+    const start = () => q.start({ nativeSessionId: "s", runId: "r" });
+    const dispatchSteer = (id: string, turn = "t") =>
+      db
+        .prepare(
+          `INSERT INTO orchestration_v2_effect_outbox VALUES (?, 'thread','provider-turn.steer','running',1,?)`,
+        )
+        .run(id, JSON.stringify({ messageId: id, providerThreadId: "p", providerTurnId: turn }));
+    const current = () => q.build(q.capture(user));
+    add("prompt", 1);
+    add("unrelated", 2);
+    expect(current().query_status).toBe("no_current");
+    start();
+    expect(current().query).toBe("prompt");
+    expect(current().query_status).toBe("no_current");
+    dispatchSteer("missing");
+    expect(current().query_status).toBe("no_current");
+    add("missing", 3, "user_message", { turn: "t" });
+    expect(current().query_status).toBe("no_current");
+    dispatchSteer("pending");
+    add("pending", 4, "user_message", { turn: "t", status: "pending" });
+    expect(current().query_status).toBe("no_current");
+    add("pending", 4, "user_message", { turn: "t" });
+    expect(current().query_status).toBe("no_current");
+    dispatchSteer("foreign", "another-turn");
+    dispatchSteer("sent");
+    add("sent", 5, "user_message", { turn: "t" });
+    const snap = q.capture(user);
+    add("later", 6);
+    expect(snap).toMatchObject({ c: { ref: "sent", ordinal: 6, ts_ms: 6 } });
+    expect(q.build(snap).query).toBe("prompt\n\nunrelated\n\nmissing\n\npending\n\nsent");
+    expect(current().query_status).toBe("no_current");
+    dispatchSteer("one");
+    dispatchSteer("two");
+    add("one", 7, "user_message", { turn: "t" });
+    add("two", 8, "user_message", { turn: "t" });
+    expect(current().query_status).toBe("no_current");
+    expect(current().query_status).toBe("no_current");
+    db.exec(`UPDATE ${turns} SET status='completed'`);
+    dispatchSteer("after");
+    add("after", 9, "user_message", { turn: "t" });
+    expect(current().query_status).toBe("no_current");
+    db.exec(`UPDATE ${turns} SET status='running'`);
+    expect(current().query_status).toBe("no_current");
+  });
+
   it("consumes the confirmed input even on a failed capture, never the previous prompt", () => {
     using f = setup();
     const { q, add } = f;
@@ -169,6 +222,13 @@ describe("W4 hook snapshots", () => {
       performance.mark("small");
       for (let i = 0; i < 100; i++) q.capture(tool);
       const typicalMs = performance.measure("small captures", "small").duration / 100;
+      const hooks = new HookCapture(db, db);
+      const samples = Array.from({ length: 1000 }, () => {
+        performance.mark("hook");
+        hooks.capture(tool);
+        return performance.measure("pre_tool registration", "hook").duration;
+      });
+      const p99Ms = samples.sort((a, b) => a - b)[989]!;
       db.exec(`BEGIN; DELETE FROM ${items};`);
       for (let i = 1; i <= 5000; i++)
         add("large" + i, i, i === 1 ? "user_message" : "assistant_message", { text });
@@ -180,10 +240,11 @@ describe("W4 hook snapshots", () => {
       const buildMs = performance.measure("build time", "build").duration;
       const captureMs = performance.measure("capture time", "capture", "build").duration;
       // oxlint-disable-next-line effecttsgo/global-console -- Opt-in benchmark reports timings, not payloads.
-      console.info({ typicalMs, captureMs, buildMs, status: result.query_status });
+      console.info({ typicalMs, p99Ms, captureMs, buildMs, status: result.query_status });
       expect(snap).toMatchObject({ cutoff_source: "arrival", c: { ordinal: 5001 } });
       expect(["ok", "partial"]).toContain(result.query_status);
       expect(typicalMs).toBeLessThanOrEqual(1);
+      expect(p99Ms).toBeLessThanOrEqual(1);
       expect(captureMs).toBeLessThan(60);
       expect(buildMs).toBeLessThan(60);
     });

@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { isProcedure, scoreEntry } from "./Cue.ts";
+import { invalidWireText } from "./KnowledgeCard.ts";
 import type { CueEntry, Library } from "./Store.ts";
 
 export const reviewedDeckId = "deck_51dd81b5f5bab60b";
@@ -54,6 +55,7 @@ function check(library: Library, source: string): Deck {
     if (!entry) return mismatch("missing");
     const { doc } = scoreEntry(entry);
     if (
+      invalidWireText(doc) ||
       seen.get(id) !== doc ||
       NodeCrypto.createHash("sha256").update(doc).digest("hex") !== digest
     )

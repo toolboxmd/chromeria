@@ -63,9 +63,15 @@ it("keeps off as the default and decodes procedures, independent embedders and i
   assert.strictEqual(read({ ...config, k: { ...config.k, tool_failure: 0 } })?.k.tool_failure, 0);
   for (const key of ["user_message", "pre_tool", "voice"])
     assert.throws(() => read({ ...config, k: { ...config.k, [key]: 0 } }));
-  for (const tool_failure of [-1, 33])
+  for (const tool_failure of [-1, 1, 4, 32, 33])
     assert.throws(() => read({ ...config, k: { ...config.k, tool_failure } }));
-  const loaded = read(config)!;
+  const loaded = read({
+    ...config,
+    section_hint: undefined,
+    telemetry: { ...config.telemetry, log_stage2_sample: undefined },
+  })!;
+  assert.isFalse(loaded.section_hint);
+  assert.equal(loaded.telemetry.log_stage2_sample, 0);
   assert.strictEqual(loaded.procedures.source, NodePath.join(home, "deck"));
   assert.strictEqual(loaded.sources[1]?.root, NodePath.join(home, "runbook"));
   assert.strictEqual(loaded.embedders[pol.canary]?.dims, 1792);

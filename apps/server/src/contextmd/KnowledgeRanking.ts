@@ -83,7 +83,7 @@ function dot(q: Float32Array, v: Float32Array) {
 }
 function expanded(q: Float32Array, d: Dense) {
   const doc = dot(q, d.centroid);
-  if (!d.asks.length) return doc;
+  if (!d.asks.length) return { dense: doc, dense_doc: doc, dense_ask: null };
   let first = -Infinity,
     second = -Infinity;
   for (const v of d.asks) {
@@ -94,7 +94,8 @@ function expanded(q: Float32Array, d: Dense) {
       first = x;
     } else if (x > second) second = x;
   }
-  return (doc + (first + (d.asks.length === 1 ? 0 : second)) / 2) / 2;
+  const ask = (first + (d.asks.length === 1 ? 0 : second)) / 2;
+  return { dense: (doc + ask) / 2, dense_doc: doc, dense_ask: ask };
 }
 export interface RankedDocument {
   record: KnowledgeRecord;
@@ -214,7 +215,10 @@ export function rank(
 ) {
   const scored = rows.map((row) => {
     const dense = row.doc.dense.get(embedder_id);
-    return { ...row, dense: q && dense ? expanded(q, dense) : null };
+    return {
+      ...row,
+      ...(q && dense ? expanded(q, dense) : { dense: null, dense_doc: null, dense_ask: null }),
+    };
   });
   const available = scored.flatMap((r) => (r.dense === null ? [] : [r.dense]));
   const lexical = scale(rows.map((r) => r.bm25f)),

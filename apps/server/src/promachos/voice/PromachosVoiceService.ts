@@ -82,6 +82,7 @@ import {
   PromachosVoiceConfig,
   type PromachosVoiceRuntimeConfig,
 } from "./PromachosVoiceConfig.ts";
+import { ContextmdServing } from "../../contextmd/ContextmdServing.ts";
 import {
   createPromachosVoiceContextmdSession,
   type PromachosVoiceContextmdCueMatch,
@@ -212,6 +213,8 @@ export class PromachosVoiceService extends Context.Service<
 >()("t3/promachos/voice/PromachosVoiceService") {}
 
 const make = Effect.gen(function* () {
+  const serving = yield* Effect.serviceOption(ContextmdServing);
+  const stage1 = Option.isSome(serving) ? serving.value.stage1 : null;
   const voiceConfig: PromachosVoiceRuntimeConfig = Option.getOrElse(
     yield* Effect.serviceOption(PromachosVoiceConfig),
     () => defaultPromachosVoiceConfig,
@@ -1038,6 +1041,7 @@ const make = Effect.gen(function* () {
           yield* closeClientTransport(1011, "Voice call storage error");
           return;
         }
+        let activeBoundary = initialPositionResult.success.freshContextBoundaryOrdinal;
         const initialAfterRunOrdinal = initialPositionResult.success.startedOrdinal;
         let lastSpeechAfterRunOrdinal = initialAfterRunOrdinal;
 
@@ -1093,6 +1097,9 @@ const make = Effect.gen(function* () {
 
         const baseContextmdEffect = createPromachosVoiceContextmdSession({
           workspaceRoot,
+          stage1,
+          callId: binding.callId,
+          callScope,
           configPath: voiceConfig.contextmdConfigPath,
           cueTransportFactory: voiceConfig.contextmdCueTransport,
         }).pipe(
@@ -1102,6 +1109,7 @@ const make = Effect.gen(function* () {
         const contextmdSession = yield* Option.isSome(digestOpt)
           ? baseContextmdEffect.pipe(Effect.provideService(Digest.Digest, digestOpt.value))
           : baseContextmdEffect;
+        yield* Effect.addFinalizer(() => contextmdSession.expirePending());
 
         type SpeakerBufferPosition =
           | { readonly state: "empty" }
@@ -1204,7 +1212,7 @@ const make = Effect.gen(function* () {
                 // Keep queued and unserved so a subsequent quiet point or reconnect delivers it.
                 return;
               }
-              yield* contextmdSession.markEntriesServed(formatted.entries);
+              yield* contextmdSession.markEntriesServed(next.obs_id, formatted.entries);
               pendingCueInjections.shift();
             }
           }),
@@ -1310,7 +1318,7 @@ const make = Effect.gen(function* () {
                 fatal: false,
               });
             }
-            return;
+            return entryId;
           }
 
           // Position lookup failed: persist with freshContextOrdinal: null so it stays in the
@@ -1332,6 +1340,7 @@ const make = Effect.gen(function* () {
               : "Transcript entry could not be persisted yet; still pending in memory.",
             fatal: false,
           });
+          return entryId;
         });
 
         const appendSpeakerChunk = Effect.fnUntraced(function* (
@@ -1374,6 +1383,7 @@ const make = Effect.gen(function* () {
           }
 
           const position = positionResult.success;
+          activeBoundary = Math.max(activeBoundary, position.freshContextBoundaryOrdinal);
 
           // Always split when transitioning from an unknown-position buffer to a known-position
           // chunk, OR when a manual /clear boundary advanced while known-position text was
@@ -1523,14 +1533,17 @@ const make = Effect.gen(function* () {
               }
               if (event.finished) {
                 const finalizedUserText = speakerBuffers.user.text.trim();
-                yield* flushSpeakerBuffer("user");
-                if (finalizedUserText.length > 0) {
-                  const snapshotEntries = [...entries];
+                const entryId = yield* flushSpeakerBuffer("user");
+                if (entryId && finalizedUserText.length > 0) {
+                  const snapshotEntries = entries.slice();
+                  const boundary = activeBoundary;
                   yield* Effect.forkIn(
                     contextmdSession
                       .scoreUserSpeech({
                         entries: snapshotEntries,
                         latestUserText: finalizedUserText,
+                        entryId,
+                        boundary,
                       })
                       .pipe(
                         Effect.flatMap((match) => {

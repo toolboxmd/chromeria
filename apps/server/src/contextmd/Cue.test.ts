@@ -291,3 +291,90 @@ describe("transcript items", () => {
     ]);
   });
 });
+
+it("keeps all card fields outside legacy detail, exposing only validated SHA and backend", async () => {
+  const keys = {
+    card_v1: true,
+    pack_tokens: 500,
+    cards_admitted: 1,
+    cards_capped: 1,
+    card_meta: { a: { wrapped_tokens: 90 } },
+    instruction_sha: "a".repeat(64),
+    stage2_contract: "cue-score/2",
+    policies: [],
+  };
+  const { transport } = scripted(
+    [keys, { ...keys, instruction_sha: "invalid" }].map((meta) => ({
+      kind: "reply",
+      status: 200,
+      body: JSON.stringify({ ...JSON.parse(OK), attention: "flex", ...meta }),
+    })),
+  );
+  const client = new CueClient(transport);
+  const reply = await client.score(REQ);
+  assert.deepEqual(reply.detail, { ms: 300, queue_ms: 0, attention: "flex" });
+  assert.deepEqual(reply.cardMeta, keys);
+  assert.equal(reply.backend, "flex");
+  assert.equal(reply.instruction_sha, keys.instruction_sha);
+  assert.isUndefined((await client.score(REQ)).instruction_sha);
+});
+
+it("never revives dropped, expired or replaced deferred jobs and keeps the new slot", async () => {
+  let now = 0;
+  const client = new CueClient(
+    async () => ({ kind: "timeout" }),
+    () => now,
+  );
+  const events: string[] = [];
+  const reserve = () =>
+    client.reserve(
+      "k",
+      async () => {
+        events.push("built");
+        return { status: "ok", ms: 1, waitMs: 0 };
+      },
+      (reason) => events.push(reason),
+    );
+  const first = reserve();
+  client.drop("k");
+  first.run();
+  const second = reserve();
+  now = 601000;
+  second.run();
+  const third = reserve();
+  const fourth = reserve();
+  third.run();
+  third.cancel("pre_return_error");
+  fourth.run();
+  fourth.run();
+  fourth.cancel("pre_return_error");
+  assert.equal((await client.collect("k")).status, "ok");
+  assert.deepEqual(events, ["tool_failure_drop", "slot_expired", "slot_replaced", "built"]);
+});
+
+it("measures both trial results at the arrival deadline without changing legacy delivery", async () => {
+  for (const ready of [299, 300, 301]) {
+    const client = new CueClient(
+      async () => ({ kind: "reply", status: 200, body: OK }),
+      () => ready,
+    );
+    client.start("live", REQ);
+    client
+      .reserve(
+        "shadow",
+        async () => ({ status: "ok", ms: 1, waitMs: 0 }),
+        () => {},
+      )
+      .run();
+    const trial = Promise.withResolvers<boolean>();
+    client.observe("shadow", 300, trial.resolve);
+    const results: boolean[] = [];
+    assert.equal(
+      (await client.collect("live", 300, { deadline: 300, record: (ok) => results.push(ok) }))
+        .status,
+      "ok",
+    );
+    assert.deepEqual(results, [ready <= 300]);
+    assert.equal(await trial.promise, ready <= 300);
+  }
+});
