@@ -802,9 +802,10 @@ const make = Effect.gen(function* () {
               // the same terminal status cannot manufacture another completion.
               const rows = yield* sql<{
                 sequence: number;
+                legacy: number;
                 run_id: OrchestrationV2Run["id"];
                 status: "completed" | "failed" | "cancelled" | "interrupted";
-              }>`WITH transitions AS (SELECT sequence,json_extract(payload_json,'$.id') AS run_id,json_extract(payload_json,'$.status') AS status,LAG(json_extract(payload_json,'$.status')) OVER (PARTITION BY json_extract(payload_json,'$.id') ORDER BY sequence) AS previous_status FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence} AND event_type IN ('run.created','run.updated')) SELECT sequence,run_id,status FROM transitions WHERE sequence>${operation.after} AND status IN ('completed','failed','cancelled','interrupted') AND (previous_status IS NULL OR previous_status<>status) ORDER BY sequence LIMIT 32`;
+              }>`WITH transitions AS (SELECT sequence,json_extract(payload_json,'$.id') AS run_id,json_extract(payload_json,'$.status') AS status,LAG(json_extract(payload_json,'$.status')) OVER (PARTITION BY json_extract(payload_json,'$.id') ORDER BY sequence) AS previous_status FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence} AND event_type IN ('run.created','run.updated')) SELECT sequence,run_id,status,sequence <= (SELECT legacy_through FROM peer_task_settlement_cutover) AS legacy FROM transitions WHERE sequence>${operation.after} AND status IN ('completed','failed','cancelled','interrupted') AND (previous_status IS NULL OR previous_status<>status) ORDER BY sequence LIMIT 32`;
 
               const resultRun =
                 progress.resultRun && monitors.has(progress.resultRun.id)
@@ -890,7 +891,10 @@ const make = Effect.gen(function* () {
                     if (stopped.length === 0) break;
                     canPublishLatest = true;
                   }
-                  if (run.id !== resultRun?.id) {
+                  if (
+                    run.id !== resultRun?.id &&
+                    !(row.legacy && snapshot.workState === "result_available")
+                  ) {
                     cursor = row.sequence;
                     continue;
                   }

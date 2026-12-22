@@ -40,6 +40,9 @@ const remoteWorkPending = (task: OrchestrationV2Subagent) => {
 // in the same transaction that starts more work, before applying its events.
 export const makePeerSettlementRecorder = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  // Before this upgrade a missing receipt says nothing about settlement.
+  yield* sql`CREATE TABLE IF NOT EXISTS peer_task_settlement_cutover AS
+    SELECT COALESCE(MAX(sequence), 0) AS legacy_through FROM orchestration_events`;
   yield* sql`CREATE TABLE IF NOT EXISTS peer_task_settlements (
     run_id TEXT PRIMARY KEY REFERENCES orchestration_v2_projection_runs(run_id) ON DELETE CASCADE
   )`;

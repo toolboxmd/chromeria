@@ -15,6 +15,7 @@ import { resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as PeerTaskLifecycle from "./PeerTaskLifecycle.ts";
+import { makePeerSettlementRecorder } from "./PeerTaskSettlements.ts";
 import { RecoveryWaitState } from "./recoveryWait.ts";
 import { errorFor } from "../prism/recovery.testkit.ts";
 import * as RecoveryHistory from "../prism/RecoveryHistory.ts";
@@ -1331,6 +1332,28 @@ const observedJob = Effect.fn("observedJob")(function* (name: string) {
   return { a, b, parentId, childId, observe };
 });
 
+it.live("keeps unread follow-ups when the destination upgrades before reconnect", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { b, childId, observe } = yield* observedJob("offline-upgrade");
+      yield* finishLifecycleRun(b, childId, "initial");
+      const initial = yield* observe(0);
+      const first = yield* directWork(b, childId, "before-upgrade");
+      const second = yield* directWork(b, childId, "still-offline");
+      // Reopen the fixture with the old schema and both terminal events retained.
+      const sql = Context.get(b.database, SqlClient.SqlClient);
+      yield* sql`DROP TABLE peer_task_settlements`;
+      yield* sql`DROP TABLE IF EXISTS peer_task_settlement_cutover`;
+      yield* makePeerSettlementRecorder.pipe(Effect.provide(b.database));
+      const caughtUp = yield* observe(initial.cursor);
+      expect(caughtUp.result?.runId).toBe(first);
+      const latest = yield* observe(caughtUp.cursor);
+      expect(latest.result?.runId).toBe(second);
+      expect((yield* observe(latest.cursor)).result).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
+
 it.live.each(["child", "grandchild"])(
   "keeps settled results when a resumed %s loses its parent history",
   (level) =>
@@ -1475,6 +1498,8 @@ it.live("returns only the settled run for nested remote work and its follow-up",
           `final-${label}`,
           final,
         );
+        // Restarting the recorder must not reclassify these runs as pre-upgrade history.
+        yield* makePeerSettlementRecorder.pipe(Effect.provide(b.database));
         const settled = yield* observe(waiting.cursor);
         expect(settled.snapshot.workState).toBe("result_available");
         expect(settled.result).toMatchObject({ runId: final, text: `final-${label}` });
