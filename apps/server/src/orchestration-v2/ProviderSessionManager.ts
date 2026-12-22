@@ -993,30 +993,30 @@ export const layerWithOptions = (
                   ...credential.config,
                   subagent,
                   mcpProject,
-              ...gatewayHooks(threadId, routedFingerprint),
-              tools: yield* routeThroughGateway(credential.config, tools, mcpGatewayEnabled),
-              hasPendingWake: Effect.gen(function* () {
-                const { subagents } = yield* projectionStore.getThreadRecords(
-                  threadId,
-                  ["subagents"],
-                  { subagentStatuses: ACTIVE_SUBAGENT_STATUSES },
-                );
-                const runIds = subagents.flatMap((task) =>
-                  task.origin === "app_owned" && task.runId !== null ? [task.runId] : [],
-                );
-                if (runIds.length === 0) return false;
-                const { thread, runs } = yield* projectionStore.getThreadRecords(
-                  threadId,
-                  ["runs"],
-                  { runIds },
-                );
-                return delegatedTaskWillWake({ thread, runs, subagents });
-              }).pipe(Effect.orElseSucceed(() => false)),
-            });
-            reserveMcpCredential(threadId, credential.config.providerSessionId);
-            return { mcpCredentialId: credential.config.providerSessionId, issued: true };
-          }),
-        );
+                  ...gatewayHooks(threadId, routedFingerprint),
+                  tools: yield* routeThroughGateway(credential.config, tools, mcpGatewayEnabled),
+                  hasPendingWake: Effect.gen(function* () {
+                    const { subagents } = yield* projectionStore.getThreadRecords(
+                      threadId,
+                      ["subagents"],
+                      { subagentStatuses: ACTIVE_SUBAGENT_STATUSES },
+                    );
+                    const runIds = subagents.flatMap((task) =>
+                      task.origin === "app_owned" && task.runId !== null ? [task.runId] : [],
+                    );
+                    if (runIds.length === 0) return false;
+                    const { thread, runs } = yield* projectionStore.getThreadRecords(
+                      threadId,
+                      ["runs"],
+                      { runIds },
+                    );
+                    return delegatedTaskWillWake({ thread, runs, subagents });
+                  }).pipe(Effect.orElseSucceed(() => false)),
+                });
+                reserveMcpCredential(threadId, credential.config.providerSessionId);
+                return { mcpCredentialId: credential.config.providerSessionId, issued: true };
+              }),
+            );
       const clearMcpSession = (threadId: ThreadId, mcpCredentialId?: string) =>
         mcpCredentialId === undefined
           ? mcpSessionRegistry.revokeThread(threadId).pipe(

@@ -15458,11 +15458,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       Effect.mapError(shellSnapshotReadError),
     );
 
-    const listActiveSubagentThreadIds = Effect.fn("ProjectionStore.listActiveSubagentThreadIds", { attributes: routineSpan })(
-      function* () {
-        // A shell resume can have thousands of children. Send one string from the SQLite
-        // worker and keep the inner scan ordered by the active shell index.
-        const [row] = yield* sql<{ readonly ids: string }>`
+    const listActiveSubagentThreadIds = Effect.fn("ProjectionStore.listActiveSubagentThreadIds", {
+      attributes: routineSpan,
+    })(function* () {
+      // A shell resume can have thousands of children. Send one string from the SQLite
+      // worker and keep the inner scan ordered by the active shell index.
+      const [row] = yield* sql<{ readonly ids: string }>`
           SELECT json_group_array(thread_id) AS ids FROM (
             SELECT thread_id
             FROM orchestration_v2_projection_threads t
@@ -15472,10 +15473,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ORDER BY updated_at
           )
         `;
-        return yield* decodeSubagentThreadIds(row?.ids ?? "[]");
-      },
-      Effect.mapError(shellSnapshotReadError),
-    );
+      return yield* decodeSubagentThreadIds(row?.ids ?? "[]");
+    }, Effect.mapError(shellSnapshotReadError));
 
     const findAppOwnedTaskThreadId: ProjectionStoreV2Shape["findAppOwnedTaskThreadId"] = (taskId) =>
       sql<{ readonly thread_id: string }>`SELECT thread_id
@@ -16450,6 +16449,20 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
             (state) =>
               [...state.projections.values()].filter((p) => p.thread.deletedAt === null).length,
           ),
+        ),
+      listActiveThreadPage: ({ projectId, cursor, limit }) =>
+        service.listActiveThreads(projectId ?? undefined).pipe(
+          Effect.map((entries) => {
+            const threads = entries
+              .filter((thread) => !thread.lineage.sideChat)
+              .map(({ id, updatedAt }) => ({ id, updatedAt }))
+              .sort(
+                (a, b) =>
+                  DateTime.toEpochMillis(b.updatedAt) - DateTime.toEpochMillis(a.updatedAt) ||
+                  b.id.localeCompare(a.id),
+              );
+            return { total: threads.length, threads: threads.slice(cursor, cursor + limit) };
+          }),
         ),
       listActiveThreads: (projectId, _liveCandidatesOnly, threadId, archived = false) =>
         service.getShellSnapshot().pipe(
@@ -17683,6 +17696,7 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
               thread,
               runs,
               visibleItems,
+              unreadItems: 0,
               history: visibleItems
                 .filter((item) => eligible.has(item.type))
                 .map(compactHandoffItem),
@@ -17729,6 +17743,7 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
                 .map(compactHandoffItem),
             ),
           ),
+      getBoundedHandoffItems: (threadId, runIds) => service.getHandoffItems(threadId, runIds),
       getHandoffItems: (threadId, runIds) =>
         service
           .getThreadProjection(threadId)

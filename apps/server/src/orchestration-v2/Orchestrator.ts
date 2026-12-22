@@ -20416,7 +20416,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const childAwaitsRestartContinuation = (
     runs: ReadonlyArray<OrchestrationV2Run>,
     resultRun: OrchestrationV2Run,
-  ) => childAwaitsFollowUp({ turnItems: [] }, runs, resultRun);
+  ) => childAwaitsFollowUp({ turnItems: [], runs }, runs, resultRun);
 
   /**
    * A Run group member holds its wake until every member is terminal; the

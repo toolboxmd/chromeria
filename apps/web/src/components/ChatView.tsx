@@ -4532,9 +4532,9 @@ export default function ChatView(props: ChatViewProps) {
                       )}
                     >
                       <ChildThreadApprovals
-                      threadRef={activeThreadRef}
-                      onOpenThread={onOpenRelatedThreadStable}
-                    />
+                        threadRef={activeThreadRef}
+                        onOpenThread={onOpenRelatedThreadStable}
+                      />
                       {/* A side pane keeps no live tab state and has no browser panel of its own. */}
                       <SiteHoldChatCards
                         threadRef={canOperatePreview && !embedded ? activeThreadRef : null}

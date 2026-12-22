@@ -1272,9 +1272,6 @@ importers:
       robots-parser:
         specifier: 3.0.1
         version: 3.0.1
-      saxes:
-        specifier: 6.0.0
-        version: 6.0.0
       smol-toml:
         specifier: 1.9.1
         version: 1.9.1

@@ -608,6 +608,7 @@ it("loads relay models using the server tier", async () => {
     environmentId: target.environmentId,
     label: target.label,
     grantId: "test",
+    denied: false,
     prepared,
   }));
   await using screen = await render(

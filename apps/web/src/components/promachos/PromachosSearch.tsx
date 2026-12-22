@@ -1,3 +1,5 @@
+import { useStore } from "zustand";
+import { createSearchHighlight } from "../sidebar/SidebarSearchResults";
 /**
  * Search over the Promachos home's conversations, by title and message text. It is the Code
  * sidebar's search (its field, server search, ranking and result rows) scoped to the home, so
@@ -39,7 +41,9 @@ export function usePromachosSearch(
   openThread: (threadRef: ScopedThreadRef) => void,
 ) {
   const [query, setQuery] = useState("");
-  const [highlightKey, setHighlightKey] = useState<string | null>(null);
+  const [searchHighlight] = useState(createSearchHighlight);
+  const highlightKey = useStore(searchHighlight, (state) => state.key);
+  const setHighlightKey = (key: string | null) => searchHighlight.setState({ key });
   const isSearching = query.trim().length > 0;
   const environmentIds = useConnectedEnvironmentIds().filter((environmentId) =>
     homeRefs.some((ref) => ref.environmentId === environmentId),
@@ -135,6 +139,8 @@ export function usePromachosSearch(
     isSearching,
     results,
     activeIndex,
+    searchHighlight,
+    resultKeys,
     highlight,
     select,
     clear,
@@ -198,6 +204,7 @@ export function PromachosSearchResults({
             scrollIntoView={search.activeIndex === index}
             isRouteActive={routeThreadKey === threadKey}
             resultId={resultId(index)}
+            resultIndex={index}
             searchMatch={search.messageMatchOf(thread)}
             searchQuery={search.query}
             searchMatchQuery={search.matchQuery}

@@ -4,6 +4,7 @@ import { expect, it } from "@effect/vitest";
 import {
   ChatImageAttachment,
   CommandId,
+  EventId,
   OrchestratorMcpFailure,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,

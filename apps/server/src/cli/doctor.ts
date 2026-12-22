@@ -207,12 +207,14 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
     yield* service
       .withStopped(
         lockServerHome(paths).pipe(
-          Effect.andThen(maintenance.compact(databasePath, { ...status, pruneLeavesOnly }, reportStep)),
+          Effect.andThen(
+            maintenance.compact(databasePath, { ...status, pruneLeavesOnly }, reportStep),
+          ),
           Effect.tap((result) =>
             Clock.monotonicTimeNanos.pipe(
               Effect.flatMap((now) =>
                 Console.log(
-                `Done in ${formatElapsed(now - startedAt)}: ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}, ${result.deletedEventCount} superseded ${result.deletedEventCount === 1 ? "event" : "events"} removed.${result.prunedNodeCount ? ` Pruned ${result.prunedNodeCount} execution records.` : ""}`,
+                  `Done in ${formatElapsed(now - startedAt)}: ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}, ${result.deletedEventCount} superseded ${result.deletedEventCount === 1 ? "event" : "events"} removed.${result.prunedNodeCount ? ` Pruned ${result.prunedNodeCount} execution records.` : ""}`,
                 ),
               ),
             ),

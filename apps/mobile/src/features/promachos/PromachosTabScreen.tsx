@@ -62,7 +62,7 @@ import {
   ThreadListShowMoreRow,
   ThreadListSnoozedShelfHeader,
 } from "../threads/thread-list-items";
-import { THREAD_LIST_SETTLED_PAGE_COUNT } from "../threads/threadList";
+import { THREAD_LIST_SETTLED_PAGE_COUNT } from "@t3tools/client-runtime/state/thread-list";
 import { useThreadListNow } from "../threads/use-thread-list-now";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";

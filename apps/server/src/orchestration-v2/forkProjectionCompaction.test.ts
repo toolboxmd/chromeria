@@ -1,3 +1,4 @@
+import { makePersistenceLayers } from "../../testkit/PersistenceLayers.ts";
 import {
   EventId,
   MessageId,
@@ -22,7 +23,6 @@ import * as Statement from "effect/sql/Statement";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
-  makePersistenceLayers,
   makeThread,
   makeRun,
   makeNode,

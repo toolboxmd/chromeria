@@ -891,7 +891,10 @@ it.effect.each(["archived", "disabled"] as const)(
         Effect.provide(layerTest),
         Effect.provideService(ProviderContinuationRequests.ProviderContinuationRequests, {
           offer: (request) => Queue.offer(incoming, request).pipe(Effect.asVoid),
-          take: Queue.offer(idle, undefined).pipe(Effect.andThen(Queue.take(incoming))),
+          take: Queue.offer(idle, undefined).pipe(
+            Effect.andThen(Queue.take(incoming)),
+            Effect.map((request) => ({ request, release: () => {} })),
+          ),
         }),
       );
     }).pipe(Effect.scoped),
@@ -911,7 +914,10 @@ it.effect.each(["before-stop", "after-stop", "after-resume"] as const)(
             Effect.andThen(Queue.offer(incoming, request)),
             Effect.asVoid,
           ),
-        take: Queue.offer(idle, undefined).pipe(Effect.andThen(Queue.take(incoming))),
+        take: Queue.offer(idle, undefined).pipe(
+          Effect.andThen(Queue.take(incoming)),
+          Effect.map((request) => ({ request, release: () => {} })),
+        ),
       };
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;

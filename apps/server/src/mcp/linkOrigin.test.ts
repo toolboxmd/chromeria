@@ -896,8 +896,7 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       });
       assert.equal(answered.isError, false, JSON.stringify(answered.content));
 
-      const { messages, turnItems } = yield* projections.getThreadProjection(threadId);
-      const question = turnItems.find((item) => item.type === "user_input_request");
+      const { messages } = yield* projections.getThreadProjection(threadId);
       const reply = messages.find((message) => message.role === "user");
       assert.equal(reply?.text, "Which colour?\nGreen");
       assert.equal(reply?.createdBy, "agent");

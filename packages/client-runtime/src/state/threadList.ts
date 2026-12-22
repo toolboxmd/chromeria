@@ -299,8 +299,9 @@ export function partitionThreadList<T extends PartitionableThread>(
     : adjacentGroupMembers(
         workingShelfEnabled && input.threadSortOrder !== "created_at"
           ? sortInboxThreadsByReturn(active, input.inboxReturnAt, visibleThreads)
-          : input.threadSortOrder === "created_at" ? sortActiveThreadsByOrderKey(active, input.threadSortOrder, visibleThreads)
-          : (input.sortSections?.active(active, visibleThreads) ??
+          : input.threadSortOrder === "created_at"
+            ? sortActiveThreadsByOrderKey(active, input.threadSortOrder, visibleThreads)
+            : (input.sortSections?.active(active, visibleThreads) ??
               sortActiveThreadsByOrderKey(active, undefined, visibleThreads)),
         true,
       );

@@ -276,6 +276,7 @@ const dependencies = Layer.mergeAll(
   }),
   Layer.succeed(DesktopChannel.DesktopBrowserChannel, {
     available: true,
+    isRecording: () => false,
     isShown: () => true,
     awaitShown: () => Effect.succeed(true),
     awaitAttached: () => Effect.sync(() => desktop.enabled),

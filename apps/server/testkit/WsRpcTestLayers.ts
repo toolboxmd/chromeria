@@ -189,8 +189,13 @@ export const makeAnalyticsService = (
 ): AnalyticsService.AnalyticsService["Service"] =>
   AnalyticsService.AnalyticsService.of({
     record: unusedMethod,
+    status: Effect.succeed({ effectiveTier: "off", configuredTier: "off" }),
+    statusChanges: Stream.empty,
+    recordError: unusedMethod,
+    setTier: unusedMethod,
     flush: unusedEffect,
     recordOwners: unusedMethod,
+    watchOwners: unusedMethod,
     ...overrides,
   });
 
@@ -515,6 +520,7 @@ const makeThreadManagementService = (
     listActiveSubagentThreadIds: unusedMethod,
     countThreads: unusedMethod,
     listActiveShellIndex: unusedMethod,
+    listActiveThreadPage: unusedMethod,
     listOlderSettledThreads: unusedMethod,
     readShellSnapshot: unusedMethod,
     getThreadShell: unusedMethod,
@@ -896,6 +902,7 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
       listActiveSubagentThreadIds: unusedMethod,
       countThreads: unusedMethod,
       listActiveShellIndex: unusedMethod,
+      listActiveThreadPage: unusedMethod,
       listActiveThreads: unusedMethod,
       listOlderSettledThreads: unusedMethod,
       readShellSnapshot: unusedMethod,

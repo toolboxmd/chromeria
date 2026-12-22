@@ -3987,7 +3987,7 @@ export const layer: Layer.Layer<
             nativeInputRunIds.has(source.id) ? Math.max(ordinal, source.ordinal) : ordinal,
           0,
         );
-        const { missedRuns, missedRunIds, coveredItemIds } = handoffContext;
+        const { missedRuns, missedRunIds, isCovered } = handoffContext;
         const missedItems =
           missedRunIds.size === 0
             ? []
@@ -3997,7 +3997,7 @@ export const layer: Layer.Layer<
                 (item) =>
                   item.runId !== null &&
                   missedRunIds.has(item.runId) &&
-                  !coveredItemIds.has(item.id) &&
+                  !isCovered(item) &&
                   historicalMessage(item) !== null,
               );
         const missedBareRuns = new Map(

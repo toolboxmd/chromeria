@@ -792,6 +792,8 @@ it.effect(
       });
       expect((yield* wait).resultRun?.id).toBe(continuation.id);
     }).pipe(Effect.provide(makeLayer())),
+);
+
 it.effect(
   "waitForThread with a question cursor ends when the run's blocking questions change",
   () => {

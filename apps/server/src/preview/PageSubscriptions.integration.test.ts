@@ -112,6 +112,7 @@ const fixture = () =>
       }),
       Layer.mock(Desktop.DesktopBrowserChannel)({
         available: false,
+        isRecording: () => false,
         isShown: () => false,
         loadFailure: () => undefined,
         detached: Stream.never,

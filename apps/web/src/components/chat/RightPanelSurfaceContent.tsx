@@ -36,10 +36,7 @@ import { pullRequestPanelContext } from "../pullRequest/pullRequestDetail.logic"
 import { PullRequestDetailGhost } from "../pullRequest/PullRequestGhosts";
 import { PullRequestsUnavailableState } from "../pullRequest/PullRequestsUnavailableState";
 import { isOfficeDocumentSurface, keptDocumentSurfaceIds } from "./rightPanelKeptDocuments.logic";
-import {
-  IssueDetailPanel,
-  loadPullRequestDetailPanel,
-} from "./rightPanelSurfacePreload";
+import { IssueDetailPanel, loadPullRequestDetailPanel } from "./rightPanelSurfacePreload";
 import { FeatureMapPanel } from "../featureMap/FeatureMapPanel";
 import { ThreadIssuePanel } from "../issues/ThreadIssuePanel";
 import { ThreadLinksPanel } from "../issues/ThreadLinksPanel";

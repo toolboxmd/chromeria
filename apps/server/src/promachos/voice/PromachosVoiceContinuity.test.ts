@@ -752,6 +752,7 @@ describe("Promachos voice cross-provider appContext continuity (#1224)", () => {
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
                 renameSession: () => Effect.void,
+                hasListeningServer: Effect.succeed(false),
                 backgroundTasks: () => Effect.succeed(false),
                 mcpServerStatus: Effect.succeed([]),
                 readMcpResource: () => Effect.die("unused"),

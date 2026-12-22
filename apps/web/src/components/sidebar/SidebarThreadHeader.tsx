@@ -16,6 +16,7 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { textDirection } from "~/textDirection";
 import {
   activeSearchResultIndex,
+  searchResultElementId,
   type SearchHighlight,
 } from "./SidebarSearchResults";
 
@@ -165,7 +166,9 @@ function SidebarSearchInput({
       aria-expanded={resultsVisible}
       aria-controls={resultsVisible ? `${props.resultIdPrefix}s` : undefined}
       aria-activedescendant={
-        resultsVisible && activeIndex >= 0 ? `${props.resultIdPrefix}-${activeIndex}` : undefined
+        resultsVisible && activeIndex >= 0
+          ? searchResultElementId(activeIndex, props.resultIdPrefix)
+          : undefined
       }
       className="min-w-0 flex-1"
     />

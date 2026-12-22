@@ -1,3 +1,4 @@
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -101,7 +102,12 @@ function layerTest(input: {
   });
   const layerWorker = ProviderContinuationService.layer.pipe(
     Layer.provide(
-      Layer.mergeAll(layerIdAllocator, ProviderContinuationRequests.layer, layerThreads),
+      Layer.mergeAll(
+        layerIdAllocator,
+        ProviderContinuationRequests.layer,
+        layerThreads,
+        Layer.mock(EffectOutbox.EffectOutboxV2)({ awaitRestartContinuations: () => Effect.void }),
+      ),
     ),
   );
   return Layer.merge(ProviderContinuationRequests.layer, layerWorker);
@@ -198,7 +204,14 @@ describe("ProviderContinuationService", () => {
       });
       const worker = ProviderContinuationService.layer.pipe(
         Layer.provide(
-          Layer.mergeAll(layerIdAllocator, ProviderContinuationRequests.layer, layerThreads),
+          Layer.mergeAll(
+            layerIdAllocator,
+            ProviderContinuationRequests.layer,
+            layerThreads,
+            Layer.mock(EffectOutbox.EffectOutboxV2)({
+              awaitRestartContinuations: () => Effect.void,
+            }),
+          ),
         ),
       );
       yield* Effect.gen(function* () {
@@ -303,7 +316,14 @@ describe("ProviderContinuationService", () => {
         });
         const layerWorker = ProviderContinuationService.layer.pipe(
           Layer.provide(
-            Layer.mergeAll(layerIdAllocator, ProviderContinuationRequests.layer, layerThreads),
+            Layer.mergeAll(
+              layerIdAllocator,
+              ProviderContinuationRequests.layer,
+              layerThreads,
+              Layer.mock(EffectOutbox.EffectOutboxV2)({
+                awaitRestartContinuations: () => Effect.void,
+              }),
+            ),
           ),
         );
 

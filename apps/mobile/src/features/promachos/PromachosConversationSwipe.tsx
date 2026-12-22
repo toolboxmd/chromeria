@@ -21,7 +21,7 @@ import {
 import {
   resolveThreadListSnoozeMenuSelection,
   resolveThreadListSnoozePresets,
-} from "../threads/threadList";
+} from "@t3tools/client-runtime/state/thread-list";
 
 /**
  * Swipe actions on a Promachos conversation: swipe left for the primary action (settle, or wake /
@@ -102,15 +102,13 @@ export function PromachosConversationSwipe(props: {
                 setCustomSnoozeOpen(true);
                 return;
               }
-              const selection = resolveThreadListSnoozeMenuSelection(
-                {
-                  event: nativeEvent.event,
-                  displayedPresets: presets,
-                  now: new Date(),
-                  presets: props.snoozePresets,
-                },
-                m,
-              );
+              const selection = resolveThreadListSnoozeMenuSelection({
+                event: nativeEvent.event,
+                displayedPresets: presets,
+                now: new Date(),
+                presets: props.snoozePresets,
+                resolve: m,
+              });
               if (selection._tag === "selected") {
                 void actions.snoozeThread(thread, selection.preset.snoozedUntil);
               } else if (selection._tag === "expired") {

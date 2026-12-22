@@ -139,24 +139,18 @@ describe("releaseManagedTunnelOnShutdown", () => {
       );
     });
 
-  function makeReleaseHarness(
-    secrets: Iterable<readonly [string, string]> = [],
-    options: {
-      readonly onRequest?: () => Effect.Effect<void>;
-      readonly respond?: () => Response;
-      readonly address?: HttpServer.HttpServer["Service"]["address"];
-      readonly forgetAwarenessLink?: Effect.Effect<void>;
-      readonly wrapStore?: (
-        store: ServerSecretStore.ServerSecretStore["Service"],
-      ) => ServerSecretStore.ServerSecretStore["Service"];
-    } = {},
-  ) {
-    const memory = makeMemorySecretStore(secrets);
-    const { values } = memory;
-    const store = options.wrapStore?.(memory.store) ?? memory.store;
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-    const run = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
+  const provideReleaseHarness =
+    (options: {
+      store: ServerSecretStore.ServerSecretStore["Service"];
+      applyConfigCalls: Array<unknown>;
+      requests: Array<HttpClientRequest.HttpClientRequest>;
+      onRequest?: () => Effect.Effect<void>;
+      respond?: () => Response;
+      address?: HttpServer.HttpServer["Service"]["address"];
+      forgetAwarenessLink?: Effect.Effect<void>;
+    }) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>) => {
+      const { store, applyConfigCalls, requests } = options;
       const layerSecrets = Layer.effect(
         ServerSecretStore.ServerSecretStore,
         store
@@ -260,6 +254,25 @@ describe("releaseManagedTunnelOnShutdown", () => {
       );
       return effect.pipe(Effect.provide(layerCloudLink), Effect.scoped);
     };
+
+  function makeReleaseHarness(
+    secrets: Iterable<readonly [string, string]> = [],
+    options: {
+      readonly onRequest?: () => Effect.Effect<void>;
+      readonly respond?: () => Response;
+      readonly address?: HttpServer.HttpServer["Service"]["address"];
+      readonly forgetAwarenessLink?: Effect.Effect<void>;
+      readonly wrapStore?: (
+        store: ServerSecretStore.ServerSecretStore["Service"],
+      ) => ServerSecretStore.ServerSecretStore["Service"];
+    } = {},
+  ) {
+    const memory = makeMemorySecretStore(secrets);
+    const { values } = memory;
+    const store = options.wrapStore?.(memory.store) ?? memory.store;
+    const applyConfigCalls: Array<unknown> = [];
+    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
+    const run = provideReleaseHarness({ ...options, store, applyConfigCalls, requests });
     return { store, values, applyConfigCalls, requests, run };
   }
 
