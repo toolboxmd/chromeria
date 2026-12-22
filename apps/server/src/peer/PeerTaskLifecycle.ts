@@ -45,7 +45,7 @@ import { restartCutView } from "@t3tools/shared/restartCut";
 
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Events from "../orchestration-v2/EventStore.ts";
-import { MAX_PEER_TASK_THREADS, remoteWork } from "./PeerTaskSettlements.ts";
+import { MAX_PEER_TASK_THREADS, peerTaskProgress, remoteWork } from "./PeerTaskSettlements.ts";
 import { RecoveryWaitState } from "./recoveryWait.ts";
 
 export class PeerTaskLifecycle extends Context.Service<
@@ -483,7 +483,7 @@ const make = Effect.gen(function* () {
                   .filter((message) => message.notification?.source.kind === "monitor")
                   .map((message) => message.runId),
               );
-              const progress = delegatedTaskProgress(child);
+              const progress = peerTaskProgress(child);
               const skipped = new Set<string>();
               const recovering = new Set<string>();
               let recoveryWaiting = false;

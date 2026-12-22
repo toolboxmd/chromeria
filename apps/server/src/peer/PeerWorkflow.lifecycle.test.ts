@@ -1810,7 +1810,10 @@ it.live.each([
           return yield* finishLifecycleRun(b, childId, message);
         });
         const first = yield* send("request-A");
+        const immediate = yield* observe(stopped.cursor, true);
+        expect(immediate.result?.runId).toBe(first);
         const second = yield* send("request-B");
+        expect((yield* observe(immediate.cursor, true)).result?.runId).toBe(second);
         yield* resume(heldRun.id, "held");
         const human = yield* finishLifecycleRun(b, childId, "human-done");
         let after = stopped.cursor;

@@ -1,9 +1,9 @@
 import type {
   OrchestrationV2StoredEvent,
+  OrchestrationV2ThreadProjection,
   OrchestrationV2Subagent,
   ThreadId,
   RunId,
-  MessageId,
 } from "@t3tools/contracts";
 import {
   delegatedTaskProgress,
@@ -46,6 +46,53 @@ const remoteWorkPending = (task: OrchestrationV2Subagent) => {
   );
 };
 
+export function peerTaskProgress(
+  records: Pick<
+    OrchestrationV2ThreadProjection,
+    "runs" | "messages" | "subagents" | "providerThreads"
+  >,
+  promotion?: RunId,
+) {
+  const progress = delegatedTaskProgress(records);
+  if (progress.state !== "working" || (!progress.onlyAwaitsUserRun && !promotion)) return progress;
+  // Stop can leave an older human message paused across independent requests.
+  // Only work queued for the current request belongs to its completion barrier.
+  const requests = new Set(
+    records.messages
+      .filter((m) => m.notification === undefined && m.senderThreadId !== m.threadId)
+      .map((m) => m.id),
+  );
+  if (
+    promotion &&
+    progress.resultRun &&
+    progress.resultRun.ordinal > 1 &&
+    records.runs.some(
+      (run) => run.id === promotion && run.status === "queued" && requests.has(run.userMessageId),
+    )
+  ) {
+    return delegatedTaskProgress({
+      ...records,
+      runs: records.runs.filter(
+        (run) => run.status !== "queued" || !requests.has(run.userMessageId),
+      ),
+    });
+  }
+  if (!progress.onlyAwaitsUserRun) return progress;
+  const latest = records.runs.reduce(
+    (ordinal, run) =>
+      run.startedAt !== null && run.status !== "rolled_back" && requests.has(run.userMessageId)
+        ? Math.max(ordinal, run.ordinal)
+        : ordinal,
+    0,
+  );
+  return delegatedTaskProgress({
+    ...records,
+    runs: records.runs.filter(
+      (run) => run.status !== "queued" || !run.queueHeld || run.ordinal > latest,
+    ),
+  });
+}
+
 // The log is compacted and descendants can be purged. Remember the prior result
 // in the same transaction that starts more work, before applying its events.
 export const makePeerSettlementRecorder = Effect.gen(function* () {
@@ -59,8 +106,7 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
   const record = Effect.fn("PeerTaskSettlements.record")(function* (
     projections: ProjectionStoreV2Shape,
     root: ThreadId,
-    events: ReadonlyArray<OrchestrationV2StoredEvent>,
-    request?: MessageId,
+    promotion?: RunId,
   ) {
     const queue = new Set([root]);
     let result: RunId | undefined;
@@ -72,25 +118,9 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
       );
       if (records.thread.archivedAt !== null || records.thread.deletedAt !== null) continue;
       if (records.subagents.some(remoteWorkPending)) return;
-      let runs = records.runs;
-      let progress = delegatedTaskProgress(records);
-      if (id === root && request !== undefined && progress.state === "working") {
-        // A held human message can outlive several independent requests from the parent.
-        const requested = new Set(
-          [
-            ...records.messages,
-            ...events.flatMap(({ event }) =>
-              event.type === "message.updated" && event.threadId === root ? [event.payload] : [],
-            ),
-          ]
-            .filter((m) => m.notification === undefined && m.senderThreadId !== root)
-            .map((m) => m.id),
-        );
-        if (!requested.has(request)) return;
-        runs = runs.filter((run) => run.status !== "queued" || !requested.has(run.userMessageId));
-        progress = delegatedTaskProgress({ ...records, runs });
-        if (progress.resultRun?.ordinal === 1) return;
-      }
+      const runs = records.runs;
+      const progress =
+        id === root ? peerTaskProgress(records, promotion) : delegatedTaskProgress(records);
       if (progress.state !== "result_available" || !progress.resultRun) return;
       const run = progress.resultRun;
       if (restartCutView(run, runs)?.state === "continuation_pending") return;
@@ -163,17 +193,12 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
         UNION SELECT t.thread_id,t.payload_json FROM ancestors a JOIN orchestration_v2_projection_threads t
           ON t.thread_id=json_extract(a.payload,'$.lineage.parentThreadId') WHERE json_extract(a.payload,'$.lineage.relationshipToParent')='subagent'
       ) SELECT thread_id FROM ancestors WHERE json_extract(payload,'$.delegatedFrom.threadId') IS NOT NULL AND json_extract(payload,'$.linkOrigin.taskId') IS NOT NULL LIMIT 1`;
-      if (!root) continue;
-      const start =
-        event.type === "run.created" || event.type === "run.updated" ? event.payload : undefined;
-      yield* record(
-        projections,
-        root.thread_id,
-        events,
-        start && start.status !== "queued" && event.threadId === root.thread_id
-          ? start.userMessageId
-          : undefined,
-      );
+      if (root)
+        yield* record(
+          projections,
+          root.thread_id,
+          !release && event.threadId === root.thread_id ? resumedRun : undefined,
+        );
     }
     // Workspace retry reopens the same run, even when this batch also releases its queue.
     if (preparing.size > 0)
