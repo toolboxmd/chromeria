@@ -187,8 +187,12 @@ interface AttachedTab {
    */
   agentUsed: boolean;
   focusReleasing: boolean;
-  /** The sessions sharing the guest's one Chromium screencast; it stops with the last of them. */
-  readonly screencasts: Map<string | undefined, { started: boolean; pending: number }>;
+  /** The sessions sharing the guest's one Chromium screencast and each owner's requested params. */
+  readonly screencasts: Map<string | undefined, ScreencastParams>;
+  /** Effective params currently active in Chromium, or null when no native screencast is running. */
+  activeScreencast: ScreencastParams | null;
+  /** Serializes native Page.stopScreencast / Page.startScreencast transitions for this guest. */
+  screencastTransition: Promise<void>;
   readonly onMessage: (
     event: Electron.Event,
     method: string,
@@ -213,6 +217,88 @@ interface AttachedTab {
   /** Stops waiting for the first page; set until the tab is announced. */
   stopWaiting: (() => void) | null;
 }
+
+interface ScreencastParams {
+  readonly format?: string;
+  readonly quality?: number;
+  readonly maxWidth?: number;
+  readonly maxHeight?: number;
+  readonly everyNthFrame?: number;
+}
+
+const positiveInt = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
+
+const parseScreencastParams = (params: Record<string, unknown>): ScreencastParams => {
+  const format = typeof params["format"] === "string" ? params["format"] : undefined;
+  const quality = positiveInt(params["quality"]);
+  const maxWidth = positiveInt(params["maxWidth"]);
+  const maxHeight = positiveInt(params["maxHeight"]);
+  const everyNthFrame = positiveInt(params["everyNthFrame"]);
+  return {
+    ...(format === undefined ? {} : { format }),
+    ...(quality === undefined ? {} : { quality }),
+    ...(maxWidth === undefined ? {} : { maxWidth }),
+    ...(maxHeight === undefined ? {} : { maxHeight }),
+    ...(everyNthFrame === undefined ? {} : { everyNthFrame }),
+  };
+};
+
+const reconcileScreencastParams = (owners: Iterable<ScreencastParams>): ScreencastParams | null => {
+  let count = 0;
+  let format: string | undefined;
+  let quality: number | undefined;
+  let hasQuality = false;
+  let maxWidth: number | undefined;
+  let maxHeight: number | undefined;
+  let uncappedWidth = false;
+  let uncappedHeight = false;
+  let everyNthFrame: number | undefined;
+  let hasEveryNthFrame = false;
+  for (const owner of owners) {
+    count += 1;
+    if (owner.format === "jpeg" || (format === undefined && owner.format !== undefined)) {
+      format = owner.format;
+    }
+    if (owner.quality !== undefined) hasQuality = true;
+    // CDP defaults omitted quality to 80; do not let a lower-quality owner degrade an unspecified one.
+    const effectiveQuality = owner.quality ?? 80;
+    quality = quality === undefined ? effectiveQuality : Math.max(quality, effectiveQuality);
+    if (owner.maxWidth === undefined) {
+      uncappedWidth = true;
+    } else if (!uncappedWidth) {
+      maxWidth = maxWidth === undefined ? owner.maxWidth : Math.max(maxWidth, owner.maxWidth);
+    }
+    if (owner.maxHeight === undefined) {
+      uncappedHeight = true;
+    } else if (!uncappedHeight) {
+      maxHeight = maxHeight === undefined ? owner.maxHeight : Math.max(maxHeight, owner.maxHeight);
+    }
+    if (owner.everyNthFrame !== undefined) hasEveryNthFrame = true;
+    // CDP defaults omitted everyNthFrame to 1; never throttle an owner that expects every frame.
+    const effectiveEveryNth = owner.everyNthFrame ?? 1;
+    everyNthFrame =
+      everyNthFrame === undefined ? effectiveEveryNth : Math.min(everyNthFrame, effectiveEveryNth);
+  }
+  if (count === 0) return null;
+  return {
+    ...(format === undefined ? {} : { format }),
+    ...(hasQuality && quality !== undefined ? { quality } : {}),
+    ...(!uncappedWidth && maxWidth !== undefined ? { maxWidth } : {}),
+    ...(!uncappedHeight && maxHeight !== undefined ? { maxHeight } : {}),
+    ...(hasEveryNthFrame && everyNthFrame !== undefined ? { everyNthFrame } : {}),
+  };
+};
+
+const sameScreencastParams = (a: ScreencastParams | null, b: ScreencastParams | null): boolean =>
+  a === b ||
+  (a !== null &&
+    b !== null &&
+    a.format === b.format &&
+    a.quality === b.quality &&
+    a.maxWidth === b.maxWidth &&
+    a.maxHeight === b.maxHeight &&
+    a.everyNthFrame === b.everyNthFrame);
 
 export class DesktopBrowserHost extends Context.Service<
   DesktopBrowserHost,
@@ -542,19 +628,87 @@ export const make = Effect.gen(function* () {
     syncPainting(tab);
   };
 
+  const syncScreencast = (
+    tab: AttachedTab,
+    relay: CdpRelayConnection,
+    runStart: (params: ScreencastParams) => Promise<unknown>,
+  ): Promise<unknown> => {
+    const step = async (): Promise<unknown> => {
+      if (tab.relay !== relay) return {};
+      const desired = reconcileScreencastParams(tab.screencasts.values());
+      if (sameScreencastParams(tab.activeScreencast, desired)) return {};
+      if (tab.activeScreencast !== null) {
+        await tab.debuggee.debugger.sendCommand("Page.stopScreencast").catch(() => {});
+        tab.activeScreencast = null;
+        if (tab.relay === relay) relay.resetScreencastState();
+      }
+      if (tab.relay !== relay) return {};
+      const nextDesired = reconcileScreencastParams(tab.screencasts.values());
+      if (nextDesired === null) return {};
+      const result = await runStart(nextDesired);
+      if (tab.relay !== relay) {
+        void tab.debuggee.debugger.sendCommand("Page.stopScreencast").catch(() => {});
+        return result;
+      }
+      tab.activeScreencast = nextDesired;
+      // If owners changed while Page.startScreencast was in flight, converge to the latest desired state.
+      while (tab.relay === relay) {
+        const latestDesired = reconcileScreencastParams(tab.screencasts.values());
+        if (sameScreencastParams(tab.activeScreencast, latestDesired)) break;
+        if (tab.activeScreencast !== null) {
+          await tab.debuggee.debugger.sendCommand("Page.stopScreencast").catch(() => {});
+          tab.activeScreencast = null;
+          if (tab.relay === relay) relay.resetScreencastState();
+        }
+        if (tab.relay !== relay || latestDesired === null) break;
+        await runStart(latestDesired).catch(() => {});
+        if (tab.relay === relay) tab.activeScreencast = latestDesired;
+      }
+      return result;
+    };
+    const next = tab.screencastTransition.then(step, step);
+    tab.screencastTransition = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  };
+
   const dropRelay = (tab: AttachedTab) => {
+    const hadActive = tab.activeScreencast !== null || tab.screencasts.size > 0;
     tab.relay = null;
     tab.downloadCompletions.clear();
     tab.screencasts.clear();
+    tab.activeScreencast = null;
+    if (hadActive) {
+      const stop = () =>
+        tab.debuggee.debugger.sendCommand("Page.stopScreencast").then(
+          () => {},
+          () => {},
+        );
+      tab.screencastTransition = tab.screencastTransition.then(stop, stop);
+    }
     tab.agentUsed = false;
     setViewerSize(tab, null);
     dropFocusHolds(tab);
   };
 
-  /** An owner that leaves without stopping would otherwise keep the screencast running unseen. */
+  /** An owner that leaves without stopping would otherwise keep the screencast running unseen or at stale params. */
   const leaveScreencast = (tab: AttachedTab, owner: string | undefined) => {
-    if (!tab.screencasts.delete(owner) || tab.screencasts.size > 0) return;
-    void tab.debuggee.debugger.sendCommand("Page.stopScreencast").catch(() => {});
+    if (!tab.screencasts.delete(owner)) return;
+    syncPainting(tab);
+    const relay = tab.relay;
+    if (!relay) return;
+    void syncScreencast(tab, relay, (reconciled) =>
+      holdFocus(tab, undefined, undefined, () => {
+        const change = tab.focusChange;
+        const run = () =>
+          tab.relay === relay
+            ? tab.debuggee.debugger.sendCommand("Page.startScreencast", reconciled)
+            : Promise.resolve({});
+        return change === null ? run() : change.then(run);
+      }),
+    ).catch(() => {});
   };
 
   /** A detached session, such as a closed viewer, waits on nothing it sent. */
@@ -680,19 +834,55 @@ export const make = Effect.gen(function* () {
       {
         send: (method, params, sessionId, owner, received) => {
           // A child session's screencast is not the page's, such as a late one on a detached session.
-          const stream =
-            sessionId === undefined && method === "Page.startScreencast"
-              ? (tab.screencasts.get(owner) ?? { started: false, pending: 0 })
-              : undefined;
-          if (stream) {
-            stream.pending += 1;
-            tab.screencasts.set(owner, stream);
+          if (sessionId === undefined && method === "Page.startScreencast") {
+            const requested = parseScreencastParams(params);
+            tab.screencasts.set(owner, requested);
             if (owner !== undefined) streamingOwners.add(owner);
             syncPainting(tab);
-          } else if (sessionId === undefined && method === "Page.stopScreencast") {
+            return syncScreencast(tab, relay, (reconciled) =>
+              holdFocus(tab, owner, sessionId, () => {
+                const change = tab.focusChange;
+                const run = () =>
+                  tab.relay !== relay
+                    ? Promise.reject(new Error("The page this screenshot was for has moved on."))
+                    : send(
+                        "Page.startScreencast",
+                        reconciled as Record<string, unknown>,
+                        undefined,
+                        undefined,
+                        owner,
+                      );
+                return change === null ? run() : change.then(run);
+              }),
+            ).catch((cause: unknown) => {
+              if (tab.relay === relay && tab.screencasts.get(owner) === requested) {
+                leaveScreencast(tab, owner);
+              }
+              releaseFocusWhenIdle(tab);
+              syncPainting(tab);
+              throw cause;
+            });
+          }
+          if (sessionId === undefined && method === "Page.stopScreencast") {
             tab.screencasts.delete(owner);
             syncPainting(tab);
-            if (tab.screencasts.size > 0) return Promise.resolve({});
+            releaseFocusWhenIdle(tab);
+            return syncScreencast(tab, relay, (reconciled) =>
+              holdFocus(tab, undefined, undefined, () => {
+                const change = tab.focusChange;
+                const run = () =>
+                  tab.relay === relay
+                    ? send(
+                        "Page.startScreencast",
+                        reconciled as Record<string, unknown>,
+                        undefined,
+                        undefined,
+                        undefined,
+                      )
+                    : Promise.resolve({});
+                return change === null ? run() : change.then(run);
+              }),
+            );
           }
           if (annotated(method)) return Promise.reject(new Error(ANNOTATING_MESSAGE));
           // A person's input through a viewer, or Playwright's own housekeeping, is not the agent's.
@@ -728,39 +918,9 @@ export const make = Effect.gen(function* () {
                     ? holdFocus(tab, owner, sessionId, () => forward(current))
                     : forward(current),
               ).then((result) => flattenScreenshot(result, params))
-            : method === "Page.startScreencast"
-              ? holdFocus(tab, owner, sessionId, forward).then(
-                  (result) => {
-                    if (stream) {
-                      stream.pending -= 1;
-                      stream.started = true;
-                      // A detach's stop can overtake a start still waiting on focus; nobody owns it now.
-                      if (tab.screencasts.get(owner) !== stream && tab.screencasts.size === 0) {
-                        void debuggee.sendCommand("Page.stopScreencast").catch(() => {});
-                      }
-                    }
-                    return result;
-                  },
-                  (cause: unknown) => {
-                    if (stream) stream.pending -= 1;
-                    // A viewer can outlive a refused start; its running or pending stream still holds it.
-                    if (
-                      stream &&
-                      !stream.started &&
-                      stream.pending === 0 &&
-                      tab.relay === relay &&
-                      tab.screencasts.get(owner) === stream
-                    ) {
-                      leaveScreencast(tab, owner);
-                    }
-                    releaseFocusWhenIdle(tab);
-                    syncPainting(tab);
-                    throw cause;
-                  },
-                )
-              : mayWaitOnFrame(tab.frameSessions, method, sessionId)
-                ? holdFocus(tab, owner, sessionId, forward)
-                : forward();
+            : mayWaitOnFrame(tab.frameSessions, method, sessionId)
+              ? holdFocus(tab, owner, sessionId, forward)
+              : forward();
         },
         sessionDetached: (owner) => {
           detachedOwners.add(owner);
@@ -799,7 +959,8 @@ export const make = Effect.gen(function* () {
             flatten: true,
           })
           .catch(() => {});
-        if (tab.screencasts.size > 0) {
+        if (tab.activeScreencast !== null || tab.screencasts.size > 0) {
+          tab.activeScreencast = null;
           void debuggee.sendCommand("Page.stopScreencast").catch(() => {});
         }
         setFocusEmulation(tab, false);
@@ -901,6 +1062,8 @@ export const make = Effect.gen(function* () {
       agentUsed: false,
       focusReleasing: false,
       screencasts: new Map(),
+      activeScreencast: null,
+      screencastTransition: Promise.resolve(),
       onMessage: (_event, method, params, sessionId) => {
         if (method === "Page.downloadWillBegin") {
           const guid = (params as { guid?: unknown } | undefined)?.guid;
