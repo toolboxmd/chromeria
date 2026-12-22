@@ -507,6 +507,7 @@ describe("isRunActionTurnItem", () => {
     expect(isRunActionTurnItem({ type: "user_message" })).toBe(false);
     expect(isRunActionTurnItem({ type: "reasoning" })).toBe(false);
     expect(isRunActionTurnItem({ type: "todo_list" })).toBe(false);
+    expect(isRunActionTurnItem({ type: "compaction" })).toBe(false);
     expect(isRunActionTurnItem({ type: "command_execution", input: "Preparing workspace" })).toBe(
       false,
     );

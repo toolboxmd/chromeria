@@ -293,6 +293,7 @@ export const NON_ACTION_TURN_ITEM_TYPES: ReadonlySet<string> = new Set([
   "assistant_message",
   "reasoning",
   "todo_list",
+  "compaction",
   "checkpoint",
   "error",
   "system_notice",
