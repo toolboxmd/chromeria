@@ -6,7 +6,8 @@
 import type * as NodeSqlite from "node:sqlite";
 
 import type { ObsSink } from "./ObsSink.ts";
-import { fireThreshold, isProcedure, type CueReply } from "./Cue.ts";
+import type { CueReply } from "./Cue.ts";
+import { resolvePolicy, type Collection, type Policy } from "./Policy.ts";
 import { tooLateAfterAction, type Candidate, type Selection } from "./Selection.ts";
 
 export const SERVE_BUDGET_BYTES = 8_000;
@@ -102,8 +103,8 @@ const ADDED_COLUMNS: ReadonlyArray<readonly [table: string, column: string, type
 export interface CueMoment {
   readonly obsId?: string;
   readonly reply: CueReply;
-  readonly libraryMinScore?: number | undefined;
-  readonly candidates: ReadonlyArray<Candidate>;
+  readonly policy?: Policy;
+  readonly candidates: ReadonlyArray<Candidate & { collection: Collection }>;
 }
 
 /** How the moment joined to Chromeria: a running run, or why it did not. */
@@ -1863,20 +1864,19 @@ export class ServingState {
   private cueFires(cue: CueMoment | null, holdout: boolean, momentId: number): Candidate[] {
     const reply = cue?.reply;
     if (cue === null || reply === undefined || reply.status !== "ok") return [];
-    const threshold = reply.threshold ?? Number.POSITIVE_INFINITY;
-    const shortlist = reply.scoredIds === undefined ? null : new Set(reply.scoredIds);
-    const fires: Array<Candidate & { score: number }> = [];
+    const policy = reply.snapshot?.policy ?? cue.policy ?? resolvePolicy(reply);
+    const fires: Array<Candidate & { collection: Collection; score: number }> = [];
     const misses: Array<Candidate & { score: number }> = [];
     for (const c of cue.candidates) {
       // cue_json already records the shortlist. A row per excluded entry would scale with the Library.
-      if (shortlist !== null && !shortlist.has(c.entry)) continue;
+      if (!policy.admitted(c.collection, c.entry)) continue;
       const score = reply.scores?.[c.entry];
-      if (score === undefined) {
+      if (score === undefined || !Number.isFinite(score)) {
         this.insertCandidate(momentId, { ...this.base(c), outcome: "not_scored" });
         continue;
       }
       const scored = { ...c, score };
-      if (score < fireThreshold(c.entry, threshold, cue.libraryMinScore)) {
+      if (!policy.fire(c.collection, score)) {
         if (score >= 0.2) misses.push(scored);
       } else if (holdout) {
         this.insertCandidate(momentId, { ...this.base(scored), outcome: "holdout" });
@@ -1889,7 +1889,9 @@ export class ServingState {
     }
     // Library scores are not calibrated against procedure scores yet.
     return fires.sort(
-      (a, b) => Number(isProcedure(b.entry)) - Number(isProcedure(a.entry)) || b.score - a.score,
+      (a, b) =>
+        Number(b.collection === "procedure") - Number(a.collection === "procedure") ||
+        b.score - a.score,
     );
   }
 

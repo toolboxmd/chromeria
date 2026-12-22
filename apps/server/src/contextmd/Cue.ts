@@ -4,6 +4,7 @@
  * request its `tool_result` collects; others score at once. A connect failure skips Cue machine-wide
  * until a health probe passes; timeouts, 4xx rejections and lost collects affect one call only.
  */
+import type { Policy } from "./Policy.ts";
 import type { CueEntry } from "./Store.ts";
 import * as NodeHttp from "node:http";
 import { KEEP_WARM_PING_TEXT } from "@t3tools/contracts";
@@ -53,9 +54,6 @@ export const scoreEntry = (e: {
   ...(isProcedure(e.id) ? { pinned: true } : {}),
 });
 
-export const fireThreshold = (id: string, threshold: number, libraryMinScore = 2) =>
-  isProcedure(id) ? threshold : Math.max(threshold, libraryMinScore);
-
 export interface CueReply {
   readonly status: CueStatus;
   /** Round trip as this caller saw it, from request start to reply or failure. */
@@ -66,7 +64,11 @@ export interface CueReply {
   readonly backend?: string;
   readonly instruction_sha?: string;
   readonly cardMeta?: Readonly<Record<string, unknown>>;
-  readonly snapshot?: { readonly cueSet: readonly CueEntry[]; readonly obsId?: string };
+  readonly snapshot?: {
+    readonly cueSet: readonly CueEntry[];
+    readonly policy: Policy;
+    readonly obsId?: string;
+  };
   readonly threshold?: number;
   readonly scoredIds?: ReadonlyArray<string>;
   readonly scores?: Readonly<Record<string, number>>;
@@ -183,7 +185,7 @@ interface Reservation extends Pending {
   readonly invalidate: (reason: CancelReason) => void;
 }
 
-const parseScore = (status: number, body: string, ms: number): CueReply => {
+const parseScore = (status: number, body: string, ms: number, request: CueRequest): CueReply => {
   if (status === 503) return { status: "overload", ms, waitMs: null };
   if (status >= 400 && status < 500) {
     let reason = "";
@@ -202,7 +204,7 @@ const parseScore = (status: number, body: string, ms: number): CueReply => {
     const scores = out["scores"];
     const scoredIds = out["scored_ids"] ?? undefined;
     if (
-      typeof out["adapter"] !== "string" ||
+      (typeof out["adapter"] !== "string" && !request.entries.some((e) => e.card)) ||
       typeof out["threshold"] !== "number" ||
       (scoredIds !== undefined &&
         (!Array.isArray(scoredIds) || !scoredIds.every((id) => typeof id === "string"))) ||
@@ -235,7 +237,7 @@ const parseScore = (status: number, body: string, ms: number): CueReply => {
       status: "ok",
       ms,
       waitMs: null,
-      adapter: adapter as string,
+      ...(typeof adapter === "string" ? { adapter } : {}),
       ...(typeof detail["attention"] === "string" ? { backend: detail["attention"] } : {}),
       ...(typeof sha === "string" && /^[0-9a-f]{64}$/u.test(sha) ? { instruction_sha: sha } : {}),
       ...(Object.keys(cardMeta).length ? { cardMeta } : {}),
@@ -319,7 +321,7 @@ export class CueClient {
           if (r.kind === "connect_failed") this.setAvailable(false);
           return { status: r.kind, ms, waitMs: null } satisfies CueReply;
         }
-        return parseScore(r.status, r.body, ms);
+        return parseScore(r.status, r.body, ms, req);
       })
       .catch((): CueReply => ({ status: "error", ms: this.clock() - t0, waitMs: null }));
   }

@@ -13,7 +13,8 @@ import * as Path from "effect/Path";
 
 import * as Cue from "../../contextmd/Cue.ts";
 import { goalPlusLatest, messageText } from "../../contextmd/KnowledgeQueryText.ts";
-import { admitted, type Stage1 } from "../../contextmd/Stage1.ts";
+import { resolvePolicy } from "../../contextmd/Policy.ts";
+import type { Stage1 } from "../../contextmd/Stage1.ts";
 import { isHoldout } from "../../contextmd/ServingState.ts";
 import * as Matcher from "../../contextmd/Matcher.ts";
 import * as Select from "../../contextmd/Select.ts";
@@ -484,7 +485,7 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
             },
             pins,
             project: loaded.projectLibrary,
-            libraryMinScore: loaded.config.libraryMinScore,
+            legacy: loaded.config,
           })
         : null;
     if (serving && !plan) return null;
@@ -529,20 +530,17 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
       return null;
     }
 
-    const threshold = reply.threshold;
+    const policy = reply.snapshot?.policy ?? resolvePolicy(reply, loaded.config);
     const scores = reply.scores;
     const obsId = reply.snapshot?.obsId;
-    const cueSet = serving ? admitted(reply.snapshot?.cueSet ?? [], reply) : loaded.library.cue;
+    const cueSet = serving ? (reply.snapshot?.cueSet ?? []) : loaded.library.cue;
     const at = (yield* Clock.currentTimeMillis) / 1000;
     const hits = cueSet
       .filter((entry) => {
-        if (serving && reply.scoredIds && !reply.scoredIds.includes(entry.id)) return false;
+        const collection = policy.collection(entry);
+        if (serving && !policy.admitted(collection, entry.id)) return false;
         const score = scores[entry.id];
-        if (
-          score === undefined ||
-          !Number.isFinite(score) ||
-          score < Cue.fireThreshold(entry.id, threshold, loaded.config.libraryMinScore)
-        )
+        if (score === undefined || !Number.isFinite(score) || !policy.fire(collection, score))
           return false;
         const target = entry.target ?? entry.self;
         if (needsCue(entry.id, entry.version, target)) return true;
@@ -564,12 +562,7 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
     let text = CUE_HEAD;
 
     for (const { entry, score } of hits) {
-      const candidate = Select.cueCandidate(
-        entry,
-        VOICE_CONTEXTMD_PROFILE,
-        score,
-        loaded.config.libraryInlineMinScore,
-      );
+      const candidate = Select.cueCandidate(entry, VOICE_CONTEXTMD_PROFILE, score, policy);
       const next = `${text}\n\n${candidate.text}`;
       if (Buffer.byteLength(next, "utf8") > MAX_CUE_INJECTION_BYTES) {
         if (obsId) stage1?.obs.delivery(obsId, entry.id, "cut_budget", at);

@@ -22,6 +22,24 @@ const embedder = Schema.Struct({
   timeout_ms: Schema.Int.check(Schema.isBetween({ minimum: 150, maximum: 200 })),
   canary: name,
 });
+const policyName = name.check(
+  Schema.isPattern(/^(?!\p{White_Space})[^\p{Cc}\p{Cs}\p{Zl}\p{Zp}]+(?<!\p{White_Space})$/u),
+);
+const policy = Schema.Struct({
+  policy_id: policyName,
+  adapter: policyName,
+  backend: Schema.Literals(["flex", "sdpa"]),
+  instruction_sha: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u)),
+  procedure_min: Schema.Finite,
+  library_min: Schema.Finite,
+  library_inline_min: Schema.Finite,
+  runbook_min: Schema.Finite,
+}).check(
+  Schema.makeFilter(
+    (p) => p.library_min < p.library_inline_min || "library_min must be below library_inline_min",
+  ),
+);
+
 const full = Schema.Struct({
   mode: Schema.Literals(["off", "log", "serve"]),
   procedures: Schema.Struct({ source: name, deck_id: name }),
@@ -37,7 +55,7 @@ const full = Schema.Struct({
   active_embedder: name,
   shadow_embedder: Schema.NullOr(name),
   asks: Schema.Struct({ allowed_generators: Schema.Array(name) }),
-  policy: Schema.Null,
+  policy: Schema.NullOr(policy).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
   sidecar: name,
   index: name,
   telemetry: Schema.Struct({
