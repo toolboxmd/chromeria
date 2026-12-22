@@ -5165,7 +5165,7 @@ sources and reasons.
 ```json
 {
   "id": "cli-archive-libatomic",
-  "purpose": "build-cli-archive.ts bundles libatomic.so.1 into the linux CLI archive and its dpkg provenance lookup is best-effort, because hosts like Arch have no dpkg. Drop when upstream bundles libatomic itself.",
+  "purpose": "build-cli-archive.ts's dpkg provenance lookup for the bundled libatomic.so.1 is best-effort, because hosts like Arch have no dpkg while upstream still requires dpkg-query. Drop when upstream makes the dpkg lookup optional.",
   "issues": ["https://github.com/toolboxmd/chromeria/issues/1497"],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/1498"],
   "newFiles": [],
