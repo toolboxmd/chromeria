@@ -23,6 +23,7 @@ import {
   type PeerTaskResult,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2StoredEvent,
+  type OrchestrationV2ThreadProjection,
   EventId,
   CommandId,
 } from "@t3tools/contracts";
@@ -263,10 +264,7 @@ const make = Effect.gen(function* () {
     root: ThreadId,
     projections: ReadonlyMap<
       ThreadId,
-      {
-        readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
-        readonly runs: ReadonlyArray<OrchestrationV2Run>;
-      }
+      Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "subagents" | "thread">
     >,
     monitors: ReadonlySet<string | null>,
     recovering: ReadonlySet<string>,
@@ -291,20 +289,26 @@ const make = Effect.gen(function* () {
     for (const threadId of historicalThreads) {
       const records =
         job.get(threadId) ??
-        (yield* threads.getThreadRecords(threadId, ["messages", "runs"], {
+        (yield* threads.getThreadRecords(threadId, ["messages", "runs", "subagents"], {
           messageRoles: ["user"],
         }));
       job.set(threadId, records);
       // Compaction keeps running events for usage history. Use the projection for
       // runs whose only surviving events are those anchors.
       for (const run of records.runs) compactedRuns.set(run.id, run);
-      state.set(threadId, {
-        runs: new Map(),
-        subagents: new Map(),
-        providers: new Map(),
-        retired: false,
+      // Retained events override the projection. Unchanged links may predate the
+      // retained log, including a whole branch above a newly resumed descendant.
+      const baseline = {
+        runs: new Map<string, OrchestrationV2Run>(),
+        subagents: new Map(records.subagents.map((task) => [task.id, task])),
+        providers: new Map<string, OrchestrationV2ProviderThread>(),
+        retired: records.thread.archivedAt !== null || records.thread.deletedAt !== null,
         awaitingReset: undefined,
-      });
+      };
+      state.set(threadId, baseline);
+      for (const task of records.subagents)
+        if (task.childThreadId !== null) historicalThreads.add(task.childThreadId);
+      let firstRetirementChange = Number.POSITIVE_INFINITY;
       for (const eventType of [
         "run.created",
         "run.updated",
@@ -326,8 +330,20 @@ const make = Effect.gen(function* () {
                 (event.type === "run.updated" && event.payload.status !== "running")
               )
                 compactedRuns.delete(event.payload.id);
-              if (event.type === "subagent.updated" && event.payload.childThreadId !== null)
-                historicalThreads.add(event.payload.childThreadId);
+              if (event.type === "subagent.updated") {
+                baseline.subagents.delete(event.payload.id);
+                if (event.payload.childThreadId !== null)
+                  historicalThreads.add(event.payload.childThreadId);
+              }
+              if (
+                stored.sequence < firstRetirementChange &&
+                (event.type === "thread.archived" ||
+                  event.type === "thread.deleted" ||
+                  event.type === "thread.unarchived")
+              ) {
+                firstRetirementChange = stored.sequence;
+                baseline.retired = event.type === "thread.unarchived";
+              }
             }),
           ),
         );
@@ -738,9 +754,7 @@ const make = Effect.gen(function* () {
               const seen = new Set([pair.childThreadId]);
               const queue = [...child.subagents];
               const executionThreads = [pair.childThreadId];
-              const jobRecords = new Map([
-                [pair.childThreadId, { messages: child.messages, runs: child.runs }],
-              ]);
+              const jobRecords = new Map([[pair.childThreadId, child]]);
               for (let index = 0; index < queue.length; index++) {
                 if (seen.size >= 256) {
                   incomplete = true;
@@ -809,10 +823,7 @@ const make = Effect.gen(function* () {
                     turnItemTypes: requestItemTypes,
                   },
                 );
-                jobRecords.set(task.childThreadId, {
-                  messages: nested.messages,
-                  runs: nested.runs,
-                });
+                jobRecords.set(task.childThreadId, nested);
                 if (nested.thread.archivedAt !== null || nested.thread.deletedAt !== null) continue;
                 const nestedProgress = delegatedTaskProgress(nested);
                 queuedRuns += nested.runs.filter(

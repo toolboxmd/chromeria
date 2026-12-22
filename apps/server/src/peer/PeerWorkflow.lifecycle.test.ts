@@ -1621,14 +1621,28 @@ it.live("returns only the settled run for nested remote work and its follow-up",
 
       // Compaction keeps running events for usage history even after pruning terminal updates.
       const through = yield* b.threads.getThreadEventSequence(childId);
+      yield* b.threads.dispatch({
+        type: "thread.unarchive",
+        threadId: localChildren[0]!,
+        commandId: CommandId.make("unarchive-compacted"),
+      });
       const fresh = yield* directWork(b, childId, "post-compaction-first");
       const latest = yield* directWork(b, childId, "post-compaction-second");
       const sql = Context.get(b.database, SqlClient.SqlClient);
       yield* sql`DELETE FROM orchestration_events WHERE stream_id=${childId} AND sequence<=${through}
-        AND event_type IN ('run.created','run.updated') AND json_extract(payload_json,'$.status')<>'running'`;
+        AND (event_type='subagent.updated' OR (event_type IN ('run.created','run.updated') AND json_extract(payload_json,'$.status')<>'running'))`;
       const firstFresh = yield* observe(through);
       expect(firstFresh.result?.runId).toBe(fresh);
-      expect((yield* observe(firstFresh.cursor)).result?.runId).toBe(latest);
+      const secondFresh = yield* observe(firstFresh.cursor);
+      expect(secondFresh.result?.runId).toBe(latest);
+      const descendant = (yield* b.threads.getThreadRecords(localChildren[0]!, ["subagents"]))
+        .subagents[0]!.childThreadId!;
+      yield* startDirectWork(b, descendant, "resume-compacted");
+      yield* directWork(b, childId, "while-compacted-first");
+      yield* directWork(b, childId, "while-compacted-second");
+      const duringResume = yield* observe(secondFresh.cursor);
+      expect(duringResume.snapshot.workState).toBe("waiting_for_children");
+      expect(duringResume.result).toBeUndefined();
     }),
   ).pipe(Effect.provide(lifecycleServices)),
 );
