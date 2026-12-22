@@ -1618,6 +1618,17 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       const surviving = yield* observe(reset.cursor);
       expect(surviving.result?.text).toBe("waiting-for-reset");
       expect((yield* observe(surviving.cursor)).result).toBeUndefined();
+
+      // Compaction keeps running events for usage history even after pruning terminal updates.
+      const through = yield* b.threads.getThreadEventSequence(childId);
+      const fresh = yield* directWork(b, childId, "post-compaction-first");
+      const latest = yield* directWork(b, childId, "post-compaction-second");
+      const sql = Context.get(b.database, SqlClient.SqlClient);
+      yield* sql`DELETE FROM orchestration_events WHERE stream_id=${childId} AND sequence<=${through}
+        AND event_type IN ('run.created','run.updated') AND json_extract(payload_json,'$.status')<>'running'`;
+      const firstFresh = yield* observe(through);
+      expect(firstFresh.result?.runId).toBe(fresh);
+      expect((yield* observe(firstFresh.cursor)).result?.runId).toBe(latest);
     }),
   ).pipe(Effect.provide(lifecycleServices)),
 );

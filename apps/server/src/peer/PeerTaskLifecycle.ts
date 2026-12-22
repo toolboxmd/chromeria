@@ -261,7 +261,13 @@ const make = Effect.gen(function* () {
   // before new work starts anywhere in the tree.
   const priorSettlements = Effect.fn("PeerTaskLifecycle.priorSettlements")(function* (
     root: ThreadId,
-    messages: ReadonlyMap<ThreadId, ReadonlyArray<OrchestrationV2ConversationMessage>>,
+    projections: ReadonlyMap<
+      ThreadId,
+      {
+        readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
+        readonly runs: ReadonlyArray<OrchestrationV2Run>;
+      }
+    >,
     monitors: ReadonlySet<string | null>,
     recovering: ReadonlySet<string>,
     after: number,
@@ -280,14 +286,18 @@ const make = Effect.gen(function* () {
     >();
     // Archiving a branch removes its descendants from the live snapshot, not its history.
     const historicalThreads = new Set([root]);
-    const jobMessages = new Map(messages);
+    const job = new Map(projections);
+    const compactedRuns = new Map<string, OrchestrationV2Run>();
     for (const threadId of historicalThreads) {
-      if (!jobMessages.has(threadId)) {
-        const records = yield* threads.getThreadRecords(threadId, ["messages"], {
+      const records =
+        job.get(threadId) ??
+        (yield* threads.getThreadRecords(threadId, ["messages", "runs"], {
           messageRoles: ["user"],
-        });
-        jobMessages.set(threadId, records.messages);
-      }
+        }));
+      job.set(threadId, records);
+      // Compaction keeps running events for usage history. Use the projection for
+      // runs whose only surviving events are those anchors.
+      for (const run of records.runs) compactedRuns.set(run.id, run);
       state.set(threadId, {
         runs: new Map(),
         subagents: new Map(),
@@ -311,6 +321,11 @@ const make = Effect.gen(function* () {
             Effect.sync(() => {
               history.push(stored);
               const event = stored.event;
+              if (
+                event.type === "run.created" ||
+                (event.type === "run.updated" && event.payload.status !== "running")
+              )
+                compactedRuns.delete(event.payload.id);
               if (event.type === "subagent.updated" && event.payload.childThreadId !== null)
                 historicalThreads.add(event.payload.childThreadId);
             }),
@@ -328,9 +343,9 @@ const make = Effect.gen(function* () {
     }
     const settled = new Set<string>();
     const requested = new Set(
-      jobMessages
+      job
         .get(root)!
-        .filter((message) => message.role === "user" && message.notification === undefined)
+        .messages.filter((message) => message.role === "user" && message.notification === undefined)
         .map((message) => message.id),
     );
     const settledRun = (promotingRequest: boolean) => {
@@ -352,7 +367,7 @@ const make = Effect.gen(function* () {
                 requested.has(run.userMessageId)
               ),
           ),
-          messages: jobMessages.get(id)!,
+          messages: job.get(id)!.messages,
           subagents: tasks,
           providerThreads: [...thread.providers.values()],
         });
@@ -410,7 +425,7 @@ const make = Effect.gen(function* () {
         case "run.created":
         case "run.updated":
           if (event.threadId === root && monitors.has(event.payload.id)) break;
-          thread.runs.set(event.payload.id, event.payload);
+          thread.runs.set(event.payload.id, compactedRuns.get(event.payload.id) ?? event.payload);
           break;
       }
     }
@@ -658,12 +673,7 @@ const make = Effect.gen(function* () {
                   "providerTurns",
                   "runtimeRequests",
                 ],
-                {
-                  turnItemTypes:
-                    operation.type === "observe"
-                      ? [...requestItemTypes, "run_interrupt_request"]
-                      : requestItemTypes,
-                },
+                { turnItemTypes: requestItemTypes },
               );
               const monitors = new Set(
                 child.messages
@@ -728,7 +738,9 @@ const make = Effect.gen(function* () {
               const seen = new Set([pair.childThreadId]);
               const queue = [...child.subagents];
               const executionThreads = [pair.childThreadId];
-              const jobMessages = new Map([[pair.childThreadId, child.messages]]);
+              const jobRecords = new Map([
+                [pair.childThreadId, { messages: child.messages, runs: child.runs }],
+              ]);
               for (let index = 0; index < queue.length; index++) {
                 if (seen.size >= 256) {
                   incomplete = true;
@@ -797,7 +809,10 @@ const make = Effect.gen(function* () {
                     turnItemTypes: requestItemTypes,
                   },
                 );
-                jobMessages.set(task.childThreadId, nested.messages);
+                jobRecords.set(task.childThreadId, {
+                  messages: nested.messages,
+                  runs: nested.runs,
+                });
                 if (nested.thread.archivedAt !== null || nested.thread.deletedAt !== null) continue;
                 const nestedProgress = delegatedTaskProgress(nested);
                 queuedRuns += nested.runs.filter(
@@ -1019,7 +1034,7 @@ const make = Effect.gen(function* () {
               )
                 ? yield* priorSettlements(
                     pair.childThreadId,
-                    jobMessages,
+                    jobRecords,
                     monitors,
                     recovering,
                     operation.after,
@@ -1027,12 +1042,22 @@ const make = Effect.gen(function* () {
                   )
                 : new Set<string>();
               // A destination Stop can leave the next message held without a peer Stop receipt.
+              const interrupted = rows
+                .filter((row) => row.status === "interrupted")
+                .map((row) => row.run_id);
+              if (resultRun?.status === "interrupted" && !interrupted.includes(resultRun.id))
+                interrupted.push(resultRun.id);
+              const interrupts =
+                interrupted.length === 0
+                  ? []
+                  : (yield* threads.getThreadRecords(pair.childThreadId, ["turnItems"], {
+                      turnItemTypes: ["run_interrupt_request"],
+                      turnItemRunIds: interrupted,
+                    })).turnItems;
               const stoppedFollowUp = (run: OrchestrationV2Run) =>
                 run.ordinal > 1 &&
                 run.status === "interrupted" &&
-                child.turnItems.some(
-                  (item) => item.type === "run_interrupt_request" && item.runId === run.id,
-                );
+                interrupts.some((item) => item.runId === run.id);
               const predecessors = new Set(child.runs.map((run) => run.restartContinuationOfRunId));
               let canPublishLatest =
                 snapshot.workState === "result_available" ||
