@@ -3181,7 +3181,7 @@ export const finishLifecycleRun = Effect.fn("PeerWorkflow.finishLifecycleRun")(f
   node: Node,
   childId: ThreadId,
   label: string,
-  status: "completed" | "failed" = "completed",
+  status: "completed" | "failed" | "interrupted" = "completed",
   text = label,
   /** A run already activated there, finished without activating it again. */
   activeRunId?: RunId,

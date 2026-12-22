@@ -15,7 +15,9 @@ import { resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as PeerTaskLifecycle from "./PeerTaskLifecycle.ts";
+import { makePeerSettlementRecorder } from "./PeerTaskSettlements.ts";
 import { RecoveryWaitState } from "./recoveryWait.ts";
+import { errorFor } from "../prism/recovery.testkit.ts";
 import * as RecoveryHistory from "../prism/RecoveryHistory.ts";
 import * as RecoverySignals from "./recoveryWaitSignals.ts";
 import { vi } from "vite-plus/test";
@@ -49,6 +51,7 @@ import { sha256 } from "@noble/hashes/sha2";
 import * as Hex from "effect/encoding/Hex";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
+import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { isThreadRetired } from "../childThreads/retirement.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -105,21 +108,23 @@ const sharedWatchOnly = (node: Node, taskIds: ReadonlyArray<NodeId>) => {
   );
 };
 
-/** Starts and finishes a run sent straight to the child there, as a person there would. */
+const startDirectWork = (node: Node, childId: ThreadId, label: string) =>
+  node.threads.dispatch({
+    type: "message.dispatch",
+    threadId: childId,
+    commandId: CommandId.make(label),
+    messageId: MessageId.make(label),
+    text: "Later work",
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "web",
+  });
+
 const directWork = (node: Node, childId: ThreadId, label: string) =>
-  node.threads
-    .dispatch({
-      type: "message.dispatch",
-      threadId: childId,
-      commandId: CommandId.make(label),
-      messageId: MessageId.make(label),
-      text: "Later work",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    })
-    .pipe(Effect.andThen(finishLifecycleRun(node, childId, label)));
+  startDirectWork(node, childId, label).pipe(
+    Effect.andThen(finishLifecycleRun(node, childId, label)),
+  );
 
 const lifecycleServices = Layer.merge(
   Layer.merge(NodeServices.layer, layerFixtureHostServices),
@@ -1280,6 +1285,1101 @@ it.live(
     ),
 );
 
+const nestedCompleted = (b: Node, childId: ThreadId, nestedId: NodeId, followUp?: string) =>
+  b.orchestrator
+    .streamStoredEventsFrom({
+      threadId: childId,
+      afterSequence: 0,
+      eventType: "subagent.updated",
+    })
+    .pipe(
+      Stream.filter(
+        ({ event }) =>
+          event.type === "subagent.updated" &&
+          event.payload.id === nestedId &&
+          event.payload.status === "completed" &&
+          (followUp === undefined ||
+            (event.payload.followUpResult ?? event.payload.remoteChild?.latestResult?.text) ===
+              followUp),
+      ),
+      Stream.runHead,
+    );
+
+const observedJob = Effect.fn("observedJob")(function* (name: string) {
+  const { a, b, parentId } = yield* quietJobs(name);
+  const { taskId, childId } = yield* delegate(a, b, parentId, name);
+  const task = (yield* a.threads.getThreadRecords(parentId, ["subagents"])).subagents[0]!;
+  const connection = yield* a.reconnect();
+  const observe = Effect.fn("observe")(function* (after: number, hasOriginalResult?: boolean) {
+    const response = yield* connection.peers.taskLifecycle!(
+      b.environmentId,
+      task.remoteChild!.launch!.linkIdentity,
+      {
+        pair: {
+          parentEnvironmentId: a.environmentId,
+          parentThreadId: parentId,
+          taskId,
+          childEnvironmentId: b.environmentId,
+          childThreadId: childId,
+          childRunId: null,
+        },
+        operation: {
+          type: "observe",
+          after,
+          wait: false,
+          ...(hasOriginalResult === undefined ? {} : { hasOriginalResult }),
+        },
+      },
+    );
+    if (response.type !== "observation") return yield* Effect.die("Expected observation");
+    return response.observation;
+  });
+  return { a, b, parentId, childId, observe };
+});
+
+it.live("keeps a settled result when a remote grandchild finishes while disconnected", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { b, childId, observe } = yield* observedJob("offline-grandchild");
+      const c = yield* makeNode(descriptorOf("offline-c", "C"));
+      yield* linkTo(b.links, c, "full-access");
+      const original = yield* activate(b, childId);
+      const inner = yield* delegate(b, c, childId, "offline-inner");
+      yield* finishLifecycleRun(c, inner.childId, "inner-first");
+      yield* nestedCompleted(b, childId, inner.taskId);
+      yield* nativeCall(b, childId, "task_status", { taskId: inner.taskId });
+      yield* finishLifecycleRun(b, childId, "outer-first", "completed", "done", original);
+      expect((yield* observe(0)).result?.runId).toBe(original);
+      yield* b.stopConnections;
+      yield* directWork(c, inner.childId, "inner-later");
+      const connection = yield* b.reconnect();
+      yield* Context.get(connection.services, RemoteDelegation.RemoteDelegation).start();
+      yield* nestedCompleted(b, childId, inner.taskId, "inner-later");
+      yield* startDirectWork(b, childId, "read-after-reconnect");
+      const wake = yield* activate(b, childId);
+      expect(wake).not.toBe(original);
+      yield* nativeCall(b, childId, "task_status", { taskId: inner.taskId });
+      yield* finishLifecycleRun(b, childId, "outer-later", "completed", "later", wake);
+      const first = yield* observe(0);
+      expect(first.result?.runId).toBe(original);
+      expect((yield* observe(first.cursor)).result?.runId).toBe(wake);
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
+
+const failAtQuota = Effect.fnUntraced(function* (b: Node, recovering: ThreadId) {
+  const sourceRunId = yield* activate(b, recovering);
+  const records = yield* b.threads.getThreadRecords(recovering, ["runs"]);
+  const now = yield* DateTime.now;
+  const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 1 }));
+  const failed = { ...records.runs.at(-1)!, status: "failed" as const, completedAt: now };
+  const item = errorFor(failed);
+  if (item.type !== "error") return yield* Effect.die("Expected failure");
+  const base = { threadId: recovering, occurredAt: now };
+  yield* b.sink.write({
+    events: [
+      {
+        ...base,
+        id: EventId.make("local-reset-limit"),
+        type: "thread.metadata-updated",
+        payload: {
+          ...records.thread,
+          limitRecovery: { runId: sourceRunId, resetAt, autoResume: true, snooze: false },
+        },
+      },
+      {
+        ...base,
+        id: EventId.make("local-reset-error"),
+        type: "turn-item.updated",
+        runId: sourceRunId,
+        payload: { ...item, failure: { ...item.failure, class: "usage_limit", resetAt } },
+      },
+      {
+        ...base,
+        id: EventId.make("local-reset-failure"),
+        type: "run.updated",
+        runId: sourceRunId,
+        payload: failed,
+      },
+    ],
+  });
+  return { sourceRunId, resetAt };
+});
+
+const prepareWorktree = (b: Node, threadId: ThreadId, key: string) =>
+  b.threads.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make(key),
+    messageId: MessageId.make(key),
+    threadId,
+    text: "Prepare workspace",
+    attachments: [],
+    createdBy: "user",
+    creationSource: "web",
+    dispatchMode: {
+      type: "defer_start",
+      workspaceStrategy: { type: "worktree", baseRef: "HEAD", startFromOrigin: false },
+    },
+  });
+
+it.live.each(["failed original", "stopped follow-up"])(
+  "a workspace retry cannot reuse the prior attempt (%s)",
+  (attempt) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { b, childId, observe } = yield* observedJob("retry-root");
+        let cursor = 0;
+        if (attempt === "stopped follow-up") {
+          yield* finishLifecycleRun(b, childId, "initial");
+          cursor = (yield* observe(0)).cursor;
+          yield* prepareWorktree(b, childId, "prepare-retry");
+        }
+        const setup = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+        const now = yield* DateTime.now;
+        // Workspace preparation retries reuse the original run ID.
+        if (attempt === "stopped follow-up") {
+          yield* b.threads.dispatch({
+            type: "thread.stop",
+            threadId: childId,
+            commandId: CommandId.make("stop-preparation"),
+          });
+          yield* drainStops(b);
+          for (const type of ["prepared-run.retry", "prepared-run.release"] as const) {
+            yield* b.threads.dispatch({
+              type,
+              threadId: childId,
+              runId: setup.id,
+              commandId: CommandId.make(type),
+            });
+          }
+        } else {
+          for (const status of ["failed", "preparing", "starting"] as const) {
+            yield* b.sink.write({
+              events: [
+                {
+                  id: EventId.make("setup-" + status),
+                  type: "run.updated",
+                  threadId: childId,
+                  runId: setup.id,
+                  occurredAt: now,
+                  payload: { ...setup, status, completedAt: status === "failed" ? now : null },
+                },
+              ],
+            });
+          }
+        }
+        const run = yield* activate(b, childId);
+        expect(run).toBe(setup.id);
+        const receipt = yield* nativeCall(b, childId, "delegate_task", {
+          task: "Nested work",
+          target: { providerInstanceId: instanceId, model: selection.model },
+          clientRequestId: "retry-nested",
+          purposeIntent: {
+            version: 1,
+            intent: {
+              type: "reference",
+              reference: {
+                host: "github.com",
+                repository: "example/repo",
+                kind: "issue",
+                number: 1,
+              },
+            },
+          },
+        });
+        expect(receipt.isError, json(receipt.content)).not.toBe(true);
+        const { taskId } = yield* decodeTaskReceipt(receipt.structuredContent);
+        yield* finishLifecycleRun(
+          b,
+          childId,
+          "retry-partial",
+          attempt === "stopped follow-up" ? "interrupted" : "completed",
+          "partial",
+          run,
+        );
+        const pending = yield* observe(cursor, attempt === "stopped follow-up");
+        expect(pending.snapshot.workState).toBe("waiting_for_children");
+        expect(pending.result).toBeUndefined();
+        const leaf = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!
+          .childThreadId!;
+        yield* finishLifecycleRun(b, leaf, "nested-done");
+        yield* nestedCompleted(b, childId, taskId);
+        yield* startDirectWork(b, childId, "read-retry");
+        const reader = yield* activate(b, childId);
+        yield* nativeCall(b, childId, "task_status", { taskId });
+        yield* finishLifecycleRun(b, childId, "retry-final", "completed", "done", reader);
+        expect((yield* observe(pending.cursor)).result?.runId).toBe(reader);
+      }),
+    ).pipe(Effect.provide(lifecycleServices)),
+);
+
+const upgradeDestination = Effect.fnUntraced(function* (b: Node) {
+  const sql = Context.get(b.database, SqlClient.SqlClient);
+  yield* sql`DROP TABLE peer_task_settlements`;
+  yield* sql`DROP TABLE peer_task_settlement_cutover`;
+  yield* makePeerSettlementRecorder.pipe(Effect.provide(b.database));
+});
+
+it.live("keeps unread follow-ups when the destination upgrades before reconnect", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { b, childId, observe } = yield* observedJob("offline-upgrade");
+      yield* finishLifecycleRun(b, childId, "initial");
+      const initial = yield* observe(0);
+      const first = yield* directWork(b, childId, "before-upgrade");
+      const second = yield* directWork(b, childId, "still-offline");
+      // Reopen the fixture with the old schema and both terminal events retained.
+      yield* upgradeDestination(b);
+      const caughtUp = yield* observe(initial.cursor);
+      expect(caughtUp.result?.runId).toBe(first);
+      const latest = yield* observe(caughtUp.cursor);
+      expect(latest.result?.runId).toBe(second);
+      expect((yield* observe(latest.cursor)).result).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
+
+it.live.each(["child", "grandchild"])(
+  "keeps settled results when a resumed %s loses its parent history",
+  (level) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { b, childId, observe } = yield* observedJob("purged-child");
+        const run = yield* activate(b, childId);
+        const receipt = yield* nativeCall(b, childId, "delegate_task", {
+          task: "Leaf work",
+          target: { providerInstanceId: instanceId, model: selection.model },
+          clientRequestId: "purge-leaf",
+        });
+        const { taskId } = yield* decodeTaskReceipt(receipt.structuredContent);
+        const deleted = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!
+          .childThreadId!;
+        const nestedRun = yield* activate(b, deleted);
+        let target = deleted;
+        if (level === "grandchild") {
+          const leaf = yield* nativeCall(b, deleted, "delegate_task", {
+            task: "Nested leaf",
+            target: { providerInstanceId: instanceId, model: selection.model },
+            clientRequestId: "purge-deeper",
+          });
+          const { taskId: leafId } = yield* decodeTaskReceipt(leaf.structuredContent);
+          target = (yield* b.threads.getThreadRecords(deleted, ["subagents"])).subagents[0]!
+            .childThreadId!;
+          yield* finishLifecycleRun(b, target, "deep-done");
+          yield* nestedCompleted(b, deleted, leafId);
+          yield* nativeCall(b, deleted, "task_status", { taskId: leafId });
+        }
+        yield* finishLifecycleRun(b, deleted, "leaf-finished", "completed", "done", nestedRun);
+        yield* nestedCompleted(b, childId, taskId);
+        yield* nativeCall(b, childId, "task_status", { taskId });
+        yield* finishLifecycleRun(b, childId, "initial", "completed", "done", run);
+        const initial = yield* observe(0);
+        expect(initial.result?.runId).toBe(run);
+        const first = yield* directWork(b, childId, "before-delete-first");
+        const second = yield* directWork(b, childId, "before-delete-second");
+        yield* startDirectWork(b, target, "resume-before-purge");
+        yield* activate(b, target);
+        yield* directWork(b, childId, "intermediate-before-purge");
+        const beforePurge = yield* directWork(b, childId, "final-before-purge");
+        yield* b.threads.dispatch({
+          type: "thread.delete",
+          threadId: deleted,
+          commandId: CommandId.make("delete-completed-leaf"),
+        });
+        yield* drainStops(b);
+        const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2.pipe(
+          Effect.provide(
+            ProjectionMaintenance.layer.pipe(Layer.provide(Layer.succeedContext(b.database))),
+          ),
+        );
+        expect(yield* maintenance.purgeDeletedThread(deleted)).toBeGreaterThan(0);
+        expect((yield* b.threads.getThreadRecords(deleted, ["runs"])).runs).toHaveLength(0);
+        const backlog = yield* observe(initial.cursor);
+        expect(backlog.result?.runId).toBe(first);
+        const next = yield* observe(backlog.cursor);
+        expect(next.result?.runId).toBe(second);
+        const afterPurge = yield* observe(next.cursor);
+        if (level === "grandchild") {
+          expect(afterPurge.result?.runId).toBe(beforePurge);
+          expect((yield* observe(afterPurge.cursor)).result).toBeUndefined();
+          return;
+        }
+        expect(afterPurge.result).toBeUndefined();
+        yield* startDirectWork(b, childId, "read-deletion");
+        const final = yield* activate(b, childId);
+        yield* nativeCall(b, childId, "task_status", { taskId });
+        yield* finishLifecycleRun(b, childId, "after-purge", "completed", "done", final);
+        const settled = yield* observe(next.cursor);
+        expect(settled.result?.runId).toBe(final);
+        expect((yield* observe(settled.cursor)).result).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(lifecycleServices)),
+);
+
+it.live("retains a settled result at the 256-thread observation limit", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { b, childId, observe } = yield* observedJob("full-tree");
+      const original = yield* activate(b, childId);
+      const receipt = yield* nativeCall(b, childId, "delegate_task", {
+        task: "Leaf work",
+        target: { providerInstanceId: instanceId, model: selection.model },
+        clientRequestId: "leaf-at-limit",
+      });
+      const { taskId } = yield* decodeTaskReceipt(receipt.structuredContent);
+      const leaf = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!
+        .childThreadId!;
+      yield* finishLifecycleRun(b, leaf, "leaf-result");
+      yield* nestedCompleted(b, childId, taskId);
+      yield* nativeCall(b, childId, "task_status", { taskId });
+      const task = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!;
+      const { thread } = yield* b.threads.getThreadRecords(leaf, []);
+      const occurredAt = yield* DateTime.now;
+      // Archived siblings count toward the traversal limit without needing provider runs.
+      const archivedLeaf = (index: number) => {
+        const threadId = ThreadId.make(`archived-${index}`);
+        const id = NodeId.make(`leaf-${index}`);
+        return [
+          {
+            type: "thread.created" as const,
+            threadId,
+            id: EventId.make(`created-${index}`),
+            occurredAt,
+            payload: { ...thread, id: threadId, archivedAt: occurredAt },
+          },
+          {
+            type: "subagent.updated" as const,
+            threadId: childId,
+            id: EventId.make(`task-${index}`),
+            occurredAt,
+            payload: { ...task, id, childThreadId: threadId },
+          },
+        ];
+      };
+      yield* b.sink.write({
+        events: Array.from({ length: 254 }, (_, index) => archivedLeaf(index)).flat(),
+      });
+      yield* finishLifecycleRun(b, childId, "original", "completed", "original", original);
+      expect((yield* observe(0)).snapshot.workState).toBe("result_available");
+      const next = yield* directWork(b, childId, "after-limit");
+      const first = yield* observe(0);
+      expect(first.result?.runId).toBe(original);
+      expect((yield* observe(first.cursor)).result?.runId).toBe(next);
+      yield* b.sink.write({ events: archivedLeaf(254) });
+      const overLimit = yield* observe(first.cursor);
+      expect(overLimit.snapshot.incomplete).toBe(true);
+      expect(overLimit.result).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
+
+it.live.each(["clarification", "parent request", "parent request during Monitor"])(
+  "distinguishes queued input before the original settles (%s)",
+  (input) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { a, b, parentId, childId, observe } = yield* observedJob("queued-monitor");
+        const original = yield* activate(b, childId);
+        if (input === "clarification") {
+          yield* b.threads.dispatch({
+            type: "message.dispatch",
+            threadId: childId,
+            commandId: CommandId.make("clarify"),
+            messageId: MessageId.make("clarify"),
+            text: "Include the second project too",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        }
+        let active = original;
+        if (input === "parent request during Monitor") {
+          yield* b.threads.dispatch({
+            type: "message.dispatch",
+            threadId: childId,
+            commandId: CommandId.make("queued-monitor"),
+            messageId: MessageId.make("queued-monitor"),
+            text: "New PR comment",
+            attachments: [],
+            notification: {
+              source: { kind: "monitor" },
+              outcome: "updated",
+              summary: "New PR comment",
+            },
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          yield* finishLifecycleRun(b, childId, "original", "completed", "original", original);
+          active = yield* activate(b, childId);
+        }
+        if (input !== "clarification") {
+          const sent = yield* nativeCall(a, parentId, "t3_thread_send", {
+            environmentId: b.environmentId,
+            threadId: childId,
+            message: "Next request",
+            mode: "queue",
+            clientRequestId: "after-monitor",
+          });
+          expect(sent.isError, json(sent.content)).not.toBe(true);
+        }
+        yield* finishLifecycleRun(b, childId, "before-input", "completed", "ack", active);
+        const next = yield* activate(b, childId);
+        if (input === "clarification") expect((yield* observe(0, false)).result).toBeUndefined();
+        yield* finishLifecycleRun(b, childId, "next-request", "completed", "done", next);
+        const first = yield* observe(0);
+        if (input === "clarification") {
+          expect(first.result?.runId).toBe(next);
+          expect((yield* observe(first.cursor)).result).toBeUndefined();
+          return;
+        }
+        expect(first.result?.runId).toBe(original);
+        const second = yield* observe(first.cursor);
+        expect(second.result?.runId).toBe(next);
+        expect((yield* observe(second.cursor)).result).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(lifecycleServices)),
+);
+
+it.live.each([
+  "original",
+  "follow-up",
+  "compacted follow-up",
+  "pre-upgrade follow-up",
+  "upgraded during follow-up",
+  "older source during follow-up",
+  "declined restart before follow-up",
+  "older source during recovery",
+  "request after original Stop",
+  "older source after restart and original Stop",
+  "restart then repeated Stop",
+  "repeated Stop",
+])("destination Stop preserves interruption order on queue resume (%s)", (turn) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, b, parentId, childId, observe } = yield* observedJob("destination-stop");
+      let cursor = 0;
+      const cut = Effect.fnUntraced(function* (declined: boolean) {
+        yield* activate(b, childId);
+        const run = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+        const now = yield* DateTime.now;
+        yield* b.sink.write({
+          events: [
+            {
+              id: EventId.make(`upgrade-cut-${run.ordinal}`),
+              type: "run.updated",
+              threadId: childId,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                ...run,
+                status: "cancelled",
+                completedAt: now,
+                restartCut: declined
+                  ? {
+                      continuation: "declined",
+                      cutAt: now,
+                      reason: "Its provider thread cannot be resumed.",
+                    }
+                  : { continuation: "scheduled", cutAt: now },
+              },
+            },
+          ],
+        });
+        return run;
+      });
+      const followUp = turn.endsWith("follow-up");
+      if (followUp) {
+        if (turn === "declined restart before follow-up") yield* cut(true);
+        else yield* finishLifecycleRun(b, childId, "first");
+        const initial = yield* observe(0);
+        expect(initial.result?.status).toBe(
+          turn === "declined restart before follow-up" ? "cancelled" : "completed",
+        );
+        cursor = initial.cursor;
+        yield* startDirectWork(b, childId, "direct-stop");
+        if (turn === "compacted follow-up") {
+          const sql = Context.get(b.database, SqlClient.SqlClient);
+          yield* sql`DELETE FROM orchestration_events WHERE stream_id=${childId} AND sequence=${cursor}`;
+        }
+      }
+      const stopWithQueue = Effect.fnUntraced(function* (key: string) {
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          threadId: childId,
+          commandId: CommandId.make(key),
+          messageId: MessageId.make(key),
+          text: "Next",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* b.threads.dispatch({
+          type: "thread.stop",
+          threadId: childId,
+          commandId: CommandId.make(`stop-${key}`),
+        });
+        yield* drainStops(b);
+        return (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+      });
+      const resume = (runId: import("@t3tools/contracts").RunId, key: string) =>
+        b.threads.dispatch({
+          type: "queued-run.start",
+          runId,
+          threadId: childId,
+          commandId: CommandId.make(`resume-${key}`),
+        });
+      if (
+        turn === "upgraded during follow-up" ||
+        turn === "older source during follow-up" ||
+        turn === "declined restart before follow-up" ||
+        turn === "restart then repeated Stop" ||
+        turn === "older source after restart and original Stop"
+      ) {
+        const run = yield* cut(false);
+        if (followUp) yield* upgradeDestination(b);
+        if (turn === "upgraded during follow-up") {
+          const sql = Context.get(b.database, SqlClient.SqlClient);
+          yield* sql`DELETE FROM orchestration_events WHERE stream_id=${childId} AND sequence=${cursor}`;
+        }
+        yield* b.orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "agent",
+          creationSource: "server",
+          commandId: CommandId.make("resume-after-upgrade"),
+          threadId: childId,
+          messageId: MessageId.make("resume-after-upgrade"),
+          text: "Continue where you left off.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          restartContinuationOfRunId: run.id,
+        });
+      }
+      if (turn === "older source during recovery") {
+        const { sourceRunId } = yield* failAtQuota(b, childId);
+        yield* upgradeDestination(b);
+        yield* startDirectWork(b, childId, "quota-retry");
+        const retry = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+        yield* b.sink.write({
+          events: [
+            {
+              id: EventId.make("quota-resumed"),
+              type: "run.updated",
+              threadId: childId,
+              runId: retry.id,
+              occurredAt: yield* DateTime.now,
+              payload: { ...retry, forkPrismContinuationSourceRunId: sourceRunId },
+            },
+          ],
+        });
+        const skipped = yield* observe(0);
+        expect(skipped.result).toBeUndefined();
+        expect(skipped.cursor).toBeGreaterThan(0);
+        cursor = skipped.cursor;
+      }
+      const stoppedRun = yield* activate(b, childId);
+      const heldRun = yield* stopWithQueue("held");
+      expect(heldRun.queueHeld).toBe(true);
+      if (turn === "pre-upgrade follow-up") yield* upgradeDestination(b);
+      const stopped = yield* observe(
+        cursor,
+        turn === "upgraded during follow-up" ? followUp : undefined,
+      );
+      if (followUp)
+        expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
+      else expect(stopped.result).toBeUndefined();
+      if (turn === "follow-up" || turn.endsWith("original Stop")) {
+        const hasOriginal = turn.startsWith("older source") ? undefined : followUp;
+        const send = Effect.fnUntraced(function* (message: string) {
+          const sent = yield* nativeCall(a, parentId, "t3_thread_send", {
+            environmentId: b.environmentId,
+            threadId: childId,
+            message,
+            clientRequestId: message,
+          });
+          expect(sent.isError, json(sent.content)).not.toBe(true);
+          return yield* finishLifecycleRun(b, childId, message);
+        });
+        const first = yield* send("request-A");
+        const immediate = yield* observe(stopped.cursor, hasOriginal);
+        if (followUp) expect(immediate.result?.runId).toBe(first);
+        else expect(immediate.result).toBeUndefined();
+        const second = yield* send("request-B");
+        const nextRead = yield* observe(immediate.cursor, hasOriginal);
+        if (followUp) expect(nextRead.result?.runId).toBe(second);
+        else expect(nextRead.result).toBeUndefined();
+        yield* resume(heldRun.id, "held");
+        const human = yield* finishLifecycleRun(b, childId, "human-done");
+        let after = stopped.cursor;
+        for (const expected of [...(followUp ? [] : [stoppedRun]), first, second, human]) {
+          const read = yield* observe(
+            after,
+            hasOriginal === undefined ? undefined : expected !== stoppedRun,
+          );
+          expect(read.result?.runId).toBe(expected);
+          after = read.cursor;
+        }
+        expect((yield* observe(after, true)).result).toBeUndefined();
+        return;
+      }
+      yield* resume(heldRun.id, "held");
+      if (turn.endsWith("repeated Stop")) {
+        const second = yield* activate(b, childId);
+        const third = yield* stopWithQueue("third");
+        const pending = yield* observe(cursor, turn === "repeated Stop" ? undefined : false);
+        expect(pending.result).toBeUndefined();
+        yield* resume(third.id, "third");
+        const final = yield* finishLifecycleRun(b, childId, "third-done");
+        const firstStop = yield* observe(pending.cursor);
+        expect(firstStop.result?.runId).toBe(stoppedRun);
+        const secondStop = yield* observe(firstStop.cursor);
+        expect(secondStop.result?.runId).toBe(second);
+        expect((yield* observe(secondStop.cursor)).result?.runId).toBe(final);
+        return;
+      }
+      const next = yield* finishLifecycleRun(b, childId, "resumed-here");
+      yield* startDirectWork(b, childId, "another-turn");
+      const delayed = yield* observe(cursor);
+      expect(delayed.snapshot.workState).toBe("working");
+      expect(delayed.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
+      const afterStop = yield* observe(delayed.cursor);
+      expect(afterStop.result?.runId).toBe(next);
+
+      expect((yield* observe(afterStop.cursor)).result).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
+
+it.live("returns only the settled run for nested remote work and its follow-up", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, b, parentId, childId, observe } = yield* observedJob("nested-results");
+      let cursor = 0;
+      const localChildren: ThreadId[] = [];
+      for (const label of ["original", "follow-up"]) {
+        if (label === "follow-up") {
+          const sent = yield* nativeCall(a, parentId, "t3_thread_send", {
+            environmentId: b.environmentId,
+            threadId: childId,
+            message: label,
+            clientRequestId: label,
+          });
+          expect(sent.isError, json(sent.content)).not.toBe(true);
+        }
+        const run = yield* activate(b, childId);
+        const receipt = yield* nativeCall(b, childId, "delegate_task", {
+          task: "Nested work",
+          target: { providerInstanceId: instanceId, model: selection.model },
+          clientRequestId: `nested-${label}`,
+        });
+        const { taskId: nestedId } = yield* decodeTaskReceipt(receipt.structuredContent);
+        const nested = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents.find(
+          (entry) => entry.id === nestedId,
+        )!;
+        yield* finishLifecycleRun(b, childId, `start-${label}`, "completed", "starting", run);
+        const waiting = yield* observe(cursor);
+        expect(waiting.snapshot.workState).toBe("waiting_for_children");
+        expect(waiting.result).toBeUndefined();
+        yield* directWork(b, childId, `middle-${label}`);
+        localChildren.push(nested.childThreadId!);
+        const nestedRun = yield* activate(b, nested.childThreadId!);
+        if (label === "original") {
+          const leaf = yield* nativeCall(b, nested.childThreadId!, "delegate_task", {
+            task: "Leaf work",
+            target: { providerInstanceId: instanceId, model: selection.model },
+            clientRequestId: "leaf",
+          });
+          const { taskId: leafId } = yield* decodeTaskReceipt(leaf.structuredContent);
+          const leafThread = (yield* b.threads.getThreadRecords(nested.childThreadId!, [
+            "subagents",
+          ])).subagents[0]!.childThreadId!;
+          yield* finishLifecycleRun(b, leafThread, "leaf-result");
+          yield* nestedCompleted(b, nested.childThreadId!, leafId);
+          yield* nativeCall(b, nested.childThreadId!, "task_status", { taskId: leafId });
+        }
+        yield* finishLifecycleRun(
+          b,
+          nested.childThreadId!,
+          `nested-result-${label}`,
+          "completed",
+          "done",
+          nestedRun,
+        );
+        yield* nestedCompleted(b, childId, nestedId);
+        yield* startDirectWork(b, childId, label);
+        const final = yield* activate(b, childId);
+        yield* nativeCall(b, childId, "task_status", { taskId: nestedId });
+        yield* finishLifecycleRun(
+          b,
+          childId,
+          `final-${label}`,
+          "completed",
+          `final-${label}`,
+          final,
+        );
+        // Restarting the recorder must not reclassify these runs as pre-upgrade history.
+        yield* makePeerSettlementRecorder.pipe(Effect.provide(b.database));
+        const settled = yield* observe(waiting.cursor);
+        expect(settled.snapshot.workState).toBe("result_available");
+        expect(settled.result).toMatchObject({ runId: final, text: `final-${label}` });
+        cursor = settled.cursor;
+        expect((yield* observe(cursor)).result).toBeUndefined();
+        if (label === "follow-up") {
+          yield* startDirectWork(b, nested.childThreadId!, "local-resumed");
+          yield* directWork(b, childId, "outer-partial");
+          yield* directWork(b, childId, "outer-last");
+          const held = yield* observe(cursor);
+          expect(held.snapshot.workState).toBe("waiting_for_children");
+          expect(held.result).toBeUndefined();
+          expect((yield* observe(waiting.cursor)).result?.runId).toBe(final);
+          yield* finishLifecycleRun(b, nested.childThreadId!, "local-done");
+          yield* nestedCompleted(b, childId, nestedId, "local-done");
+          yield* startDirectWork(b, childId, "read-local");
+          const reader = yield* activate(b, childId);
+          yield* nativeCall(b, childId, "task_status", { taskId: nestedId });
+          yield* finishLifecycleRun(b, childId, "read-local-done", "completed", "done", reader);
+          const delayed = yield* observe(waiting.cursor);
+          expect(delayed.result?.runId).toBe(final);
+          const resumed = yield* observe(delayed.cursor);
+          expect(resumed.result?.runId).toBe(reader);
+          cursor = resumed.cursor;
+          const local = nested.childThreadId!;
+          yield* startDirectWork(b, local, "before-hold");
+          yield* activate(b, local);
+          yield* b.threads.dispatch({
+            type: "message.dispatch",
+            threadId: local,
+            commandId: CommandId.make("held-agent"),
+            messageId: MessageId.make("held-agent"),
+            text: "Next",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          yield* b.threads.dispatch({
+            type: "thread.stop",
+            threadId: local,
+            commandId: CommandId.make("stop-local"),
+          });
+          yield* drainStops(b);
+          const heldAgent = (yield* b.threads.getThreadRecords(local, ["runs"])).runs.at(-1)!;
+          expect(heldAgent.queueHeld).toBe(true);
+          const beforeRelease = yield* directWork(b, childId, "before-release");
+          expect((yield* observe(cursor)).result?.runId).toBe(beforeRelease);
+          yield* b.threads.dispatch({
+            type: "queued-run.start",
+            runId: heldAgent.id,
+            threadId: local,
+            commandId: CommandId.make("release-local"),
+          });
+          const afterRelease = yield* directWork(b, childId, "during-release");
+          yield* finishLifecycleRun(b, local, "local-released");
+          const prior = yield* observe(cursor);
+          expect(prior.result?.runId).toBe(beforeRelease);
+          const latest = yield* observe(prior.cursor);
+          expect(latest.result?.runId).toBe(afterRelease);
+          cursor = latest.cursor;
+          yield* prepareWorktree(b, local, "prepare-local");
+          const setup = (yield* b.threads.getThreadRecords(local, ["runs"])).runs.at(-1)!;
+          const failSetup = (key: string) =>
+            b.threads.dispatch({
+              type: "prepared-run.fail",
+              commandId: CommandId.make(key),
+              threadId: local,
+              runId: setup.id,
+              failure: {
+                class: "validation_error",
+                message: "Setup failed",
+                code: null,
+                retryable: false,
+              },
+            });
+          yield* failSetup("first-failure");
+          const beforeRetry = yield* directWork(b, childId, "before-retry");
+          expect((yield* observe(cursor)).result?.runId).toBe(beforeRetry);
+          yield* b.threads.dispatch({
+            type: "prepared-run.retry",
+            commandId: CommandId.make("retry-local"),
+            threadId: local,
+            runId: setup.id,
+          });
+          const duringRetry = yield* directWork(b, childId, "during-retry");
+          yield* failSetup("second-failure");
+          const earlier = yield* observe(cursor);
+          expect(earlier.result?.runId).toBe(beforeRetry);
+          const later = yield* observe(earlier.cursor);
+          expect(later.result?.runId).toBe(duringRetry);
+          cursor = later.cursor;
+        }
+      }
+      // A slow reader still gets each separately settled request, even after a Monitor wake.
+      const first = yield* directWork(b, childId, "backlog-first");
+      yield* startDirectWork(b, childId, "backlog-second");
+      const duringNext = yield* observe(cursor);
+      expect(duringNext.snapshot.workState).toBe("working");
+      expect(duringNext.result?.runId).toBe(first);
+      expect((yield* observe(duringNext.cursor)).result).toBeUndefined();
+      const second = yield* finishLifecycleRun(b, childId, "backlog-second");
+      yield* b.threads.dispatch({
+        type: "thread.archive",
+        threadId: localChildren[0]!,
+        commandId: CommandId.make("archive-previous-child"),
+      });
+      const backlog = yield* observe(cursor);
+      expect(backlog.result?.runId).toBe(first);
+      yield* b.threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("backlog-monitor"),
+        threadId: childId,
+        messageId: MessageId.make("backlog-monitor"),
+        text: "Checks passed",
+        attachments: [],
+        notification: {
+          source: { kind: "monitor" },
+          outcome: "completed",
+          summary: "Checks passed",
+        },
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      yield* finishLifecycleRun(b, childId, "backlog-monitor-result");
+      const afterMonitor = yield* observe(backlog.cursor);
+      expect(afterMonitor.result?.runId).toBe(second);
+      expect((yield* observe(afterMonitor.cursor)).result).toBeUndefined();
+
+      let queueCursor = afterMonitor.cursor;
+      for (const status of ["completed", "interrupted"] as const) {
+        yield* startDirectWork(b, childId, `before-queued-${status}`);
+        const preceding = yield* activate(b, childId);
+        const queuedSend = yield* nativeCall(a, parentId, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: childId,
+          message: "Queued request",
+          mode: "queue",
+          clientRequestId: `queued-request-${status}`,
+        });
+        expect(queuedSend.isError, json(queuedSend.content)).not.toBe(true);
+        yield* finishLifecycleRun(
+          b,
+          childId,
+          `preceding-${status}`,
+          status,
+          "preceding",
+          preceding,
+        );
+        const queuedResult = yield* finishLifecycleRun(b, childId, `queued-result-${status}`);
+        const beforeQueue = yield* observe(queueCursor);
+        expect(beforeQueue.result?.runId).toBe(preceding);
+        const afterQueue = yield* observe(beforeQueue.cursor);
+        expect(afterQueue.result?.runId).toBe(queuedResult);
+        queueCursor = afterQueue.cursor;
+      }
+
+      yield* startDirectWork(b, childId, "before-self");
+      const self = yield* activate(b, childId);
+      const queuedSelf = yield* nativeCall(b, childId, "t3_thread_send", {
+        threadId: childId,
+        message: "Continue myself",
+        mode: "queue",
+        clientRequestId: "self-request",
+      });
+      expect(queuedSelf.isError, json(queuedSelf.content)).not.toBe(true);
+      yield* finishLifecycleRun(b, childId, "self-partial", "completed", "partial", self);
+      const continued = yield* finishLifecycleRun(b, childId, "self-done");
+      const afterSelf = yield* observe(queueCursor);
+      expect(afterSelf.result?.runId).toBe(continued);
+
+      // A completed remote grandchild can be working again while its original result stays put.
+      const c = yield* makeNode(descriptorOf("nested-results-c", "C"));
+      yield* linkTo(b.links, c, "full-access");
+      yield* nativeCall(a, parentId, "t3_thread_send", {
+        environmentId: b.environmentId,
+        threadId: childId,
+        message: "outer",
+        clientRequestId: "outer",
+      });
+      const outer = yield* activate(b, childId);
+      const inner = yield* delegate(b, c, childId, "inner");
+      yield* finishLifecycleRun(c, inner.childId, "inner-first");
+      yield* nestedCompleted(b, childId, inner.taskId);
+      yield* nativeCall(b, childId, "task_status", { taskId: inner.taskId });
+      yield* startDirectWork(c, inner.childId, "inner-followup");
+      yield* b.orchestrator
+        .streamStoredEventsFrom({
+          threadId: childId,
+          afterSequence: 0,
+          eventType: "subagent.updated",
+        })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "subagent.updated" &&
+              event.payload.id === inner.taskId &&
+              event.payload.result === "inner-first" &&
+              event.payload.remoteChild?.snapshot?.workState === "working",
+          ),
+          Stream.runHead,
+        );
+      yield* finishLifecycleRun(b, childId, "outer-first", "completed", "partial", outer);
+      yield* directWork(b, childId, "outer-second");
+      const delayed = yield* observe(afterSelf.cursor);
+      expect(delayed.snapshot.workState).toBe("waiting_for_children");
+      expect(delayed.result).toBeUndefined();
+      yield* finishLifecycleRun(c, inner.childId, "inner-done");
+      yield* nestedCompleted(b, childId, inner.taskId, "inner-done");
+      yield* startDirectWork(b, childId, "read-remote");
+      const reader = yield* activate(b, childId);
+      yield* nativeCall(b, childId, "task_status", { taskId: inner.taskId });
+      yield* finishLifecycleRun(b, childId, "outer-done", "completed", "done", reader);
+      const resumed = yield* observe(afterSelf.cursor);
+      expect(resumed.result?.runId).toBe(reader);
+      expect((yield* observe(resumed.cursor)).result).toBeUndefined();
+      const recovering = localChildren[1]!;
+      yield* startDirectWork(b, recovering, "local-reset");
+      const { sourceRunId, resetAt } = yield* failAtQuota(b, recovering);
+      yield* directWork(b, childId, "waiting-for-reset");
+      yield* directWork(b, childId, "still-waiting-for-reset");
+      const reset = yield* observe(resumed.cursor);
+      expect(reset.snapshot.recoveryWaiting).toBe(true);
+      expect(reset.result).toBeUndefined();
+      yield* b.threads.dispatch({
+        type: "thread.archive",
+        threadId: recovering,
+        commandId: CommandId.make("archive-reset"),
+      });
+      const archived = yield* observe(resumed.cursor);
+      expect(archived.result?.text).toBe("still-waiting-for-reset");
+      expect((yield* observe(archived.cursor)).result).toBeUndefined();
+
+      // A reader still at the recovery wait must see the surviving run after a rollback.
+      yield* b.threads.dispatch({
+        type: "thread.unarchive",
+        threadId: recovering,
+        commandId: CommandId.make("resume-before-rollback"),
+      });
+      const last = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+      const rolledBackAt = yield* DateTime.now;
+      yield* b.sink.write({
+        events: [
+          {
+            id: EventId.make("rollback-held-run"),
+            type: "run.updated",
+            threadId: childId,
+            runId: last.id,
+            occurredAt: rolledBackAt,
+            payload: { ...last, status: "rolled_back", completedAt: rolledBackAt },
+          },
+        ],
+      });
+      const rewound = yield* observe(reset.cursor);
+      expect(rewound.snapshot.recoveryWaiting).toBe(true);
+      expect(rewound.result).toBeUndefined();
+      yield* b.threads.dispatch({
+        type: "thread.archive",
+        threadId: recovering,
+        commandId: CommandId.make("archive-after-rollback"),
+      });
+      const surviving = yield* observe(rewound.cursor);
+      expect(surviving.result?.text).toBe("waiting-for-reset");
+      expect((yield* observe(surviving.cursor)).result).toBeUndefined();
+
+      yield* b.threads.dispatch({
+        type: "thread.unarchive",
+        threadId: recovering,
+        commandId: CommandId.make("unarchive-reset"),
+      });
+      const setResume = (autoResume: boolean, key: string) =>
+        b.threads.dispatch({
+          type: "thread.metadata.update",
+          threadId: recovering,
+          commandId: CommandId.make(key),
+          limitRecovery: { runId: sourceRunId, resetAt, autoResume },
+        });
+      yield* setResume(false, "disarm");
+      yield* RecoveryHistory.writeRecoveryOutcome({
+        sourceRunId,
+        threadId: recovering,
+        status: "decided",
+        outcome: "not_retryable",
+        reason: "opted_out",
+      }).pipe(
+        Effect.provide(b.database),
+        Effect.provideService(RecoverySignals.RecoveryWaitSignals, b.signals),
+      );
+      const beforeRearm = yield* directWork(b, childId, "before-rearm");
+      expect((yield* observe(surviving.cursor)).result?.runId).toBe(beforeRearm);
+      yield* setResume(true, "rearm");
+      const duringRearm = yield* directWork(b, childId, "during-rearm");
+      yield* setResume(false, "disarm-again");
+      const catchup = yield* observe(surviving.cursor);
+      expect(catchup.result?.runId).toBe(beforeRearm);
+      const caughtUp = yield* observe(catchup.cursor);
+      expect(caughtUp.result?.runId).toBe(duringRearm);
+      const changeModel = (model: string) =>
+        b.threads.dispatch({
+          type: "thread.model-selection.set",
+          threadId: recovering,
+          commandId: CommandId.make(`switch-${model}`),
+          modelSelection: { ...selection, model },
+        });
+      yield* setResume(true, "wait-for-model");
+      yield* changeModel("gpt-5.3");
+      const away = yield* directWork(b, childId, "away");
+      expect((yield* observe(caughtUp.cursor)).result?.runId).toBe(away);
+      yield* changeModel(selection.model);
+      const back = yield* directWork(b, childId, "back");
+      yield* setResume(false, "end-model-wait");
+      const previous = yield* observe(caughtUp.cursor);
+      expect(previous.result?.runId).toBe(away);
+      expect((yield* observe(previous.cursor)).result?.runId).toBe(back);
+
+      // Compaction keeps running events for usage history even after pruning terminal updates.
+      const through = yield* b.threads.getThreadEventSequence(childId);
+      yield* b.threads.dispatch({
+        type: "thread.unarchive",
+        threadId: localChildren[0]!,
+        commandId: CommandId.make("unarchive-compacted"),
+      });
+      const fresh = yield* directWork(b, childId, "post-compaction-first");
+      const latest = yield* directWork(b, childId, "post-compaction-second");
+      const sql = Context.get(b.database, SqlClient.SqlClient);
+      yield* sql`DELETE FROM orchestration_events WHERE stream_id=${childId} AND sequence<=${through}
+        AND (event_type='subagent.updated' OR (event_type IN ('run.created','run.updated') AND json_extract(payload_json,'$.status')<>'running'))`;
+      const firstFresh = yield* observe(through);
+      expect(firstFresh.result?.runId).toBe(fresh);
+      const secondFresh = yield* observe(firstFresh.cursor);
+      expect(secondFresh.result?.runId).toBe(latest);
+      const descendant = (yield* b.threads.getThreadRecords(localChildren[0]!, ["subagents"]))
+        .subagents[0]!.childThreadId!;
+      yield* startDirectWork(b, descendant, "resume-compacted");
+      yield* b.threads.dispatch({
+        type: "thread.archive",
+        threadId: localChildren[0]!,
+        commandId: CommandId.make("hide-running-descendant"),
+      });
+      const whileArchived = yield* directWork(b, childId, "while-archived");
+      expect((yield* observe(secondFresh.cursor)).result?.runId).toBe(whileArchived);
+      yield* b.threads.dispatch({
+        type: "thread.unarchive",
+        threadId: localChildren[0]!,
+        commandId: CommandId.make("reveal-running-descendant"),
+      });
+      yield* directWork(b, childId, "while-compacted-first");
+      yield* directWork(b, childId, "while-compacted-second");
+      yield* startDirectWork(b, localChildren[0]!, "refresh-link");
+      const delayedArchive = yield* observe(secondFresh.cursor);
+      expect(delayedArchive.result?.runId).toBe(whileArchived);
+      const duringResume = yield* observe(delayedArchive.cursor);
+      expect(duringResume.snapshot.workState).toBe("waiting_for_children");
+      expect(duringResume.result).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
+
 it.live(
   "lifecycle381: nested and queued work, persisted recovery and destination reader restart retain ordered truth",
   () =>
@@ -1341,7 +2441,7 @@ it.live(
           (task) => task.id === nestedTask,
         )!;
         expect(nested.childThreadId).not.toBe(null);
-        yield* activate(b, nested.childThreadId!);
+        const nestedRun = yield* activate(b, nested.childThreadId!);
         yield* nativeCall(a, parentId, "t3_thread_send", {
           environmentId: b.environmentId,
           threadId: childId,
@@ -1509,11 +2609,27 @@ it.live(
             return Effect.succeed(statement);
           },
         );
+        const decided = yield* restored.execute(peerScope, request).pipe(recordEventReads);
+        if (decided.type !== "observation") return yield* Effect.die("Expected observation");
+        expect(decided.observation.snapshot.recoveryWaiting).toBe(false);
+        expect(decided.observation.result).toBeUndefined();
+        yield* finishLifecycleRun(
+          b,
+          nested.childThreadId!,
+          "state-nested-result",
+          "completed",
+          "done",
+          nestedRun,
+        );
+        yield* nestedCompleted(b, childId, nestedTask);
+        const queued = yield* activate(b, childId);
+        yield* nativeCall(b, childId, "task_status", { taskId: nestedTask });
+        yield* finishLifecycleRun(b, childId, "state-final", "failed", "failed", queued);
         const recovered = yield* restored.execute(peerScope, request).pipe(recordEventReads);
         expect(recovered).toMatchObject({
           type: "observation",
           observation: {
-            result: { runId: continuation, status: "failed" },
+            result: { runId: queued, status: "failed" },
             snapshot: { recoveryWaiting: false },
           },
         });
