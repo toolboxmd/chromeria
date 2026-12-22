@@ -16,7 +16,7 @@ import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { deriveVoiceTurnItemRunFacts } from "./PromachosVoiceNarration.ts";
 
-const MAX_PERSONA_CHARS = 8_000;
+const MAX_PERSONA_CHARS = 16_000;
 const MAX_PREFERENCES_CHARS = 4_500;
 const MAX_DIRECTION_CHARS = 2_500;
 const MAX_HISTORY_MESSAGES = 12;
