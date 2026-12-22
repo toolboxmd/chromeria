@@ -7,7 +7,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import { AuthSessionId } from "@t3tools/contracts";
+import { AuthSessionId, IsoDateTime } from "@t3tools/contracts";
 import { assert, describe, it, vi } from "@effect/vitest";
 import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
@@ -35,6 +35,7 @@ import * as ServerActivation from "../serverActivation.ts";
 import { createPromachosVoiceContextmdSession } from "../promachos/voice/PromachosVoiceContextmd.ts";
 import * as ContextmdServing from "./ContextmdServing.ts";
 import { CueClient, type CueReply } from "./Cue.ts";
+import { unpackCandidates } from "./PackedCandidates.ts";
 import { Stage1 } from "./Stage1.ts";
 import { reviewedDeckId } from "./Stage1.deck.ts";
 import { KnowledgeQuery } from "./KnowledgeQuery.ts";
@@ -165,6 +166,17 @@ interface Fact {
   readonly shown_next: number | null;
 }
 
+const calibrated = {
+  policy_id: "hook-voice",
+  adapter: "fixture",
+  backend: "flex",
+  instruction_sha: "d".repeat(64),
+  procedure_min: -1,
+  library_min: -0.5,
+  library_inline_min: 1.5,
+  runbook_min: 2.5,
+};
+
 const makeHarness = (
   overrideFs: (fs: FileSystem.FileSystem) => FileSystem.FileSystem = (fs) => fs,
   disk = false,
@@ -173,6 +185,7 @@ const makeHarness = (
   activation: Effect.Effect<void> = Effect.never,
   mode?: "off" | "log" | "serve",
   maxBytes = 536870912,
+  policy: typeof calibrated | null = null,
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -219,7 +232,7 @@ const makeHarness = (
           active_embedder: "offline",
           shadow_embedder: null,
           asks: { allowed_generators: [] },
-          policy: null,
+          policy,
           sidecar: NodePath.join(config.stateDir, "asks.sqlite"),
           index: NodePath.join(config.stateDir, "contextmd-index.sqlite"),
           telemetry: {
@@ -435,7 +448,11 @@ const startupHarness = (
     return { ...h, missing, request, persist, joined, index, lookups };
   });
 
-const stageHarness = Effect.fnUntraced(function* (mode: "off" | "log" | "serve", pressure = false) {
+const stageHarness = Effect.fnUntraced(function* (
+  mode: "off" | "log" | "serve",
+  pressure = false,
+  policy: typeof calibrated | null = null,
+) {
   const h = yield* makeHarness(
     undefined,
     true,
@@ -443,6 +460,7 @@ const stageHarness = Effect.fnUntraced(function* (mode: "off" | "log" | "serve",
     undefined,
     mode,
     pressure ? 1000000 : undefined,
+    policy,
   );
   const { sql } = h;
   h.service.stage1?.index.reconcile();
@@ -542,8 +560,12 @@ describe("ContextMD projected read proof", () => {
   );
 });
 
-const stageCue = Effect.fnUntraced(function* (mode: "log" | "serve", pressure = false) {
-  const h = yield* stageHarness(mode, pressure);
+const stageCue = Effect.fnUntraced(function* (
+  mode: "off" | "log" | "serve",
+  pressure = false,
+  policy: typeof calibrated | null = null,
+) {
+  const h = yield* stageHarness(mode, pressure, policy);
   const keys = NodePath.join(h.config.baseDir, "keys");
   const pin = (body: string) =>
     NodeFS.writeFileSync(
@@ -639,7 +661,7 @@ describe("ContextMD Stage 1 handoff", () => {
           ) {
             return reserve.call(this, key, (signal) => (job = work(signal)), ...args);
           });
-          const h = yield* stageCue(mode, pressure);
+          const h = yield* stageCue(mode, pressure, pressure ? calibrated : null);
           const stage = h.service.stage1!;
           using registration = vi.spyOn(stage, "registration");
           if (pressure) {
@@ -688,8 +710,10 @@ describe("ContextMD Stage 1 handoff", () => {
             yield* TestClock.adjust(4000);
             const result = yield* h.hook("PostToolUse");
             assert.equal(result.reply.status, 200);
-            if (result.reply.status === 200)
+            if (result.reply.status === 200) {
               assert.include(result.reply.body, "The original procedure.");
+              assert.equal(result.reply.body.includes("Public context."), pressure);
+            }
             const moment = h.db
               .prepare("SELECT id,cue_json FROM moments WHERE delivery=?")
               .get(result.delivery)!;
@@ -962,6 +986,124 @@ describe("ContextMD Stage 1 handoff", () => {
       ),
   );
 
+  it.effect.each([
+    { name: "inline", score: 1.5, ids: ["fixture", "agentsmd-public"], form: "inline" },
+    { name: "pointer", score: -0.5, ids: ["fixture", "agentsmd-public"], form: "pointer" },
+    { name: "below", score: -0.500001, ids: ["fixture", "agentsmd-public"], form: null },
+    { name: "missing list", score: 99, ids: undefined, form: null },
+    { name: "empty list", score: 99, ids: [], form: null },
+    { name: "stray card", score: 99, ids: ["agentsmd-public"], form: null },
+    { name: "stray procedure", score: 1.5, ids: ["fixture"], form: "inline" },
+    { name: "null policy", score: 99, ids: ["fixture", "agentsmd-public"], form: null },
+    { name: "wrong SHA", score: 99, ids: ["fixture", "agentsmd-public"], form: null },
+  ])("shares Stage 2 decisions between hooks and voice: $name", ({ name, score, ids, form }) =>
+    withNode(
+      Effect.gen(function* () {
+        const mismatch = name === "null policy" || name === "wrong SHA";
+        const h = yield* stageCue("serve", false, name === "null policy" ? null : calibrated);
+        const stage = h.service.stage1!;
+        using _deck = vi.spyOn(stage, "procedures").mockImplementation((lib) => lib.cue);
+        const pin = "agentsmd-public";
+        const detail = { attention: "flex", ...(ids ? { scored_ids: ids } : {}) };
+        const response: CueReply = {
+          status: "ok",
+          ms: 1,
+          waitMs: 1,
+          threshold: 1,
+          adapter: calibrated.adapter,
+          backend: "flex",
+          instruction_sha: name === "wrong SHA" ? "a".repeat(64) : calibrated.instruction_sha,
+          cardMeta: { card_v1: true },
+          detail,
+          scores: { [pin]: mismatch ? 1 : -1, fixture: score, unrelated: 99 },
+          ...(ids ? { scoredIds: ids } : {}),
+        };
+        using scorer = vi.spyOn(CueClient.prototype, "score").mockResolvedValue(response);
+        const { reply } = yield* h.hook("UserPromptSubmit");
+        const session = yield* createPromachosVoiceContextmdSession({
+          workspaceRoot: null,
+          configPath: h.configPath,
+          stage1: stage,
+          callId: "call-voice",
+        });
+        const voice = yield* session.scoreUserSpeech({
+          entries: [
+            { id: "prompt", speaker: "user", text: "prompt", timestamp: IsoDateTime.make(at(0)) },
+          ],
+          entryId: "prompt",
+          latestUserText: "prompt",
+        });
+        assert.lengthOf(scorer.mock.calls, 2);
+        assert.deepEqual(scorer.mock.calls[0]![0].entries, scorer.mock.calls[1]![0].entries);
+        const procedure = ids?.includes(pin) ?? true;
+        const expected = [...(form ? ["fixture"] : []), ...(procedure ? [pin] : [])];
+        assert.deepEqual(voice?.entryIds ?? [], expected);
+        if (form) assert.equal(voice!.items[0]!.pointerOnly, form === "pointer");
+        assert.equal(reply.status, expected.length ? 200 : 204);
+        if (reply.status === 200) {
+          assert.equal(reply.body.includes("The original procedure."), procedure);
+          assert.equal(reply.body.includes("Test knowledge"), !!form);
+          assert.equal(reply.body.includes("Public context."), form === "inline");
+          if (procedure && form)
+            assert.isBelow(
+              reply.body.indexOf("The original procedure."),
+              reply.body.indexOf("Test knowledge"),
+            );
+        }
+        assert.equal(
+          h.db.prepare("SELECT cue_json FROM moments WHERE cue_status='ok'").get()?.cue_json,
+          JSON.stringify(detail),
+        );
+        const obs = h.observation();
+        assert.lengthOf(obs, 2);
+        for (const row of obs) {
+          assert.equal(row.cue_status, mismatch ? "policy_mismatch" : "ok");
+          assert.equal(row.policy_id, mismatch ? null : calibrated.policy_id);
+          const packed = unpackCandidates(
+            row.cand_blob as Uint8Array,
+            { dictionarySize: 1, shadow: false },
+            1,
+            2,
+          );
+          assert.equal(packed.pins[0]?.fired, procedure);
+          assert.equal(packed.knowledge[0]?.fired, !!form);
+        }
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect.each(["off", "log"] as const)(
+    "keeps the live %s threshold on hooks and voice",
+    (mode) =>
+      withNode(
+        Effect.gen(function* () {
+          const h = yield* stageCue(mode, false, calibrated);
+          using _deck = vi
+            .spyOn(Stage1.prototype, "procedures")
+            .mockImplementation((lib) => lib.cue);
+          using scorer = vi.spyOn(CueClient.prototype, "score").mockResolvedValue({
+            status: "ok",
+            ms: 1,
+            waitMs: 1,
+            threshold: 1,
+            adapter: "legacy",
+            scores: { "agentsmd-public": 0 },
+          });
+          const { reply } = yield* h.hook("UserPromptSubmit");
+          assert.equal(reply.status, 204);
+          const session = yield* createPromachosVoiceContextmdSession({
+            workspaceRoot: null,
+            configPath: h.configPath,
+            stage1: h.service.stage1,
+          });
+          assert.isNull(yield* session.scoreUserSpeech({ entries: [], latestUserText: "prompt" }));
+          assert.lengthOf(scorer.mock.calls, 2);
+          for (const [request] of scorer.mock.calls) assert.notProperty(request, "prefilter_top_k");
+          reply.afterReply?.cancel("reply_write_failed");
+        }).pipe(Effect.scoped),
+      ),
+  );
+
   it.effect("withholds knowledge when the scorer only understood fallback docs", () =>
     withNode(
       Effect.gen(function* () {
@@ -969,7 +1111,7 @@ describe("ContextMD Stage 1 handoff", () => {
           .spyOn(Stage1.prototype, "procedures")
           .mockImplementation((library) => library.cue);
         using score = fixtureScore(false);
-        const h = yield* stageCue("serve");
+        const h = yield* stageCue("serve", false, calibrated);
         const { reply } = yield* h.hook("UserPromptSubmit");
         assert.equal(deck.mock.calls.length, 1);
         assert.isTrue(score.mock.calls[0]?.[0].entries.some((e) => !!e.card));
@@ -980,6 +1122,15 @@ describe("ContextMD Stage 1 handoff", () => {
         }
         assert.lengthOf(h.observation(), 1);
         assert.equal(h.observation()[0]!.card_v1, 0);
+        assert.equal(h.observation()[0]!.cue_status, "policy_mismatch");
+        assert.equal(h.service.stage1!.obs.counters.get("policy_mismatch_card_v1"), 1);
+        const packed = unpackCandidates(
+          h.observation()[0]!.cand_blob as Uint8Array,
+          { dictionarySize: 1, shadow: false },
+          1,
+          2,
+        );
+        assert.include(packed.knowledge[0], { state: "scored", fired: false });
         assert.equal(h.service.stage1!.obs.counters.get("card_version=fallback_title_applies"), 1);
       }).pipe(Effect.scoped),
     ),
