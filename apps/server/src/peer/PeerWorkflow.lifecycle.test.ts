@@ -50,6 +50,7 @@ import { sha256 } from "@noble/hashes/sha2";
 import * as Hex from "effect/encoding/Hex";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
+import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { isThreadRetired } from "../childThreads/retirement.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -1303,32 +1304,78 @@ const nestedCompleted = (b: Node, childId: ThreadId, nestedId: NodeId, followUp?
       Stream.runHead,
     );
 
+const observedJob = Effect.fn("observedJob")(function* (name: string) {
+  const { a, b, parentId } = yield* quietJobs(name);
+  const { taskId, childId } = yield* delegate(a, b, parentId, name);
+  const task = (yield* a.threads.getThreadRecords(parentId, ["subagents"])).subagents[0]!;
+  const connection = yield* a.reconnect();
+  const observe = Effect.fn("observe")(function* (after: number) {
+    const response = yield* connection.peers.taskLifecycle!(
+      b.environmentId,
+      task.remoteChild!.launch!.linkIdentity,
+      {
+        pair: {
+          parentEnvironmentId: a.environmentId,
+          parentThreadId: parentId,
+          taskId,
+          childEnvironmentId: b.environmentId,
+          childThreadId: childId,
+          childRunId: null,
+        },
+        operation: { type: "observe", after, wait: false },
+      },
+    );
+    if (response.type !== "observation") return yield* Effect.die("Expected observation");
+    return response.observation;
+  });
+  return { a, b, parentId, childId, observe };
+});
+
+it.live("keeps separately settled results after a completed descendant is purged", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { b, childId, observe } = yield* observedJob("purged-child");
+      const run = yield* activate(b, childId);
+      const receipt = yield* nativeCall(b, childId, "delegate_task", {
+        task: "Leaf work",
+        target: { providerInstanceId: instanceId, model: selection.model },
+        clientRequestId: "purge-leaf",
+      });
+      const { taskId } = yield* decodeTaskReceipt(receipt.structuredContent);
+      const deleted = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!
+        .childThreadId!;
+      yield* finishLifecycleRun(b, deleted, "leaf-finished");
+      yield* nestedCompleted(b, childId, taskId);
+      yield* nativeCall(b, childId, "task_status", { taskId });
+      yield* finishLifecycleRun(b, childId, "initial", "completed", "done", run);
+      const initial = yield* observe(0);
+      expect(initial.result?.runId).toBe(run);
+      const first = yield* directWork(b, childId, "before-delete-first");
+      const second = yield* directWork(b, childId, "before-delete-second");
+      yield* b.threads.dispatch({
+        type: "thread.delete",
+        threadId: deleted,
+        commandId: CommandId.make("delete-completed-leaf"),
+      });
+      yield* drainStops(b);
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2.pipe(
+        Effect.provide(
+          ProjectionMaintenance.layer.pipe(Layer.provide(Layer.succeedContext(b.database))),
+        ),
+      );
+      expect(yield* maintenance.purgeDeletedThread(deleted)).toBeGreaterThan(0);
+      expect((yield* b.threads.getThreadRecords(deleted, ["runs"])).runs).toHaveLength(0);
+      const backlog = yield* observe(initial.cursor);
+      expect(backlog.result?.runId).toBe(first);
+      expect((yield* observe(backlog.cursor)).result?.runId).toBe(second);
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
+
 it.live("returns only the settled run for nested remote work and its follow-up", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { a, b, parentId } = yield* quietJobs("nested-results");
-      const { taskId, childId } = yield* delegate(a, b, parentId, "nested-results");
-      const task = (yield* a.threads.getThreadRecords(parentId, ["subagents"])).subagents[0]!;
-      const connection = yield* a.reconnect();
-      const observe = Effect.fn("observe")(function* (after: number) {
-        const response = yield* connection.peers.taskLifecycle!(
-          b.environmentId,
-          task.remoteChild!.launch!.linkIdentity,
-          {
-            pair: {
-              parentEnvironmentId: a.environmentId,
-              parentThreadId: parentId,
-              taskId,
-              childEnvironmentId: b.environmentId,
-              childThreadId: childId,
-              childRunId: null,
-            },
-            operation: { type: "observe", after, wait: false },
-          },
-        );
-        if (response.type !== "observation") return yield* Effect.die("Expected observation");
-        return response.observation;
-      });
+      const { a, b, parentId, childId, observe } = yield* observedJob("nested-results");
       let cursor = 0;
       const localChildren: ThreadId[] = [];
       for (const label of ["original", "follow-up"]) {

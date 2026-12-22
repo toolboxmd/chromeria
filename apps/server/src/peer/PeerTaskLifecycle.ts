@@ -306,6 +306,9 @@ const make = Effect.gen(function* () {
         awaitingReset: undefined,
       };
       state.set(threadId, baseline);
+      // Purge leaves only usage anchors. The parent task still records when
+      // this child held completion, but its deleted runs cannot be replayed.
+      if (records.thread.deletedAt !== null && records.runs.length === 0) continue;
       for (const task of records.subagents)
         if (task.childThreadId !== null) historicalThreads.add(task.childThreadId);
       let firstRetirementChange = Number.POSITIVE_INFINITY;
