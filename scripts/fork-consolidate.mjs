@@ -97,6 +97,7 @@ const order = [
   "opencode-variant-defaults",
   "plain-text-copy",
   "preview-stream-quality",
+  "cli-archive-libatomic",
   "fork-maintenance",
 ];
 
