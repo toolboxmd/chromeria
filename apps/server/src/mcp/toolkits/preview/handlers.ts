@@ -595,7 +595,7 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     if (remaining <= 0) return null;
     const snapshotResult = yield* invokeRaw<PreviewAutomationSnapshot>(
       "snapshot",
-      { pixelsRequired: true },
+      { pixelsRequired: true, fullTree: true },
       Math.min(SOLVE_CAPTCHA_SNAPSHOT_TIMEOUT_MS, Math.max(1, remaining)),
     ).pipe(Effect.option);
     if (snapshotResult._tag === "None") return null;
@@ -626,7 +626,7 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     if (remaining <= 0) return undefined;
     const snapshotResult = yield* invokeRaw<PreviewAutomationSnapshotMetadata>(
       "snapshot",
-      { pixelsRequired: false },
+      { pixelsRequired: false, fullTree: true },
       Math.min(SOLVE_CAPTCHA_SNAPSHOT_TIMEOUT_MS, Math.max(1, remaining)),
     ).pipe(Effect.option);
     return snapshotResult._tag === "Some" ? treeOf(snapshotResult.value) : undefined;

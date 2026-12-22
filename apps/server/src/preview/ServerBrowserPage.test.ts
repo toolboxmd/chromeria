@@ -667,6 +667,34 @@ describe("server browser element refs", () => {
     ).toBeLessThanOrEqual(6_000);
   });
 
+  it("keeps a field below long selects only in a full tree", async () => {
+    // Apple's D-U-N-S form: 700 region and country options precede its captcha input.
+    const select = (count: number) =>
+      `<select>${Array.from({ length: count }, (_, i) => `<option>Country number ${i}</option>`).join("")}</select>`;
+    await page.setContent(`
+      ${[243, 1, 228, 228].map(select).join("")}
+      <label>Enter the characters in the image below.<input id="captchaAnswer"></label>`);
+    const line = (tree: unknown) =>
+      String(tree)
+        .split("\n")
+        .find((line) => line.includes('textbox "Enter the characters'));
+    expect(line((await takeSnapshot()).accessibilityTree)).toBeUndefined();
+    const full = await ServerBrowserPage.snapshot({
+      page,
+      cdp,
+      renderScale: 1,
+      fullTree: true,
+      consoleEntries: [],
+      networkEntries: [],
+      actionTimeline: [],
+    });
+    await ServerBrowserPage.type(page, {
+      locator: locators(line(full.accessibilityTree))[0]!,
+      text: "ab12",
+    });
+    expect(await page.locator("#captchaAnswer").inputValue()).toBe("ab12");
+  });
+
   it("shows dotted fields as dots wherever their value appears, keeping text values and refs", async () => {
     await page.setContent(`
       <table><tr><td>password:</td><td><input id="pw" type="password" aria-label="Password"></td></tr></table>

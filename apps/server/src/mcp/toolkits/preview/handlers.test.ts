@@ -760,9 +760,11 @@ const OPEN_RECAPTCHA_GRID = [
 const gridInGeneration = (generation: number) =>
   OPEN_RECAPTCHA_GRID.replaceAll("t3-abc-2-", `t3-abc-${generation}-`);
 
-// Apple's own captcha: an image of characters above its textbox, at the bottom of a long form.
+// Apple's own captcha: an image of characters above its textbox, at the bottom of a long form
+// whose 700 region and country options come first.
 const textCaptchaAt = (top: number) =>
   [
+    ...Array.from({ length: 700 }, (_, i) => `  - option "Country number ${i}" [box=0,0,0,0]`),
     '- textbox "Company name" [ref=t3-abc-1-e2] [box=40,120,300,32]',
     `- img "Captcha" [ref=t3-abc-1-e6] [box=40,${top - 110},300,100]`,
     `- textbox "Type the characters in the image" [ref=t3-abc-1-e7] [box=40,${top},300,32]`,
@@ -1014,7 +1016,13 @@ it.effect.each([
                           ? gridInGeneration(generation)
                           : CHECKED_RECAPTCHA
                         : scenario === "text-captcha-below-fold"
-                          ? textCaptchaAt(scrolledToCaptcha ? 300 : 1475)
+                          ? textCaptchaAt(scrolledToCaptcha ? 300 : 1475).slice(
+                              0,
+                              // The host's cap on every tree but a full one.
+                              (request.input as { readonly fullTree?: boolean }).fullTree
+                                ? undefined
+                                : 20_000,
+                            )
                           : '- img "captcha"';
             yield* broker.respond({
               clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,

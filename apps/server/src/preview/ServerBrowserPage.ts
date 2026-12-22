@@ -3,7 +3,6 @@
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import type { BrowserRecordingFrameRate } from "@t3tools/contracts/preview";
 import {
-  PreviewWatchError,
   type PreviewAutomationClickInput,
   type PreviewAutomationConsoleEntry,
   type PreviewAutomationDragInput,
@@ -20,9 +19,10 @@ import {
   type PreviewAutomationTypeInput,
   type PreviewAutomationUploadInput,
   type PreviewAutomationWaitForInput,
+  PreviewWatchError,
 } from "@t3tools/contracts/previewAutomation";
-import * as Schema from "effect/Schema";
 import * as Function from "effect/Function";
+import * as Schema from "effect/Schema";
 import type { CDPSession, ConsoleMessage, Frame, Locator, Page } from "playwright-core";
 import * as NodeCrypto from "node:crypto";
 import * as NodeUtil from "node:util";
@@ -35,6 +35,8 @@ const isBrowserControlInterrupted = Schema.is(BrowserControlInterrupted);
 
 const MAX_EVALUATION_BYTES = 64_000;
 const MAX_VISIBLE_TEXT_LENGTH = 20_000;
+// A captcha input can follow hundreds of select options, as on Apple's D-U-N-S form.
+const MAX_FULL_TREE_LENGTH = 100_000;
 const MAX_SCREENSHOT_WIDTH = 1280;
 // Two attempts must fit in a snapshot's 10-second deadline.
 const SCREENSHOT_TIMEOUT_MS = 3_000;
@@ -817,6 +819,7 @@ type SnapshotInput = {
   /** Headless pages render at the scale the server set; a desktop page at its display's. */
   readonly renderScale: number | "display";
   readonly fullScreenshot?: boolean | undefined;
+  readonly fullTree?: boolean | undefined;
   readonly consoleEntries: ReadonlyArray<PreviewAutomationConsoleEntry>;
   readonly networkEntries: ReadonlyArray<PreviewAutomationNetworkEntry>;
   readonly actionTimeline: PreviewAutomationSnapshot["actionTimeline"];
@@ -937,7 +940,7 @@ const capture = async (
   // masking, which could hide the `data:` scheme behind a password value's dots.
   const redacted = withoutTreeDataPayloads(tree);
   const accessibilityTree = (dotted ? maskTree(redacted, dotted) : redacted)
-    .slice(0, MAX_VISIBLE_TEXT_LENGTH)
+    .slice(0, input.fullTree ? MAX_FULL_TREE_LENGTH : MAX_VISIBLE_TEXT_LENGTH)
     .replace(/\[ref=((?:f\d+)?e\d+)\]/g, (_match, nativeRef: string) => {
       const ref = `t3-${generation}-${nativeRef}`;
       state.refs.set(ref, nativeRef);
@@ -1517,25 +1520,29 @@ export const hover = async (
   const remaining = () => Math.max(1, deadline - Date.now());
   const locator = targetLocator(page, input);
   let point: HumanInput.Point = { x: input.x ?? 0, y: input.y ?? 0 };
-  if (locator === null || pointer !== null || human !== undefined) {
-    const target = await targetPoint(page, locator, input, remaining, authorize);
-    point = target.point;
-    if (human) {
-      await authorize();
-      point = (await travel(page, target.box, point, human, remaining, authorize)).point;
+  try {
+    if (locator === null || pointer !== null || human !== undefined) {
+      const target = await targetPoint(page, locator, input, remaining, authorize);
+      point = target.point;
+      if (human) {
+        await authorize();
+        point = (await travel(page, target.box, point, human, remaining, authorize)).point;
+      }
+      if (pointer !== null) {
+        await authorize();
+        await pointer(point, "move");
+      }
     }
-    if (pointer !== null) {
-      await authorize();
-      await pointer(point, "move");
+    await authorize();
+    if (locator === null) {
+      await page.mouse.move(input.x ?? 0, input.y ?? 0);
+      return point;
     }
-  }
-  await authorize();
-  if (locator === null) {
-    await page.mouse.move(input.x ?? 0, input.y ?? 0);
+    await locator.hover({ timeout: remaining() });
     return point;
+  } catch (cause) {
+    throw locator === null ? cause : await namedTargetTimeout("hover", locator, cause);
   }
-  await locator.hover({ timeout: remaining() });
-  return point;
 };
 
 export const select = async (
@@ -1825,11 +1832,25 @@ export const evaluate = async (
       returnByValue: true,
       ...(contextId === undefined ? {} : { contextId }),
     };
+    const runEvaluation = async (options: typeof params & { replMode?: true }) => {
+      const response = await cdp.send("Runtime.evaluate", options);
+      // Chromium can return handles for thrown objects even with returnByValue.
+      // Release them on arrival, including replies that arrive after the deadline.
+      const handles = new Set([
+        response.result.objectId,
+        response.exceptionDetails?.exception?.objectId,
+      ]);
+      for (const objectId of handles) {
+        if (objectId !== undefined)
+          void cdp.send("Runtime.releaseObject", { objectId }).catch(Function.constVoid);
+      }
+      return response;
+    };
     // The devtools console's replMode allows top-level await but returns a trailing promise unawaited,
     // so it only retries what the page's parser rejected. A parse error has a scriptId but no stack and
     // ran nothing; a browser-internal rejection has neither.
     dispatched = true;
-    const evaluation = cdp.send("Runtime.evaluate", params).then(async (classic) => {
+    const evaluation = runEvaluation(params).then(async (classic) => {
       const failure = classic.exceptionDetails;
       const unparsed =
         failure?.exception?.className === "SyntaxError" &&
@@ -1842,7 +1863,7 @@ export const evaluate = async (
       await authorize();
       if (timedOut) throw new Error("Evaluation expired before its retry.");
       dispatched = true;
-      return cdp.send("Runtime.evaluate", { ...params, replMode: true });
+      return runEvaluation({ ...params, replMode: true });
     });
     void evaluation.catch(Function.constVoid);
     const result = await Promise.race([evaluation, expired]);
