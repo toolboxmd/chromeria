@@ -14,13 +14,13 @@ import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { deriveVoiceTurnItemRunFacts } from "./PromachosVoiceNarration.ts";
 
-const MAX_PERSONA_CHARS = 8_000;
+const MAX_PERSONA_CHARS = 16_000;
 const MAX_PREFERENCES_CHARS = 4_500;
 const MAX_DIRECTION_CHARS = 2_500;
 const MAX_HISTORY_MESSAGES = 12;
 const MAX_HISTORY_CHARS = 6_000;
 const MAX_CURRENT_CALL_CHARS = 4_000;
-export const MAX_PROMACHOS_VOICE_SYSTEM_INSTRUCTION_CHARS = 28_000;
+export const MAX_PROMACHOS_VOICE_SYSTEM_INSTRUCTION_CHARS = 36_000;
 
 const DIRECTION_FILES = ["VISION.md", "MISSION.md", "OBJECTIVE.md"] as const;
 
