@@ -23,9 +23,9 @@ import { Sheet } from "../../components/ui/Sheet";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListSection } from "../../components/ui/ListSection";
 import {
+  collectMobileAssistantTextSelectors,
   citationSegments,
   citationText,
-  collectMobileAssistantTextSelectors,
 } from "../../lib/assistantCitationSelection";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
@@ -49,6 +49,7 @@ import type {
 import type {
   OrchestrationMessageContext,
   ReviewCommentContextRecord,
+  ChildRequestNoticeAttribution,
 } from "@t3tools/contracts/composerContext";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
@@ -95,6 +96,7 @@ import { HandoffRequestCard } from "./HandoffRequestCard";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { InboundMailCard } from "../mail/InboundMailCard";
 import { OutboundMailCard } from "../mail/OutboundMailCard";
+import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import {
   WorktreePreparingHeader,
@@ -172,9 +174,7 @@ import { useDeviceType } from "../../native/native-layout-metrics";
 import { useStableCallback } from "../../lib/useStableCallback";
 import { isDuoDevice } from "../../lib/device-type";
 import {
-  Fragment,
   memo,
-  use,
   useCallback,
   useContext,
   useEffect,
@@ -190,6 +190,8 @@ import {
   type ReactNode,
   type RefObject,
   type SetStateAction,
+  Fragment,
+  use,
 } from "react";
 import {
   Image,
@@ -208,7 +210,7 @@ import {
   type ViewInstance,
 } from "react-native";
 import { Image as ExpoImage } from "expo-image";
-import { ScopedVariables, useResolveClassNames } from "uniwind";
+import { useResolveClassNames, ScopedVariables } from "uniwind";
 import { useReduceMotionEnabled } from "../../lib/appState";
 import { useFilePreviewGallery, FilePreviewGallery } from "../../components/ui/FilePreviewGallery";
 import { assetImageSource } from "../../lib/assetImageSource";
@@ -234,8 +236,8 @@ import { inlineFilePreviewKind, isPdfFile } from "../../lib/filePreview";
 import { ThreadInlineFilePreview } from "./ThreadInlineFilePreview";
 import {
   flattenThemeColor,
-  themeColorWithAlpha,
   themeColorWithContrast,
+  themeColorWithAlpha,
 } from "../../lib/mobileTheme";
 import { PresentationSource } from "../../components/ui/NativePresentation";
 import { NativeScrollViewMarker } from "../../native/NativeScrollViewMarker";
@@ -248,6 +250,7 @@ import {
 } from "../../lib/clipboardWriteObserver";
 import { useDeadlinePassed } from "../../lib/clock";
 import { copyTextWithHaptic, tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { CopyConfirmationContext } from "../../lib/copyConfirmation";
 import { downloadAndShareAttachment } from "../../lib/attachmentDownload";
 import type { AttachPreviewFile } from "../../lib/mediaActionsSource";
 import { splitMarkdownDetails } from "../../lib/markdownDetails";
@@ -262,7 +265,6 @@ import {
   type NativeMarkdownTextStyle,
   type SelectableMarkdownSkill,
 } from "../../native/SelectableMarkdownText";
-
 import { AppText as Text } from "../../components/ui/AppText";
 import { Toast } from "../../components/ui/Toast";
 import { VideoPreviewModal, type VideoPreviewSource } from "../../components/ui/VideoPreviewModal";
@@ -314,7 +316,7 @@ import {
   threadFeedCompactionLabels,
   failedFeedRunIds,
   deriveThreadFeedPresentation,
-  foldKeepWarmPings,
+  feedReplyIsInProgress,
   threadFeedRunIsUnsettled,
   isContextCompactionActivityGroup,
   isContextHandoffActivityGroup,
@@ -329,6 +331,7 @@ import {
   type WorkRowCopyRequest,
   messageFoldRunId,
   threadFeedEntryMatchesSource,
+  foldKeepWarmPings,
 } from "@t3tools/client-runtime/work-log/thread-feed";
 import {
   expandRunFold,
@@ -449,7 +452,6 @@ import { mediaLibraryKind } from "../../lib/saveToMediaLibrary";
 import { useFileChipShare } from "./useFileChipShare";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
 import { useChildRequestNotice } from "./useChildRequestNotice";
-import type { ChildRequestNoticeAttribution } from "@t3tools/contracts/composerContext";
 import { useOpenThreadLink } from "./useOpenThreadLink";
 import {
   MarkdownImageAvailableWidthContext,
@@ -3052,8 +3054,10 @@ function renderFeedEntryRow(
     const showAssistantMeta =
       !props.promachos &&
       entry.terminalAssistant &&
-      message.runId !== props.unsettledTurnId &&
-      !message.streaming;
+      !feedReplyIsInProgress(message, {
+        unsettledRunId: props.unsettledTurnId,
+        runlessWorkActive: props.runlessWorkActive,
+      });
     const modelSwitch =
       message.projectedItem?.item.type === "user_message"
         ? message.projectedItem.item.modelSwitch
@@ -4218,6 +4222,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const showToast = useStableCallback((message: string) =>
     setToast({ message, until: Date.now() + 2_000 }),
   );
+  // Fork: show a transient "Copied" toast for code blocks and message copy menus (toolboxmd/chromeria#1495).
+  const notifyCopied = useStableCallback(() => showToast(gt`Copied`));
   const copyThought = async (text: string) => {
     if (await tryCopyTextWithHaptic(text)) showToast(gt`Copied`);
     else Dialog.alert(gt`Could not copy`, gt`Try again.`);
@@ -5863,6 +5869,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
               workRowSizing,
               workGroupScrollPositions,
               unsettledTurnId,
+              runlessWorkActive,
               compactionLabelsByEntryId,
               locale,
               onCancelPendingWorkRowCopy: cancelPendingWorkRowCopy,
@@ -6147,7 +6154,9 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // Always wrapped, so the feed keeps its state when the chat turns out to be his.
   return (
     <ScopedVariables variables={promachosBubbleVariables ?? {}}>
-      <PromachosTimestampReveal>{feed}</PromachosTimestampReveal>
+      <CopyConfirmationContext value={notifyCopied}>
+        <PromachosTimestampReveal>{feed}</PromachosTimestampReveal>
+      </CopyConfirmationContext>
     </ScopedVariables>
   );
 });
