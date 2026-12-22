@@ -760,6 +760,15 @@ const OPEN_RECAPTCHA_GRID = [
 const gridInGeneration = (generation: number) =>
   OPEN_RECAPTCHA_GRID.replaceAll("t3-abc-2-", `t3-abc-${generation}-`);
 
+// Apple's own captcha: an image of characters above its textbox, at the bottom of a long form.
+const textCaptchaAt = (top: number) =>
+  [
+    '- textbox "Company name" [ref=t3-abc-1-e2] [box=40,120,300,32]',
+    `- img "Captcha" [ref=t3-abc-1-e6] [box=40,${top - 110},300,100]`,
+    `- textbox "Type the characters in the image" [ref=t3-abc-1-e7] [box=40,${top},300,32]`,
+    `- button "Continue" [cursor=pointer] [ref=t3-abc-1-e8] [box=40,${top + 50},120,32]`,
+  ].join("\n");
+
 it.effect.each([
   "checkbox-direct",
   "checkbox-then-grid",
@@ -768,6 +777,8 @@ it.effect.each([
   "no-extra-read-after-solver-null",
   "stale-ref-remap",
   "checkbox-guard",
+  "text-captcha-below-fold",
+  "widget-unseen",
 ] as const)("solveCaptcha optimization: %s", (scenario) => {
   let solverCalls = 0;
   const solverInputs: Array<CaptchaAnswerGenerationInput> = [];
@@ -801,6 +812,21 @@ it.effect.each([
                 locator: "aria-ref=t3-abc-1-f2e3",
                 steps: [{ locator: "t3-abc-1-f2e4" }, { locator: "aria-ref=t3-abc-1-f2e9" }],
               });
+            }
+            if (scenario === "text-captcha-below-fold") {
+              // A viewport capture shows the widget only once its box is inside the viewport.
+              const tree = input.accessibilityTree ?? "";
+              return Effect.succeed(
+                tree.includes("[box=40,1475,") || solverCalls > 1
+                  ? { present: false }
+                  : {
+                      present: true,
+                      kind: "type",
+                      text: "K7PQ2",
+                      locator: "aria-ref=t3-abc-1-e7",
+                      steps: [{ locator: "aria-ref=t3-abc-1-e8" }],
+                    },
+              );
             }
             if (scenario === "checkbox-guard") {
               // The model reaches for the checkbox under an open grid, then answers the grid.
@@ -873,6 +899,8 @@ it.effect.each([
       let landedClicks = 0;
       let swapped = false;
       let spinningReads = 0;
+      let scrolledToCaptcha = false;
+      const operations: Array<string> = [];
       const reads: number[] = [];
       let statusCalls = 0;
       const clicks: Array<{ readonly locator?: string; readonly timeoutMs?: number }> = [];
@@ -880,7 +908,7 @@ it.effect.each([
         yield* broker.connect({
           clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
           environmentId: recordingScope.environmentId,
-          supportedOperations: ["snapshot", "click", "status"],
+          supportedOperations: ["snapshot", "click", "type", "evaluate", "status"],
         }),
         (event) =>
           Effect.gen(function* () {
@@ -889,7 +917,21 @@ it.effect.each([
               return;
             }
             const request = event.request;
+            operations.push(request.operation);
             if (request.operation === "status") statusCalls++;
+            if (request.operation === "evaluate") {
+              const expression = (request.input as { readonly expression: string }).expression;
+              const scrolls = !scrolledToCaptcha && expression.includes("1475");
+              scrolledToCaptcha ||= scrolls;
+              yield* broker.respond({
+                clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+                connectionId: event.connectionId,
+                requestId: request.requestId,
+                ok: true,
+                result: { value: scrolls, evaluatedIn: "isolated" },
+              });
+              return;
+            }
             if (request.operation === "snapshot") {
               generation++;
               if ((request.input as { readonly pixelsRequired?: boolean }).pixelsRequired)
@@ -971,7 +1013,9 @@ it.effect.each([
                         ? landedClicks < 1
                           ? gridInGeneration(generation)
                           : CHECKED_RECAPTCHA
-                        : '- img "captcha"';
+                        : scenario === "text-captcha-below-fold"
+                          ? textCaptchaAt(scrolledToCaptcha ? 300 : 1475)
+                          : '- img "captcha"';
             yield* broker.respond({
               clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
               connectionId: event.connectionId,
@@ -1050,6 +1094,17 @@ it.effect.each([
         expect(solverInputs[1]?.previousFailure).toContain("checkbox click was skipped");
         expect(clicks.map((c) => c.locator)).toEqual(["aria-ref=t3-abc-2-f2e3"]);
         expect(snapshots).toBe(2);
+      } else if (scenario === "text-captcha-below-fold") {
+        // The widget is scrolled into view before the capture the solver reads, so its answer
+        // types the characters and presses Continue.
+        expect(result).toEqual({ solved: true, revealed: false, kind: "type" });
+        expect(operations.slice(0, 4)).toEqual(["snapshot", "evaluate", "snapshot", "type"]);
+        expect(solverInputs[0]?.accessibilityTree).toContain("[box=40,300,");
+        expect(clicks.map((c) => c.locator)).toEqual(["aria-ref=t3-abc-1-e8"]);
+      } else if (scenario === "widget-unseen") {
+        expect(result).toMatchObject({ solved: false, revealed: false });
+        expect(result.detail).toBe("The solver saw no captcha widget in the page capture.");
+        expect(solverCalls).toBe(1);
       } else {
         expect(result).toMatchObject({ solved: false, revealed: false });
         expect(snapshots).toBe(2);
