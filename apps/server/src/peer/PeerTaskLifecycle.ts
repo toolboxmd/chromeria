@@ -900,8 +900,9 @@ const make = Effect.gen(function* () {
                   (row.settled_through !== null && row.sequence <= row.settled_through);
                 const interruptedByStop = stoppedByRequest(run);
                 if (!closed) {
-                  // A restart can span runs, and compaction can prune an already delivered result.
-                  if (!row.has_settlement) break;
+                  // Pre-upgrade events used the ordinal because no settlement receipts existed.
+                  const followUp = row.legacy ? run.ordinal > 1 : row.has_settlement;
+                  if (!followUp) break;
                   // A late provider update can replace a stopped follow-up's interrupted status.
                   if (!interruptedByStop && !stoppedFollowUp) {
                     if (!snapshot.stopExecution || !resultRun) break;

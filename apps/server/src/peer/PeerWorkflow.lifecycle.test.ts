@@ -1362,6 +1362,13 @@ it.live("keeps a settled result when a remote grandchild finishes while disconne
   ).pipe(Effect.provide(lifecycleServices)),
 );
 
+const upgradeDestination = Effect.fnUntraced(function* (b: Node) {
+  const sql = Context.get(b.database, SqlClient.SqlClient);
+  yield* sql`DROP TABLE peer_task_settlements`;
+  yield* sql`DROP TABLE peer_task_settlement_cutover`;
+  yield* makePeerSettlementRecorder.pipe(Effect.provide(b.database));
+});
+
 it.live("keeps unread follow-ups when the destination upgrades before reconnect", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1371,10 +1378,7 @@ it.live("keeps unread follow-ups when the destination upgrades before reconnect"
       const first = yield* directWork(b, childId, "before-upgrade");
       const second = yield* directWork(b, childId, "still-offline");
       // Reopen the fixture with the old schema and both terminal events retained.
-      const sql = Context.get(b.database, SqlClient.SqlClient);
-      yield* sql`DROP TABLE peer_task_settlements`;
-      yield* sql`DROP TABLE IF EXISTS peer_task_settlement_cutover`;
-      yield* makePeerSettlementRecorder.pipe(Effect.provide(b.database));
+      yield* upgradeDestination(b);
       const caughtUp = yield* observe(initial.cursor);
       expect(caughtUp.result?.runId).toBe(first);
       const latest = yield* observe(caughtUp.cursor);
@@ -1560,83 +1564,88 @@ it.live("keeps the original result when a follow-up queues during a Monitor upda
   ).pipe(Effect.provide(lifecycleServices)),
 );
 
-it.live.each(["original", "follow-up", "compacted follow-up", "repeated Stop"])(
-  "destination Stop preserves interruption order on queue resume (%s)",
-  (turn) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { b, childId, observe } = yield* observedJob("destination-stop");
-        let cursor = 0;
-        const followUp = turn === "follow-up" || turn === "compacted follow-up";
-        if (followUp) {
-          yield* finishLifecycleRun(b, childId, "first");
-          cursor = (yield* observe(0)).cursor;
-          yield* startDirectWork(b, childId, "direct-stop");
-          if (turn === "compacted follow-up") {
-            const sql = Context.get(b.database, SqlClient.SqlClient);
-            yield* sql`DELETE FROM orchestration_events WHERE stream_id=${childId} AND sequence=${cursor}`;
-          }
+it.live.each([
+  "original",
+  "follow-up",
+  "compacted follow-up",
+  "pre-upgrade follow-up",
+  "repeated Stop",
+])("destination Stop preserves interruption order on queue resume (%s)", (turn) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { b, childId, observe } = yield* observedJob("destination-stop");
+      let cursor = 0;
+      const followUp = turn.endsWith("follow-up");
+      if (followUp) {
+        yield* finishLifecycleRun(b, childId, "first");
+        cursor = (yield* observe(0)).cursor;
+        yield* startDirectWork(b, childId, "direct-stop");
+        if (turn === "compacted follow-up") {
+          const sql = Context.get(b.database, SqlClient.SqlClient);
+          yield* sql`DELETE FROM orchestration_events WHERE stream_id=${childId} AND sequence=${cursor}`;
         }
-        const stopWithQueue = Effect.fnUntraced(function* (key: string) {
-          yield* b.threads.dispatch({
-            type: "message.dispatch",
-            threadId: childId,
-            commandId: CommandId.make(key),
-            messageId: MessageId.make(key),
-            text: "Next",
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* b.threads.dispatch({
-            type: "thread.stop",
-            threadId: childId,
-            commandId: CommandId.make(`stop-${key}`),
-          });
-          yield* drainStops(b);
-          return (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+      }
+      const stopWithQueue = Effect.fnUntraced(function* (key: string) {
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          threadId: childId,
+          commandId: CommandId.make(key),
+          messageId: MessageId.make(key),
+          text: "Next",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
         });
-        const resume = (runId: import("@t3tools/contracts").RunId, key: string) =>
-          b.threads.dispatch({
-            type: "queued-run.start",
-            runId,
-            threadId: childId,
-            commandId: CommandId.make(`resume-${key}`),
-          });
-        const stoppedRun = yield* activate(b, childId);
-        const heldRun = yield* stopWithQueue("held");
-        expect(heldRun.queueHeld).toBe(true);
-        const stopped = yield* observe(cursor);
-        if (followUp)
-          expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
-        else expect(stopped.result).toBeUndefined();
-        yield* resume(heldRun.id, "held");
-        if (turn === "repeated Stop") {
-          const second = yield* activate(b, childId);
-          const third = yield* stopWithQueue("third");
-          const pending = yield* observe(cursor);
-          expect(pending.result).toBeUndefined();
-          yield* resume(third.id, "third");
-          const final = yield* finishLifecycleRun(b, childId, "third-done");
-          const firstStop = yield* observe(pending.cursor);
-          expect(firstStop.result?.runId).toBe(stoppedRun);
-          const secondStop = yield* observe(firstStop.cursor);
-          expect(secondStop.result?.runId).toBe(second);
-          expect((yield* observe(secondStop.cursor)).result?.runId).toBe(final);
-          return;
-        }
-        const next = yield* finishLifecycleRun(b, childId, "resumed-here");
-        yield* startDirectWork(b, childId, "another-turn");
-        const delayed = yield* observe(cursor);
-        expect(delayed.snapshot.workState).toBe("working");
-        expect(delayed.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
-        const afterStop = yield* observe(delayed.cursor);
-        expect(afterStop.result?.runId).toBe(next);
+        yield* b.threads.dispatch({
+          type: "thread.stop",
+          threadId: childId,
+          commandId: CommandId.make(`stop-${key}`),
+        });
+        yield* drainStops(b);
+        return (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+      });
+      const resume = (runId: import("@t3tools/contracts").RunId, key: string) =>
+        b.threads.dispatch({
+          type: "queued-run.start",
+          runId,
+          threadId: childId,
+          commandId: CommandId.make(`resume-${key}`),
+        });
+      const stoppedRun = yield* activate(b, childId);
+      const heldRun = yield* stopWithQueue("held");
+      expect(heldRun.queueHeld).toBe(true);
+      if (turn === "pre-upgrade follow-up") yield* upgradeDestination(b);
+      const stopped = yield* observe(cursor);
+      if (followUp)
+        expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
+      else expect(stopped.result).toBeUndefined();
+      yield* resume(heldRun.id, "held");
+      if (turn === "repeated Stop") {
+        const second = yield* activate(b, childId);
+        const third = yield* stopWithQueue("third");
+        const pending = yield* observe(cursor);
+        expect(pending.result).toBeUndefined();
+        yield* resume(third.id, "third");
+        const final = yield* finishLifecycleRun(b, childId, "third-done");
+        const firstStop = yield* observe(pending.cursor);
+        expect(firstStop.result?.runId).toBe(stoppedRun);
+        const secondStop = yield* observe(firstStop.cursor);
+        expect(secondStop.result?.runId).toBe(second);
+        expect((yield* observe(secondStop.cursor)).result?.runId).toBe(final);
+        return;
+      }
+      const next = yield* finishLifecycleRun(b, childId, "resumed-here");
+      yield* startDirectWork(b, childId, "another-turn");
+      const delayed = yield* observe(cursor);
+      expect(delayed.snapshot.workState).toBe("working");
+      expect(delayed.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
+      const afterStop = yield* observe(delayed.cursor);
+      expect(afterStop.result?.runId).toBe(next);
 
-        expect((yield* observe(afterStop.cursor)).result).toBeUndefined();
-      }),
-    ).pipe(Effect.provide(lifecycleServices)),
+      expect((yield* observe(afterStop.cursor)).result).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
 );
 
 it.live("returns only the settled run for nested remote work and its follow-up", () =>
