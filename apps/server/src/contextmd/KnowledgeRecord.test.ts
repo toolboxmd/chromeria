@@ -64,6 +64,17 @@ body`);
   assert.isTrue(item.reviewed);
 });
 
+it("matches PyYAML rounding for fractional times in titles and routing", () => {
+  const item = record(`---
+title: {time: 01:10:00.19}
+applies: [deploy, 01:10:00.19]
+---
+body`);
+  assert.strictEqual(item.retrieval_title, "{'time': 4200.1900000000005}");
+  assert.strictEqual(item.passages[0]?.header, "deploy, 4200.1900000000005");
+  assert.isFalse(item.reviewed);
+});
+
 it("requires validated authored applicability independently of literal routing cards", () => {
   const read = (value: string) => record(`---\napplies: ${value}\n---\nbody`);
   for (const value of [

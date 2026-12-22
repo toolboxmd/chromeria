@@ -62,6 +62,17 @@ class Timestamp {
   }
 }
 
+// PyYAML adds seconds first. Changing the order can change the last digit of the indexed text.
+function sexagesimalFloat(source: string) {
+  let value = 0;
+  let base = 1;
+  for (const part of source.replaceAll(/[-+_]/gu, "").split(":").reverse()) {
+    value += Number(part) * base;
+    base *= 60;
+  }
+  return source.startsWith("-") ? -value : value;
+}
+
 function metadata(header: string): Map<unknown, unknown> | null {
   try {
     const doc = parseDocument(header, {
@@ -81,6 +92,8 @@ function metadata(header: string): Map<unknown, unknown> | null {
             return { ...tag, test: /^[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+$/u };
           if (tag.tag.endsWith(":int") && !tag.format)
             return { ...tag, test: /^[-+]?(?:0|[1-9][0-9_]*)$/u };
+          if (tag.tag.endsWith(":float") && tag.format === "TIME")
+            return { ...tag, resolve: sexagesimalFloat };
           if (tag.tag.endsWith(":float") && tag.format === "EXP")
             return {
               ...tag,
