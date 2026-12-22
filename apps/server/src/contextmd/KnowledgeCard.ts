@@ -198,3 +198,25 @@ export function lexicalWindow(card: ReturnType<typeof cardFields>, query: string
     end: start + Array.from(window).length,
   };
 }
+
+export function prepareCard(
+  type: "library" | "runbook",
+  title: string,
+  scope: string,
+  applies: string,
+  matched: string,
+) {
+  const clip = (s: string, n: number) => Array.from(outbound(s)).slice(0, n).join("");
+  const card = {
+    type,
+    title: clip(title, 141),
+    scope: clip(scope, 121),
+    applies: clip(applies, 361),
+    matched: clip(matched, 241),
+  };
+  const doc = clip(title + ": " + applies, 2000);
+  return { card, doc };
+}
+
+export const invalidWireText = (s: string) =>
+  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029]/u.test(s);

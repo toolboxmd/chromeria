@@ -55,6 +55,10 @@ export interface Entry extends EntryKeys {
   readonly legacy: string | null;
 }
 export interface CueEntry {
+  readonly reviewed: boolean;
+  readonly section?: string;
+  readonly card?: ReturnType<typeof import("./KnowledgeCard.ts").prepareCard>["card"];
+  readonly doc?: string;
   readonly id: string;
   readonly version: string;
   readonly name: string;
@@ -655,7 +659,7 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
       });
     }
     if (result.name !== null && result.applies !== null) {
-      cue.push({ ...common, name: result.name, applies: result.applies });
+      cue.push({ ...common, reviewed: true, name: result.name, applies: result.applies });
     }
     if (result.legacy !== null) legacy.push(`${common.file}: ${result.legacy}`);
   }

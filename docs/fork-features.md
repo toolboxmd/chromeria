@@ -2207,13 +2207,15 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/issues/268",
     "https://github.com/toolboxmd/chromeria/issues/311",
     "https://github.com/toolboxmd/chromeria/issues/1472",
+    "https://github.com/toolboxmd/chromeria/issues/1474",
     "https://github.com/toolboxmd/contextmd/issues/34",
     "https://github.com/toolboxmd/contextmd/issues/82"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/pull/220",
     "https://github.com/toolboxmd/chromeria/pull/313",
-    "https://github.com/toolboxmd/chromeria/pull/327"
+    "https://github.com/toolboxmd/chromeria/pull/327",
+    "https://github.com/toolboxmd/chromeria/compare/main...feat/1474-stage-a3-serving-obs"
   ],
   "newFiles": [
     "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.fork.test.ts",
@@ -2239,6 +2241,12 @@ sources and reasons.
     "apps/server/src/contextmd/KnowledgeRecord.test.ts",
     "apps/server/src/contextmd/KnowledgeRecord.ts",
     "apps/server/src/contextmd/KnowledgeReplay.test.ts",
+    "apps/server/src/contextmd/HookCapture.ts",
+    "apps/server/src/contextmd/ObsSink.ts",
+    "apps/server/src/contextmd/ObsSink.test.ts",
+    "apps/server/src/contextmd/PackedCandidates.ts",
+    "apps/server/src/contextmd/PackedCandidates.test.ts",
+    "apps/server/src/contextmd/Stage1.ts",
     "apps/server/src/contextmd/Stage1.deck.test.ts",
     "apps/server/src/contextmd/Stage1.deck.ts",
     "apps/server/src/contextmd/Unicode.tables.ts",

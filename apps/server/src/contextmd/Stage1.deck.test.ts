@@ -7,8 +7,47 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { manifest, procedures, reviewedDeckId } from "./Stage1.deck.ts";
+import { reviewedManifest, procedures, reviewedDeckId } from "./Stage1.deck.ts";
 import { load } from "./Store.ts";
+
+const manifest = [
+  ["agentsmd-code-review", "acd19a01349c4a67f4f72a9e2e773ea2424280ce1172dfdd4c66d124f55e7652"],
+  ["agentsmd-diagnosis", "df7dbc74b9a01abb678ad1092456429cad5bf88f7cc6468c2d9475e43badaf14"],
+  ["agentsmd-elon-method", "133ac12910162924517bc966f23308519ddd599d9b243308d1cc317dacc0287b"],
+  ["agentsmd-finalization", "ca7dd7baa92af921b7e3b5733e180cd96bcea63a30be5e7dd4ef4f422b17f4f7"],
+  ["agentsmd-grilling", "d44af593c68166aaaee69013a821fa532fc6096b3f763c8596c77d996a5b155c"],
+  [
+    "agentsmd-project-direction",
+    "6447bc0153960f6c8f70906ec5bc9c038b437df29a6b8214c67fcae2ebe84657",
+  ],
+  ["agentsmd-prototype", "59b4720e95acc6bcac67580b0ee13381fda1ea27c9937ddfecc2b65add4a33d9"],
+  ["agentsmd-reconciliation", "dc7f8724a1713054294530de85e9ec478a33ea8ec08d461af0862de15d778bcb"],
+  ["agentsmd-reflection", "9518c8a1431f77955d4b6b05630667f6839f0e831b1be414cdcccd997966ae57"],
+  ["agentsmd-research", "71d9ae4bc4190f9692e3eb94758d6f4053c9fb0b2940efd20d5da83fb4a33353"],
+  ["agentsmd-software-design", "33ff6b87e2973c95d4b300efc685542ea1a831afec60c70871610a616d2b142b"],
+  ["agentsmd-specify", "502efd2f7b4d34addbb234eeca8979258f5ed80a1e507f79c611af316c3de5bf"],
+  ["agentsmd-wayfinder", "cd6cb28cf198a9694f898bcbecfdfeff904c9f446c12486c03656c1064bf3fc3"],
+] as const;
+
+it("accepts live_v1 and reviewed_v2 atomically, never a mixture", () => {
+  const changed: Record<string, string> = {
+    "agentsmd-diagnosis": "54c93863286c8fd1d020fbc8e47d9b0ecd76deb61a0fa25080b8cd251d753d0a",
+    "agentsmd-reflection": "60866d7b0ec4afdaf60782692ca69d5227a997c68f6c805d99573a2c79f3a027",
+    "agentsmd-research": "e4509a1f68cd32b90860f689735c3ffaa2c4f752aa94f579c69e7a8fc8abe0cd",
+    "agentsmd-software-design": "e39bb4410102e231986218bb1b38bafb370edd4c5922bca6ff05a2b32e7bf154",
+  };
+  const live = manifest.map(([id, digest]) => [id, changed[id] ?? digest] as const);
+  assert.strictEqual(
+    NodeCrypto.createHash("sha256").update(JSON.stringify(live)).digest("hex"),
+    "89396e8daf8691f0f2bbd7ea01d0f1ab6a002dfe0800ae3b75140d41e835e560",
+  );
+  assert.equal(reviewedManifest(live).deck_status, "ok");
+  assert.equal(reviewedManifest(manifest).deck_status, "ok");
+  for (const id of Object.keys(changed)) {
+    const mixed = live.map((row, i) => (row[0] === id ? manifest[i]! : row));
+    assert.deepStrictEqual(reviewedManifest(mixed), { deck_status: "mismatch", reason: "digest" });
+  }
+});
 
 const services = Layer.merge(NodeServices.layer, NodeCryptoServices.layer);
 

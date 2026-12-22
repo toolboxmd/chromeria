@@ -1,14 +1,20 @@
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { PromachosVoiceTranscriptEntry } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import type * as Scope from "effect/Scope";
 import * as Digest from "effect/crypto/Digest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Random from "effect/Random";
 import * as Path from "effect/Path";
 
 import * as Cue from "../../contextmd/Cue.ts";
+import { goalPlusLatest, messageText } from "../../contextmd/KnowledgeQueryText.ts";
+import { admitted, type Stage1 } from "../../contextmd/Stage1.ts";
+import { isHoldout } from "../../contextmd/ServingState.ts";
 import * as Matcher from "../../contextmd/Matcher.ts";
 import * as Select from "../../contextmd/Select.ts";
 import type { Profile } from "../../contextmd/Selection.ts";
@@ -55,6 +61,7 @@ export interface PromachosVoiceContextmdCueItem extends PromachosVoiceContextmdS
 }
 
 export interface PromachosVoiceContextmdCueMatch {
+  readonly obs_id?: string;
   readonly items: ReadonlyArray<PromachosVoiceContextmdCueItem>;
   readonly entryIds: ReadonlyArray<string>;
   readonly text: string;
@@ -88,11 +95,15 @@ export interface PromachosVoiceContextmdSession {
   readonly scoreUserSpeech: (input: {
     readonly entries: ReadonlyArray<PromachosVoiceTranscriptEntry>;
     readonly latestUserText: string;
+    readonly entryId?: string;
+    readonly boundary?: number;
   }) => Effect.Effect<PromachosVoiceContextmdCueMatch | null>;
   readonly formatUnservedCueItems: (
     items: ReadonlyArray<PromachosVoiceContextmdCueItem>,
   ) => Effect.Effect<PromachosVoiceContextmdFormattedCue | null>;
+  readonly expirePending: () => Effect.Effect<void>;
   readonly markEntriesServed: (
+    obsId: string | undefined,
     entries: ReadonlyArray<PromachosVoiceContextmdServedEntry>,
   ) => Effect.Effect<void>;
 }
@@ -127,6 +138,9 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
   "PromachosVoiceContextmd.createSession",
 )(function* (options: {
   readonly workspaceRoot: string | null;
+  readonly stage1?: Stage1 | null | undefined;
+  readonly callId?: string;
+  readonly callScope?: Scope.Scope;
   readonly configPath?: string | undefined;
   readonly cueTransportFactory?: ((baseUrl: string) => Cue.Transport) | undefined;
 }): Effect.fn.Return<PromachosVoiceContextmdSession, never, FileSystem.FileSystem | Path.Path> {
@@ -135,6 +149,8 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
   const home = yield* HostProcess.HomeDirectory;
   const digestOpt = yield* Effect.serviceOption(Digest.Digest);
 
+  const stage1 = options.stage1;
+  const pendingVoice = new Set<string>();
   const parseCache: Store.ParseCache = new Map();
   const servedEntries = new Map<string, string>();
   const servedPointers = new Map<string, string>();
@@ -210,10 +226,10 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
 
     const sources: Array<Store.Source> = [
       ...(projectLibrary === null ? [] : [{ directory: projectLibrary, registered: false }]),
-      ...config.exactKeys.map((directory) => ({ directory, registered: true })),
+      ...config.exactKeys.map((directory) => ({ directory, registered: true, exactOnly: true })),
       ...config.cue.map((directory) => ({ directory, registered: true })),
     ];
-    if (sources.length === 0) return { config, library: null };
+    if (sources.length === 0) return { config, library: null, projectLibrary };
 
     const library = yield* Store.load(sources, parseCache).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -222,7 +238,7 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
       Effect.provideService(Digest.Digest, digestOpt.value),
       Effect.orElseSucceed(() => null),
     );
-    return { config, library };
+    return { config, library, projectLibrary };
   });
 
   const isTargetRead = Effect.fnUntraced(function* (targetPath: string) {
@@ -411,14 +427,15 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
     return `${CONTEXT_HEAD}\n\n${matchedParts.join("\n\n")}`;
   });
 
-  const getCueClient = (cueUrl: string): Cue.CueClient => {
-    let client = cueClients.get(cueUrl);
+  const getCueClient = (cueUrl: string, shadow = false): Cue.CueClient => {
+    const key = shadow ? "shadow:" + cueUrl : cueUrl;
+    let client = cueClients.get(key);
     if (client === undefined) {
       const transport = options.cueTransportFactory
         ? options.cueTransportFactory(cueUrl)
         : Cue.httpTransport(cueUrl);
       client = new Cue.CueClient(transport);
-      cueClients.set(cueUrl, client);
+      cueClients.set(key, client);
     }
     return client;
   };
@@ -434,7 +451,7 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
       loaded === null ||
       loaded.library === null ||
       loaded.config.cueUrl === null ||
-      loaded.library.cue.length === 0
+      (loaded.library.cue.length === 0 && !stage1)
     ) {
       return null;
     }
@@ -444,12 +461,41 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
       return null;
     }
 
-    const recentItems: Array<readonly ["user" | "asst" | "tool", string]> = input.entries
+    const pins = stage1?.procedures(loaded.library);
+    if (!pins && loaded.library.cue.length === 0) return null;
+    const serving = !!pins && stage1?.config.mode === "serve";
+    const now = (yield* Clock.currentTimeMillis) / 1000;
+    const window = pins ? voiceWindow(input.entries, input.entryId, input.boundary) : null;
+    const session = options.callId;
+    if (pins && !window) stage1?.obs.count("no_window");
+    const holdout = session !== undefined && isHoldout(VOICE_CONTEXTMD_PROFILE.harness, session);
+    const plan =
+      pins && stage1 && window && session
+        ? stage1.plan({
+            position: {
+              ...window,
+              session,
+              kind: "voice",
+              cutoff_source: "voice",
+              harness: VOICE_CONTEXTMD_PROFILE.harness,
+              epoch: input.boundary ?? 0,
+              receivedAt: now,
+              holdout,
+            },
+            pins,
+            project: loaded.projectLibrary,
+            libraryMinScore: loaded.config.libraryMinScore,
+          })
+        : null;
+    if (serving && !plan) return null;
+    const recentItems: Array<readonly ["user" | "asst" | "tool", string]> = (
+      serving && window ? window.entries : input.entries
+    )
       .slice(-12)
       .map((entry) => [entry.speaker === "user" ? "user" : "asst", entry.text.trim()] as const)
       .filter(([, text]) => text.length > 0);
     const lastItem = recentItems.at(-1);
-    if (lastItem === undefined || lastItem[0] !== "user" || lastItem[1] !== trimmed) {
+    if (!serving && (lastItem === undefined || lastItem[0] !== "user" || lastItem[1] !== trimmed)) {
       recentItems.push(["user", trimmed]);
     }
 
@@ -459,11 +505,25 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
       entries: loaded.library.cue.map(Cue.scoreEntry),
     };
 
-    const replyOpt = yield* Effect.promise(() => client.score(request, CUE_TIMEOUT_MS)).pipe(
+    const replyOpt = yield* Effect.promise((signal) =>
+      serving && plan
+        ? plan.score(request, client, CUE_TIMEOUT_MS, signal)
+        : client.score(request, CUE_TIMEOUT_MS),
+    ).pipe(
       Effect.timeoutOption(Duration.millis(CUE_TIMEOUT_MS + 250)),
       Effect.orElseSucceed(() => Option.none<Cue.CueReply>()),
     );
-    if (Option.isNone(replyOpt)) return null;
+    if (plan && stage1?.config.mode === "log" && options.callScope) {
+      const shadow =
+        (yield* Random.next) < stage1.config.telemetry.log_stage2_sample
+          ? getCueClient(loaded.config.cueUrl, true)
+          : null;
+      yield* Effect.forkIn(
+        Effect.promise((signal) => plan.score(request, shadow, CUE_TIMEOUT_MS, signal)),
+        options.callScope,
+      );
+    }
+    if (Option.isNone(replyOpt) || (serving && holdout)) return null;
     const reply = replyOpt.value;
     if (reply.status !== "ok" || reply.scores === undefined || reply.threshold === undefined) {
       return null;
@@ -471,13 +531,30 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
 
     const threshold = reply.threshold;
     const scores = reply.scores;
-    const hits = loaded.library.cue
-      .filter(
-        (entry) =>
-          (scores[entry.id] ?? Number.NEGATIVE_INFINITY) >=
-            Cue.fireThreshold(entry.id, threshold, loaded.config.libraryMinScore) &&
-          needsCue(entry.id, entry.version, entry.target ?? entry.self),
-      )
+    const obsId = reply.snapshot?.obsId;
+    const cueSet = serving ? admitted(reply.snapshot?.cueSet ?? [], reply) : loaded.library.cue;
+    const at = (yield* Clock.currentTimeMillis) / 1000;
+    const hits = cueSet
+      .filter((entry) => {
+        if (serving && reply.scoredIds && !reply.scoredIds.includes(entry.id)) return false;
+        const score = scores[entry.id];
+        if (
+          score === undefined ||
+          !Number.isFinite(score) ||
+          score < Cue.fireThreshold(entry.id, threshold, loaded.config.libraryMinScore)
+        )
+          return false;
+        const target = entry.target ?? entry.self;
+        if (needsCue(entry.id, entry.version, target)) return true;
+        if (obsId)
+          stage1?.obs.delivery(
+            obsId,
+            entry.id,
+            readFiles.has(target) ? "suppressed_read" : "deduped",
+            at,
+          );
+        return false;
+      })
       .map((entry) => ({ entry, score: scores[entry.id]! }))
       .toSorted((a, b) => b.score - a.score);
 
@@ -494,7 +571,12 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
         loaded.config.libraryInlineMinScore,
       );
       const next = `${text}\n\n${candidate.text}`;
-      if (Buffer.byteLength(next, "utf8") > MAX_CUE_INJECTION_BYTES) continue;
+      if (Buffer.byteLength(next, "utf8") > MAX_CUE_INJECTION_BYTES) {
+        if (obsId) stage1?.obs.delivery(obsId, entry.id, "cut_budget", at);
+        continue;
+      }
+      if (obsId)
+        stage1?.obs.delivery(obsId, entry.id, candidate.pointerOnly ? "pointer" : "inline", at);
       chosenItems.push({
         id: entry.id,
         version: entry.version,
@@ -506,7 +588,9 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
     }
 
     if (chosenItems.length === 0) return null;
+    if (obsId) pendingVoice.add(obsId);
     return {
+      ...(obsId ? { obs_id: obsId } : {}),
       items: chosenItems,
       entryIds: chosenItems.map((item) => item.id),
       text,
@@ -526,13 +610,21 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
       };
     });
 
-  const markEntriesServed: PromachosVoiceContextmdSession["markEntriesServed"] = (entries) =>
-    Effect.sync(() => {
-      for (const entry of entries) {
-        const served = entry.pointerOnly ? servedPointers : servedEntries;
-        served.set(entry.id, entry.version);
-      }
-    });
+  const markEntriesServed: PromachosVoiceContextmdSession["markEntriesServed"] = Effect.fn(
+    "PromachosVoiceContextmd.markEntriesServed",
+  )(function* (obsId, entries) {
+    const now = (yield* Clock.currentTimeMillis) / 1000;
+    if (obsId && pendingVoice.delete(obsId))
+      stage1?.obs.voice(
+        obsId,
+        entries.map((e) => e.id),
+        now,
+      );
+    for (const entry of entries) {
+      const served = entry.pointerOnly ? servedPointers : servedEntries;
+      served.set(entry.id, entry.version);
+    }
+  });
 
   return {
     checkPreTool,
@@ -542,5 +634,44 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
     scoreUserSpeech,
     formatUnservedCueItems,
     markEntriesServed,
+    expirePending: Effect.fn("PromachosVoiceContextmd.expirePending")(function* () {
+      const now = (yield* Clock.currentTimeMillis) / 1000;
+      for (const obsId of pendingVoice) stage1?.obs.voice(obsId, [], now, true);
+      pendingVoice.clear();
+    }),
   } satisfies PromachosVoiceContextmdSession;
 });
+
+export function voiceWindow(
+  entries: readonly PromachosVoiceTranscriptEntry[],
+  entryId: string | undefined,
+  boundary = 0,
+) {
+  const current = entries.findIndex((e) => e.id === entryId);
+  if (
+    current < 0 ||
+    entries[current]?.speaker !== "user" ||
+    current !== entries.findLastIndex((e) => e.id === entryId)
+  )
+    return null;
+  const rows = entries
+    .slice(0, current + 1)
+    .map((entry, index) => ({ entry, ordinal: index + 1, ts: Date.parse(entry.timestamp) }))
+    .filter(({ entry }) => (entry.freshContextOrdinal ?? 0) >= boundary);
+  if (rows.at(-1)?.entry.id !== entryId || rows.some((r) => !Number.isFinite(r.ts))) return null;
+  const max = rows.reduce((n, r) => Math.max(n, r.ts), -Infinity);
+  return {
+    entries: rows.map((r) => r.entry),
+    c: { ts_ms: max + 1, ordinal: current + 2, ref: entryId ?? null },
+    build() {
+      const messages = rows
+        .map((r) => ({ ...r, text: messageText(r.entry.text) }))
+        .filter((r) => r.text)
+        .toSorted((a, b) => a.ts - b.ts || a.ordinal - b.ordinal);
+      const first = messages.find((m) => m.entry.speaker === "user");
+      if (!first) return { query_status: "no_window", query: null } as const;
+      const seq = messages.filter((m) => m.ts >= first.ts).map((m) => m.text);
+      return { query_status: "ok", query: goalPlusLatest(seq[0]!, seq) } as const;
+    },
+  };
+}
