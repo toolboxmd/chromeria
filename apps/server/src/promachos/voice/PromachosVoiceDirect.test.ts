@@ -420,10 +420,8 @@ describe("Direct Promachos voice agent (#1272)", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const workspace = yield* withTempDir;
-          NodeFS.writeFileSync(
-            NodePath.join(workspace, "AGENTS.md"),
-            "Persona from AGENTS.md.\n" + "A".repeat(10_000),
-          );
+          const persona = "Persona from AGENTS.md.\n" + "A".repeat(11_000) + "\nPersona tail.";
+          NodeFS.writeFileSync(NodePath.join(workspace, "AGENTS.md"), persona);
           NodeFS.writeFileSync(
             NodePath.join(workspace, "PREFERENCES.md"),
             "Personal preference: Warsaw time only.\n" + "P".repeat(6_000),
@@ -462,7 +460,22 @@ describe("Direct Promachos voice agent (#1272)", () => {
                 ) as never,
             }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getThreadRecords: () => Effect.succeed(null) as never,
+              getThreadRecords: () =>
+                Effect.succeed({
+                  thread: { projectId },
+                  runs: [],
+                  turnItems: [
+                    {
+                      id: "history",
+                      ordinal: 1,
+                      runId: null,
+                      type: "user_message",
+                      createdBy: "user",
+                      inputIntent: "turn_start",
+                      text: "H".repeat(5_990),
+                    },
+                  ],
+                }) as never,
             }),
           );
 
@@ -472,6 +485,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
           }).pipe(Effect.provide(layer));
 
           assert.include(instruction, "Persona from AGENTS.md.");
+          assert.isTrue(instruction.startsWith(`${persona}\n\n`));
           assert.include(instruction, "## Personal Preferences");
           assert.include(instruction, "Personal preference: Warsaw time only.");
           assert.include(instruction, "## Project Direction");
@@ -497,6 +511,42 @@ describe("Direct Promachos voice agent (#1272)", () => {
             "Keep spoken responses short, conversational, and free of raw markdown or verbose code dumps unless the user asks for details.",
           );
           assert.isAtMost(instruction.length, MAX_PROMACHOS_VOICE_SYSTEM_INSTRUCTION_CHARS);
+
+          NodeFS.writeFileSync(NodePath.join(workspace, "AGENTS.md"), "B".repeat(20_000));
+          const oversizedInstruction = yield* buildPromachosVoiceSystemInstruction({
+            threadId,
+            language: "auto",
+          }).pipe(Effect.provide(layer));
+          const boundedPersona = oversizedInstruction.split(
+            "\n\n## Voice Call Operating Rules",
+          )[0]!;
+          assert.isAtMost(boundedPersona.length, 16_000);
+          assert.isAbove(boundedPersona.length, 15_000);
+          assert.isTrue(boundedPersona.endsWith("\n...[truncated]"));
+
+          const fullPersona = "A".repeat(16_000);
+          const callText = "C".repeat(3_900) + " latest spoken decision";
+          NodeFS.writeFileSync(NodePath.join(workspace, "AGENTS.md"), fullPersona);
+          NodeFS.writeFileSync(NodePath.join(workspace, "VISION.md"), "V".repeat(2_500));
+          const reconnectedInstruction = yield* buildPromachosVoiceSystemInstruction({
+            threadId,
+            language: "auto",
+            currentCallEntries: [
+              {
+                id: "reconnect-entry",
+                speaker: "user",
+                text: callText,
+                timestamp: IsoDateTime.make("2026-12-11T10:00:00.000Z"),
+              },
+            ],
+          }).pipe(Effect.provide(layer));
+          assert.isTrue(reconnectedInstruction.startsWith(`${fullPersona}\n\n`));
+          assert.isTrue(reconnectedInstruction.endsWith(`User: ${callText}`));
+          assert.isTrue(reconnectedInstruction.includes("H".repeat(5_990)));
+          assert.isAtMost(
+            reconnectedInstruction.length,
+            MAX_PROMACHOS_VOICE_SYSTEM_INSTRUCTION_CHARS,
+          );
 
           for (const decl of PROMACHOS_VOICE_TOOL_DECLARATIONS) {
             assert.equal(decl.parameters.type, "OBJECT");
