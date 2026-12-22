@@ -481,13 +481,14 @@ export function ServerBrowserSurface(props: {
   useEffect(() => {
     const element = canvasRef.current?.parentElement;
     if (!element) return;
+    const view = element.ownerDocument.defaultView ?? window;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let capTimer: ReturnType<typeof setTimeout> | null = null;
     const updateCap = () => {
       capTimer = null;
       const size = sizeRef.current;
       if (!size) return;
-      const ratio = window.devicePixelRatio || 1;
+      const ratio = view.devicePixelRatio || 1;
       const width = Math.max(1, Math.round(size.width * ratio));
       const height = Math.max(1, Math.round(size.height * ratio));
       const current = capRef.current;
@@ -533,9 +534,9 @@ export function ServerBrowserSurface(props: {
     const subscribeDpr = () => {
       dprQuery?.removeEventListener("change", handleDprChange);
       dprQuery = null;
-      if (typeof window.matchMedia !== "function") return;
-      const ratio = window.devicePixelRatio || 1;
-      dprQuery = window.matchMedia(`(resolution: ${ratio}dppx)`);
+      if (typeof view.matchMedia !== "function") return;
+      const ratio = view.devicePixelRatio || 1;
+      dprQuery = view.matchMedia(`(resolution: ${ratio}dppx)`);
       dprQuery.addEventListener("change", handleDprChange);
     };
     subscribeDpr();
