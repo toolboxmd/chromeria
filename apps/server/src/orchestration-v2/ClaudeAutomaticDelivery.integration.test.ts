@@ -133,7 +133,7 @@ const result = (uuid: string, aborted: boolean) =>
     session_id: sessionId,
     is_error: false,
     num_turns: 1,
-    result: "",
+    result: aborted ? "" : "Done.",
     stop_reason: "end_turn",
     terminal_reason: aborted ? "aborted_tools" : "completed",
     permission_denials: [],

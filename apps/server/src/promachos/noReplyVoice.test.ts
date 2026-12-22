@@ -61,6 +61,11 @@ describe("Promachos voice no-reply marker readers", () => {
           readonly status: "running" | "completed" | "failed" | "cancelled";
           readonly output?: unknown;
         }
+      | {
+          readonly type: "error";
+          readonly status: "completed" | "failed";
+          readonly failure: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>["failure"];
+        }
     ),
   ): OrchestrationV2TurnItem => {
     const base = {
@@ -91,6 +96,15 @@ describe("Promachos voice no-reply marker readers", () => {
         attachments: [],
       };
     }
+    if (overrides.type === "error") {
+      return {
+        ...base,
+        id: overrides.id,
+        status: overrides.status,
+        type: "error",
+        failure: overrides.failure,
+      };
+    }
     if (overrides.type === "dynamic_tool") {
       return {
         ...base,
@@ -117,7 +131,7 @@ describe("Promachos voice no-reply marker readers", () => {
   const makeRunStatusEvent = (
     sequence: number,
     runId: RunId,
-    status: "waiting" | "running" | "completed",
+    status: "waiting" | "running" | "completed" | "failed",
   ) => ({
     sequence,
     commandId: null,
@@ -310,6 +324,71 @@ describe("Promachos voice no-reply marker readers", () => {
     assert.strictEqual(
       formatThreadEventForNarration(makeRunCompletedEvent(11, attachRun), state),
       "[Thread update] The agent run completed.",
+    );
+
+    // 5b. User-started run that launches a background command and ends with "\n" suppresses premature completion.
+    const userSilentBgRun = RunId.make("run-user-silent-bg");
+    assert.isNull(
+      formatThreadEventForNarration(
+        makeTurnItemEvent(
+          12,
+          makeTurnItem({
+            id: TurnItemId.make("item-user-bg"),
+            runId: userSilentBgRun,
+            ordinal: 8,
+            type: "user_message",
+            createdBy: "user",
+            text: "ok mozesz git",
+          }),
+        ),
+        state,
+      ),
+    );
+    assert.isNull(
+      formatThreadEventForNarration(
+        makeTurnItemEvent(
+          13,
+          makeTurnItem({
+            id: TurnItemId.make("item-assistant-blank"),
+            runId: userSilentBgRun,
+            ordinal: 9,
+            type: "assistant_message",
+            text: "\n",
+            streaming: false,
+          }),
+        ),
+        state,
+      ),
+    );
+    assert.isNull(formatThreadEventForNarration(makeRunCompletedEvent(14, userSilentBgRun), state));
+
+    // 5c. EMPTY_RESPONSE error item + failed run still narrates the error and run failure.
+    const emptyErrRun = RunId.make("run-empty-err");
+    assert.strictEqual(
+      formatThreadEventForNarration(
+        makeTurnItemEvent(
+          15,
+          makeTurnItem({
+            id: TurnItemId.make("item-empty-err"),
+            runId: emptyErrRun,
+            ordinal: 10,
+            type: "error",
+            status: "completed",
+            failure: {
+              class: "provider_error",
+              code: "EMPTY_RESPONSE",
+              message: "The provider completed the turn without a response.",
+              retryable: true,
+            },
+          }),
+        ),
+        state,
+      ),
+      "[Thread error] The provider completed the turn without a response.",
+    );
+    assert.strictEqual(
+      formatThreadEventForNarration(makeRunStatusEvent(16, emptyErrRun, "failed"), state),
+      "[Thread update] The agent run failed.",
     );
 
     // 6. Mid-run call start without snapshot keeps unknown run unknown across waiting -> running updates.

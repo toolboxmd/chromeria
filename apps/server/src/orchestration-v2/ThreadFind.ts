@@ -13,7 +13,6 @@ import {
 } from "@t3tools/shared/threadSearch";
 import { claudeResumeCompactionAge } from "@t3tools/shared/claudeCompaction";
 import { questionAnswerEntries } from "@t3tools/shared/questionAnswers";
-import { htmlRenderFromToolItem, mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Cache from "effect/Cache";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
@@ -513,24 +512,6 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         return loaded;
       });
       const payloads = yield* loadAll(candidates);
-      // Only runs with an empty reply can hide its fallback, so other tool payloads stay unread.
-      const emptyReplyRunIds = new Set(
-        payloads.flatMap((row) =>
-          row.type === "assistant_message" && row.emptyText && row.runId !== null
-            ? [row.runId]
-            : [],
-        ),
-      );
-      const toolPayloads = yield* loadAll(
-        index
-          .map((row, position) => ({ ...row, position }))
-          .filter(
-            (row) =>
-              row.item.type === "dynamic_tool" &&
-              row.item.runId !== null &&
-              emptyReplyRunIds.has(row.item.runId),
-          ),
-      );
       const compactedRunIds = new Set(
         index.flatMap((row) =>
           row.item.type === "compaction" && row.item.runId !== null ? [row.item.runId] : [],
@@ -538,7 +519,6 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       );
       return {
         payloads,
-        toolPayloads,
         compactedRunIds,
         cwd,
         sequence,
@@ -565,7 +545,6 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         if (data.result) return Stream.succeed(data.result);
         const { cwd, sequence, cacheKey, documentKey } = data;
         const payloads = data.payloads ?? [];
-        const toolPayloads = data.toolPayloads ?? [];
         const decode = (row: FindPayload) =>
           decodeItem(row.payload).pipe(
             Effect.map((item) => ({ ...row, item })),
@@ -606,17 +585,6 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
             sourceLength: segments.reduce((sum, text) => sum + text.length, 0),
           });
         }
-        // The timeline hides an empty reply's fallback when its run shows an HTML render or MCP app.
-        const embeddedResultRunIds = new Set<OrchestrationV2TurnItem["runId"]>();
-        for (const payload of toolPayloads) {
-          const { item } = yield* decode(payload);
-          if (
-            item.type === "dynamic_tool" &&
-            ((item.status === "completed" && htmlRenderFromToolItem(item)) ||
-              mcpAppFromToolItem(item))
-          )
-            embeddedResultRunIds.add(item.runId);
-        }
         const rows =
           data.rendered ??
           payloads.filter(
@@ -655,13 +623,9 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
             const decoded = yield* decode(row);
             const key = textKey(decoded.item, cwd, input.skills ?? [], input.theme);
             const segments =
-              decoded.item.type === "assistant_message" &&
-              row.emptyText &&
-              embeddedResultRunIds.has(decoded.item.runId)
-                ? []
-                : key.text.length <= 32_768
-                  ? yield* Cache.get(textCache.text, key)
-                  : yield* largeSegments(key);
+              key.text.length <= 32_768
+                ? yield* Cache.get(textCache.text, key)
+                : yield* largeSegments(key);
             rendered = { ...documentFor(decoded, 0), segments, sourceLength: key.text.length };
           }
           const document = {
