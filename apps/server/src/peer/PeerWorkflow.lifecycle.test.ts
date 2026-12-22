@@ -1367,6 +1367,45 @@ it.live("keeps a settled result when a remote grandchild finishes while disconne
   ).pipe(Effect.provide(lifecycleServices)),
 );
 
+const failAtQuota = Effect.fnUntraced(function* (b: Node, recovering: ThreadId) {
+  const sourceRunId = yield* activate(b, recovering);
+  const records = yield* b.threads.getThreadRecords(recovering, ["runs"]);
+  const now = yield* DateTime.now;
+  const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 1 }));
+  const failed = { ...records.runs.at(-1)!, status: "failed" as const, completedAt: now };
+  const item = errorFor(failed);
+  if (item.type !== "error") return yield* Effect.die("Expected failure");
+  const base = { threadId: recovering, occurredAt: now };
+  yield* b.sink.write({
+    events: [
+      {
+        ...base,
+        id: EventId.make("local-reset-limit"),
+        type: "thread.metadata-updated",
+        payload: {
+          ...records.thread,
+          limitRecovery: { runId: sourceRunId, resetAt, autoResume: true, snooze: false },
+        },
+      },
+      {
+        ...base,
+        id: EventId.make("local-reset-error"),
+        type: "turn-item.updated",
+        runId: sourceRunId,
+        payload: { ...item, failure: { ...item.failure, class: "usage_limit", resetAt } },
+      },
+      {
+        ...base,
+        id: EventId.make("local-reset-failure"),
+        type: "run.updated",
+        runId: sourceRunId,
+        payload: failed,
+      },
+    ],
+  });
+  return { sourceRunId, resetAt };
+});
+
 const upgradeDestination = Effect.fnUntraced(function* (b: Node) {
   const sql = Context.get(b.database, SqlClient.SqlClient);
   yield* sql`DROP TABLE peer_task_settlements`;
@@ -1576,6 +1615,7 @@ it.live.each([
   "pre-upgrade follow-up",
   "upgraded during follow-up",
   "older source during follow-up",
+  "older source during recovery",
   "repeated Stop",
 ])("destination Stop preserves interruption order on queue resume (%s)", (turn) =>
   Effect.scoped(
@@ -1657,6 +1697,28 @@ it.live.each([
           dispatchMode: { type: "start_immediately" },
           restartContinuationOfRunId: run.id,
         });
+      }
+      if (turn === "older source during recovery") {
+        const { sourceRunId } = yield* failAtQuota(b, childId);
+        yield* upgradeDestination(b);
+        yield* startDirectWork(b, childId, "quota-retry");
+        const retry = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+        yield* b.sink.write({
+          events: [
+            {
+              id: EventId.make("quota-resumed"),
+              type: "run.updated",
+              threadId: childId,
+              runId: retry.id,
+              occurredAt: yield* DateTime.now,
+              payload: { ...retry, forkPrismContinuationSourceRunId: sourceRunId },
+            },
+          ],
+        });
+        const skipped = yield* observe(0);
+        expect(skipped.result).toBeUndefined();
+        expect(skipped.cursor).toBeGreaterThan(0);
+        cursor = skipped.cursor;
       }
       const stoppedRun = yield* activate(b, childId);
       const heldRun = yield* stopWithQueue("held");
@@ -1987,41 +2049,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       expect((yield* observe(resumed.cursor)).result).toBeUndefined();
       const recovering = localChildren[1]!;
       yield* startDirectWork(b, recovering, "local-reset");
-      const sourceRunId = yield* activate(b, recovering);
-      const records = yield* b.threads.getThreadRecords(recovering, ["runs"]);
-      const now = yield* DateTime.now;
-      const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 1 }));
-      const failed = { ...records.runs.at(-1)!, status: "failed" as const, completedAt: now };
-      const item = errorFor(failed);
-      if (item.type !== "error") return yield* Effect.die("Expected failure");
-      const base = { threadId: recovering, occurredAt: now };
-      yield* b.sink.write({
-        events: [
-          {
-            ...base,
-            id: EventId.make("local-reset-limit"),
-            type: "thread.metadata-updated",
-            payload: {
-              ...records.thread,
-              limitRecovery: { runId: sourceRunId, resetAt, autoResume: true, snooze: false },
-            },
-          },
-          {
-            ...base,
-            id: EventId.make("local-reset-error"),
-            type: "turn-item.updated",
-            runId: sourceRunId,
-            payload: { ...item, failure: { ...item.failure, class: "usage_limit", resetAt } },
-          },
-          {
-            ...base,
-            id: EventId.make("local-reset-failure"),
-            type: "run.updated",
-            runId: sourceRunId,
-            payload: failed,
-          },
-        ],
-      });
+      const { sourceRunId, resetAt } = yield* failAtQuota(b, recovering);
       yield* directWork(b, childId, "waiting-for-reset");
       yield* directWork(b, childId, "still-waiting-for-reset");
       const reset = yield* observe(resumed.cursor);

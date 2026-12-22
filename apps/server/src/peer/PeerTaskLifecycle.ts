@@ -484,17 +484,38 @@ const make = Effect.gen(function* () {
                   .map((message) => message.runId),
               );
               const progress = delegatedTaskProgress(child);
+              const skipped = new Set<string>();
+              const recovering = new Set<string>();
               let recoveryWaiting = false;
               for (const run of child.runs) {
+                if (run.restartContinuationOfRunId) skipped.add(run.restartContinuationOfRunId);
+                if (
+                  monitors.has(run.id) ||
+                  run.status === "rolled_back" ||
+                  (run.startedAt === null &&
+                    run.ordinal !== 1 &&
+                    run.restartContinuationOfRunId === undefined &&
+                    run.restartCut === undefined)
+                )
+                  skipped.add(run.id);
                 if (!["completed", "failed", "interrupted", "cancelled"].includes(run.status))
                   continue;
                 const state = yield* recovery.read(pair.childThreadId, run.id);
                 if (
+                  state.admittedContinuations.some(
+                    (entry) => entry.threadId === pair.childThreadId,
+                  ) ||
+                  (state.decision?.status === "decided" && state.decision.outcome === "retried")
+                )
+                  skipped.add(run.id);
+                if (
                   state.pendingRecovery !== null ||
                   state.decision?.status === "pending" ||
                   restartCutView(run, child.runs)?.state === "continuation_pending"
-                )
+                ) {
+                  recovering.add(run.id);
                   recoveryWaiting = true;
+                }
               }
               const revisions = yield* sql<{
                 request_id: string;
@@ -804,6 +825,7 @@ const make = Effect.gen(function* () {
               }
               // Terminal transitions are durable identities. Checkpoint-only rewrites of
               // the same terminal status cannot manufacture another completion.
+              const excluded = [...skipped, ...recovering];
               const rows = yield* sql<{
                 sequence: number;
                 legacy: number;
@@ -820,10 +842,13 @@ const make = Effect.gen(function* () {
                   ) AS previous_status
                 FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence}
                   AND event_type IN ('run.created','run.updated')
+              ), excluded AS (
+                SELECT value FROM json_each(${json(excluded)})
               ), settlements AS (
                 SELECT r.run_id,r.status FROM orchestration_v2_projection_runs r
                 JOIN peer_task_settlements s ON s.run_id=r.run_id
                 WHERE r.thread_id=${pair.childThreadId} AND r.status IN ('completed','failed','cancelled','interrupted')
+                  AND r.run_id NOT IN (SELECT value FROM excluded)
               )
               SELECT t.sequence,t.run_id,t.status,
                 t.sequence <= (SELECT legacy_through FROM peer_task_settlement_cutover) AS legacy,
@@ -832,6 +857,7 @@ const make = Effect.gen(function* () {
                   SELECT 1 FROM transitions prior
                   WHERE prior.sequence<=MIN(${operation.after}, (SELECT legacy_through FROM peer_task_settlement_cutover))
                     AND prior.status IN ('completed','failed','interrupted')
+                    AND prior.run_id NOT IN (SELECT value FROM excluded)
                 )) AS has_settlement,
                 MAX(t.sequence) FILTER (WHERE s.run_id IS NOT NULL) OVER () AS settled_through
               FROM transitions t LEFT JOIN settlements s ON s.run_id=t.run_id AND s.status=t.status
@@ -861,41 +887,18 @@ const make = Effect.gen(function* () {
                     })).turnItems;
               const stoppedByRequest = (run: OrchestrationV2Run) =>
                 run.status === "interrupted" && interrupts.some((item) => item.runId === run.id);
-              const predecessors = new Set(child.runs.map((run) => run.restartContinuationOfRunId));
               let stoppedFollowUp = resultRun !== undefined && stoppedByRequest(resultRun);
               let cursor = operation.after;
               let result: PeerTaskResult | undefined;
               for (const row of rows) {
                 const run = child.runs.find((run) => run.id === row.run_id);
-                if (
-                  run === undefined ||
-                  monitors.has(run.id) ||
-                  predecessors.has(run.id) ||
-                  run.status === "rolled_back" ||
-                  (run.startedAt === null &&
-                    run.ordinal !== 1 &&
-                    run.restartContinuationOfRunId === undefined &&
-                    run.restartCut === undefined)
-                ) {
-                  cursor = row.sequence;
-                  continue;
-                }
-                if (!["completed", "failed", "interrupted", "cancelled"].includes(run.status))
-                  break;
-                const state = yield* recovery.read(pair.childThreadId, run.id);
-                if (
-                  state.admittedContinuations.some(
-                    (entry) => entry.threadId === pair.childThreadId,
-                  ) ||
-                  (state.decision?.status === "decided" && state.decision.outcome === "retried")
-                ) {
+                if (run === undefined || skipped.has(run.id)) {
                   cursor = row.sequence;
                   continue;
                 }
                 if (
-                  state.pendingRecovery !== null ||
-                  state.decision?.status === "pending" ||
-                  restartCutView(run, child.runs)?.state === "continuation_pending"
+                  !["completed", "failed", "interrupted", "cancelled"].includes(run.status) ||
+                  recovering.has(run.id)
                 )
                   break;
                 // A later receipt closes preceding work even if a new turn is already active.
