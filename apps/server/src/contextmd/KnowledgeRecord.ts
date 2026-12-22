@@ -62,13 +62,13 @@ class Timestamp {
   }
 }
 
-// PyYAML adds seconds first. Changing the order can change the last digit of the indexed text.
+// PyYAML adds seconds first with exact integer weights. Order and precision affect indexed text.
 function sexagesimalFloat(source: string) {
   let value = 0;
-  let base = 1;
+  let base = 1n;
   for (const part of source.replaceAll(/[-+_]/gu, "").split(":").reverse()) {
-    value += Number(part) * base;
-    base *= 60;
+    value += Number(part) * Number(base);
+    base *= 60n;
   }
   return source.startsWith("-") ? -value : value;
 }

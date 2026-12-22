@@ -65,13 +65,17 @@ body`);
 });
 
 it("matches PyYAML rounding for fractional times in titles and routing", () => {
+  const longClock = `3${":00".repeat(21)}.0`;
   const item = record(`---
-title: {time: 01:10:00.19}
-applies: [deploy, 01:10:00.19]
+title: {time: 01:10:00.19, long: ${longClock}}
+applies: [deploy, 01:10:00.19, ${longClock}]
 ---
 body`);
-  assert.strictEqual(item.retrieval_title, "{'time': 4200.1900000000005}");
-  assert.strictEqual(item.passages[0]?.header, "deploy, 4200.1900000000005");
+  assert.strictEqual(
+    item.retrieval_title,
+    "{'time': 4200.1900000000005, 'long': 6.581085192113357e+37}",
+  );
+  assert.strictEqual(item.passages[0]?.header, "deploy, 4200.1900000000005, 6.581085192113357e+37");
   assert.isFalse(item.reviewed);
 });
 
