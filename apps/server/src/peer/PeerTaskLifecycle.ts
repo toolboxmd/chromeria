@@ -828,7 +828,11 @@ const make = Effect.gen(function* () {
               SELECT t.sequence,t.run_id,t.status,
                 t.sequence <= (SELECT legacy_through FROM peer_task_settlement_cutover) AS legacy,
                 s.run_id IS NOT NULL AS settled,
-                EXISTS (SELECT 1 FROM settlements) AS has_settlement,
+                (EXISTS (SELECT 1 FROM settlements) OR EXISTS (
+                  SELECT 1 FROM transitions prior
+                  WHERE prior.sequence<=MIN(${operation.after}, (SELECT legacy_through FROM peer_task_settlement_cutover))
+                    AND prior.status IN ('completed','failed','interrupted')
+                )) AS has_settlement,
                 MAX(t.sequence) FILTER (WHERE s.run_id IS NOT NULL) OVER () AS settled_through
               FROM transitions t LEFT JOIN settlements s ON s.run_id=t.run_id AND s.status=t.status
               WHERE t.sequence>${operation.after} AND t.status IN ('completed','failed','cancelled','interrupted')
@@ -900,8 +904,10 @@ const make = Effect.gen(function* () {
                   (row.settled_through !== null && row.sequence <= row.settled_through);
                 const interruptedByStop = stoppedByRequest(run);
                 if (!closed) {
-                  // Pre-upgrade events used the ordinal because no settlement receipts existed.
-                  const followUp = row.legacy ? run.ordinal > 1 : row.has_settlement;
+                  // Only the source knows what it received before an upgrade or compaction.
+                  const followUp =
+                    operation.hasOriginalResult ??
+                    (row.legacy ? run.ordinal > 1 : row.has_settlement);
                   if (!followUp) break;
                   // A late provider update can replace a stopped follow-up's interrupted status.
                   if (!interruptedByStop && !stoppedFollowUp) {

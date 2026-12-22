@@ -1946,6 +1946,7 @@ const make = Effect.gen(function* () {
             }
           : {
               type: "observe",
+              hasOriginalResult: task.result !== null,
               ...stopObservation,
               after: remote.cursor ?? 0,
               afterSnapshot: remote.snapshot?.sequence ?? 0,

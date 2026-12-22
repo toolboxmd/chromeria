@@ -1310,7 +1310,7 @@ const observedJob = Effect.fn("observedJob")(function* (name: string) {
   const { taskId, childId } = yield* delegate(a, b, parentId, name);
   const task = (yield* a.threads.getThreadRecords(parentId, ["subagents"])).subagents[0]!;
   const connection = yield* a.reconnect();
-  const observe = Effect.fn("observe")(function* (after: number) {
+  const observe = Effect.fn("observe")(function* (after: number, hasOriginalResult?: boolean) {
     const response = yield* connection.peers.taskLifecycle!(
       b.environmentId,
       task.remoteChild!.launch!.linkIdentity,
@@ -1323,7 +1323,12 @@ const observedJob = Effect.fn("observedJob")(function* (name: string) {
           childThreadId: childId,
           childRunId: null,
         },
-        operation: { type: "observe", after, wait: false },
+        operation: {
+          type: "observe",
+          after,
+          wait: false,
+          ...(hasOriginalResult === undefined ? {} : { hasOriginalResult }),
+        },
       },
     );
     if (response.type !== "observation") return yield* Effect.die("Expected observation");
@@ -1569,6 +1574,8 @@ it.live.each([
   "follow-up",
   "compacted follow-up",
   "pre-upgrade follow-up",
+  "upgraded during follow-up",
+  "older source during follow-up",
   "repeated Stop",
 ])("destination Stop preserves interruption order on queue resume (%s)", (turn) =>
   Effect.scoped(
@@ -1612,11 +1619,53 @@ it.live.each([
           threadId: childId,
           commandId: CommandId.make(`resume-${key}`),
         });
+      if (turn === "upgraded during follow-up" || turn === "older source during follow-up") {
+        yield* activate(b, childId);
+        const run = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+        const now = yield* DateTime.now;
+        yield* b.sink.write({
+          events: [
+            {
+              id: EventId.make("upgrade-cut"),
+              type: "run.updated",
+              threadId: childId,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                ...run,
+                status: "cancelled",
+                completedAt: now,
+                restartCut: { continuation: "scheduled", cutAt: now },
+              },
+            },
+          ],
+        });
+        yield* upgradeDestination(b);
+        if (turn === "upgraded during follow-up") {
+          const sql = Context.get(b.database, SqlClient.SqlClient);
+          yield* sql`DELETE FROM orchestration_events WHERE stream_id=${childId} AND sequence=${cursor}`;
+        }
+        yield* b.orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "agent",
+          creationSource: "server",
+          commandId: CommandId.make("resume-after-upgrade"),
+          threadId: childId,
+          messageId: MessageId.make("resume-after-upgrade"),
+          text: "Continue where you left off.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          restartContinuationOfRunId: run.id,
+        });
+      }
       const stoppedRun = yield* activate(b, childId);
       const heldRun = yield* stopWithQueue("held");
       expect(heldRun.queueHeld).toBe(true);
       if (turn === "pre-upgrade follow-up") yield* upgradeDestination(b);
-      const stopped = yield* observe(cursor);
+      const stopped = yield* observe(
+        cursor,
+        turn === "upgraded during follow-up" ? followUp : undefined,
+      );
       if (followUp)
         expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
       else expect(stopped.result).toBeUndefined();
