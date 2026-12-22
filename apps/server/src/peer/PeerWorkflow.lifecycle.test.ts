@@ -1665,6 +1665,7 @@ it.live.each([
   "declined restart before follow-up",
   "older source during recovery",
   "request after original Stop",
+  "restart then repeated Stop",
   "repeated Stop",
 ])("destination Stop preserves interruption order on queue resume (%s)", (turn) =>
   Effect.scoped(
@@ -1745,10 +1746,11 @@ it.live.each([
       if (
         turn === "upgraded during follow-up" ||
         turn === "older source during follow-up" ||
-        turn === "declined restart before follow-up"
+        turn === "declined restart before follow-up" ||
+        turn === "restart then repeated Stop"
       ) {
         const run = yield* cut(false);
-        yield* upgradeDestination(b);
+        if (turn !== "restart then repeated Stop") yield* upgradeDestination(b);
         if (turn === "upgraded during follow-up") {
           const sql = Context.get(b.database, SqlClient.SqlClient);
           yield* sql`DELETE FROM orchestration_events WHERE stream_id=${childId} AND sequence=${cursor}`;
@@ -1830,10 +1832,10 @@ it.live.each([
         return;
       }
       yield* resume(heldRun.id, "held");
-      if (turn === "repeated Stop") {
+      if (turn.endsWith("repeated Stop")) {
         const second = yield* activate(b, childId);
         const third = yield* stopWithQueue("third");
-        const pending = yield* observe(cursor);
+        const pending = yield* observe(cursor, turn === "repeated Stop" ? undefined : false);
         expect(pending.result).toBeUndefined();
         yield* resume(third.id, "third");
         const final = yield* finishLifecycleRun(b, childId, "third-done");

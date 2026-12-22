@@ -65,7 +65,7 @@ export function peerTaskProgress(
   if (
     promotion &&
     progress.resultRun &&
-    progress.resultRun.ordinal > 1 &&
+    progress.resultRun.status !== "interrupted" &&
     records.runs.some(
       (run) => run.id === promotion && run.status === "queued" && requests.has(run.userMessageId),
     )
