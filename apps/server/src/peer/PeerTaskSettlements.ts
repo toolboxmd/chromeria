@@ -119,14 +119,18 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
     events: ReadonlyArray<OrchestrationV2StoredEvent>,
   ) {
     for (const { event } of events) {
-      const promotion =
+      const release =
         event.type === "run.updated" &&
-        ["preparing", "starting", "running"].includes(event.payload.status) &&
+        event.payload.status === "queued" &&
+        event.payload.queueHeld === false;
+      const queuedRun =
+        event.type === "run.updated" &&
+        (release || ["preparing", "starting", "running"].includes(event.payload.status)) &&
         event.payload.ordinal > 1
           ? event.payload.id
           : undefined;
       if (
-        promotion === undefined &&
+        queuedRun === undefined &&
         event.type !== "thread.unarchived" &&
         !(
           event.type === "thread.metadata-updated" &&
@@ -144,11 +148,21 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
         thread_id: ThreadId;
       }>`WITH RECURSIVE ancestors(thread_id,payload) AS (
         SELECT thread_id,payload_json FROM orchestration_v2_projection_threads WHERE thread_id=${event.threadId}
-          ${promotion === undefined ? sql`` : sql`AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id=${promotion} AND status='queued')`}
+          ${
+            queuedRun === undefined
+              ? sql``
+              : sql`AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id=${queuedRun} AND status='queued'
+            ${release ? sql`AND json_extract(payload_json,'$.queueHeld')=1` : sql``})`
+          }
         UNION SELECT t.thread_id,t.payload_json FROM ancestors a JOIN orchestration_v2_projection_threads t
           ON t.thread_id=json_extract(a.payload,'$.lineage.parentThreadId') WHERE json_extract(a.payload,'$.lineage.relationshipToParent')='subagent'
       ) SELECT thread_id FROM ancestors WHERE json_extract(payload,'$.delegatedFrom.threadId') IS NOT NULL AND json_extract(payload,'$.linkOrigin.taskId') IS NOT NULL LIMIT 1`;
-      if (root) yield* record(projections, root.thread_id, promotion);
+      if (root)
+        yield* record(
+          projections,
+          root.thread_id,
+          !release && event.threadId === root.thread_id ? queuedRun : undefined,
+        );
     }
   });
 });

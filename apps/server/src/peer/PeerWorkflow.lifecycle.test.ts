@@ -1553,6 +1553,43 @@ it.live("returns only the settled run for nested remote work and its follow-up",
           const resumed = yield* observe(delayed.cursor);
           expect(resumed.result?.runId).toBe(reader);
           cursor = resumed.cursor;
+          const local = nested.childThreadId!;
+          yield* startDirectWork(b, local, "before-hold");
+          yield* activate(b, local);
+          yield* b.threads.dispatch({
+            type: "message.dispatch",
+            threadId: local,
+            commandId: CommandId.make("held-agent"),
+            messageId: MessageId.make("held-agent"),
+            text: "Next",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          yield* b.threads.dispatch({
+            type: "thread.stop",
+            threadId: local,
+            commandId: CommandId.make("stop-local"),
+          });
+          yield* drainStops(b);
+          const heldAgent = (yield* b.threads.getThreadRecords(local, ["runs"])).runs.at(-1)!;
+          expect(heldAgent.queueHeld).toBe(true);
+          const beforeRelease = yield* directWork(b, childId, "before-release");
+          expect((yield* observe(cursor)).result?.runId).toBe(beforeRelease);
+          yield* b.threads.dispatch({
+            type: "queued-run.start",
+            runId: heldAgent.id,
+            threadId: local,
+            commandId: CommandId.make("release-local"),
+          });
+          const afterRelease = yield* directWork(b, childId, "during-release");
+          yield* finishLifecycleRun(b, local, "local-released");
+          const prior = yield* observe(cursor);
+          expect(prior.result?.runId).toBe(beforeRelease);
+          const latest = yield* observe(prior.cursor);
+          expect(latest.result?.runId).toBe(afterRelease);
+          cursor = latest.cursor;
         }
       }
       // A slow reader still gets each separately settled request, even after a Monitor wake.
