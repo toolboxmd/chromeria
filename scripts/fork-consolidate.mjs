@@ -96,6 +96,7 @@ const order = [
   "captcha-solver-tool",
   "opencode-variant-defaults",
   "plain-text-copy",
+  "preview-stream-quality",
   "fork-maintenance",
 ];
 

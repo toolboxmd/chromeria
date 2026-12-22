@@ -5118,3 +5118,30 @@ sources and reasons.
   "keywords": ["markdownToPlainText", "CopyableBlockquote", "Copy as plain text", "1446"]
 }
 ```
+
+## preview-stream-quality
+
+```json
+{
+  "id": "preview-stream-quality",
+  "purpose": "Gate live server-browser motion downscaling on measured single-frame delivery throughput, raise web/desktop live JPEG quality to 82, guard pipelined writes near 8 MiB and desktop settle while frames are in flight, update frame caps on DPR changes, and reconcile concurrent desktop native screencasts.",
+  "issues": ["https://github.com/toolboxmd/chromeria/issues/1489"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1491"],
+  "newFiles": [],
+  "upstreamFiles": [
+    "apps/server/src/preview/PreviewFrameWindow.test.ts",
+    "apps/server/src/preview/PreviewFrameWindow.ts"
+  ],
+  "sharedFiles": [
+    "apps/server/src/preview/ServerBrowser.test.ts",
+    "apps/server/src/preview/ServerBrowser.ts",
+    "apps/server/src/preview/ServerBrowserStream.test.ts",
+    "apps/server/src/preview/ServerBrowserStream.ts",
+    "apps/web/src/browser/ServerBrowserSurface.browser.test.tsx",
+    "apps/web/src/browser/ServerBrowserSurface.tsx",
+    "packages/client-runtime/src/preview/serverBrowserStream.test.ts",
+    "packages/client-runtime/src/preview/serverBrowserStream.ts"
+  ],
+  "keywords": ["PreviewFrameWindow", "reportDelivery", "predictedFullMs", "1489"]
+}
+```
