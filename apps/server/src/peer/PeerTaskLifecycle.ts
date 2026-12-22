@@ -842,6 +842,10 @@ const make = Effect.gen(function* () {
                   ) AS previous_status
                 FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence}
                   AND event_type IN ('run.created','run.updated')
+              ), terminal AS (
+                SELECT sequence,run_id,status FROM transitions
+                WHERE status IN ('completed','failed','cancelled','interrupted')
+                  AND (previous_status IS NULL OR previous_status<>status)
               ), excluded AS (
                 SELECT value FROM json_each(${json(excluded)})
               ), settlements AS (
@@ -854,15 +858,13 @@ const make = Effect.gen(function* () {
                 t.sequence <= (SELECT legacy_through FROM peer_task_settlement_cutover) AS legacy,
                 s.run_id IS NOT NULL AS settled,
                 (EXISTS (SELECT 1 FROM settlements) OR EXISTS (
-                  SELECT 1 FROM transitions prior
+                  SELECT 1 FROM terminal prior
                   WHERE prior.sequence<=MIN(${operation.after}, (SELECT legacy_through FROM peer_task_settlement_cutover))
-                    AND prior.status IN ('completed','failed','interrupted')
                     AND prior.run_id NOT IN (SELECT value FROM excluded)
                 )) AS has_settlement,
                 MAX(t.sequence) FILTER (WHERE s.run_id IS NOT NULL) OVER () AS settled_through
-              FROM transitions t LEFT JOIN settlements s ON s.run_id=t.run_id AND s.status=t.status
-              WHERE t.sequence>${operation.after} AND t.status IN ('completed','failed','cancelled','interrupted')
-                AND (t.previous_status IS NULL OR t.previous_status<>t.status)
+              FROM terminal t LEFT JOIN settlements s ON s.run_id=t.run_id AND s.status=t.status
+              WHERE t.sequence>${operation.after}
               ORDER BY t.sequence LIMIT 32`;
 
               const resultRun =

@@ -1615,6 +1615,7 @@ it.live.each([
   "pre-upgrade follow-up",
   "upgraded during follow-up",
   "older source during follow-up",
+  "declined restart before follow-up",
   "older source during recovery",
   "repeated Stop",
 ])("destination Stop preserves interruption order on queue resume (%s)", (turn) =>
@@ -1622,10 +1623,44 @@ it.live.each([
     Effect.gen(function* () {
       const { b, childId, observe } = yield* observedJob("destination-stop");
       let cursor = 0;
+      const cut = Effect.fnUntraced(function* (declined: boolean) {
+        yield* activate(b, childId);
+        const run = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+        const now = yield* DateTime.now;
+        yield* b.sink.write({
+          events: [
+            {
+              id: EventId.make(`upgrade-cut-${run.ordinal}`),
+              type: "run.updated",
+              threadId: childId,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                ...run,
+                status: "cancelled",
+                completedAt: now,
+                restartCut: declined
+                  ? {
+                      continuation: "declined",
+                      cutAt: now,
+                      reason: "Its provider thread cannot be resumed.",
+                    }
+                  : { continuation: "scheduled", cutAt: now },
+              },
+            },
+          ],
+        });
+        return run;
+      });
       const followUp = turn.endsWith("follow-up");
       if (followUp) {
-        yield* finishLifecycleRun(b, childId, "first");
-        cursor = (yield* observe(0)).cursor;
+        if (turn === "declined restart before follow-up") yield* cut(true);
+        else yield* finishLifecycleRun(b, childId, "first");
+        const initial = yield* observe(0);
+        expect(initial.result?.status).toBe(
+          turn === "declined restart before follow-up" ? "cancelled" : "completed",
+        );
+        cursor = initial.cursor;
         yield* startDirectWork(b, childId, "direct-stop");
         if (turn === "compacted follow-up") {
           const sql = Context.get(b.database, SqlClient.SqlClient);
@@ -1659,27 +1694,12 @@ it.live.each([
           threadId: childId,
           commandId: CommandId.make(`resume-${key}`),
         });
-      if (turn === "upgraded during follow-up" || turn === "older source during follow-up") {
-        yield* activate(b, childId);
-        const run = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
-        const now = yield* DateTime.now;
-        yield* b.sink.write({
-          events: [
-            {
-              id: EventId.make("upgrade-cut"),
-              type: "run.updated",
-              threadId: childId,
-              runId: run.id,
-              occurredAt: now,
-              payload: {
-                ...run,
-                status: "cancelled",
-                completedAt: now,
-                restartCut: { continuation: "scheduled", cutAt: now },
-              },
-            },
-          ],
-        });
+      if (
+        turn === "upgraded during follow-up" ||
+        turn === "older source during follow-up" ||
+        turn === "declined restart before follow-up"
+      ) {
+        const run = yield* cut(false);
         yield* upgradeDestination(b);
         if (turn === "upgraded during follow-up") {
           const sql = Context.get(b.database, SqlClient.SqlClient);
