@@ -1378,6 +1378,31 @@ it.live("returns only the settled run for nested remote work and its follow-up",
         cursor = settled.cursor;
         expect((yield* observe(cursor)).result).toBeUndefined();
       }
+      // A slow reader still gets each separately settled request, even after a Monitor wake.
+      const first = yield* directWork(b, childId, "backlog-first");
+      const second = yield* directWork(b, childId, "backlog-second");
+      const backlog = yield* observe(cursor);
+      expect(backlog.result?.runId).toBe(first);
+      yield* b.threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("backlog-monitor"),
+        threadId: childId,
+        messageId: MessageId.make("backlog-monitor"),
+        text: "Checks passed",
+        attachments: [],
+        notification: {
+          source: { kind: "monitor" },
+          outcome: "completed",
+          summary: "Checks passed",
+        },
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      yield* finishLifecycleRun(b, childId, "backlog-monitor-result");
+      const afterMonitor = yield* observe(backlog.cursor);
+      expect(afterMonitor.result?.runId).toBe(second);
+      expect((yield* observe(afterMonitor.cursor)).result).toBeUndefined();
     }),
   ).pipe(Effect.provide(lifecycleServices)),
 );

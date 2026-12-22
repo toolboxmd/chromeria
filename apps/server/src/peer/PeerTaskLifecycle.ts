@@ -13,6 +13,8 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2TurnItem,
   type OrchestrationV2ProviderTurn,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2Subagent,
   type OrchestrationV2RuntimeRequest,
   type ThreadId,
   type PeerTaskLifecycleResult,
@@ -814,10 +816,50 @@ const make = Effect.gen(function* () {
               // the same terminal status cannot manufacture another completion.
               const rows = yield* sql<{
                 sequence: number;
-                run_id: string;
+                run_id: OrchestrationV2Run["id"];
                 status: "completed" | "failed" | "cancelled" | "interrupted";
               }>`WITH transitions AS (SELECT sequence,json_extract(payload_json,'$.id') AS run_id,json_extract(payload_json,'$.status') AS status,LAG(json_extract(payload_json,'$.status')) OVER (PARTITION BY json_extract(payload_json,'$.id') ORDER BY sequence) AS previous_status FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence} AND event_type IN ('run.created','run.updated')) SELECT sequence,run_id,status FROM transitions WHERE sequence>${operation.after} AND status IN ('completed','failed','cancelled','interrupted') AND (previous_status IS NULL OR previous_status<>status) ORDER BY sequence LIMIT 32`;
 
+              const resultRun =
+                progress.resultRun && monitors.has(progress.resultRun.id)
+                  ? delegatedTaskProgress({
+                      ...child,
+                      runs: child.runs.filter((run) => !monitors.has(run.id)),
+                    }).resultRun
+                  : progress.resultRun;
+              // A disconnected or backpressured source can miss several separate settlements.
+              // Only reconstruct their boundaries when an older result is still unread.
+              const settledBeforeNextRun = new Set<string>();
+              if (rows.some((row) => row.run_id !== resultRun?.id && !monitors.has(row.run_id))) {
+                const runs = new Map<string, OrchestrationV2Run>();
+                const subagents = new Map<string, OrchestrationV2Subagent>();
+                const providerThreads = new Map<string, OrchestrationV2ProviderThread>();
+                yield* events
+                  .read({ threadId: pair.childThreadId, throughSequence: sequence })
+                  .pipe(
+                    Stream.runForEach(({ event, sequence: at }) =>
+                      Effect.sync(() => {
+                        if (event.type === "subagent.updated")
+                          subagents.set(event.payload.id, event.payload);
+                        if (event.type === "provider-thread.updated")
+                          providerThreads.set(event.payload.id, event.payload);
+                        if (event.type !== "run.created" && event.type !== "run.updated") return;
+                        if (monitors.has(event.payload.id)) return;
+                        if (event.type === "run.created" && at > operation.after) {
+                          const before = delegatedTaskProgress({
+                            runs: [...runs.values()],
+                            messages: child.messages,
+                            subagents: [...subagents.values()],
+                            providerThreads: [...providerThreads.values()],
+                          });
+                          if (before.state === "result_available" && before.resultRun)
+                            settledBeforeNextRun.add(before.resultRun.id);
+                        }
+                        runs.set(event.payload.id, event.payload);
+                      }),
+                    ),
+                  );
+              }
               const predecessors = new Set(child.runs.map((run) => run.restartContinuationOfRunId));
               let cursor = operation.after;
               let result: PeerTaskResult | undefined;
@@ -855,13 +897,16 @@ const make = Effect.gen(function* () {
                 )
                   break;
                 // The latest result supersedes intermediate runs, including on follow-up.
-                if (run.id !== progress.resultRun?.id) {
+                if (run.id !== resultRun?.id && !settledBeforeNextRun.has(run.id)) {
                   cursor = row.sequence;
                   continue;
                 }
                 // Stop disposes the wake, but the parent still records the interrupted run
                 // and any late terminal update for it while descendants wind down.
-                if (snapshot.workState !== "result_available") {
+                if (
+                  snapshot.workState !== "result_available" &&
+                  !settledBeforeNextRun.has(run.id)
+                ) {
                   if (snapshot.stopExecution === undefined) break;
                   const stopped = yield* sql`SELECT 1 FROM orchestration_events
                     WHERE command_id=${snapshot.stopExecution.commandId} AND stream_id=${pair.childThreadId}
