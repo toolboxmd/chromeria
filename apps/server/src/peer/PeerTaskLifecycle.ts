@@ -79,6 +79,31 @@ const stopRefusal = (error: OrchestratorMcpFailure): PeerTaskStopRefusal | undef
       : error.code === "task_not_cancellable"
         ? "policy"
         : undefined;
+const remoteWork = (task: OrchestrationV2Subagent) => {
+  const remote = task.remoteChild;
+  if (remote === undefined) return undefined;
+  const snapshot = remote.snapshot;
+  const stopping =
+    remote.stop !== undefined &&
+    ["pending", "unconfirmed", "acknowledged"].includes(remote.stop.state);
+  const followingUp =
+    task.result !== null && snapshot !== undefined && snapshot.workState !== "result_available";
+  return {
+    remote,
+    stopping,
+    incomplete: remote.availability !== "current" || snapshot?.incomplete !== false,
+    pendingChildren: Number(stopping) + Number(followingUp) + (snapshot?.pendingChildren ?? 0),
+    recoveryWaiting: snapshot?.recoveryWaiting === true,
+  };
+};
+
+const remoteWorkPending = (task: OrchestrationV2Subagent) => {
+  const work = remoteWork(task);
+  return (
+    work !== undefined && (work.incomplete || work.pendingChildren > 0 || work.recoveryWaiting)
+  );
+};
+
 const lifecycleTypes = [
   "run.created",
   "run.updated",
@@ -550,36 +575,23 @@ const make = Effect.gen(function* () {
                 )
                   pendingChildren++;
                 if (task.childThreadId === null) {
-                  if (task.remoteChild !== undefined) {
-                    if (
-                      task.remoteChild.stop !== undefined &&
-                      ["pending", "unconfirmed", "acknowledged"].includes(
-                        task.remoteChild.stop.state,
-                      )
-                    ) {
-                      executionSettled = false;
-                      pendingChildren++;
-                    }
-                    if (
-                      task.remoteChild.availability !== "current" ||
-                      task.remoteChild.snapshot?.incomplete !== false
-                    )
-                      incomplete = true;
-                    if (task.remoteChild.snapshot !== undefined) {
-                      const observed = task.remoteChild.snapshot;
-                      if (task.result !== null && observed.workState !== "result_available")
-                        pendingChildren++;
-                      pendingChildren += observed.pendingChildren;
+                  const work = remoteWork(task);
+                  if (work !== undefined) {
+                    if (work.stopping) executionSettled = false;
+                    incomplete ||= work.incomplete;
+                    pendingChildren += work.pendingChildren;
+                    recoveryWaiting ||= work.recoveryWaiting;
+                    if (work.remote.snapshot !== undefined) {
+                      const observed = work.remote.snapshot;
                       queuedRuns += observed.queuedRuns;
-                      recoveryWaiting ||= observed.recoveryWaiting;
                       if (!observed.executionSettled) executionSettled = false;
                       requests.push(
                         ...observed.requests.map((request) => ({
                           ...request,
                           route: [
                             {
-                              environmentId: task.remoteChild!.environmentId,
-                              threadId: task.remoteChild!.threadId!,
+                              environmentId: work.remote.environmentId,
+                              threadId: work.remote.threadId!,
                             },
                             ...(request.route ?? []),
                           ],
@@ -846,14 +858,17 @@ const make = Effect.gen(function* () {
                         if (event.type !== "run.created" && event.type !== "run.updated") return;
                         if (monitors.has(event.payload.id)) return;
                         if (event.type === "run.created" && at > operation.after) {
-                          const before = delegatedTaskProgress({
-                            runs: [...runs.values()],
-                            messages: child.messages,
-                            subagents: [...subagents.values()],
-                            providerThreads: [...providerThreads.values()],
-                          });
-                          if (before.state === "result_available" && before.resultRun)
-                            settledBeforeNextRun.add(before.resultRun.id);
+                          const tasks = [...subagents.values()];
+                          if (!tasks.some(remoteWorkPending)) {
+                            const before = delegatedTaskProgress({
+                              runs: [...runs.values()],
+                              messages: child.messages,
+                              subagents: tasks,
+                              providerThreads: [...providerThreads.values()],
+                            });
+                            if (before.state === "result_available" && before.resultRun)
+                              settledBeforeNextRun.add(before.resultRun.id);
+                          }
                         }
                         runs.set(event.payload.id, event.payload);
                       }),

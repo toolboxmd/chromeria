@@ -105,21 +105,23 @@ const sharedWatchOnly = (node: Node, taskIds: ReadonlyArray<NodeId>) => {
   );
 };
 
-/** Starts and finishes a run sent straight to the child there, as a person there would. */
+const startDirectWork = (node: Node, childId: ThreadId, label: string) =>
+  node.threads.dispatch({
+    type: "message.dispatch",
+    threadId: childId,
+    commandId: CommandId.make(label),
+    messageId: MessageId.make(label),
+    text: "Later work",
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "web",
+  });
+
 const directWork = (node: Node, childId: ThreadId, label: string) =>
-  node.threads
-    .dispatch({
-      type: "message.dispatch",
-      threadId: childId,
-      commandId: CommandId.make(label),
-      messageId: MessageId.make(label),
-      text: "Later work",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    })
-    .pipe(Effect.andThen(finishLifecycleRun(node, childId, label)));
+  startDirectWork(node, childId, label).pipe(
+    Effect.andThen(finishLifecycleRun(node, childId, label)),
+  );
 
 const lifecycleServices = Layer.merge(
   Layer.merge(NodeServices.layer, layerFixtureHostServices),
@@ -1351,17 +1353,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
         yield* directWork(b, childId, `middle-${label}`);
         yield* finishLifecycleRun(b, nested.childThreadId!, `nested-result-${label}`);
         yield* nestedCompleted(b, childId, nestedId);
-        yield* b.threads.dispatch({
-          type: "message.dispatch",
-          threadId: childId,
-          commandId: CommandId.make(label),
-          messageId: MessageId.make(label),
-          text: "Read the result",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
-        });
+        yield* startDirectWork(b, childId, label);
         const final = yield* activate(b, childId);
         yield* nativeCall(b, childId, "task_status", { taskId: nestedId });
         yield* finishLifecycleRun(
@@ -1403,6 +1395,43 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       const afterMonitor = yield* observe(backlog.cursor);
       expect(afterMonitor.result?.runId).toBe(second);
       expect((yield* observe(afterMonitor.cursor)).result).toBeUndefined();
+
+      // A completed remote grandchild can be working again while its original result stays put.
+      const c = yield* makeNode(descriptorOf("nested-results-c", "C"));
+      yield* linkTo(b.links, c, "full-access");
+      yield* nativeCall(a, parentId, "t3_thread_send", {
+        environmentId: b.environmentId,
+        threadId: childId,
+        message: "outer",
+        clientRequestId: "outer",
+      });
+      const outer = yield* activate(b, childId);
+      const inner = yield* delegate(b, c, childId, "inner");
+      yield* finishLifecycleRun(c, inner.childId, "inner-first");
+      yield* nestedCompleted(b, childId, inner.taskId);
+      yield* nativeCall(b, childId, "task_status", { taskId: inner.taskId });
+      yield* startDirectWork(c, inner.childId, "inner-followup");
+      yield* b.orchestrator
+        .streamStoredEventsFrom({
+          threadId: childId,
+          afterSequence: 0,
+          eventType: "subagent.updated",
+        })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "subagent.updated" &&
+              event.payload.id === inner.taskId &&
+              event.payload.result === "inner-first" &&
+              event.payload.remoteChild?.snapshot?.workState === "working",
+          ),
+          Stream.runHead,
+        );
+      yield* finishLifecycleRun(b, childId, "outer-first", "completed", "partial", outer);
+      yield* directWork(b, childId, "outer-second");
+      const delayed = yield* observe(afterMonitor.cursor);
+      expect(delayed.snapshot.workState).toBe("waiting_for_children");
+      expect(delayed.result).toBeUndefined();
     }),
   ).pipe(Effect.provide(lifecycleServices)),
 );
