@@ -109,6 +109,7 @@ function derivePromachosFeedRunFacts(
             ordinal: item.ordinal,
             isActionItem: isRunActionTurnItem(item),
             isFailedSendToUser: isFailedSendToUserToolItem(item),
+            isDeferredFold: item.deferredWork !== undefined,
           });
         }
         break;

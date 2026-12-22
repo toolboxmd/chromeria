@@ -6,6 +6,7 @@ import {
   deriveAssistantReplyRunFacts,
   isExactNoReplyMarker,
   isFailedSendToUserToolItem,
+  isRunActionTurnItem,
   presentAssistantReply,
   presentCodeViewAssistantReply,
   type AssistantReplyPresentation,
@@ -498,6 +499,34 @@ describe("isFailedSendToUserToolItem", () => {
         status: "failed",
       }),
     ).toBe(false);
+  });
+});
+
+describe("isRunActionTurnItem", () => {
+  it("excludes non-action items, todo_list, workspace preparation commands, and failed send_to_user", () => {
+    expect(isRunActionTurnItem({ type: "user_message" })).toBe(false);
+    expect(isRunActionTurnItem({ type: "reasoning" })).toBe(false);
+    expect(isRunActionTurnItem({ type: "todo_list" })).toBe(false);
+    expect(isRunActionTurnItem({ type: "command_execution", input: "Preparing workspace" })).toBe(
+      false,
+    );
+    expect(
+      isRunActionTurnItem({
+        type: "dynamic_tool",
+        toolName: "mcp__t3-code__send_to_user",
+        status: "failed",
+      }),
+    ).toBe(false);
+    expect(isRunActionTurnItem({ type: "command_execution", input: "pnpm test" })).toBe(true);
+    expect(
+      isRunActionTurnItem({
+        type: "dynamic_tool",
+        toolName: "mcp__t3-code__delegate_task",
+        status: "completed",
+      }),
+    ).toBe(true);
+    expect(isRunActionTurnItem({ type: "subagent" })).toBe(true);
+    expect(isRunActionTurnItem({ type: "proposed_plan" })).toBe(true);
   });
 });
 

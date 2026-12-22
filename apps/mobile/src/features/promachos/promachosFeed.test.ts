@@ -607,6 +607,36 @@ describe("promachosFeedRows", () => {
           streaming: false,
         },
         {
+          ...baseItem(RunId.make("run-user-deferred"), 6, 6),
+          id: TurnItemId.make("u-user-deferred"),
+          type: "user_message",
+          createdBy: "user",
+          creationSource: "mobile",
+          messageId: MessageId.make("u-user-deferred"),
+          inputIntent: "turn_start",
+          text: "Do 200 steps",
+          attachments: [],
+        },
+        {
+          ...baseItem(RunId.make("run-user-deferred"), 7, 7),
+          id: TurnItemId.make("c-user-deferred"),
+          type: "command_execution",
+          input: "pnpm test",
+          deferredWork: {
+            itemCount: 160,
+            lastOrdinal: 170,
+            cursor: "cursor-1",
+          },
+        },
+        {
+          ...baseItem(RunId.make("run-user-deferred"), 171, 8),
+          id: TurnItemId.make("a-user-deferred"),
+          type: "assistant_message",
+          messageId: MessageId.make("a-user-deferred"),
+          text: "[[no-reply]]",
+          streaming: false,
+        },
+        {
           ...baseItem(failedSendRun, 4, 4),
           status: "failed",
           id: TurnItemId.make("t-failed-send"),
@@ -652,6 +682,7 @@ describe("promachosFeedRows", () => {
     expect(keptIds).toEqual([
       MessageId.make("a-cold"),
       MessageId.make("a-user"),
+      MessageId.make("a-user-deferred"),
       MessageId.make("a-failed-send"),
       MessageId.make("a-attach"),
     ]);

@@ -91,11 +91,9 @@ export function derivePromachosTimelineRunFacts(
           runId: item?.runId ?? null,
           itemId: projectedItem?.sourceItemId ?? item?.id ?? entry.id,
           ordinal: item?.ordinal,
-          isActionItem:
-            item !== undefined
-              ? isRunActionTurnItem(item)
-              : entry.entry.itemType !== "reasoning" && entry.entry.itemType !== "error",
+          isActionItem: item !== undefined && isRunActionTurnItem(item),
           isFailedSendToUser: item !== undefined && isFailedSendToUserToolItem(item),
+          isDeferredFold: item?.deferredWork !== undefined,
         });
         break;
       }
@@ -105,6 +103,7 @@ export function derivePromachosTimelineRunFacts(
           itemId: entry.projectedItem.sourceItemId,
           ordinal: entry.projectedItem.item.ordinal,
           isActionItem: isRunActionTurnItem(entry.projectedItem.item),
+          isDeferredFold: entry.projectedItem.item.deferredWork !== undefined,
         });
         break;
       case "html-render":
@@ -116,6 +115,11 @@ export function derivePromachosTimelineRunFacts(
         factEntries.push({ runId: entry.runId, itemId: entry.itemId, isActionItem: true });
         break;
       case "proposed-plan":
+        factEntries.push({
+          runId: entry.proposedPlan.runId,
+          itemId: entry.id,
+          isActionItem: true,
+        });
         break;
     }
   }
@@ -153,11 +157,9 @@ function deriveRunFactsFromTimelineRows(
             runId: item?.runId ?? null,
             itemId: projectedItem?.sourceItemId ?? item?.id ?? entry.id,
             ordinal: item?.ordinal,
-            isActionItem:
-              item !== undefined
-                ? isRunActionTurnItem(item)
-                : entry.itemType !== "reasoning" && entry.itemType !== "error",
+            isActionItem: item !== undefined && isRunActionTurnItem(item),
             isFailedSendToUser: item !== undefined && isFailedSendToUserToolItem(item),
+            isDeferredFold: item?.deferredWork !== undefined,
           });
         }
         break;
@@ -169,11 +171,9 @@ function deriveRunFactsFromTimelineRows(
             runId: item?.runId ?? null,
             itemId: projectedItem?.sourceItemId ?? item?.id ?? entry.id,
             ordinal: item?.ordinal,
-            isActionItem:
-              item !== undefined
-                ? isRunActionTurnItem(item)
-                : entry.itemType !== "reasoning" && entry.itemType !== "error",
+            isActionItem: item !== undefined && isRunActionTurnItem(item),
             isFailedSendToUser: item !== undefined && isFailedSendToUserToolItem(item),
+            isDeferredFold: item?.deferredWork !== undefined,
           });
         }
         break;
@@ -183,6 +183,14 @@ function deriveRunFactsFromTimelineRows(
           itemId: row.projectedItem.sourceItemId,
           ordinal: row.projectedItem.item.ordinal,
           isActionItem: isRunActionTurnItem(row.projectedItem.item),
+          isDeferredFold: row.projectedItem.item.deferredWork !== undefined,
+        });
+        break;
+      case "proposed-plan":
+        factEntries.push({
+          runId: row.proposedPlan.runId,
+          itemId: row.id,
+          isActionItem: true,
         });
         break;
       case "turn-fold":

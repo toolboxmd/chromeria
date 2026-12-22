@@ -8,7 +8,6 @@ import * as StreamClock from "../prism/streamClock.ts";
 import {
   isFailedSendToUserToolItem,
   isRunActionTurnItem,
-  NON_ACTION_TURN_ITEM_TYPES,
   trimAsciiWhitespace,
 } from "@t3tools/shared/noReply";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
@@ -2467,7 +2466,7 @@ export const layer: Layer.Layer<
               } else {
                 rootOtherActionItemIds.add(event.turnItem.id);
               }
-            } else if (!NON_ACTION_TURN_ITEM_TYPES.has(event.turnItem.type)) {
+            } else if (isRunActionTurnItem(event.turnItem)) {
               rootOtherActionItemIds.add(event.turnItem.id);
             }
           } else if (event.type === "plan.updated") {

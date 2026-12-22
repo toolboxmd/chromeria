@@ -285,11 +285,14 @@ export function isFailedSendToUserToolItem(item: {
   );
 }
 
+const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
+
 /** Turn item types that do not count as an agent action for quiet-turn or empty-response checks. */
 export const NON_ACTION_TURN_ITEM_TYPES: ReadonlySet<string> = new Set([
   "user_message",
   "assistant_message",
   "reasoning",
+  "todo_list",
   "checkpoint",
   "error",
   "system_notice",
@@ -300,14 +303,19 @@ export const NON_ACTION_TURN_ITEM_TYPES: ReadonlySet<string> = new Set([
   "handoff",
 ]);
 
-/** True when a projected turn item represents an agent action (tool, subagent, etc., excluding failed `send_to_user`). */
+/**
+ * True when a projected turn item represents an agent action (tool, subagent, proposed plan, etc.),
+ * excluding workspace preparation commands and failed `send_to_user` calls.
+ */
 export function isRunActionTurnItem(item: {
   readonly type: string;
   readonly toolName?: string | null | undefined;
   readonly status?: string | undefined;
   readonly output?: unknown;
+  readonly input?: unknown;
 }): boolean {
   if (NON_ACTION_TURN_ITEM_TYPES.has(item.type)) return false;
+  if (item.type === "command_execution" && item.input === WORKSPACE_PREPARATION_INPUT) return false;
   if (item.type === "dynamic_tool" && isFailedSendToUserToolItem(item)) return false;
   return true;
 }

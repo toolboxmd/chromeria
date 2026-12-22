@@ -158,6 +158,7 @@ export const loadReplyRunFactsFromSql = Effect.fn("ConversationPreview.loadReply
       if (
         row.type !== "user_message" &&
         row.type !== "dynamic_tool" &&
+        row.type !== "command_execution" &&
         row.type !== "assistant_message"
       ) {
         runsWithActionItem.add(row.run_id);
@@ -174,6 +175,10 @@ export const loadReplyRunFactsFromSql = Effect.fn("ConversationPreview.loadReply
           payload.idleCompaction === undefined
         ) {
           runsWithUser.add(row.run_id);
+        }
+      } else if (row.type === "command_execution") {
+        if (isRunActionTurnItem({ type: "command_execution", input: payload.input })) {
+          runsWithActionItem.add(row.run_id);
         }
       } else if (row.type === "dynamic_tool") {
         if (
