@@ -858,6 +858,44 @@ describe("ContextMD Stage 1 handoff", () => {
     ),
   );
 
+  it.effect("keeps the original clear floor when startup registration recovers later", () =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* stageCue("serve");
+        yield* h.sql`UPDATE orchestration_v2_projection_runs SET status='starting' WHERE run_id='run'`;
+        yield* h.sql`DELETE FROM orchestration_v2_projection_run_attempts WHERE attempt_id='attempt-current'`;
+        const { delivery, reply, now } = yield* h.moment(
+          "claude",
+          "current",
+          { hook_event_name: "SessionStart", source: "clear" },
+          false,
+        );
+        reply.afterReply?.run();
+        yield* TestClock.adjust(500);
+        yield* h.sql`INSERT INTO orchestration_v2_projection_run_attempts
+       (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_instance_id,provider_thread_id,provider_turn_id,status,payload_json)
+       VALUES ('attempt-current','thread','run',2,'root-current','fixture','fixture','shared','turn-current','running','{"nativeThreadId":"current"}')`;
+        yield* h.sql`UPDATE orchestration_v2_projection_runs SET status='running' WHERE run_id='run'`;
+        yield* h.service.nativeSessionRegistered({ nativeSessionId: "current", runId: "run" });
+        yield* h.moment("claude", "current", { hook_event_name: "Stop" }, false);
+        assert.equal(
+          h.service
+            .stage1!.index.db.prepare(
+              "SELECT clear_floor_ms FROM session_clear_floors WHERE session_id='current'",
+            )
+            .get()?.clear_floor_ms,
+          now * 1000,
+        );
+        assert.deepEqual(
+          h.db
+            .prepare("SELECT received_at FROM moments WHERE delivery=? AND status='ok'")
+            .get(delivery),
+          { received_at: now },
+        );
+      }).pipe(Effect.scoped),
+    ),
+  );
+
   it.effect("falls back to the legacy request and delivery on deck mismatch", () =>
     withNode(
       Effect.gen(function* () {

@@ -213,6 +213,7 @@ export class Stage1 {
       try {
         // Provision off the hook path. Keep the long-lived reader strictly read-only.
         using writer = new NodeSqlite.DatabaseSync(projection);
+        writer.exec("PRAGMA busy_timeout = 5000");
         prepareKnowledgeQueryIndexes(writer);
       } catch {
         process.emitWarning("ContextMD projection indexes unavailable");

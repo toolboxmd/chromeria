@@ -1360,6 +1360,7 @@ const make = Effect.gen(function* () {
         startup === undefined ? Effect.void : Deferred.succeed(startup.finished, undefined),
       );
       const startedAt = yield* nowSeconds;
+      const receivedAt = mode.type === "hook" ? startedAt : mode.receivedAt;
       const phaseClock = yield* Clock.Clock;
       let phase: MomentPhase = "authorization";
       let phaseStarted = phaseClock.monotonicTimeNanosUnsafe();
@@ -1386,7 +1387,7 @@ const make = Effect.gen(function* () {
               delivery: request.delivery ?? null,
               status,
               now,
-              startedAt,
+              startedAt: receivedAt,
               ...extra,
             });
           }),
@@ -1508,7 +1509,7 @@ const make = Effect.gen(function* () {
                 identity.kind === "session_start" &&
                 identity.source === "clear"
               ) {
-                stage1?.clear(harness, identity.session, yield* nowSeconds);
+                stage1?.clear(harness, identity.session, receivedAt);
               }
               if (startup !== undefined && join.type === "unjoined")
                 return {
@@ -1532,9 +1533,7 @@ const make = Effect.gen(function* () {
                 const position = stage.hooks.capture({
                   harness,
                   session: identity.session,
-                  arrival_ms: Math.round(
-                    (mode.type === "hook" ? startedAt : mode.receivedAt) * 1000,
-                  ),
+                  arrival_ms: Math.round(receivedAt * 1000),
                   epoch: state.currentEpoch(harness, identity.session),
                   ...(kind === "user_message"
                     ? { kind }
@@ -1809,7 +1808,7 @@ const make = Effect.gen(function* () {
         readOwner: owner,
         cue,
         now,
-        startedAt: mode.type === "hook" ? startedAt : mode.receivedAt,
+        startedAt: receivedAt,
         deliveryMode: mode.type,
       });
       startups.delete(delivery);
@@ -1820,7 +1819,7 @@ const make = Effect.gen(function* () {
           selection.moment.kind === "session_start" &&
           selection.moment.source === "clear"
         ) {
-          stage1.clear(harness, selection.moment.session, now);
+          stage1.clear(harness, selection.moment.session, receivedAt);
         }
       }
       if (reply.momentId !== undefined && handoff.cont)

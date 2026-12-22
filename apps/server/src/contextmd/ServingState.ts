@@ -1545,7 +1545,8 @@ export class ServingState {
       `INSERT INTO moments (received_at, harness, kind, session, thread_id, run_id, tool_use_id, epoch, holdout,
          status, reason, owners_json, cue_adapter, server_ms, delivery, cue_status, cue_ms, cue_wait_ms, cue_json, source)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      m.now,
+      // Restart seeds the clear floor from received_at, including recovered startups.
+      m.kind === "session_start" && m.source === "clear" ? m.startedAt : m.now,
       m.harness,
       m.kind ?? null,
       m.session ?? null,

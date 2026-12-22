@@ -101,6 +101,52 @@ function setup() {
   };
 }
 
+type Fixture = ReturnType<typeof setup>;
+
+function foreignCommands(
+  { db, add }: Fixture,
+  count: number,
+  { output = "", offset = 1, reuse = true } = {},
+) {
+  for (let i = 1; i <= count; i++) {
+    const id = "foreign" + i;
+    db.prepare(
+      `INSERT INTO ${attempts} VALUES ('thread',?,'r',?,'p',?,'completed','{"nativeThreadId":"other"}')`,
+    ).run(id, id, id);
+    db.prepare(`INSERT INTO ${turns} VALUES ('thread',?,?,'p','node','{}')`).run(id, id);
+    add(id, i + offset, "command_execution", {
+      turn: id,
+      body: { output, nativeItemRef: { nativeId: reuse ? "call" : id } },
+    });
+  }
+}
+
+function scheduledRuns({ db, add }: Fixture, count: number, offset = 0) {
+  db.exec(
+    `UPDATE ${runs} SET payload_json=json_set(payload_json,'$.ordinal',${count + 1}) WHERE run_id='r'`,
+  );
+  for (let i = 1; i <= count; i++) {
+    const id = "scheduled" + i;
+    db.prepare(`INSERT INTO ${runs} VALUES ('thread',?)`).run(
+      JSON.stringify({
+        id,
+        ordinal: i,
+        status: "completed",
+        freshContext: true,
+        userMessageId: id,
+      }),
+    );
+    db.prepare(
+      `INSERT INTO ${attempts} VALUES ('thread',?,?,'side','p',null,'completed','{"nativeThreadId":"side"}')`,
+    ).run(id, id);
+    add(id, offset + i, "user_message", {
+      run: id,
+      node: "side",
+      body: { inputIntent: "turn_start", scheduledTaskId: id },
+    });
+  }
+}
+
 describe("W4 hook snapshots", () => {
   it("binds the confirmed start, then consumes pre-submission steer requests even on missing or pending inputs", () => {
     using f = setup();
@@ -211,6 +257,89 @@ describe("W4 hook snapshots", () => {
     expect(q.capture(tool)).toMatchObject({ query_status: "no_current" });
     expect(q.build(snap).query_status).toBe("no_current");
   });
+  it.each(["reassigned message", "uncaptured turn"])(
+    "excludes a late %s identically with and without registration indexes",
+    (mutation) => {
+      for (const indexed of [false, true]) {
+        using f = setup();
+        const { db, q, add } = f;
+        foreignCommands(f, 1);
+        add("prompt", 3);
+        add("anchor", 6, "command_execution");
+        if (mutation === "reassigned message")
+          add("foreign", 4, "assistant_message", { turn: "foreign1" });
+        if (indexed) prepareKnowledgeQueryIndexes(db);
+        const snapshot = q.capture(tool);
+        expect(q.build(snapshot)).toEqual({ query_status: "ok", query: "prompt" });
+        if (mutation === "reassigned message") add("foreign", 4, "assistant_message");
+        else {
+          db.exec(`INSERT INTO ${attempts} VALUES ('thread','late','r','late','p','new','completed','{"nativeThreadId":"s"}');
+            INSERT INTO ${turns} VALUES ('thread','new','late','p','late','{}')`);
+          add("late", 4, "assistant_message", { turn: "new" });
+        }
+        expect(q.build(snapshot)).toEqual({ query_status: "partial", query: "prompt" });
+      }
+    },
+  );
+
+  it("finds the active anchor past 17 scheduled fresh runs", () => {
+    using f = setup();
+    scheduledRuns(f, 17);
+    f.add("prompt", 18);
+    f.add("anchor", 19, "command_execution");
+    prepareKnowledgeQueryIndexes(f.db);
+    const snap = f.q.capture(tool);
+    expect(snap).toMatchObject({ cutoff_source: "tool_item", c: { ref: "anchor" } });
+    expect(f.q.build(snap)).toEqual({ query_status: "ok", query: "prompt" });
+  });
+
+  it.each([true, false])("skips 17 foreign commands (active anchor: %s)", (anchored) => {
+    using f = setup();
+    f.add("prompt", 1);
+    foreignCommands(f, 17, { reuse: anchored });
+    if (anchored) f.add("anchor", 19, "command_execution");
+    prepareKnowledgeQueryIndexes(f.db);
+    const snap = f.q.capture(tool);
+    expect(snap).toMatchObject(
+      anchored
+        ? { cutoff_source: "tool_item", c: { ref: "anchor", ordinal: 19, ts_ms: 19 } }
+        : { cutoff_source: "arrival", c: { ref: null, ordinal: 2, ts_ms: hook.arrival_ms } },
+    );
+    expect(f.q.build(snap)).toEqual({ query_status: "ok", query: "prompt" });
+  });
+
+  if (process.env.CONTEXTMD_QUERY_BENCH)
+    it("bounds indexed registration with 2000 items including large foreign command outputs", () => {
+      using f = setup();
+      f.db.exec("BEGIN");
+      const text = "x".repeat(4096);
+      f.add("first", 1, "user_message", { text });
+      for (let i = 2; i <= 1968; i++) f.add("history" + i, i, "assistant_message", { text });
+      scheduledRuns(f, 15, 1968);
+      foreignCommands(f, 15, { output: "x".repeat(64 * 1024), offset: 1983 });
+      f.add("prompt", 1999);
+      f.add("anchor", 2000, "command_execution");
+      f.db.exec("COMMIT");
+      prepareKnowledgeQueryIndexes(f.db);
+      const hooks = new HookCapture(f.db, f.db);
+      for (let i = 0; i < 100; i++) hooks.capture(tool);
+      for (let run = 1; run <= 3; run++) {
+        const samples = Array.from({ length: 1000 }, () => {
+          performance.mark("registration");
+          const snapshot = hooks.capture(tool);
+          const duration = performance.measure("expanded capture", "registration").duration;
+          expect(snapshot).toMatchObject({
+            cutoff_source: "tool_item",
+            c: { ref: "anchor", ordinal: 2000 },
+          });
+          return duration;
+        }).sort((a, b) => a - b);
+        // oxlint-disable-next-line effecttsgo/global-console -- Opt-in benchmark reports timings, not payloads.
+        console.info({ run, p50Ms: samples[499], p99Ms: samples[989] });
+        expect(samples[989]).toBeLessThanOrEqual(1);
+      }
+    });
+
   it("bounds synchronous registration on a 2000-item projection without a tool anchor", () => {
     using f = setup();
     const { db, add } = f;
@@ -359,6 +488,7 @@ describe("W4 hook snapshots", () => {
     (kind) => {
       using f = setup();
       const { q, add } = f;
+      if (kind === "pre_tool") prepareKnowledgeQueryIndexes(f.db);
       const capture = () => q.capture({ ...tool, kind });
       add("prompt", 1);
       expect(capture()).toMatchObject({
