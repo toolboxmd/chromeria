@@ -825,6 +825,8 @@ const make = Effect.gen(function* () {
                 s.run_id IS NOT NULL AS settled,
                 MAX(t.sequence) FILTER (WHERE s.run_id IS NOT NULL) OVER () AS settled_through
               FROM transitions t LEFT JOIN peer_task_settlements s ON s.run_id=t.run_id
+                AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
+                  WHERE r.run_id=s.run_id AND r.status=t.status)
               WHERE t.sequence>${operation.after} AND t.status IN ('completed','failed','cancelled','interrupted')
                 AND (t.previous_status IS NULL OR t.previous_status<>t.status)
               ORDER BY t.sequence LIMIT 32`;
