@@ -4600,6 +4600,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     reason: Schema.optional(Schema.String),
+    stoppedBy: Schema.optional(OrchestrationV2ThreadReference),
     stopDelegatedTasks: Schema.optional(Schema.Boolean),
     forkRetirementStop: Schema.Struct({
       ancestorThreadId: ThreadId,

@@ -136,6 +136,7 @@ const makeTestLayer = (baseDir: string) => {
   const layerVoiceStore = PromachosVoiceStore.layer.pipe(Layer.provide(layerDb));
   const layerContextHandoff = ContextHandoffService.layer.pipe(
     Layer.provide(Layer.mergeAll(IdAllocator.layer, layerProjectionStore, layerVoiceStore)),
+    Layer.provide(layerConfig),
   );
   const layerRunExecution = RunExecutionService.layer.pipe(
     Layer.provide(layerDelegateLaunchesTest),
@@ -753,6 +754,7 @@ describe("Promachos voice cross-provider appContext continuity (#1224)", () => {
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
                 renameSession: () => Effect.void,
+                hasListeningServer: Effect.succeed(false),
                 backgroundTasks: () => Effect.succeed(false),
                 mcpServerStatus: Effect.succeed([]),
                 readMcpResource: () => Effect.die("unused"),
@@ -1108,6 +1110,7 @@ describe("Promachos voice cross-provider appContext continuity (#1224)", () => {
         const layerVoiceStore = PromachosVoiceStore.layer.pipe(Layer.provide(layerDb));
         const layerContextHandoff = ContextHandoffService.layer.pipe(
           Layer.provide(Layer.mergeAll(IdAllocator.layer, layerProjectionStore, layerVoiceStore)),
+          Layer.provide(layerConfig),
         );
         const layerRunExecution = RunExecutionService.layer.pipe(
           Layer.provide(layerDelegateLaunchesTest),
@@ -1803,6 +1806,11 @@ describe("Promachos voice cross-provider appContext continuity (#1224)", () => {
           Layer.provide(
             Layer.mergeAll(IdAllocator.layer, layerProjectionStore, layerCountingVoice),
           ),
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-voice-handoff-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
         );
         const layerAll = Layer.mergeAll(
           layerDb,
@@ -1960,6 +1968,11 @@ describe("Promachos voice cross-provider appContext continuity (#1224)", () => {
         const layerHandoff = ContextHandoffService.layer.pipe(
           Layer.provide(
             Layer.mergeAll(IdAllocator.layer, layerProjectionStore, layerCountingVoice),
+          ),
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-voice-handoff-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
           ),
         );
         const layerAll = Layer.mergeAll(

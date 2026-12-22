@@ -2804,12 +2804,7 @@
   "db1c267a8ced14b6": ["retirée par ", ["by"]],
   "7ac83c5d3de4625e": [["names"], " et ", ["count"], " de plus"],
   "2b2b26d531b9208f": [["count"], " en parallèle"],
-  "fcec2af28d2309e2": [
-    [
-      "count"
-    ],
-    " à traiter"
-  ],
+  "fcec2af28d2309e2": [["count"], " à traiter"],
   "68bbd009a6d1b2d9": "Arrêtée",
   "e7306bac986e531e": "Ignorée",
   "381cb077d77f652c": "Annulée",
@@ -3203,11 +3198,6 @@
   "bfb70041503745f6": ["Le filtre ", ["number"], " a besoin d’un chemin sous body, headers ou query."],
   "997200b2ed842ff1": ["Le filtre ", ["number"], " a besoin d’un chemin sous body, headers ou query, et d’au moins une valeur."],
   "448bc0ed8f61f0f1": ["Le filtre ", ["number"], " a besoin d’un chemin sous body, headers ou query, et d’une valeur."],
-  "56bee13ecd65205d": "Stocké de façon sécurisée, jamais montré à l’agent",
-  "ae5217891f33d8de": "Accès agent 24 h",
-  "e2e8254c030c566c": "Masqué pour l’agent",
-  "8e204ff0a93b163a": "Hors de la discussion, dans un fichier privé que les commandes de cet agent peuvent lire pendant 24 heures",
-  "a378af4be3c2c500": "Hors de la discussion, dans des fichiers privés que les commandes de cet agent peuvent lire pendant 24 heures",
   "a5d0450a81e31cfa": "Collez le secret",
   "2006d0a0a9f8ebcb": "Nom",
   "8952c7b5414527c2": "Ajouter au message",
@@ -3278,10 +3268,6 @@
   "2b06b17fd9b66a11": [["count", "plural", { "one": ["Tentative de suppression de ", ["count"], " projet"], "other": ["Tentative de suppression de ", ["count"], " projets"] }]],
   "c04f14e1b85eb47f": [["count", "plural", { "one": [["count"], " dépôt cloné"], "other": [["count"], " dépôts clonés"] }]],
   "670a4947fb72afcb": [["count", "plural", { "one": ["Tentative de clonage de ", ["count"], " dépôt"], "other": ["Tentative de clonage de ", ["count"], " dépôts"] }]],
-  "1b6f7ac074eab833": [["count", "plural", { "one": ["Association demandée pour ", ["count"], " environnement"], "other": ["Association demandée pour ", ["count"], " environnements"] }]],
-  "b47f9ea4d37a84da": [["count", "plural", { "one": ["Tentative de demande d’association pour ", ["count"], " environnement"], "other": ["Tentative de demande d’association pour ", ["count"], " environnements"] }]],
-  "89170f30e5543893": [["count", "plural", { "one": [["count"], " environnement associé oublié"], "other": [["count"], " environnements associés oubliés"] }]],
-  "cf51cb7aa9346a80": [["count", "plural", { "one": ["Tentative d’oubli de ", ["count"], " environnement associé"], "other": ["Tentative d’oubli de ", ["count"], " environnements associés"] }]],
   "be312db081b4428f": [["count", "plural", { "one": [["count"], " envoi de pièce jointe préparé"], "other": [["count"], " envois de pièces jointes préparés"] }]],
   "643f82a656804ba7": [["count", "plural", { "one": ["Tentative de préparation de ", ["count"], " envoi de pièce jointe"], "other": ["Tentative de préparation de ", ["count"], " envois de pièces jointes"] }]],
   "c6287747d6866166": [["count", "plural", { "one": [["count"], " pièce jointe en attente abandonnée"], "other": [["count"], " pièces jointes en attente abandonnées"] }]],
@@ -4035,12 +4021,7 @@
   "7d58eea9b7b3617b": "Impossible de synchroniser les données de l’environnement.",
   "1f18ce565b54190e": [["count", "plural", { "one": [["count"], " sous-agent lancé"], "other": [["count"], " sous-agents lancés"] }]],
   "8dcc303435fdb484": [["count", "plural", { "one": [["count"], " sous-agent exécuté"], "other": [["count"], " sous-agents exécutés"] }]],
-  "a70213a92747bc79": [
-    [
-      "count"
-    ],
-    " à traiter"
-  ],
+  "a70213a92747bc79": [["count"], " à traiter"],
   "5cd31e4a180d5252": [["count"], " terminé(s)"],
   "b68af0dcf56ec1c2": [["count"], " en échec"],
   "6b5f4968cdc321b8": [["count"], " arrêté(s)"],
@@ -6535,7 +6516,6 @@
   "831c6136a8c83755": "L’heure suit le fuseau horaire de l’environnement, qui peut différer de celui de votre téléphone.",
   "377aa4ea24aa0c3b": "Enregistrez la tâche pour obtenir son URL de webhook.",
   "b10990191d5d5b76": "Vérification de signature configurée sur bureau/web.",
-  "adae883fd7189da7": "Chargement des tâches…",
   "3c2bc9e956ca3e16": ["La dernière exécution a échoué : ", { "i": 1, "v": "v" }],
   "a36c546f930bd744": "Partir d’un exemple",
   "9a37cdfacc43fef7": [["subtitle"], " ", ["reason"]],
@@ -7701,491 +7681,61 @@
   "c255509bfb4c05d7": "jeu.",
   "2c95dc28f3f82418": "ven.",
   "d26da2d0430a200f": "sam.",
-  "c7d9bd3497e6f99e": [
-    [
-      "time"
-    ],
-    " (",
-    [
-      "offset"
-    ],
-    " min)"
-  ],
-  "da84d6f85d459480": [
-    "Une fois à ",
-    [
-      "time"
-    ]
-  ],
-  "4349a054e7c4e42e": [
-    "Chaque mois le ",
-    [
-      "days"
-    ]
-  ],
+  "c7d9bd3497e6f99e": [["time"], " (", ["offset"], " min)"],
+  "da84d6f85d459480": ["Une fois à ", ["time"]],
+  "4349a054e7c4e42e": ["Chaque mois le ", ["days"]],
   "8796ff4d35459d6c": "le dernier jour",
-  "249d073ff44c6c7a": [
-    "jour ",
-    [
-      "day"
-    ]
-  ],
+  "249d073ff44c6c7a": ["jour ", ["day"]],
   "1eeba735e3587313": "Tous les jours",
-  "a9a62659cff838f4": [
-    [
-      "days"
-    ],
-    " à ",
-    [
-      "times"
-    ],
-    " (",
-    [
-      "timeZone"
-    ],
-    ")"
-  ],
+  "a9a62659cff838f4": [["days"], " à ", ["times"], " (", ["timeZone"], ")"],
   "5f240d592d34edfa": "En cours jusqu’à ce que sa vérification réussisse",
   "e560648253716699": "Nouvelles tentatives jusqu’à ce que sa vérification réussisse",
   "2558cae2d07fb74d": "En attente de la réinitialisation d’une limite d’utilisation",
   "4b4347a583a51a97": "Requiert votre attention",
   "a88f1290cb051331": "Vérification réussie",
-  "dc87f14961bc2689": [
-    "Vérification du résultat v",
-    [
-      "version"
-    ]
-  ],
+  "dc87f14961bc2689": ["Vérification du résultat v", ["version"]],
   "5c70d6a6f842b6e5": "pas encore exécutée",
   "502eda348d4841c9": "importée depuis Chromeria v1, non reprise",
   "401e76b99696a734": "dernière vérification échouée",
   "20bfd4407711b2a7": "dernière vérification réussie",
-  "6f6abf3dea799fe2": [
-    "Commande shell : ",
-    [
-      "command"
-    ]
-  ],
+  "6f6abf3dea799fe2": ["Commande shell : ", ["command"]],
   "cc7f1a99da106855": "dernière exécution importée depuis Chromeria v1",
   "6c4b13fba7b004a7": "en cours",
   "6f11319f1656a49b": "réussie",
   "364f3f03ad04095b": "délai dépassé",
   "04449ba72e17913d": "échouée",
-  "8a5642d5b34f3365": [
-    "terminée avec le code ",
-    [
-      "code"
-    ]
-  ],
+  "8a5642d5b34f3365": ["terminée avec le code ", ["code"]],
   "3818d6407d16a7f9": "Hors du chat",
   "ad57ad64e6a2e390": "Envoyé en privé à l’agent, jamais affiché dans la discussion",
-  "1052a313821d35e5": [
-    "Envoyé en privé à ",
-    [
-      "environment"
-    ],
-    " pour le projet ",
-    [
-      "projectId"
-    ],
-    ", jamais affiché dans la discussion"
-  ],
-  "a8d48f40628058c2": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          [
-            "count"
-          ],
-          " file d’attente suspendue reprise"
-        ],
-        "other": [
-          [
-            "count"
-          ],
-          " files d’attente suspendues reprises"
-        ]
-      }
-    ]
-  ],
-  "c18fe54252b95998": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          "Tentative de reprise de ",
-          [
-            "count"
-          ],
-          " file d’attente suspendue"
-        ],
-        "other": [
-          "Tentative de reprise de ",
-          [
-            "count"
-          ],
-          " files d’attente suspendues"
-        ]
-      }
-    ]
-  ],
-  "d0f9ac7c6a72b2d8": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          [
-            "count"
-          ],
-          " demande de question en attente ignorée"
-        ],
-        "other": [
-          [
-            "count"
-          ],
-          " demandes de question en attente ignorées"
-        ]
-      }
-    ]
-  ],
-  "390199f8e802efce": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          "Tentative d’ignorer ",
-          [
-            "count"
-          ],
-          " demande de question en attente"
-        ],
-        "other": [
-          "Tentative d’ignorer ",
-          [
-            "count"
-          ],
-          " demandes de question en attente"
-        ]
-      }
-    ]
-  ],
-  "b8821170b086508e": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          [
-            "count"
-          ],
-          " environnement associé"
-        ],
-        "other": [
-          [
-            "count"
-          ],
-          " environnements associés"
-        ]
-      }
-    ]
-  ],
-  "310d8fced198cfc3": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          "Tentative d’association de ",
-          [
-            "count"
-          ],
-          " environnement"
-        ],
-        "other": [
-          "Tentative d’association de ",
-          [
-            "count"
-          ],
-          " environnements"
-        ]
-      }
-    ]
-  ],
-  "a21901c7663a2649": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          [
-            "count"
-          ],
-          " environnement dissocié"
-        ],
-        "other": [
-          [
-            "count"
-          ],
-          " environnements dissociés"
-        ]
-      }
-    ]
-  ],
-  "e96dff6c06426c46": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          "Tentative de dissociation de ",
-          [
-            "count"
-          ],
-          " environnement"
-        ],
-        "other": [
-          "Tentative de dissociation de ",
-          [
-            "count"
-          ],
-          " environnements"
-        ]
-      }
-    ]
-  ],
-  "52a90eba336ff2f1": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          "Prise en charge du transfert de pièces jointes vérifiée ",
-          [
-            "count"
-          ],
-          " fois"
-        ],
-        "other": [
-          "Prise en charge du transfert de pièces jointes vérifiée ",
-          [
-            "count"
-          ],
-          " fois"
-        ]
-      }
-    ]
-  ],
-  "879f004dea51a717": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          "Tentative de vérifier la prise en charge du transfert de pièces jointes ",
-          [
-            "count"
-          ],
-          " fois"
-        ],
-        "other": [
-          "Tentative de vérifier la prise en charge du transfert de pièces jointes ",
-          [
-            "count"
-          ],
-          " fois"
-        ]
-      }
-    ]
-  ],
-  "b0482b98af3a6e5e": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          [
-            "count"
-          ],
-          " envoi de pièce jointe inspecté"
-        ],
-        "other": [
-          [
-            "count"
-          ],
-          " envois de pièces jointes inspectés"
-        ]
-      }
-    ]
-  ],
-  "c24a9645a784a5a3": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          "Tentative d’inspection de ",
-          [
-            "count"
-          ],
-          " envoi de pièce jointe"
-        ],
-        "other": [
-          "Tentative d’inspection de ",
-          [
-            "count"
-          ],
-          " envois de pièces jointes"
-        ]
-      }
-    ]
-  ],
-  "67d8c9057a757e99": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          "Récupération de ",
-          [
-            "count"
-          ],
-          " pièce jointe enregistrée"
-        ],
-        "other": [
-          "Récupération de ",
-          [
-            "count"
-          ],
-          " pièces jointes enregistrée"
-        ]
-      }
-    ]
-  ],
-  "cd4ed8f3279fc98e": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          "Tentative de récupération de ",
-          [
-            "count"
-          ],
-          " pièce jointe"
-        ],
-        "other": [
-          "Tentative de récupération de ",
-          [
-            "count"
-          ],
-          " pièces jointes"
-        ]
-      }
-    ]
-  ],
+  "1052a313821d35e5": ["Envoyé en privé à ", ["environment"], " pour le projet ", ["projectId"], ", jamais affiché dans la discussion"],
+  "a8d48f40628058c2": [["count", "plural", { "one": [["count"], " file d’attente suspendue reprise"], "other": [["count"], " files d’attente suspendues reprises"] }]],
+  "c18fe54252b95998": [["count", "plural", { "one": ["Tentative de reprise de ", ["count"], " file d’attente suspendue"], "other": ["Tentative de reprise de ", ["count"], " files d’attente suspendues"] }]],
+  "d0f9ac7c6a72b2d8": [["count", "plural", { "one": [["count"], " demande de question en attente ignorée"], "other": [["count"], " demandes de question en attente ignorées"] }]],
+  "390199f8e802efce": [["count", "plural", { "one": ["Tentative d’ignorer ", ["count"], " demande de question en attente"], "other": ["Tentative d’ignorer ", ["count"], " demandes de question en attente"] }]],
+  "b8821170b086508e": [["count", "plural", { "one": [["count"], " environnement associé"], "other": [["count"], " environnements associés"] }]],
+  "310d8fced198cfc3": [["count", "plural", { "one": ["Tentative d’association de ", ["count"], " environnement"], "other": ["Tentative d’association de ", ["count"], " environnements"] }]],
+  "a21901c7663a2649": [["count", "plural", { "one": [["count"], " environnement dissocié"], "other": [["count"], " environnements dissociés"] }]],
+  "e96dff6c06426c46": [["count", "plural", { "one": ["Tentative de dissociation de ", ["count"], " environnement"], "other": ["Tentative de dissociation de ", ["count"], " environnements"] }]],
+  "52a90eba336ff2f1": [["count", "plural", { "one": ["Prise en charge du transfert de pièces jointes vérifiée ", ["count"], " fois"], "other": ["Prise en charge du transfert de pièces jointes vérifiée ", ["count"], " fois"] }]],
+  "879f004dea51a717": [["count", "plural", { "one": ["Tentative de vérifier la prise en charge du transfert de pièces jointes ", ["count"], " fois"], "other": ["Tentative de vérifier la prise en charge du transfert de pièces jointes ", ["count"], " fois"] }]],
+  "b0482b98af3a6e5e": [["count", "plural", { "one": [["count"], " envoi de pièce jointe inspecté"], "other": [["count"], " envois de pièces jointes inspectés"] }]],
+  "c24a9645a784a5a3": [["count", "plural", { "one": ["Tentative d’inspection de ", ["count"], " envoi de pièce jointe"], "other": ["Tentative d’inspection de ", ["count"], " envois de pièces jointes"] }]],
+  "67d8c9057a757e99": [["count", "plural", { "one": ["Récupération de ", ["count"], " pièce jointe enregistrée"], "other": ["Récupération de ", ["count"], " pièces jointes enregistrée"] }]],
+  "cd4ed8f3279fc98e": [["count", "plural", { "one": ["Tentative de récupération de ", ["count"], " pièce jointe"], "other": ["Tentative de récupération de ", ["count"], " pièces jointes"] }]],
   "9936d8d7e11f3eec": "Seul Claude conserve son cache de prompt pendant une heure, un ping n'aiderait donc pas.",
   "8d21fc07b83a037f": "Arrêté à la limite d'utilisation du fournisseur.",
   "bb31bd1def5f89c2": "Arrêté car le fil a été archivé.",
   "37f9396686fc356c": "Arrêté car le fil a été classé.",
   "a6a63db4e15c66be": "Arrêté car le fournisseur de ce fil ne conserve pas de cache d'une heure.",
-  "af9bf90769034971": [
-    "Arrêté après ",
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          [
-            "count"
-          ],
-          " heure"
-        ],
-        "other": [
-          [
-            "count"
-          ],
-          " heures"
-        ]
-      }
-    ],
-    " sans message de votre part."
-  ],
-  "6243b3c2d49d8a18": [
-    "Aucun ping prévu. S'arrête de lui-même à ",
-    [
-      "stops"
-    ],
-    "."
-  ],
-  "a2ccbe10ac7aee66": [
-    "Prochain ping à ",
-    [
-      "next"
-    ],
-    ". S'arrête de lui-même à ",
-    [
-      "stops"
-    ],
-    "."
-  ],
-  "f98dddcc00f58823": [
-    "Gardé au chaud, ",
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          [
-            "count"
-          ],
-          " ping"
-        ],
-        "other": [
-          [
-            "count"
-          ],
-          " pings"
-        ]
-      }
-    ]
-  ],
+  "af9bf90769034971": ["Arrêté après ", ["count", "plural", { "one": [["count"], " heure"], "other": [["count"], " heures"] }], " sans message de votre part."],
+  "6243b3c2d49d8a18": ["Aucun ping prévu. S'arrête de lui-même à ", ["stops"], "."],
+  "a2ccbe10ac7aee66": ["Prochain ping à ", ["next"], ". S'arrête de lui-même à ", ["stops"], "."],
+  "f98dddcc00f58823": ["Gardé au chaud, ", ["count", "plural", { "one": [["count"], " ping"], "other": [["count"], " pings"] }]],
   "b46534ff38a29a33": "En pause : cette instance de fournisseur est indisponible.",
   "6f63bffc922c1710": "En pause : la limite Wight est de 0 %.",
   "d32f53eb488022c7": "Ce fournisseur ne signale aucune fenêtre d’utilisation, la limite Wight ne peut donc pas être appliquée.",
-  "ddf8662733b735d9": [
-    "En pause : ",
-    [
-      "label"
-    ],
-    " à ",
-    [
-      "used"
-    ],
-    " %, limite ",
-    [
-      "limit"
-    ],
-    " %."
-  ],
-  "6ede4989d02702f0": [
-    [
-      "label"
-    ],
-    " à ",
-    [
-      "used"
-    ],
-    " %, limite ",
-    [
-      "limit"
-    ],
-    " %."
-  ],
+  "ddf8662733b735d9": ["En pause : ", ["label"], " à ", ["used"], " %, limite ", ["limit"], " %."],
+  "6ede4989d02702f0": [["label"], " à ", ["used"], " %, limite ", ["limit"], " %."],
   "e8efec9ca9a740ae": "En attente : le fil est archivé.",
   "b9a03aaae3b213ff": "En attente d’une réponse à sa question.",
   "1074205d29065b17": "En attente d’une approbation.",
@@ -8206,90 +7756,25 @@
   "0ca32ef9adc07132": "question fermée",
   "383951becdb0917e": "question traitée",
   "7a9216608d41b419": "a posé une question",
-  "a308a87b27180ee4": [
-    [
-      "machine"
-    ],
-    " : débloqué."
-  ],
-  "5b827bf1f3a3dd90": [
-    [
-      "machine"
-    ],
-    " : affiche encore une fenêtre d’utilisation épuisée."
-  ],
-  "53d08194ee445c4b": [
-    [
-      "machine"
-    ],
-    " : l’utilisation n’a pas pu être lue, son ancienne fenêtre épuisée le bloque donc toujours."
-  ],
-  "e7a989e1b92a70c4": [
-    [
-      "machine"
-    ],
-    " : pas de réponse en 10 secondes ; s’il a reçu l’appel, il efface ses échecs de limite enregistrés."
-  ],
-  "9d02b5366e54b504": [
-    [
-      "machine"
-    ],
-    " : non joint, son ancien blocage reste en place."
-  ],
-  "f353176f519e6758": [
-    "Arrêté car Chromeria a redémarré. Continuation lancée (exécution ",
-    [
-      "run"
-    ],
-    ", ",
-    [
-      "status"
-    ],
-    ")."
-  ],
+  "a308a87b27180ee4": [["machine"], " : débloqué."],
+  "5b827bf1f3a3dd90": [["machine"], " : affiche encore une fenêtre d’utilisation épuisée."],
+  "53d08194ee445c4b": [["machine"], " : l’utilisation n’a pas pu être lue, son ancienne fenêtre épuisée le bloque donc toujours."],
+  "e7a989e1b92a70c4": [["machine"], " : pas de réponse en 10 secondes ; s’il a reçu l’appel, il efface ses échecs de limite enregistrés."],
+  "9d02b5366e54b504": [["machine"], " : non joint, son ancien blocage reste en place."],
+  "f353176f519e6758": ["Arrêté car Chromeria a redémarré. Continuation lancée (exécution ", ["run"], ", ", ["status"], ")."],
   "07a634c85655a007": "Arrêté car Chromeria a redémarré. Continuation en attente.",
-  "b86ae1078ba017a9": [
-    "Arrêté car Chromeria a redémarré. Continuation refusée. ",
-    [
-      "reason"
-    ]
-  ],
+  "b86ae1078ba017a9": ["Arrêté car Chromeria a redémarré. Continuation refusée. ", ["reason"]],
   "35e1ed1118de8086": "Arrêté par un redémarrage",
-  "357e12a1c75e47a0": [
-    "Enregistrement ",
-    [
-      "time"
-    ]
-  ],
+  "357e12a1c75e47a0": ["Enregistrement ", ["time"]],
   "0b232608131cc08f": "En attente d’approbation",
   "6310c1ab1a2e49df": "En attente de saisie",
   "503d5edee12f543d": "Actif en arrière-plan",
   "37053f1e25f21326": "Promachos",
-  "aa4f6eaad0458d4d": [
-    [
-      "product"
-    ],
-    ", fils"
-  ],
-  "b745f9678e285611": [
-    "Navigateur ",
-    [
-      "number"
-    ]
-  ],
+  "aa4f6eaad0458d4d": [["product"], ", fils"],
+  "b745f9678e285611": ["Navigateur ", ["number"]],
   "3f8d32a9ca8d277f": "Saisie du navigateur refusée",
-  "087921fb54ea7b74": [
-    [
-      "site"
-    ],
-    " demande une vérification humaine. Les agents n’agissent plus sur ce site. Prenez le contrôle, passez la vérification, rendez le contrôle, puis dites à l’agent de continuer."
-  ],
-  "cc6efb11ab2bca8a": [
-    [
-      "site"
-    ],
-    " a bloqué ce navigateur. Les agents n’agissent plus sur ce site."
-  ],
+  "087921fb54ea7b74": [["site"], " demande une vérification humaine. Les agents n’agissent plus sur ce site. Prenez le contrôle, passez la vérification, rendez le contrôle, puis dites à l’agent de continuer."],
+  "cc6efb11ab2bca8a": [["site"], " a bloqué ce navigateur. Les agents n’agissent plus sur ce site."],
   "49b53f5c000734c0": "Ouvrir l’onglet",
   "1c3ef775d2b39064": "Terminé",
   "96de1a4dcb8d3c15": "Lever la suspension",
@@ -8311,29 +7796,7 @@
   "d595766bd4d88686": "Un problème est survenu",
   "f147c1b015a12694": "Limite d’utilisation atteinte",
   "76ac8af2289f3b4b": "A répondu",
-  "ef188546dfb4fa02": [
-    "Vous : ",
-    [
-      "text"
-    ]
-  ],
-  "824dd14181e579d4": "Ressources existantes de l’environnement",
-  "f271a76f0131e708": "Inclut d’autres fils, dans les limites des permissions d’exécution du lien.",
-  "efdc6cee7c791295": "Déléguer plus loin",
-  "6df55b7a396d0b7e": "Accès au navigateur",
-  "400a5c64f26c5d14": "Accès aux appareils",
-  "b1bedcb39e157eb7": "Partager les connexions du navigateur",
-  "b06688225266a499": "Utiliser le coffre d’identifiants",
-  "e8360a9baa9776af": "Impossible d’enregistrer les permissions du lien",
-  "d4d1345fae9b5bc4": [
-    "Environnement associé : ",
-    [
-      "label"
-    ]
-  ],
-  "ea28ff1ee90cf590": "Le nouveau travail utilise ces permissions. Le travail existant conserve son plafond d’origine. Retirer une permission limite aussi le travail existant.",
-  "9f4d4caf4fa1888e": "Toutes les permissions ci-dessous.",
-  "e4a86cae6d1fd437": "Avancé",
+  "ef188546dfb4fa02": ["Vous : ", ["text"]],
   "76888f7a1964b471": "Impossible d’enregistrer les paramètres vocaux de Promachos",
   "006e46c4da0cdfe1": "Impossible de mettre à jour la clé API Gemini",
   "3d3ef0d85c2cb333": "Appels vocaux Promachos",
@@ -8365,15 +7828,7 @@
   "7777229329a92acb": "Couper le microphone",
   "c6a74ecafe09ae0e": "Paramètres d’appel vocal",
   "4c3eae2b3ccbd8c0": "Terminer l’appel vocal",
-  "1be0fdaa51ac2aff": [
-    [
-      "phase"
-    ],
-    ", ",
-    [
-      "duration"
-    ]
-  ],
+  "1be0fdaa51ac2aff": [["phase"], ", ", ["duration"]],
   "94261e1d654b1b98": "Agrandir l’appel vocal",
   "610faa5a33d608d7": "Discussion vocale",
   "0098bbfe48d8b5b0": "Fermer la transcription",
@@ -8409,23 +7864,8 @@
   "cf06c96c7cb99efb": "Relecteur",
   "fa1508cc31f229d6": "Juge",
   "5ef98c7efcbb39c1": "Promachos",
-  "056b5ce06386d98b": [
-    "Prism · ",
-    [
-      "role"
-    ]
-  ],
-  "7ec0be74c1f37187": [
-    "Prism · ",
-    [
-      "role"
-    ],
-    " (",
-    [
-      "lane"
-    ],
-    ")"
-  ],
+  "056b5ce06386d98b": ["Prism · ", ["role"]],
+  "7ec0be74c1f37187": ["Prism · ", ["role"], " (", ["lane"], ")"],
   "6a0657b7b597bb93": "Rôle Prism non enregistré",
   "5f70414139e892f2": "Cet environnement exécute une ancienne version de Chromeria : la tâche utilise donc un modèle fixe. Mettez-le à jour pour exécuter les tâches via Prism.",
   "7bc652fc5773882e": "Modèle fixe",
@@ -8503,6 +7943,7 @@
   "99fa02dff9a66a37": "Exécutable sur cet environnement. Pour les agents du registre, il remplace l’exécutable de la distribution tout en conservant ses arguments et son environnement.",
   "1bcc50cc8d8214f3": "ID facultatif de la méthode d’authentification ACP. Par défaut, la première méthode gérée par l’agent est sélectionnée.",
   "cea6169a06d7fac8": "Chemin du binaire fx. Toutes les instances fx de cette machine partagent sa connexion fx.",
+  "402ea76cc48ce536": "Chemin du binaire de la CLI Grok.",
   "49c842ce00271970": "Chemin du binaire de la CLI Kiro.",
   "8c50f508a32ef536": "Chemin du binaire Muse Code sur cet environnement. Connectez-vous avec muse login sur cet hôte.",
   "55c5e772a15a272b": "Chemin du binaire OpenCode.",
@@ -8526,69 +7967,16 @@
   "a88a5f313dac798f": "Enregistrée",
   "d7b9d45696f8019c": "Modèle Live",
   "912df5cdde6ac28b": "Voix",
-  "40668f70cc45fe5e": [
-    "Enregistrée de manière chiffrée sur ",
-    [
-      "environment"
-    ],
-    ". Utilisée uniquement pour les appels vocaux en temps réel Promachos."
-  ],
+  "40668f70cc45fe5e": ["Enregistrée de manière chiffrée sur ", ["environment"], ". Utilisée uniquement pour les appels vocaux en temps réel Promachos."],
   "dbdc6724e0998dd7": "Supprimer la clé API",
   "7ec61aeccd6c86db": "Supprimer la clé API Gemini ?",
-  "f4adeaafa7e2e9e9": [
-    "Les appels vocaux Promachos sur ",
-    [
-      "environment"
-    ],
-    " seront désactivés jusqu’à l’ajout d’une nouvelle clé."
-  ],
-  "e369d10249c12bfa": [
-    "Par défaut : ",
-    [
-      "model"
-    ],
-    "."
-  ],
+  "f4adeaafa7e2e9e9": ["Les appels vocaux Promachos sur ", ["environment"], " seront désactivés jusqu’à l’ajout d’une nouvelle clé."],
+  "e369d10249c12bfa": ["Par défaut : ", ["model"], "."],
   "32ffeda7cce1455f": "Enregistrer le modèle",
   "ef4fb187f345271b": "Demandez à un administrateur de l’environnement de modifier les paramètres d’appel vocal Promachos.",
-  "d28b71d9048e6403": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          [
-            "count"
-          ],
-          " exécution"
-        ],
-        "other": [
-          [
-            "count"
-          ],
-          " exécutions"
-        ]
-      }
-    ],
-    ", ",
-    [
-      "open"
-    ],
-    " à traiter"
-  ],
-  "dd0823cd73ea9d27": [
-    "Exécutions (",
-    [
-      "count"
-    ],
-    ")"
-  ],
-  "e5f76837b933953c": [
-    [
-      "count"
-    ],
-    " à traiter"
-  ],
+  "d28b71d9048e6403": [["count", "plural", { "one": [["count"], " exécution"], "other": [["count"], " exécutions"] }], ", ", ["open"], " à traiter"],
+  "dd0823cd73ea9d27": ["Exécutions (", ["count"], ")"],
+  "e5f76837b933953c": [["count"], " à traiter"],
   "fc52382a95ac165d": "En cours",
   "3151fa577f0a6433": "Échec",
   "26448c97b41804d9": "Ouvert · à traiter",
@@ -8600,57 +7988,15 @@
   "aee719b21f1876f2": "À venir",
   "fae34cfaadc863b9": "Récurrentes",
   "e6bf2f650dc6ecc0": "Historique",
-  "bc2ccd706d8cc3de": [
-    [
-      "count"
-    ],
-    " · ",
-    [
-      "failed"
-    ],
-    " en échec"
-  ],
+  "bc2ccd706d8cc3de": [["count"], " · ", ["failed"], " en échec"],
   "65636e98ee8cbf5e": "Tâche de commande shell",
   "05e4510c1dc42200": "Tâche d’agent",
-  "7d0db92c7a99ef9a": [
-    {
-      "i": 1,
-      "v": "v"
-    },
-    " · modifiez-le sur ordinateur ou sur le web"
-  ],
-  "5cdb09fafccb1589": [
-    {
-      "i": 1,
-      "v": "v"
-    },
-    " · modifiez-le via un agent"
-  ],
-  "5257cec676c3ccc2": [
-    "En échec · ",
-    {
-      "i": 1,
-      "v": "v"
-    }
-  ],
-  "5ed7367e1d3779cb": [
-    "Non connecté : ",
-    [
-      "environments"
-    ]
-  ],
-  "0f484a0f0e6fd385": [
-    "Chargement des tâches planifiées sur ",
-    [
-      "environments"
-    ]
-  ],
-  "b8a4f85c2d1fe38e": [
-    "Impossible de charger les tâches planifiées : ",
-    [
-      "environments"
-    ]
-  ],
+  "7d0db92c7a99ef9a": [{ "i": 1, "v": "v" }, " · modifiez-le sur ordinateur ou sur le web"],
+  "5cdb09fafccb1589": [{ "i": 1, "v": "v" }, " · modifiez-le via un agent"],
+  "5257cec676c3ccc2": ["En échec · ", { "i": 1, "v": "v" }],
+  "5ed7367e1d3779cb": ["Non connecté : ", ["environments"]],
+  "0f484a0f0e6fd385": ["Chargement des tâches planifiées sur ", ["environments"]],
+  "b8a4f85c2d1fe38e": ["Impossible de charger les tâches planifiées : ", ["environments"]],
   "f3a770596c22f713": "répertoire principal",
   "44915f0a61dc9518": "persona",
   "176335d3dcda79d9": "Impossible d’abandonner le rapport",
@@ -8662,52 +8008,17 @@
   "f3595525709097a1": "URL du ticket ou de la PR servant d’objectif",
   "be445e8f73d613c5": "URL du ticket ou de la PR",
   "f15ec0d1cd139b92": "Saisissez une URL de ticket ou de PR valide.",
-  "38c28f30aa9c0639": [
-    "Objectif : ",
-    {
-      "i": 1,
-      "v": "v"
-    }
-  ],
+  "38c28f30aa9c0639": ["Objectif : ", { "i": 1, "v": "v" }],
   "f5dd3e2057a645bc": "Choisir l’objectif",
   "86471023f632fc60": "Effacer l’objectif",
-  "12454ae8ca4416bb": [
-    "Exécution ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    " : ",
-    {
-      "i": 2,
-      "v": "v"
-    },
-    " (",
-    {
-      "i": 3,
-      "v": "v"
-    },
-    ")"
-  ],
+  "12454ae8ca4416bb": ["Exécution ", { "i": 1, "v": "v" }, " : ", { "i": 2, "v": "v" }, " (", { "i": 3, "v": "v" }, ")"],
   "b66f6f507902791a": "Démarrer ce fil sans instructions, plugins, serveurs MCP ni skills.",
   "7d7e4af57ac85a24": "Ce serveur ne peut pas démarrer de fils vierges.",
-  "f9fa29f00f567b93": [
-    "Le mode vierge n’est pas disponible pour ce fournisseur : ",
-    [
-      "reason"
-    ]
-  ],
+  "f9fa29f00f567b93": ["Le mode vierge n’est pas disponible pour ce fournisseur : ", ["reason"]],
   "c18b2df813966edb": "Vierge",
   "c227022764b3467a": "Démarrage de la conversation…",
   "28f2abd3f0a994a1": "Démarrer une conversation",
-  "303c5ee43ac5ea76": [
-    "Aucun modèle n’est encore disponible sur ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    "."
-  ],
+  "303c5ee43ac5ea76": ["Aucun modèle n’est encore disponible sur ", { "i": 1, "v": "v" }, "."],
   "dc83586700311bc9": "Connectez-vous à un environnement pour démarrer une conversation.",
   "68e42f48d396f9ec": "La réponse n’a pas été confirmée. Actualisez pour vérifier la demande avant de modifier votre réponse.",
   "5e3009d16b0d2fd6": "Demande distante en attente",
@@ -8810,31 +8121,9 @@
   "980089927b14a1ff": "Ignorer la question",
   "e6f677e5ce9ba247": "Actualiser la demande",
   "b54f1f020eab0cbe": "Détails de la demande",
-  "5143a7ac524d1b98": [
-    "Environnement : ",
-    [
-      "environmentId"
-    ],
-    "\nFil : ",
-    [
-      "threadId"
-    ],
-    "\nDemande : ",
-    [
-      "requestId"
-    ],
-    "\nRévision : ",
-    [
-      "revision"
-    ]
-  ],
+  "5143a7ac524d1b98": ["Environnement : ", ["environmentId"], "\nFil : ", ["threadId"], "\nDemande : ", ["requestId"], "\nRévision : ", ["revision"]],
   "ff735b99247a40ab": "Environnement distant",
-  "a361a3d135445c5f": [
-    "par ",
-    [
-      "label"
-    ]
-  ],
+  "a361a3d135445c5f": ["par ", ["label"]],
   "29d462dd59827c1e": "non pris en charge",
   "d69fcbde8846e8ae": "perdu",
   "efdd188269ad8684": "à jour",
@@ -8842,20 +8131,7 @@
   "617f2e0fc1088a60": "Tâche déléguée distante",
   "3fa8f2db539948b2": "Chargement",
   "571a37386607a75d": "En attente",
-  "5f859420ef191260": [
-    [
-      "pending"
-    ],
-    " enfants en attente · ",
-    [
-      "queued"
-    ],
-    " exécutions en file d’attente · ",
-    [
-      "requests"
-    ],
-    " demandes en attente"
-  ],
+  "5f859420ef191260": [["pending"], " enfants en attente · ", ["queued"], " exécutions en file d’attente · ", ["requests"], " demandes en attente"],
   "79c70f3a967e160e": "En attente de reprise",
   "7b5d472bf30bb8b7": "Observation partielle",
   "2f5e659189ec792a": "Masquer les détails de la tâche",
@@ -8865,86 +8141,20 @@
   "0eb865b328bc0b73": "Ouvrir le travail imbriqué",
   "372f9eb656bbf421": "Messages suivants",
   "e12b19ae90cde578": "Arrêter le travail distant",
-  "f4d258eb08d2a5bc": [
-    "Arrêt : ",
-    {
-      "i": 1,
-      "v": "v"
-    }
-  ],
+  "f4d258eb08d2a5bc": ["Arrêt : ", { "i": 1, "v": "v" }],
   "ff40e2c87dddc26f": "Le travail distant est indisponible. La dernière observation est peut-être obsolète. Actualisez pour réessayer.",
   "823ad49748e45a52": "Résultat d’origine",
-  "d15a9a14e4a113fb": [
-    "Dernier résultat reçu (",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    ") : ",
-    {
-      "i": 2,
-      "v": "v"
-    }
-  ],
-  "bcc59dc904642296": [
-    "Environnement : ",
-    {
-      "i": 1,
-      "v": "v"
-    }
-  ],
-  "44c232d1a9a3f7d3": [
-    "Fil : ",
-    {
-      "i": 1,
-      "v": "v"
-    }
-  ],
-  "cfbf2ed5057f4039": [
-    "Observé : ",
-    {
-      "i": 1,
-      "v": "v"
-    }
-  ],
-  "f85d840778bad432": [
-    "Dernière exécution : ",
-    {
-      "i": 1,
-      "v": "v"
-    }
-  ],
+  "d15a9a14e4a113fb": ["Dernier résultat reçu (", { "i": 1, "v": "v" }, ") : ", { "i": 2, "v": "v" }],
+  "bcc59dc904642296": ["Environnement : ", { "i": 1, "v": "v" }],
+  "44c232d1a9a3f7d3": ["Fil : ", { "i": 1, "v": "v" }],
+  "cfbf2ed5057f4039": ["Observé : ", { "i": 1, "v": "v" }],
+  "f85d840778bad432": ["Dernière exécution : ", { "i": 1, "v": "v" }],
   "b6fbde6aea6ce38c": "Affichage des 100 premières tâches imbriquées.",
   "eaa7d460557cc783": "Ouvre le travail distant via cette conversation",
   "20f6b27784b49c81": "Wight tourne jusqu'à ce qu'on le désactive.",
-  "3e2b40f5e4498d44": [
-    "Wight tourne jusqu'à ",
-    [
-      "time"
-    ],
-    "."
-  ],
+  "3e2b40f5e4498d44": ["Wight tourne jusqu'à ", ["time"], "."],
   "c6e1ece96c6dd4fe": "Sans minuteur",
-  "5442667f61778c70": [
-    [
-      "hours",
-      "plural",
-      {
-        "one": [
-          [
-            "hours"
-          ],
-          " heure"
-        ],
-        "other": [
-          [
-            "hours"
-          ],
-          " heures"
-        ]
-      }
-    ]
-  ],
+  "5442667f61778c70": [["hours", "plural", { "one": [["hours"], " heure"], "other": [["hours"], " heures"] }]],
   "6abed416b8699133": "Désactivé",
   "287d357531fccd0c": "Garder le cache au chaud",
   "d9a7cbf6fc6407c0": "Ping après 55 minutes de calme ; s'arrête après 24 heures sans message de votre part.",
@@ -8962,27 +8172,10 @@
   "be0b4e2347d9762a": "Aucune parole détectée",
   "bece5c7856d52707": "Tâche distante inaccessible",
   "331c7c4283049098": "Une tâche distante attend une saisie",
-  "3e115d3af5369b0b": [
-    "La demande distante de ",
-    [
-      "title"
-    ],
-    " est inaccessible"
-  ],
+  "3e115d3af5369b0b": ["La demande distante de ", ["title"], " est inaccessible"],
   "aaba692866c246d0": "tâche distante",
-  "727db43222a8206e": [
-    "Ouvrir la demande de ",
-    [
-      "title"
-    ]
-  ],
-  "b98daff7ac83ab61": [
-    "En attente d’une nouvelle tentative de connexion. Prochaine tentative ",
-    [
-      "time"
-    ],
-    ". Envoyez un message ou appuyez sur Arrêter pour annuler."
-  ],
+  "727db43222a8206e": ["Ouvrir la demande de ", ["title"]],
+  "b98daff7ac83ab61": ["En attente d’une nouvelle tentative de connexion. Prochaine tentative ", ["time"], ". Envoyez un message ou appuyez sur Arrêter pour annuler."],
   "1e4122b6a1c3b596": "Arrêter les tentatives",
   "e9b9744cb4396133": "Fil enfant",
   "cbc8c349c33c0b8b": "Plus",
@@ -8992,65 +8185,19 @@
   "297e5c2d43c8702e": "Cet artefact est indisponible pour la connexion actuelle.",
   "ce5cc4d0da498dff": "Impossible d’enregistrer l’artefact",
   "9e1a3e89292532c8": "L’artefact est indisponible.",
-  "38db11fb96043769": [
-    "Enregistrer ",
-    [
-      "name"
-    ]
-  ],
+  "38db11fb96043769": ["Enregistrer ", ["name"]],
   "9d349960c703b068": "Promachos",
-  "79ce642df997eeea": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [
-          [
-            "count"
-          ],
-          " fil du Promachos"
-        ],
-        "other": [
-          [
-            "count"
-          ],
-          " fils du Promachos"
-        ]
-      }
-    ]
-  ],
+  "79ce642df997eeea": [["count", "plural", { "one": [["count"], " fil du Promachos"], "other": [["count"], " fils du Promachos"] }]],
   "4f0baaa7a441c4a0": "Replie les fils du Promachos.",
   "fd2dd6d0f0c77e81": "Déplie les fils du Promachos.",
-  "5899cdd6ce87addd": [
-    "S’exécute sur ",
-    [
-      "label"
-    ],
-    ", accessible via cette conversation"
-  ],
-  "5e8351bb03b12f04": [
-    "S’exécute sur ",
-    [
-      "label"
-    ],
-    ". Son fil s’ouvre une fois le lancement rattaché là-bas"
-  ],
+  "5899cdd6ce87addd": ["S’exécute sur ", ["label"], ", accessible via cette conversation"],
+  "5e8351bb03b12f04": ["S’exécute sur ", ["label"], ". Son fil s’ouvre une fois le lancement rattaché là-bas"],
   "171254bc36121b05": "Dernier état connu",
-  "28f0b26000cd779b": [
-    "Arrêter ",
-    [
-      "state"
-    ]
-  ],
+  "28f0b26000cd779b": ["Arrêter ", ["state"]],
   "9fd4c06332263a4e": "Arrêter la dictée",
   "c530e58832c053fa": "Envoi de la dictée",
   "d1a08e3b9205e290": "Envoyer la dictée",
-  "e40f8ce5655dca01": [
-    "Réponse à : ",
-    [
-      "quote"
-    ]
-  ],
+  "e40f8ce5655dca01": ["Réponse à : ", ["quote"]],
   "10f20fe7ed18a8e2": "Annuler la réponse",
   "9152795bb4a19262": "Écrit…",
   "71172d6bf9413fee": "Aujourd’hui",

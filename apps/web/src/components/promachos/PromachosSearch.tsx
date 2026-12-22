@@ -1,3 +1,5 @@
+import { useStore } from "zustand";
+import { createSearchHighlight } from "../sidebar/SidebarSearchResults";
 /**
  * Search over the Promachos home's conversations, by title and message text. It is the Code
  * sidebar's search (its field, server search, ranking and result rows) scoped to the home, so
@@ -40,7 +42,9 @@ export function usePromachosSearch(
   openThread: (threadRef: ScopedThreadRef) => void,
 ) {
   const [query, setQuery] = useState("");
-  const [highlightKey, setHighlightKey] = useState<string | null>(null);
+  const [searchHighlight] = useState(createSearchHighlight);
+  const highlightKey = useStore(searchHighlight, (state) => state.key);
+  const setHighlightKey = (key: string | null) => searchHighlight.setState({ key });
   const isSearching = query.trim().length > 0;
   const environmentIds = useConnectedEnvironmentIds().filter((environmentId) =>
     homeRefs.some((ref) => ref.environmentId === environmentId),
@@ -77,12 +81,11 @@ export function usePromachosSearch(
     Number.POSITIVE_INFINITY,
   );
   if (order !== shownOrder) setShownOrder(order);
-  const { titleMatches, contentMatches } = searchThreadList(
+  const { results, contentMatches } = searchThreadList(
     conversations,
     query,
-    new Set(order.keys),
+    new Map(order.keys.map((key) => [key, {}])),
   );
-  const results = [...titleMatches, ...contentMatches];
   // Only rows listed for their messages quote one, and open find on it.
   const messageMatchKeys = new Set(contentMatches.map(matchKeyOf));
   const messageMatchOf = (thread: EnvironmentThreadShell) => {
@@ -136,6 +139,8 @@ export function usePromachosSearch(
     isSearching,
     results,
     activeIndex,
+    searchHighlight,
+    resultKeys,
     highlight,
     select,
     clear,
@@ -199,6 +204,7 @@ export function PromachosSearchResults({
             scrollIntoView={search.activeIndex === index}
             isRouteActive={routeThreadKey === threadKey}
             resultId={resultId(index)}
+            resultIndex={index}
             searchMatch={search.messageMatchOf(thread)}
             searchQuery={search.query}
             searchMatchQuery={search.matchQuery}

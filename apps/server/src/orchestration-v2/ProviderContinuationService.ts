@@ -91,7 +91,10 @@ export const layer = Layer.effectDiscard(
     const outbox = yield* EffectOutbox.EffectOutboxV2;
     // The attempts of a delivery are shared by every request for it.
     const retryAttempts = new Map<string, number>();
-    const clearRetryAttempt = (key: string) => Effect.sync(() => { retryAttempts.delete(key); });
+    const clearRetryAttempt = (key: string) =>
+      Effect.sync(() => {
+        retryAttempts.delete(key);
+      });
     const delayedRetryKeys = new Set<string>();
     const continuations = yield* KeyedLock.makeRunner<ThreadId>();
 
@@ -357,7 +360,10 @@ export const layer = Layer.effectDiscard(
                 providerThreadId: request.providerThreadId,
                 projectId: error.projectId,
                 instanceId: error.instanceId,
-              }).pipe(Effect.andThen(request.recordDisposition?.("dropped_disabled") ?? Effect.void), Effect.andThen(request.clearIfCurrent?.() ?? Effect.void)),
+              }).pipe(
+                Effect.andThen(request.recordDisposition?.("dropped_disabled") ?? Effect.void),
+                Effect.andThen(request.clearIfCurrent?.() ?? Effect.void),
+              ),
           }),
         );
       },

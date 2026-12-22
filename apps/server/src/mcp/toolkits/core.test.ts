@@ -3,6 +3,7 @@ import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { expect, it } from "@effect/vitest";
 import {
   CommandId,
+  EventId,
   EnvironmentId,
   GitRefName,
   MessageId,

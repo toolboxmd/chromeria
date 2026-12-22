@@ -153,6 +153,7 @@ function layerProjectionStore(
   return Layer.succeed(
     ProjectionStore.ProjectionStoreV2,
     ProjectionStore.ProjectionStoreV2.of({
+      endDeletedThreadProviderWork: Effect.die("unused endDeletedThreadProviderWork"),
       isRunShownByLiveFork: () => Effect.die("unused"),
       getPullRequestThreadContext: () => Effect.die("unused"),
       apply: () => Effect.void,
@@ -171,6 +172,7 @@ function layerProjectionStore(
       countThreads: () => Effect.die("unused countThreads"),
       listActiveShellIndex: () => Effect.die("unused listActiveShellIndex"),
       listActiveThreads: () => Effect.die("unused listActiveThreads"),
+      listActiveThreadPage: () => Effect.die("unused listActiveThreadPage"),
       listOlderSettledThreads: () => Effect.die("unused listOlderSettledThreads"),
       readShellSnapshot: () => Effect.die("unused readShellSnapshot"),
       getThreadShell: () => Effect.die("unused getThreadShell"),
@@ -188,6 +190,7 @@ function layerProjectionStore(
       getTurnStartContext: () => Effect.die("unused"),
       getTurnStartHistory: () => Effect.die("unused"),
       getHandoffItems: () => Effect.die("unused"),
+      getBoundedHandoffItems: () => Effect.die("unused"),
       sumTurnStartHistory: () => Effect.die("unused"),
       getProviderSwitchHistory: () => Effect.die("unused"),
       getTurnItemTail: () => Effect.die("unused"),

@@ -1074,6 +1074,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/orchestration-v2/FoundationPersistence.fork.test.ts"
   ],
   "upstreamFiles": [
+    "packages/provider-core/src/server/notification.ts",
     "apps/server/stories/DelegatedTasks.story.ts",
     "apps/server/stories/QueueAndHolds.story.ts",
     "apps/server/src/workflows/WorkflowAgentThreads.ts",
@@ -1221,6 +1222,10 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/testkit/fixtures/grok_background_bash_unpolled/output.ts"
   ],
   "upstreamFiles": [
+    "packages/provider-acp/src/testing.ts",
+    "packages/provider-acp/src/server/runtimeModel.ts",
+    "packages/provider-acp/src/server/posixProcessTree.ts",
+    "apps/server/src/orchestration-v2/Adapters/AcpAdapter.testkit.ts",
     "packages/provider-grok/src/testing.ts",
     "apps/server/src/orchestration-v2/Adapters/AcpAdapter.test.ts",
     "packages/provider-acp/src/server/adapter.ts",
@@ -1873,6 +1878,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/shared/src/noReply.ts"
   ],
   "upstreamFiles": [
+    "apps/web/src/components/sidebar/SidebarSearchResults.tsx",
     "apps/server/benchmarks/transferBudgetV2.integration.test.ts",
     "apps/server/replays/OpenCode.replay.test.ts",
     "apps/server/testkit/story/ProviderEvents.ts",
@@ -2604,7 +2610,6 @@ sources and reasons.
     "apps/server/src/http.test.ts",
     "apps/server/src/device/DeviceHubProxy.stream.test.ts",
     "apps/server/src/observability/OtlpEndpointCheck.test.ts",
-    "apps/server/src/telemetry/AnalyticsService.test.ts",
     "apps/server/src/mcp/McpInvocationContext.ts",
     "apps/server/src/mcp/McpToolAccess.test.ts",
     "apps/server/src/mcp/McpToolAccess.ts",

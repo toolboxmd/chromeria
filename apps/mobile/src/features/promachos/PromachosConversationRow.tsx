@@ -7,7 +7,7 @@ import {
   resolveThreadListRowStatus,
   threadHasUnseenCompletion,
   type ThreadListStatus,
-} from "../threads/threadList";
+} from "@t3tools/client-runtime/state/thread-list";
 
 // Where the conversation stands, for rows that quote no message.
 const PREVIEW: Record<ThreadListStatus, string | Msg> = {

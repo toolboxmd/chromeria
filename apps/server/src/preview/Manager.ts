@@ -12,9 +12,9 @@ import {
   PreviewInvalidUrlError,
   FILL_PREVIEW_VIEWPORT,
   PreviewSessionLookupError,
-  type PreviewSessionSnapshot,
+  PreviewControlRequiredError,
   type PreviewSiteHold,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/preview";
 import {
   isPreviewUrlNormalizationError,
   newPreviewTabId,
@@ -29,7 +29,6 @@ import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
-import { PreviewControlRequiredError } from "@t3tools/contracts";
 
 /** Internal effect context. Never included in public preview events or snapshots. */
 export type Authorize = () => Promise<void>;
@@ -221,14 +220,13 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     tabId: string,
     mutator: (
       session: PreviewSessionSnapshot,
-    ) => Effect.Effect<{ next: PreviewSessionSnapshot; emit: PreviewEventDraft | null; result: R }, E>,
+    ) => Effect.Effect<
+      { next: PreviewSessionSnapshot; emit: PreviewEventDraft | null; result: R },
+      E
+    >,
     authorize?: Authorize,
-  ): Effect.Effect<R, E | PreviewSessionLookupError> => {
-    type ModifyResult =
-      | { kind: "fail"; error: PreviewSessionLookupError }
-      | { kind: "ok"; result: R };
-
-    return SynchronizedRef.modifyEffect(stateRef, (state) => {
+  ): Effect.Effect<R, E | PreviewSessionLookupError> =>
+    SynchronizedRef.modifyEffect(stateRef, (state) => {
       const session = state.sessions.get(compositeKey(threadId, tabId));
       if (!session) {
         return Effect.fail<E | PreviewSessionLookupError>(
@@ -319,8 +317,8 @@ export const make = Effect.gen(function* PreviewManagerMake() {
           const key = compositeKey(from, tabId);
           const current = state.sessions.get(key);
           const createdAt = yield* currentIsoTimestamp;
-          if (!current?.snapshot.automationOwner || !commit()) return [false, state] as const;
-          const { revealRequest: _request, openerTabId: _opener, ...previous } = current.snapshot;
+          if (!current?.automationOwner || !commit()) return [false, state] as const;
+          const { revealRequest: _request, openerTabId: _opener, ...previous } = current;
           const snapshot = {
             ...previous,
             threadId,
@@ -330,7 +328,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
           };
           const sessions = new Map(state.sessions);
           sessions.delete(key);
-          sessions.set(compositeKey(threadId, tabId), { threadId, tabId, snapshot });
+          sessions.set(compositeKey(threadId, tabId), snapshot);
           let revision = state.revision;
           // The server already moved the page. Only the clients need to detach and reattach it.
           yield* PubSub.publish(eventsPubSub, {
@@ -633,7 +631,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
       input.threadId,
       input.tabId,
       Effect.fn("PreviewManager.siteHoldSession")(function* (session) {
-        const { siteHold: _previous, ...rest } = session.snapshot;
+        const { siteHold: _previous, ...rest } = session;
         const snapshot: PreviewSessionSnapshot = {
           ...rest,
           ...(input.siteHold === undefined ? {} : { siteHold: input.siteHold }),

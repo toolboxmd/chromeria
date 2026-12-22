@@ -2751,17 +2751,6 @@ export const layer: Layer.Layer<
             return undefined;
           }
           if (nativeForkable) {
-            // Rolled-back turns are no longer in the source conversation, so they cannot bound a fork.
-            const rolledBackAttemptIds = new Set(
-              sourceProjection.attempts
-                .filter((attempt) =>
-                  sourceProjection.runs.some(
-                    (candidate) =>
-                      candidate.id === attempt.runId && candidate.status === "rolled_back",
-                  ),
-                )
-                .map((attempt) => attempt.id),
-            );
             const sourceMessage = (yield* projectionStore.getThreadRecords(
               nativeForkTransfer.sourceThreadId,
               ["messages"],
@@ -4026,7 +4015,7 @@ export const layer: Layer.Layer<
             nativeInputRunIds.has(source.id) ? Math.max(ordinal, source.ordinal) : ordinal,
           0,
         );
-        const { missedRuns, missedRunIds, coveredItemIds } = handoffContext;
+        const { missedRuns, missedRunIds, isCovered } = handoffContext;
         const missedItems =
           missedRunIds.size === 0
             ? []
@@ -4036,7 +4025,7 @@ export const layer: Layer.Layer<
                 (item) =>
                   item.runId !== null &&
                   missedRunIds.has(item.runId) &&
-                  !coveredItemIds.has(item.id) &&
+                  !isCovered(item) &&
                   historicalMessage(item) !== null,
               );
         const missedBareRuns = new Map(

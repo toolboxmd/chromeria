@@ -1,3 +1,4 @@
+import * as ServerConfig from "../config.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it, vi } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
@@ -129,6 +130,11 @@ const decodeClientCommand = Schema.decodeUnknownEffect(OrchestrationV2Command);
 
 // task_status uses real thread records and acknowledgement; unrelated MCP capabilities stay unused.
 const layerTaskStatus = OrchestratorMcpService.layer.pipe(
+  Layer.provide(
+    ServerConfig.layerTest(process.cwd(), { prefix: "t3-thread-stop-" }).pipe(
+      Layer.provide(NodeServices.layer),
+    ),
+  ),
   Layer.provide(
     Layer.mergeAll(
       Layer.merge(NodeServices.layer, NodeCrypto.layer),
@@ -893,7 +899,10 @@ it.effect.each(["archived", "disabled"] as const)(
         Effect.provide(layerTest),
         Effect.provideService(ProviderContinuationRequests.ProviderContinuationRequests, {
           offer: (request) => Queue.offer(incoming, request).pipe(Effect.asVoid),
-          take: Queue.offer(idle, undefined).pipe(Effect.andThen(Queue.take(incoming))),
+          take: Queue.offer(idle, undefined).pipe(
+            Effect.andThen(Queue.take(incoming)),
+            Effect.map((request) => ({ request, release: () => {}, settle: () => {} })),
+          ),
         }),
       );
     }).pipe(Effect.scoped),
@@ -913,7 +922,10 @@ it.effect.each(["before-stop", "after-stop", "after-resume"] as const)(
             Effect.andThen(Queue.offer(incoming, request)),
             Effect.asVoid,
           ),
-        take: Queue.offer(idle, undefined).pipe(Effect.andThen(Queue.take(incoming))),
+        take: Queue.offer(idle, undefined).pipe(
+          Effect.andThen(Queue.take(incoming)),
+          Effect.map((request) => ({ request, release: () => {}, settle: () => {} })),
+        ),
       };
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -3104,6 +3116,11 @@ it.effect.each([
         Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
       );
       const layerMcp = McpHttpServer.layerOrchestratorToolkit.pipe(
+        Layer.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-thread-stop-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
         Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),

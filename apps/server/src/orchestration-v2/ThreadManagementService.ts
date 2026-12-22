@@ -1688,10 +1688,7 @@ const make = Effect.gen(function* () {
           run.usageLimitContinuationOfRunId;
         if (continuedFrom !== undefined) {
           const source = runsById.get(continuedFrom);
-          if (
-            dropped.has(continuedFrom) &&
-            (source === undefined || !carriesKeptWork(source))
-          )
+          if (dropped.has(continuedFrom) && (source === undefined || !carriesKeptWork(source)))
             dropped.add(run.id);
           continue;
         }

@@ -1,3 +1,4 @@
+import { isThreadListRowItem } from "./threadList";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import {
   areAllVisibleThreadsSelected,
@@ -50,12 +51,12 @@ import {
   buildThreadListRowItems,
   getThreadListOrderedSection,
   layoutThreadListRowMenuActions,
-  isThreadListRowItem,
   resolveThreadListRowStatus,
   resolveThreadListStatus,
   resolveThreadListWokeAt,
   threadListRowsAreEqual,
   threadHasUnseenCompletion,
+  type ThreadListMessageMatches,
 } from "@t3tools/client-runtime/state/thread-list";
 
 const environmentId = EnvironmentId.make("environment-1");
@@ -1252,13 +1253,13 @@ it("finds destination children offline in qualified search and hides them again 
     },
     { ...child, id: ThreadId.make("other-project"), projectId: ProjectId.make("other-project") },
   ];
-  const layout = (searchQuery: string, matchedThreadKeys?: ReadonlySet<string>) =>
+  const layout = (searchQuery: string, messageMatches?: ThreadListMessageMatches) =>
     buildThreadListItems({
       threads: all.filter((thread) => isThreadVisibleInNavigation(thread, searchQuery)),
       environmentId: null,
       projectRefs: [{ environmentId: destination, projectId }],
       searchQuery,
-      matchedThreadKeys,
+      messageMatches,
       now: NOW,
     }).items.map((item) => item.thread);
   expect(layout("").map((thread) => thread.id)).toEqual([fork.id, linked.id]);
@@ -1268,13 +1269,13 @@ it("finds destination children offline in qualified search and hides them again 
   expect(
     layout(
       "contents",
-      new Set([threadSearchMatchKey({ environmentId: destination, threadId: id })]),
+      new Map([[threadSearchMatchKey({ environmentId: destination, threadId: id }), {}]]),
     ),
   ).toEqual([child]);
   expect(
     layout(
       "contents",
-      new Set([threadSearchMatchKey({ environmentId: otherDestination, threadId: id })]),
+      new Map([[threadSearchMatchKey({ environmentId: otherDestination, threadId: id }), {}]]),
     ),
   ).toEqual([]);
   expect(layout("   ").map((thread) => thread.id)).toEqual([fork.id, linked.id]);
@@ -1663,8 +1664,8 @@ describe("Promachos shelf", () => {
       ids(
         layout([selected, hidden], {
           searchQuery: "contents",
-          matchedThreadKeys: new Set([
-            threadSearchMatchKey({ environmentId, threadId: hidden.id }),
+          messageMatches: new Map([
+            [threadSearchMatchKey({ environmentId, threadId: hidden.id }), {}],
           ]),
         }),
       ),

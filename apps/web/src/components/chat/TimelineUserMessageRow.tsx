@@ -723,7 +723,8 @@ function UserTimelineRow({
   const revealFoldRef = findRevealRef(() => setExpanded(true));
   const senderTitle =
     useThreadTitle(folded && canOpenThreads ? senderRef : null, ctx.activeThreadEnvironmentId) ||
-    sender?.title?.trim() || childNotice?.title;
+    sender?.title?.trim() ||
+    childNotice?.title;
   const senderLabel =
     senderTitle ||
     (childNotice === null

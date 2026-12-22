@@ -574,6 +574,7 @@ const dependencies = Layer.mergeAll(
       ),
     ),
     isAttached: (key) => Effect.sync(() => desktopRenders(key.tabId)),
+    isRecording: () => false,
     isShown: (key) => shownDesktopTabs.has(key.tabId),
     awaitShown: (key, timeout) =>
       shownDesktopTabs.has(key.tabId)

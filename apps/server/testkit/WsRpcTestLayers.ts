@@ -189,8 +189,13 @@ export const makeAnalyticsService = (
 ): AnalyticsService.AnalyticsService["Service"] =>
   AnalyticsService.AnalyticsService.of({
     record: unusedMethod,
+    status: Effect.succeed({ effectiveTier: "off", configuredTier: "off" }),
+    statusChanges: Stream.empty,
+    recordError: unusedMethod,
+    setTier: unusedMethod,
     flush: unusedEffect,
     recordOwners: unusedMethod,
+    watchOwners: unusedMethod,
     ...overrides,
   });
 
@@ -515,6 +520,7 @@ const makeThreadManagementService = (
     listActiveSubagentThreadIds: unusedMethod,
     countThreads: unusedMethod,
     listActiveShellIndex: unusedMethod,
+    listActiveThreadPage: unusedMethod,
     listOlderSettledThreads: unusedMethod,
     readShellSnapshot: unusedMethod,
     getThreadShell: unusedMethod,
@@ -530,8 +536,9 @@ const makeThreadManagementService = (
     isProviderInstanceEnabledForProject: unusedMethod,
     hasReceipt: unusedMethod,
     waitForThread: unusedMethod,
-    settleAfterRun: unusedMethod,
-    settleThread: unusedMethod,
+    closeAfterRun: unusedMethod,
+    closeThread: unusedMethod,
+    recoveredQuestionPending: unusedMethod,
     interruptThread: unusedMethod,
     stopWorkflow: unusedMethod,
     forceStopThread: unusedMethod,
@@ -856,7 +863,9 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
   Layer.succeed(
     Orchestrator.OrchestratorV2,
     Orchestrator.OrchestratorV2.of({
-      settleThreadIfUnchanged: unusedMethod,
+      closeThreadIfUnchanged: unusedMethod,
+      recoveredQuestionPending: unusedMethod,
+      awaitRunInterrupt: unusedMethod,
       streamReactorEvents: unusedStreamMethod,
       resumeQueuedRuns: unusedEffect,
       recoverDelegatedTasks: unusedEffect,
@@ -896,6 +905,7 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
       listActiveSubagentThreadIds: unusedMethod,
       countThreads: unusedMethod,
       listActiveShellIndex: unusedMethod,
+      listActiveThreadPage: unusedMethod,
       listActiveThreads: unusedMethod,
       listOlderSettledThreads: unusedMethod,
       readShellSnapshot: unusedMethod,

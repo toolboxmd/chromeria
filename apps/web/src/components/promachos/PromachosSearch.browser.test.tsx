@@ -1,3 +1,4 @@
+import { createSearchHighlight } from "../sidebar/SidebarSearchResults";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
@@ -14,6 +15,8 @@ it("opens a search result on click", async () => {
     isSearching: true,
     results: [thread],
     activeIndex: 0,
+    resultKeys: [thread.id],
+    searchHighlight: createSearchHighlight(),
     highlight: () => {},
     select,
     clear: () => {},

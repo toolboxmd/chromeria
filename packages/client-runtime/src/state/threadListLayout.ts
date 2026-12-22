@@ -471,7 +471,11 @@ export function getThreadListOrderedSection(input: {
   const ordered =
     input.section === "pinned"
       ? sortSectionsReusingLast.pinned(threads)
-      : input.threadSortOrder === "created_at" ? sortActiveThreadsByOrderKey(threads, input.threadSortOrder, visible) : input.workingShelfEnabled ? sortInboxThreadsByReturn(threads,input.inboxReturnAt,visible) : sortSectionsReusingLast.active(threads, visible);
+      : input.threadSortOrder === "created_at"
+        ? sortActiveThreadsByOrderKey(threads, input.threadSortOrder, visible)
+        : input.workingShelfEnabled
+          ? sortInboxThreadsByReturn(threads, input.inboxReturnAt, visible)
+          : sortSectionsReusingLast.active(threads, visible);
   const pending =
     input.pendingOrder?.section === input.section
       ? reconcilePendingThreadOrder(input.pendingOrder, ordered)
@@ -1367,7 +1371,9 @@ export function buildThreadListItems(input: {
     queuedThreadKeys: input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined,
     workingShelfEnabled,
     threadSortOrder: input.threadSortOrder,
-    promachosProjectKeys: new Set(input.promachosHomeRefs?.map(ref => `${ref.environmentId}:${ref.projectId}`)),
+    promachosProjectKeys: new Set(
+      input.promachosHomeRefs?.map((ref) => `${ref.environmentId}:${ref.projectId}`),
+    ),
     sortActiveBySend: projectFolders !== null,
     isWorking: input.isWorking,
     inboxReturnAt: input.inboxReturnAt,
@@ -1517,8 +1523,12 @@ export function buildThreadListItems(input: {
   );
 
   const promachosShelfHeaderIndex = partition.promachosThreads.length > 0 ? items.length : null;
-  const visiblePromachos = input.promachosShelfExpanded ? partition.promachosThreads : partition.promachosThreads.filter(thread => `${thread.environmentId}:${thread.id}` === selectedThreadKey);
-  push("promachos",visiblePromachos,{variant:"card",snoozed:false,pinned:false},null);
+  const visiblePromachos = input.promachosShelfExpanded
+    ? partition.promachosThreads
+    : partition.promachosThreads.filter(
+        (thread) => `${thread.environmentId}:${thread.id}` === selectedThreadKey,
+      );
+  push("promachos", visiblePromachos, { variant: "card", snoozed: false, pinned: false }, null);
   const snoozedShelfHeaderIndex = shelves.snoozedCount > 0 ? items.length : null;
   push(
     "snoozed",

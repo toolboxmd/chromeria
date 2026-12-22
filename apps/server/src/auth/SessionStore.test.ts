@@ -1,9 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Scope from "effect/Scope";
 import * as Exit from "effect/Exit";
-import * as DateTime from "effect/DateTime";
-import { permanentPeerSessionTtl } from "../peer/permanentSession.ts";
-import { REUSABLE_DEV_SESSION_EXPIRES_AT } from "./ReusableDevAuth.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -13,6 +10,9 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Clock from "effect/Clock";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
+import { permanentPeerSessionTtl } from "../peer/permanentSession.ts";
+import { REUSABLE_DEV_SESSION_EXPIRES_AT } from "./ReusableDevAuth.ts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -24,10 +24,8 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
-
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { CROSS_PROCESS_REVOCATION_POLL_INTERVAL } from "./forkCrossProcessRevocation.ts";
@@ -73,7 +71,7 @@ const relaySessionInput = {
 
 const makeDiskSessionStoreLayer = Effect.fn("makeDiskSessionStoreLayer")(function* (
   baseDir: string,
-  token: string,
+  token = "test-dev-token",
 ) {
   const devUrl = new URL("http://127.0.0.1:5173");
   const paths = yield* ServerConfig.deriveServerPaths(baseDir, devUrl, {
@@ -1019,6 +1017,8 @@ it.layer(Layer.mergeAll(Layer.merge(NodeServices.layer, NodeCrypto.layer), NodeC
         const client = yield* sessions.issue({
           subject: "one-time-token",
           scopes: ["orchestration:read"],
+          method: "dpop-access-token",
+          proofKeyThumbprint: "iphone-key",
           client: {
             label: "Julius iPhone",
             deviceType: "mobile",
@@ -1039,6 +1039,14 @@ it.layer(Layer.mergeAll(Layer.merge(NodeServices.layer, NodeCrypto.layer), NodeC
         );
 
         expect(beforeRevoke).toHaveLength(2);
+        expect(
+          beforeRevoke.map((entry) => [entry.sessionId, entry.proofKeyThumbprint]).toSorted(),
+        ).toEqual(
+          [
+            [administrative.sessionId, undefined],
+            [client.sessionId, "iphone-key"],
+          ].toSorted(),
+        );
         expect(beforeRevoke.find((entry) => entry.sessionId === client.sessionId)?.connected).toBe(
           true,
         );

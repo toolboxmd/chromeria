@@ -68,6 +68,7 @@ import {
   EnvironmentConnectMintCredentialEndpoint,
   EnvironmentHttpCloudErrors,
   EnvironmentHttpForbiddenError,
+  EnvironmentHttpConflictError,
   EnvironmentHttpInternalServerError,
   EnvironmentHttpUnauthorizedError,
   EnvironmentScopeRequiredError,

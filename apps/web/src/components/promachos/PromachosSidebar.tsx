@@ -309,8 +309,8 @@ function PromachosConversationList({
             onSearchFocus={() => undefined}
             onSearchKeyDown={search.onKeyDown}
             isSearching={search.isSearching}
-            searchResultCount={search.results.length}
-            activeSearchResultIndex={search.activeIndex}
+            searchResultKeys={search.resultKeys}
+            searchHighlight={search.searchHighlight}
             onClearSearch={search.clear}
             searchResultIdPrefix={PROMACHOS_SEARCH_RESULT_ID_PREFIX}
           />

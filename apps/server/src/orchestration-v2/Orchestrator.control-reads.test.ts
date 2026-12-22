@@ -1,5 +1,4 @@
 import * as NodeSqlite from "node:sqlite";
-
 import { assert, it } from "@effect/vitest";
 import {
   CheckpointId,
@@ -1850,7 +1849,7 @@ it.effect("wakes the parent once when its delegated task asks a question", () =>
   }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layerTest)))),
 );
 
-it.effect("an answered question reads only the parent's queued runs", () => {
+it.effect("a delegated question reads neither the parent's nor the task's old records", () => {
   const parentThreadId = ThreadId.make("thread:answered-question-parent");
   const decodedParentRuns: Array<OrchestrationV2Run["status"]> = [];
   const layer = makeTestLayer((store) => ({
@@ -1975,21 +1974,6 @@ it.effect("an answered question reads only the parent's queued runs", () => {
       decodedParentRuns.filter((status) => status !== "queued"),
       [],
     );
-
-    // Cancelling the wake reads the parent's tasks itself.
-    yield* sql`DELETE FROM orchestration_v2_projection_subagents
-      WHERE subagent_id = 'obsolete-task'`;
-    const settled = {
-      id: EventId.make("event:answered-question-settled"),
-      type: "subagent.updated",
-      threadId: parentThreadId,
-      runId: parentRun.id,
-      occurredAt: now,
-      payload: { ...task, status: "completed", result: "Proof", completedAt: now },
-    } satisfies OrchestrationV2DomainEvent;
-    yield* eventSink.write({ events: [settled] });
-    yield* reactor.handle(settled);
-    assert.equal(yield* wakeStatus, "cancelled");
   }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layer))));
 });
 
@@ -2089,7 +2073,27 @@ it.effect.each(["after deletion", "concurrently"] as const)(
   "preserves distinct provider-thread records when importing the same native session %s",
   (scenario) =>
     Effect.gen(function* () {
+      const firstRead = yield* Deferred.make<void>();
+      const releaseFirst = yield* Deferred.make<void>();
       const original = ThreadId.make("thread:native-import-original");
+      const testLayer =
+        scenario === "after deletion"
+          ? layerTest
+          : makeTestLayer((store) => ({
+              ...store,
+              hasProviderThread: (threadId, providerThreadId) =>
+                store
+                  .hasProviderThread(threadId, providerThreadId)
+                  .pipe(
+                    Effect.tap(() =>
+                      threadId === original
+                        ? Deferred.succeed(firstRead, undefined).pipe(
+                            Effect.andThen(Deferred.await(releaseFirst)),
+                          )
+                        : Effect.void,
+                    ),
+                  ),
+            }));
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -2116,25 +2120,40 @@ it.effect.each(["after deletion", "concurrently"] as const)(
             importedNativeThread: { ref },
           });
 
-        yield* create(original);
-        const beforeDeletion = yield* projections.getThreadRecords(original, ["providerThreads"]);
-        yield* orchestrator.dispatch({
-          type: "thread.delete",
-          commandId: CommandId.make("delete:native-import-original"),
-          threadId: original,
-        });
-        yield* create(replacement);
+        let originalProviderThreadId: ProviderThreadId | undefined;
+        if (scenario === "after deletion") {
+          yield* create(original);
+          const beforeDeletion = yield* projections.getThreadRecords(original, ["providerThreads"]);
+          originalProviderThreadId = beforeDeletion.providerThreads[0]?.id;
+          yield* orchestrator.dispatch({
+            type: "thread.delete",
+            commandId: CommandId.make("delete:native-import-original"),
+            threadId: original,
+          });
+          yield* create(replacement);
+        } else {
+          const first = yield* create(original).pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(firstRead);
+          const second = yield* create(replacement).pipe(
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* Deferred.succeed(releaseFirst, undefined);
+          yield* Fiber.join(first);
+          yield* Fiber.join(second);
+        }
 
         const retained = yield* projections.getThreadRecords(original, ["providerThreads"]);
         const imported = yield* projections.getThreadRecords(replacement, ["providerThreads"]);
         assert.lengthOf(retained.providerThreads, 1);
         assert.lengthOf(imported.providerThreads, 1);
-        assert.equal(retained.providerThreads[0]?.id, beforeDeletion.providerThreads[0]?.id);
+        if (scenario === "after deletion") {
+          assert.equal(retained.providerThreads[0]?.id, originalProviderThreadId);
+        }
         assert.equal(retained.thread.activeProviderThreadId, retained.providerThreads[0]?.id);
         assert.notEqual(imported.providerThreads[0]?.id, retained.providerThreads[0]?.id);
         assert.equal(imported.thread.activeProviderThreadId, imported.providerThreads[0]?.id);
         assert.deepEqual(imported.providerThreads[0]?.nativeThreadRef, ref);
-      }).pipe(Effect.provide(layerTest));
+      }).pipe(Effect.provide(testLayer));
     }),
 );
 

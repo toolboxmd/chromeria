@@ -620,7 +620,9 @@ function QueuedMessage(props: {
   const childNotice = useChildRequestNotice(props.environmentId, presentation?.childRequest);
   const sender =
     attribution === "agent" && props.message ? messageSenderReference(props.message) : null;
-  const senderRef = childNotice?.childRef ?? (sender === null ? null : threadReferenceRef(sender, props.environmentId));
+  const senderRef =
+    childNotice?.childRef ??
+    (sender === null ? null : threadReferenceRef(sender, props.environmentId));
   const [expanded, setExpanded] = useState(false);
   const taskTitle = useScheduledTaskTitle(props.environmentId, scheduledTaskId);
   const senderTitle = useThreadTitle(senderRef, props.environmentId) || sender?.title?.trim();

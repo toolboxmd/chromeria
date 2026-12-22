@@ -1,4 +1,4 @@
-import { toolPolicyRejection, ToolPolicyError } from "@t3tools/provider-core/server/toolPolicy";
+import * as NodeUtil from "node:util";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
   BareLaunchError,
@@ -55,7 +55,6 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-
 import { normalizeModelMetricLabel } from "../observability/Attributes.ts";
 import {
   providerSessionsTotal,
@@ -106,6 +105,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
+import { toolPolicyRejection, ToolPolicyError } from "@t3tools/provider-core/server/toolPolicy";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 // A runtime that cannot restore its session comes back as a summary of the thread, so it stays longer.
@@ -907,7 +907,7 @@ export const layerWithOptions = (
                 // MCP client once per conversation, so a thread re-attaching after a workspace handoff must get
                 // the same token or its tool calls fail auth.
                 const accessSettings = yield* agentAccessSettings(threadId);
-                const { tools: configured, mcpProject, mcpGatewayEnabled } = accessSettings;
+                const { tools: configured, mcpProject } = accessSettings;
                 const routedFingerprint = mcpGatewayEnabled ? configured.fingerprint : undefined;
                 const tools = yield* withEnvironmentReferences(threadId, configured);
                 const { browser: browserToolsAvailable, device: deviceToolsAvailable } =
@@ -966,7 +966,7 @@ export const layerWithOptions = (
                         ...existing,
                         mcpProject,
                         ...gatewayHooks(threadId, routedFingerprint),
-                        tools: yield* routeThroughGateway(existing, tools, mcpGatewayEnabled),
+                        tools: yield* routeThroughGateway(existing, tools),
                         browserToolsAvailable: resolved.capabilities.has("preview"),
                         capabilities: resolved.capabilities,
                       });
@@ -1005,30 +1005,30 @@ export const layerWithOptions = (
                   ...credential.config,
                   subagent,
                   mcpProject,
-              ...gatewayHooks(threadId, routedFingerprint),
-              tools: yield* routeThroughGateway(credential.config, tools),
-              hasPendingWake: Effect.gen(function* () {
-                const { subagents } = yield* projectionStore.getThreadRecords(
-                  threadId,
-                  ["subagents"],
-                  { subagentStatuses: ACTIVE_SUBAGENT_STATUSES },
-                );
-                const runIds = subagents.flatMap((task) =>
-                  task.origin === "app_owned" && task.runId !== null ? [task.runId] : [],
-                );
-                if (runIds.length === 0) return false;
-                const { thread, runs } = yield* projectionStore.getThreadRecords(
-                  threadId,
-                  ["runs"],
-                  { runIds },
-                );
-                return delegatedTaskWillWake({ thread, runs, subagents });
-              }).pipe(Effect.orElseSucceed(() => false)),
-            });
-            reserveMcpCredential(threadId, credential.config.providerSessionId);
-            return { mcpCredentialId: credential.config.providerSessionId, issued: true };
-          }),
-        );
+                  ...gatewayHooks(threadId, routedFingerprint),
+                  tools: yield* routeThroughGateway(credential.config, tools),
+                  hasPendingWake: Effect.gen(function* () {
+                    const { subagents } = yield* projectionStore.getThreadRecords(
+                      threadId,
+                      ["subagents"],
+                      { subagentStatuses: ACTIVE_SUBAGENT_STATUSES },
+                    );
+                    const runIds = subagents.flatMap((task) =>
+                      task.origin === "app_owned" && task.runId !== null ? [task.runId] : [],
+                    );
+                    if (runIds.length === 0) return false;
+                    const { thread, runs } = yield* projectionStore.getThreadRecords(
+                      threadId,
+                      ["runs"],
+                      { runIds },
+                    );
+                    return delegatedTaskWillWake({ thread, runs, subagents });
+                  }).pipe(Effect.orElseSucceed(() => false)),
+                });
+                reserveMcpCredential(threadId, credential.config.providerSessionId);
+                return { mcpCredentialId: credential.config.providerSessionId, issued: true };
+              }),
+            );
       const clearMcpSession = (threadId: ThreadId, mcpCredentialId?: string) =>
         mcpCredentialId === undefined
           ? mcpSessionRegistry.revokeThread(threadId).pipe(

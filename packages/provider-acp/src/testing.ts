@@ -357,6 +357,7 @@ export const makeFakeAcpRuntime = Effect.fn("AcpTesting.makeFakeAcpRuntime")(fun
         yield* Queue.offer(eventsQueue, {
           _tag: "ConfigOptionsUpdated",
           configOptions: update.configOptions,
+          rawPayload: update,
         });
       } else if (update.sessionUpdate === "current_mode_update") {
         yield* Ref.update(modeStateRef, (current) =>
@@ -377,6 +378,7 @@ export const makeFakeAcpRuntime = Effect.fn("AcpTesting.makeFakeAcpRuntime")(fun
         yield* Queue.offer(eventsQueue, {
           _tag: "AvailableCommandsUpdated",
           availableCommands: update.availableCommands,
+          rawPayload: update,
         });
       }
       if (sessionUpdateHandler !== undefined) {
@@ -404,7 +406,11 @@ export const makeFakeAcpRuntime = Effect.fn("AcpTesting.makeFakeAcpRuntime")(fun
     emitConfigOptions: (next) =>
       SubscriptionRef.set(configOptionsRef, next).pipe(
         Effect.andThen(
-          Queue.offer(eventsQueue, { _tag: "ConfigOptionsUpdated", configOptions: next }),
+          Queue.offer(eventsQueue, {
+            _tag: "ConfigOptionsUpdated",
+            configOptions: next,
+            rawPayload: { sessionUpdate: "config_option_update", configOptions: next },
+          }),
         ),
         Effect.asVoid,
       ),

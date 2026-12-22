@@ -962,7 +962,9 @@ export const layer: Layer.Layer<
         Effect.map(Option.getOrUndefined),
       );
     const readMediaSizes = (markdown: string, workspaceRoot: string) =>
-      !/!\[|<img\b/i.test(markdown) ? Effect.undefined : readWithinDeadline(readMessageMediaSizes(markdown, workspaceRoot));
+      !/!\[|<img\b/i.test(markdown)
+        ? Effect.undefined
+        : readWithinDeadline(readMessageMediaSizes(markdown, workspaceRoot));
     const streamClock = yield* StreamClock.StreamClockHooks;
 
     // Run observers share one ingestion per session delivery. Awaiting the same

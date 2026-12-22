@@ -1,15 +1,5 @@
-import * as AuthSessions from "./persistence/AuthSessions.ts";
-import * as RemoteSecretRequests from "./secrets/RemoteSecretRequests.ts";
-import * as RemoteSecretRelay from "./secrets/RemoteSecretRelay.ts";
-import * as BrowserCookieMirror from "./preview/BrowserCookieMirror.ts";
-import * as CookieMirrorRoute from "./preview/CookieMirrorRoute.ts";
-import * as PendingRequestService from "./childThreads/PendingRequestService.ts";
-import * as PeerTaskLifecycle from "./peer/PeerTaskLifecycle.ts";
-import * as McpRequestRuntime from "./mcp/McpRequestRuntime.ts";
-import * as PeerLinkEvents from "./peer/PeerLinkEvents.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as DatabaseMigrationProgress from "./persistence/DatabaseMigrationProgress.ts";
-import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as Random from "effect/Random";
 import * as EnvironmentKeys from "./cloud/environmentKeys.ts";
 import * as AssetSigner from "./assets/AssetSigner.ts";
@@ -21,10 +11,8 @@ import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchRea
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
-// Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
-// oxlint-disable effecttsgo/node-builtin-import
+// oxlint-disable effecttsgo/node-builtin-import -- the HTTP server binds Node's own listener.
 import * as NodeHttp from "node:http";
-
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as ResourceWebSocketServer from "./http/ResourceWebSocketServer.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -47,12 +35,10 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
-
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
 import * as KeepAwake from "./background/KeepAwake.ts";
 import * as ServerConfig from "./config.ts";
-import packageJson from "../package.json" with { type: "json" };
 import * as BridgeLinkedThread from "./fork/bridgeLinkedThread.ts";
 import * as ContextmdRoute from "./contextmd/ContextmdRoute.ts";
 import { withRootRequestSpans, withUntracedRequests } from "./http.ts";
@@ -118,6 +104,7 @@ import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRunt
 import * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/OpenCodeServerLedger";
 import * as ProviderHostLive from "./provider/ProviderHostLive.ts";
 import * as ProviderAutoUpdate from "./provider/ProviderAutoUpdate.ts";
+import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
@@ -312,6 +299,16 @@ import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { manageTailscaleServe } from "@t3tools/tailscale";
 import * as ServerActivation from "./serverActivation.ts";
+import * as RemoteSecretRequests from "./secrets/RemoteSecretRequests.ts";
+import * as RemoteSecretRelay from "./secrets/RemoteSecretRelay.ts";
+import * as BrowserCookieMirror from "./preview/BrowserCookieMirror.ts";
+import * as CookieMirrorRoute from "./preview/CookieMirrorRoute.ts";
+import * as PendingRequestService from "./childThreads/PendingRequestService.ts";
+import * as PeerTaskLifecycle from "./peer/PeerTaskLifecycle.ts";
+import * as McpRequestRuntime from "./mcp/McpRequestRuntime.ts";
+import * as PeerLinkEvents from "./peer/PeerLinkEvents.ts";
+import * as AuthSessions from "./persistence/AuthSessions.ts";
+// Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
 
 // Thread ids carry escaped provenance that grows with each delegation level, so a fixed
 // segment cap sends long ids to the SPA fallback; Node's 16 KiB header limit bounds them.
@@ -1243,7 +1240,12 @@ const layerMakeRoutes = Layer.mergeAll(
     ),
     Layer.provide(layerServerSettings),
     Layer.provide(PreviewAutomationBroker.layer),
-    Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(layerDesktopAppUpdate), Layer.provide(ServerSecretStore.layer))),
+    Layer.provide(
+      ServerSelfUpdate.layer.pipe(
+        Layer.provide(layerDesktopAppUpdate),
+        Layer.provide(ServerSecretStore.layer),
+      ),
+    ),
     Layer.provide(layerCommandReadiness),
     Layer.provide(ServerHttp.layerBrowserApiCors),
     Layer.provide(ServerHttp.layerHttpCompression),
@@ -1669,11 +1671,4 @@ export const layerApplication = Layer.unwrap(
       Layer.provideMerge(FeatureFlags.layer),
     );
   }),
-).pipe(Layer.provide(layerServerSettings), Layer.provide(ProcessRunner.layer));
-
-export const runServer = Layer.launch(
-  // For the layers above whose spawner requirement is not met by one of them.
-  layerMakeServer.pipe(
-    Layer.provide(ProcessLauncher.layerServer.pipe(Layer.provide(layerSpawner))),
-  ),
-);
+).pipe(Layer.provide(layerServerSettings));
