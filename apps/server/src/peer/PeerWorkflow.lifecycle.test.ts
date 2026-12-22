@@ -1332,6 +1332,36 @@ const observedJob = Effect.fn("observedJob")(function* (name: string) {
   return { a, b, parentId, childId, observe };
 });
 
+it.live("keeps a settled result when a remote grandchild finishes while disconnected", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { b, childId, observe } = yield* observedJob("offline-grandchild");
+      const c = yield* makeNode(descriptorOf("offline-c", "C"));
+      yield* linkTo(b.links, c, "full-access");
+      const original = yield* activate(b, childId);
+      const inner = yield* delegate(b, c, childId, "offline-inner");
+      yield* finishLifecycleRun(c, inner.childId, "inner-first");
+      yield* nestedCompleted(b, childId, inner.taskId);
+      yield* nativeCall(b, childId, "task_status", { taskId: inner.taskId });
+      yield* finishLifecycleRun(b, childId, "outer-first", "completed", "done", original);
+      expect((yield* observe(0)).result?.runId).toBe(original);
+      yield* b.stopConnections;
+      yield* directWork(c, inner.childId, "inner-later");
+      const connection = yield* b.reconnect();
+      yield* Context.get(connection.services, RemoteDelegation.RemoteDelegation).start();
+      yield* nestedCompleted(b, childId, inner.taskId, "inner-later");
+      yield* startDirectWork(b, childId, "read-after-reconnect");
+      const wake = yield* activate(b, childId);
+      expect(wake).not.toBe(original);
+      yield* nativeCall(b, childId, "task_status", { taskId: inner.taskId });
+      yield* finishLifecycleRun(b, childId, "outer-later", "completed", "later", wake);
+      const first = yield* observe(0);
+      expect(first.result?.runId).toBe(original);
+      expect((yield* observe(first.cursor)).result?.runId).toBe(wake);
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
+
 it.live("keeps unread follow-ups when the destination upgrades before reconnect", () =>
   Effect.scoped(
     Effect.gen(function* () {

@@ -4,7 +4,10 @@ import type {
   ThreadId,
   RunId,
 } from "@t3tools/contracts";
-import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentProjection";
+import {
+  delegatedTaskProgress,
+  subagentHoldsCompletion,
+} from "@t3tools/provider-core/server/subagentProjection";
 import { restartCutView } from "@t3tools/shared/restartCut";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -32,7 +35,11 @@ export const remoteWork = (task: OrchestrationV2Subagent) => {
 const remoteWorkPending = (task: OrchestrationV2Subagent) => {
   const work = remoteWork(task);
   return (
-    work !== undefined && (work.incomplete || work.pendingChildren > 0 || work.recoveryWaiting)
+    work !== undefined &&
+    (subagentHoldsCompletion(task) ||
+      work.incomplete ||
+      work.pendingChildren > 0 ||
+      work.recoveryWaiting)
   );
 };
 
