@@ -944,6 +944,142 @@ describe("DesktopBrowserHost", () => {
     }),
   );
 
+  it.effect(
+    "reconciles concurrent screencast owners to max dimensions and quality with serialized stop-then-start",
+    () =>
+      Effect.gen(function* () {
+        const host = yield* makeDrawnHost;
+        const screencastLog: Array<{
+          readonly method: string;
+          readonly params?: Record<string, unknown>;
+        }> = [];
+        let nativeActive = false;
+        const debuggee = makeDebuggee({
+          answer: (method, _sessionId) => {
+            if (method === "Page.startScreencast") {
+              if (nativeActive) {
+                throw new Error("Screencast is already active");
+              }
+              nativeActive = true;
+              return {};
+            }
+            if (method === "Page.stopScreencast") {
+              nativeActive = false;
+              return {};
+            }
+            return undefined;
+          },
+        });
+        const baseSend = debuggee.tab.debugger.sendCommand.bind(debuggee.tab.debugger);
+        debuggee.tab.debugger.sendCommand = ((
+          method: string,
+          params?: Record<string, unknown>,
+          sessionId?: string,
+        ) => {
+          if (method === "Page.startScreencast" || method === "Page.stopScreencast") {
+            screencastLog.push(params === undefined ? { method } : { method, params });
+          }
+          return baseSend(method, params, sessionId);
+        }) as typeof debuggee.tab.debugger.sendCommand;
+
+        host.attach(key, debuggee.tab);
+        const replies = yield* watchReplies(host);
+        const raw = (message: Record<string, unknown>) =>
+          host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+
+        yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
+        yield* raw({ id: 2, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
+        yield* raw({ id: 3, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
+        expect([
+          yield* Queue.take(replies),
+          yield* Queue.take(replies),
+          yield* Queue.take(replies),
+        ]).toEqual([1, 2, 3]);
+
+        // Viewer 1 starts at 1280x800 Q82.
+        yield* raw({
+          id: 4,
+          method: "Page.startScreencast",
+          params: { format: "jpeg", quality: 82, maxWidth: 1280, maxHeight: 800 },
+          sessionId: "t3-preview-page-1",
+        });
+        expect(yield* Queue.take(replies)).toBe(4);
+        expect(screencastLog).toEqual([
+          {
+            method: "Page.startScreencast",
+            params: { format: "jpeg", quality: 82, maxWidth: 1280, maxHeight: 800 },
+          },
+        ]);
+
+        // Viewer 2 starts at lower 640x400 Q50: must NOT overwrite Viewer 1.
+        yield* raw({
+          id: 5,
+          method: "Page.startScreencast",
+          params: { format: "jpeg", quality: 50, maxWidth: 640, maxHeight: 400 },
+          sessionId: "t3-preview-page-2",
+        });
+        expect(yield* Queue.take(replies)).toBe(5);
+        expect(screencastLog).toHaveLength(1);
+
+        // Recording joins uncapped at Q90: stops native screencast BEFORE restarting uncapped Q90.
+        yield* raw({
+          id: 6,
+          method: "Page.startScreencast",
+          params: { format: "jpeg", quality: 90, everyNthFrame: 1 },
+          sessionId: "t3-preview-page-3",
+        });
+        expect(yield* Queue.take(replies)).toBe(6);
+        expect(screencastLog.slice(1)).toEqual([
+          { method: "Page.stopScreencast" },
+          {
+            method: "Page.startScreencast",
+            params: { format: "jpeg", quality: 90, everyNthFrame: 1 },
+          },
+        ]);
+
+        // Recording stops: reconciles back to Viewer 1 (1280x800 Q82) via stop-then-start.
+        yield* raw({
+          id: 7,
+          method: "Page.stopScreencast",
+          sessionId: "t3-preview-page-3",
+        });
+        expect(yield* Queue.take(replies)).toBe(7);
+        expect(screencastLog.slice(3)).toEqual([
+          { method: "Page.stopScreencast" },
+          {
+            method: "Page.startScreencast",
+            params: { format: "jpeg", quality: 82, maxWidth: 1280, maxHeight: 800 },
+          },
+        ]);
+
+        // Viewer 1 detaches: reconciles to remaining Viewer 2 (640x400 Q50) via stop-then-start.
+        yield* raw({
+          id: 8,
+          method: "Target.detachFromTarget",
+          params: { sessionId: "t3-preview-page-1" },
+        });
+        expect(yield* Queue.take(replies)).toBe(8);
+        yield* settle;
+        expect(screencastLog.slice(5)).toEqual([
+          { method: "Page.stopScreencast" },
+          {
+            method: "Page.startScreencast",
+            params: { format: "jpeg", quality: 50, maxWidth: 640, maxHeight: 400 },
+          },
+        ]);
+
+        // Last viewer stops: stops native screencast cleanly.
+        yield* raw({
+          id: 9,
+          method: "Page.stopScreencast",
+          sessionId: "t3-preview-page-2",
+        });
+        expect(yield* Queue.take(replies)).toBe(9);
+        expect(screencastLog.slice(7)).toEqual([{ method: "Page.stopScreencast" }]);
+        expect(nativeActive).toBe(false);
+      }),
+  );
+
   it.effect("saves a server tab's download under its CDP guid where the server asked", () =>
     Effect.gen(function* () {
       const host = yield* makeDrawnHost;

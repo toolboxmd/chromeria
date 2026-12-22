@@ -5129,10 +5129,14 @@ sources and reasons.
   "prs": ["https://github.com/toolboxmd/chromeria/pull/1491"],
   "newFiles": [],
   "upstreamFiles": [
+    "apps/desktop/src/preview/DesktopBrowserHost.test.ts",
+    "apps/desktop/src/preview/DesktopBrowserHost.ts",
     "apps/server/src/preview/PreviewFrameWindow.test.ts",
     "apps/server/src/preview/PreviewFrameWindow.ts"
   ],
   "sharedFiles": [
+    "apps/desktop/src/preview/CdpRelay.test.ts",
+    "apps/desktop/src/preview/CdpRelay.ts",
     "apps/server/src/preview/ServerBrowser.test.ts",
     "apps/server/src/preview/ServerBrowser.ts",
     "apps/server/src/preview/ServerBrowserStream.test.ts",
