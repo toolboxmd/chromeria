@@ -854,8 +854,21 @@ const make = Effect.gen(function* () {
                   restartCutView(run, child.runs)?.state === "continuation_pending"
                 )
                   break;
-                // The original job keeps the same whole-child barrier as local delegation.
-                if (run.ordinal === 1 && snapshot.workState !== "result_available") break;
+                // The latest result supersedes intermediate runs, including on follow-up.
+                if (run.id !== progress.resultRun?.id) {
+                  cursor = row.sequence;
+                  continue;
+                }
+                // Stop disposes the wake, but the parent still records the interrupted run
+                // and any late terminal update for it while descendants wind down.
+                if (snapshot.workState !== "result_available") {
+                  if (snapshot.stopExecution === undefined) break;
+                  const stopped = yield* sql`SELECT 1 FROM orchestration_events
+                    WHERE command_id=${snapshot.stopExecution.commandId} AND stream_id=${pair.childThreadId}
+                    AND event_type='turn-item.updated' AND json_extract(payload_json,'$.type')='run_interrupt_request'
+                    AND json_extract(payload_json,'$.runId')=${run.id} LIMIT 1`;
+                  if (stopped.length === 0) break;
+                }
                 const stored = yield* events
                   .read({
                     threadId: pair.childThreadId,

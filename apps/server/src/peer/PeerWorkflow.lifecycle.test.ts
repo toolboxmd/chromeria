@@ -1280,6 +1280,108 @@ it.live(
     ),
 );
 
+const nestedCompleted = (b: Node, childId: ThreadId, nestedId: NodeId) =>
+  b.orchestrator
+    .streamStoredEventsFrom({
+      threadId: childId,
+      afterSequence: 0,
+      eventType: "subagent.updated",
+    })
+    .pipe(
+      Stream.filter(
+        ({ event }) =>
+          event.type === "subagent.updated" &&
+          event.payload.id === nestedId &&
+          event.payload.status === "completed",
+      ),
+      Stream.runHead,
+    );
+
+it.live("returns only the settled run for nested remote work and its follow-up", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, b, parentId } = yield* quietJobs("nested-results");
+      const { taskId, childId } = yield* delegate(a, b, parentId, "nested-results");
+      const task = (yield* a.threads.getThreadRecords(parentId, ["subagents"])).subagents[0]!;
+      const connection = yield* a.reconnect();
+      const observe = Effect.fn("observe")(function* (after: number) {
+        const response = yield* connection.peers.taskLifecycle!(
+          b.environmentId,
+          task.remoteChild!.launch!.linkIdentity,
+          {
+            pair: {
+              parentEnvironmentId: a.environmentId,
+              parentThreadId: parentId,
+              taskId,
+              childEnvironmentId: b.environmentId,
+              childThreadId: childId,
+              childRunId: null,
+            },
+            operation: { type: "observe", after, wait: false },
+          },
+        );
+        if (response.type !== "observation") return yield* Effect.die("Expected observation");
+        return response.observation;
+      });
+      let cursor = 0;
+      for (const label of ["original", "follow-up"]) {
+        if (label === "follow-up") {
+          const sent = yield* nativeCall(a, parentId, "t3_thread_send", {
+            environmentId: b.environmentId,
+            threadId: childId,
+            message: label,
+            clientRequestId: label,
+          });
+          expect(sent.isError, json(sent.content)).not.toBe(true);
+        }
+        const run = yield* activate(b, childId);
+        const receipt = yield* nativeCall(b, childId, "delegate_task", {
+          task: "Nested work",
+          target: { providerInstanceId: instanceId, model: selection.model },
+          clientRequestId: `nested-${label}`,
+        });
+        const { taskId: nestedId } = yield* decodeTaskReceipt(receipt.structuredContent);
+        const nested = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents.find(
+          (entry) => entry.id === nestedId,
+        )!;
+        yield* finishLifecycleRun(b, childId, `start-${label}`, "completed", "starting", run);
+        const waiting = yield* observe(cursor);
+        expect(waiting.snapshot.workState).toBe("waiting_for_children");
+        expect(waiting.result).toBeUndefined();
+        yield* directWork(b, childId, `middle-${label}`);
+        yield* finishLifecycleRun(b, nested.childThreadId!, `nested-result-${label}`);
+        yield* nestedCompleted(b, childId, nestedId);
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          threadId: childId,
+          commandId: CommandId.make(label),
+          messageId: MessageId.make(label),
+          text: "Read the result",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const final = yield* activate(b, childId);
+        yield* nativeCall(b, childId, "task_status", { taskId: nestedId });
+        yield* finishLifecycleRun(
+          b,
+          childId,
+          `final-${label}`,
+          "completed",
+          `final-${label}`,
+          final,
+        );
+        const settled = yield* observe(waiting.cursor);
+        expect(settled.snapshot.workState).toBe("result_available");
+        expect(settled.result).toMatchObject({ runId: final, text: `final-${label}` });
+        cursor = settled.cursor;
+        expect((yield* observe(cursor)).result).toBeUndefined();
+      }
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
+
 it.live(
   "lifecycle381: nested and queued work, persisted recovery and destination reader restart retain ordered truth",
   () =>
@@ -1341,7 +1443,7 @@ it.live(
           (task) => task.id === nestedTask,
         )!;
         expect(nested.childThreadId).not.toBe(null);
-        yield* activate(b, nested.childThreadId!);
+        const nestedRun = yield* activate(b, nested.childThreadId!);
         yield* nativeCall(a, parentId, "t3_thread_send", {
           environmentId: b.environmentId,
           threadId: childId,
@@ -1509,11 +1611,27 @@ it.live(
             return Effect.succeed(statement);
           },
         );
+        const decided = yield* restored.execute(peerScope, request).pipe(recordEventReads);
+        if (decided.type !== "observation") return yield* Effect.die("Expected observation");
+        expect(decided.observation.snapshot.recoveryWaiting).toBe(false);
+        expect(decided.observation.result).toBeUndefined();
+        yield* finishLifecycleRun(
+          b,
+          nested.childThreadId!,
+          "state-nested-result",
+          "completed",
+          "done",
+          nestedRun,
+        );
+        yield* nestedCompleted(b, childId, nestedTask);
+        const queued = yield* activate(b, childId);
+        yield* nativeCall(b, childId, "task_status", { taskId: nestedTask });
+        yield* finishLifecycleRun(b, childId, "state-final", "failed", "failed", queued);
         const recovered = yield* restored.execute(peerScope, request).pipe(recordEventReads);
         expect(recovered).toMatchObject({
           type: "observation",
           observation: {
-            result: { runId: continuation, status: "failed" },
+            result: { runId: queued, status: "failed" },
             snapshot: { recoveryWaiting: false },
           },
         });
