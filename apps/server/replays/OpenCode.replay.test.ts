@@ -67,7 +67,18 @@ const event = (type: string, data: Record<string, unknown>): ProviderReplayEntry
   type: "emit_inbound",
   frame: {
     type: "sdk.event",
-    event: { id: `evt_${type.replaceAll(".", "")}`, created: 1, type, data },
+    event: {
+      id: `evt_${type.replaceAll(".", "")}`,
+      created: 1,
+      type,
+      location: { directory: "<work>" },
+      data,
+      durable: {
+        aggregateID: typeof data["sessionID"] === "string" ? data["sessionID"] : BACKGROUND_PARENT,
+        seq: 1,
+        version: 1,
+      },
+    },
   },
 });
 
