@@ -1008,8 +1008,14 @@ const make = Effect.gen(function* () {
                       runs: child.runs.filter((run) => !monitors.has(run.id)),
                     }).resultRun
                   : progress.resultRun;
+              // A new request can already be running while the last settled run is
+              // still the only terminal row. Only later lifecycle events can prove that.
               const settledBeforeNextRun = rows.some(
-                (row) => row.run_id !== resultRun?.id && !monitors.has(row.run_id),
+                (row) =>
+                  !monitors.has(row.run_id) &&
+                  (row.run_id !== resultRun?.id ||
+                    (snapshot.workState !== "result_available" &&
+                      row.sequence < snapshot.sequence)),
               )
                 ? yield* priorSettlements(
                     pair.childThreadId,
