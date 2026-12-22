@@ -70,7 +70,8 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
       if (records.thread.archivedAt !== null || records.thread.deletedAt !== null) continue;
       if (records.subagents.some(remoteWorkPending)) return;
       let runs = records.runs;
-      if (id === root && promotion !== undefined) {
+      let progress = delegatedTaskProgress(records);
+      if (id === root && promotion !== undefined && progress.state === "working") {
         const requested = new Set(
           records.messages
             .filter((m) => m.notification === undefined && m.senderThreadId !== root)
@@ -84,8 +85,9 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
         )
           return;
         runs = runs.filter((run) => run.status !== "queued" || !requested.has(run.userMessageId));
+        progress = delegatedTaskProgress({ ...records, runs });
+        if (progress.resultRun?.ordinal === 1) return;
       }
-      const progress = delegatedTaskProgress({ ...records, runs });
       if (progress.state !== "result_available" || !progress.resultRun) return;
       const run = progress.resultRun;
       if (restartCutView(run, runs)?.state === "continuation_pending") return;
@@ -96,7 +98,6 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
         if (recovery.pendingRecovery || recovery.decision?.status === "pending") return;
       }
       if (id === root) {
-        if (promotion && run.ordinal === 1) return;
         const monitors = new Set(
           records.messages
             .filter((m) => m.notification?.source.kind === "monitor")

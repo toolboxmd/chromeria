@@ -1461,6 +1461,48 @@ it.live.each(["child", "grandchild"])(
     ).pipe(Effect.provide(lifecycleServices)),
 );
 
+it.live("keeps the original result when a follow-up queues during a Monitor update", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, b, parentId, childId, observe } = yield* observedJob("queued-monitor");
+      const original = yield* activate(b, childId);
+      yield* b.threads.dispatch({
+        type: "message.dispatch",
+        threadId: childId,
+        commandId: CommandId.make("queued-monitor"),
+        messageId: MessageId.make("queued-monitor"),
+        text: "New PR comment",
+        attachments: [],
+        notification: {
+          source: { kind: "monitor" },
+          outcome: "updated",
+          summary: "New PR comment",
+        },
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      yield* finishLifecycleRun(b, childId, "original", "completed", "original", original);
+      const monitor = yield* activate(b, childId);
+      const sent = yield* nativeCall(a, parentId, "t3_thread_send", {
+        environmentId: b.environmentId,
+        threadId: childId,
+        message: "Next request",
+        mode: "queue",
+        clientRequestId: "after-monitor",
+      });
+      expect(sent.isError, json(sent.content)).not.toBe(true);
+      yield* finishLifecycleRun(b, childId, "monitor", "completed", "ack", monitor);
+      const next = yield* finishLifecycleRun(b, childId, "next-request");
+      const first = yield* observe(0);
+      expect(first.result?.runId).toBe(original);
+      const second = yield* observe(first.cursor);
+      expect(second.result?.runId).toBe(next);
+      expect((yield* observe(second.cursor)).result).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
+
 it.live.each(["original", "follow-up"])(
   "destination Stop preserves the interrupted %s when a held message resumes",
   (turn) =>
