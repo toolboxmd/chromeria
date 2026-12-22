@@ -2197,6 +2197,6 @@ it.each(["finish", "destroyed", "closed", "close", "error", "setup"] as const)(
     cont.cancel("pre_return_error");
     cont.run();
     assert.deepEqual(outcomes, [event === "finish" ? "build" : "reply_write_failed"]);
-    assert.equal((await client.collect("k")).status, event === "finish" ? "ok" : "lost");
+    assert.equal((await client.collectReserved("k")).status, event === "finish" ? "ok" : "lost");
   },
 );

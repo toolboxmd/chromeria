@@ -1535,6 +1535,13 @@ const make = Effect.gen(function* () {
                 const finalizedUserText = speakerBuffers.user.text.trim();
                 const entryId = yield* flushSpeakerBuffer("user");
                 if (entryId && finalizedUserText.length > 0) {
+                  // An empty final chunk can follow a clear without calling appendSpeakerChunk.
+                  const current = yield* readThreadContextPosition();
+                  if (current._tag === "Failure") return;
+                  activeBoundary = Math.max(
+                    activeBoundary,
+                    current.success.freshContextBoundaryOrdinal,
+                  );
                   const snapshotEntries = entries.slice();
                   const boundary = activeBoundary;
                   yield* Effect.forkIn(

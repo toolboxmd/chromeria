@@ -10,7 +10,7 @@ import { assert, describe, it } from "@effect/vitest";
 import type { Candidate, MomentKind, Profile, Selection } from "./Selection.ts";
 import { cueCandidate } from "./Select.ts";
 import { ObsSink } from "./ObsSink.ts";
-import type { CueReply } from "./Cue.ts";
+import { CueClient, type CueReply } from "./Cue.ts";
 import {
   DENY_BUDGET_BYTES,
   PRUNE_OLD_SQL,
@@ -1421,16 +1421,20 @@ describe("ServingState committed observation lifecycle", () => {
 
   it.each(["settled", "released", "expired"])(
     "observes direct delivery %s without card metadata in the serving log",
-    (state) => {
+    async (state) => {
       const h = observed(PROFILE);
       using sink = h.sink;
       const detail = { attention: "flex", tokens: 42 };
-      const reply = {
-        ...cue.reply,
-        detail,
-        backend: "flex",
-        instruction_sha: "a".repeat(64),
-        cardMeta: {
+      const client = new CueClient(async () => ({
+        kind: "reply",
+        status: 200,
+        body: JSON.stringify({
+          adapter: "q4b-w8a8c",
+          threshold: 0.5,
+          scores: { research: 3 },
+          ...detail,
+          backend: "flex",
+          instruction_sha: "a".repeat(64),
           card_v1: true,
           pack_tokens: 42,
           cards_admitted: 1,
@@ -1438,8 +1442,10 @@ describe("ServingState committed observation lifecycle", () => {
           card_meta: [],
           stage2_contract: "v1",
           policies: [],
-        },
-      };
+        }),
+      }));
+      const reply = await client.score({ items: [], entries: [], moment: { kind: "pre_tool" } });
+      assert.equal(reply.backend, "flex");
       const reserved = h.fire({
         ...h.scope,
         kind: "tool_result",

@@ -162,6 +162,7 @@ interface Handoff {
   attach?: (id: number) => void;
   timedOut?: boolean;
   captureMs?: number;
+  pins?: ReturnType<Stage1["procedures"]>;
 }
 
 export class SessionInstructionsError extends Schema.TaggedError<SessionInstructionsError>()(
@@ -1149,11 +1150,16 @@ const make = Effect.gen(function* () {
       enterPhase: (phase: "cue_window" | "cue_wait") => void,
     ) {
       const m = selection.moment;
-      if (config.cueUrl === null || (library.cue.length === 0 && !stage1)) return null;
+      if (
+        config.cueUrl === null ||
+        (library.cue.length === 0 &&
+          (!stage1 || (m.kind === "tool_result" && stage1.config.mode === "log")))
+      )
+        return null;
       const key = `${harness}\0${m.session}\0${m.tool_use_id ?? ""}`;
       if (stage1 && m.kind === "tool_failure" && m.tool_use_id !== null) {
-        if (stage1.config.mode === "serve") activeCue?.client.drop(key);
-        shadow?.client.drop(key);
+        if (stage1.config.mode === "serve") activeCue?.client.dropReserved(key);
+        shadow?.client.dropReserved(key);
       }
       const allowPreTool = config.cuePreTool === true;
       if (m.kind === "pre_tool" || m.kind === "tool_result") {
@@ -1199,21 +1205,25 @@ const make = Effect.gen(function* () {
           );
         }
         reply = yield* Effect.promise(() =>
-          client.collect(
-            key,
-            wait,
-            trial && {
-              deadline,
-              record: (ok) => trial.count(ok ? "trial_legacy_ok" : "trial_legacy_miss"),
-            },
-          ),
+          stage1?.config.mode === "serve" && client.hasReserved(key)
+            ? client.collectReserved(key, wait)
+            : client.collect(
+                key,
+                wait,
+                trial && {
+                  deadline,
+                  record: (ok) => trial.count(ok ? "trial_legacy_ok" : "trial_legacy_miss"),
+                },
+              ),
         );
       } else {
         if (m.kind === "tool_failure") client.drop(key);
-        const beforeDeck = clock.monotonicTimeNanosUnsafe();
-        const pins = stage1?.procedures(library);
+        const pins = m.kind === "pre_tool" ? handoff.pins : stage1?.procedures(library);
+        if (m.kind === "pre_tool" && stage1?.config.mode === "serve") {
+          if (pins) client.drop(key);
+          if (!pins || !capture) client.dropReserved(key);
+        }
         if (!pins && library.cue.length === 0) return null;
-        const deckMs = Number(clock.monotonicTimeNanosUnsafe() - beforeDeck) / 1e6;
         const available = client.isAvailable();
         const req = available
           ? yield* request(m.kind)
@@ -1228,9 +1238,15 @@ const make = Effect.gen(function* () {
             ? paired
             : mode === "log" && (yield* Random.next) < telemetry.log_stage2_sample;
           const sampled =
-            !pre || (yield* Random.next) < stage1.obs.preToolSample(telemetry.pre_tool_sample);
+            !pre ||
+            stage1.obs.samplePreTool(
+              telemetry.pre_tool_sample,
+              yield* Random.next,
+              hook.arrival_ms / 1000,
+            );
           if (mode === "serve" || trial || sampled) {
             const plan = stage1.plan({
+              sampled,
               position: {
                 ...hook,
                 receivedAt: hook.arrival_ms / 1000,
@@ -1253,34 +1269,31 @@ const make = Effect.gen(function* () {
                 plan.cancel,
                 pre && (live || !!trial),
               );
-              if (pre)
-                stage1.registration(
-                  (handoff.captureMs ?? 0) +
-                    deckMs +
-                    Number(clock.monotonicTimeNanosUnsafe() - beforeReserve) / 1e6,
-                );
               if (live) served = { status: "started", ms: null, waitMs: 0 };
             } else {
               const wait = yield* left;
               enterPhase("cue_wait");
               served = yield* Effect.promise((signal) => plan.score(req, client, wait, signal));
             }
-          } else stage1.obs.count("sampled_out");
+          }
+          if (pre)
+            handoff.captureMs =
+              (handoff.captureMs ?? 0) +
+              Number(clock.monotonicTimeNanosUnsafe() - beforeReserve) / 1e6;
         } else if (pins && stage1?.config.mode === "serve") {
-          if (m.kind === "pre_tool") client.drop(key);
           served = { status: "not_called", ms: null, waitMs: 0 };
         }
         if (served) reply = served;
         else if (!available) {
           const skipped = { status: "not_called", ms: null, waitMs: 0 } as const;
-          reply = m.kind === "pre_tool" ? client.start(key, req) : skipped;
+          reply = m.kind === "pre_tool" ? client.start(key, req, !!paired) : skipped;
           return { moment: { reply, candidates: [] }, owners: library.owners };
         } else if (!req.items.some(([kind]) => kind === "user")) {
           // Nothing to score: the thread has no user message (a session started outside Chromeria).
           reply = { status: "no_window", ms: null, waitMs: 0 };
         } else if (m.kind === "pre_tool") {
           enterPhase("cue_wait");
-          reply = client.start(key, req);
+          reply = client.start(key, req, !!paired);
         } else {
           const wait = yield* left;
           enterPhase("cue_wait");
@@ -1291,7 +1304,7 @@ const make = Effect.gen(function* () {
         moment: {
           reply,
           libraryMinScore: config.libraryMinScore,
-          ...(reply.snapshot ? { obsId: reply.snapshot.obsId } : {}),
+          ...(reply.snapshot?.obsId ? { obsId: reply.snapshot.obsId } : {}),
           candidates: (reply.snapshot ? admitted(reply.snapshot.cueSet, reply) : library.cue).map(
             (e) =>
               Select.cueCandidate(
@@ -1431,8 +1444,8 @@ const make = Effect.gen(function* () {
           Effect.option(Select.identify(harness, raw.value)),
         );
         if (Option.isSome(identity)) {
-          const { kind, session, toolUseId } = identity.value;
-          known = { kind, session, toolUseId };
+          const { kind, session, toolUseId, source } = identity.value;
+          known = { kind, session, toolUseId, ...(kind === "session_start" ? { source } : {}) };
         }
         const selected = yield* during(
           "config",
@@ -1490,6 +1503,13 @@ const make = Effect.gen(function* () {
                   return join;
                 }),
               );
+              if (
+                join.type !== "run" &&
+                identity.kind === "session_start" &&
+                identity.source === "clear"
+              ) {
+                stage1?.clear(harness, identity.session, yield* nowSeconds);
+              }
               if (startup !== undefined && join.type === "unjoined")
                 return {
                   type: "retained" as const,
@@ -1505,16 +1525,11 @@ const make = Effect.gen(function* () {
               }
               if (identity.kind === "tool_result" || identity.kind === "tool_failure")
                 owner = yield* readOwner(sql, identity.session, join.runId, join.threadId);
-              if (
-                stage1 &&
-                config.cueUrl &&
-                (identity.kind === "user_message" ||
-                  ((identity.kind === "pre_tool" || identity.kind === "tool_failure") &&
-                    identity.toolUseId !== null))
-              ) {
-                const kind = identity.kind;
-                const beforeCapture = clock.monotonicTimeNanosUnsafe();
-                const position = stage1.hooks.capture({
+              const capturePosition = (
+                stage: Stage1,
+                kind: "user_message" | "tool_failure" | "pre_tool",
+              ) => {
+                const position = stage.hooks.capture({
                   harness,
                   session: identity.session,
                   arrival_ms: Math.round(
@@ -1525,13 +1540,19 @@ const make = Effect.gen(function* () {
                     ? { kind }
                     : { kind, toolUseId: identity.toolUseId! }),
                 });
-                handoff.captureMs = Number(clock.monotonicTimeNanosUnsafe() - beforeCapture) / 1e6;
-                if ("query_status" in position) stage1.obs.count(position.query_status);
+                if ("query_status" in position) stage.obs.count(position.query_status);
                 else if (position.thread === join.threadId && position.active.run === join.runId) {
                   capture = position;
-                  if (position.cutoff_source === "arrival") stage1.obs.count("arrival");
+                  if (position.cutoff_source === "arrival") stage.obs.count("arrival");
                 }
-              }
+              };
+              if (
+                stage1 &&
+                config.cueUrl &&
+                (identity.kind === "user_message" ||
+                  (identity.kind === "tool_failure" && identity.toolUseId !== null))
+              )
+                capturePosition(stage1, identity.kind);
               // Registration returns before recovery. The first subsequent hook waits here,
               // inside its own budget; neither the original hook nor recovery waits on itself.
               if (mode.type === "hook" && startup === undefined) {
@@ -1570,6 +1591,22 @@ const make = Effect.gen(function* () {
                 ...config.cue.map((directory) => ({ directory, registered: true })),
               ];
               const library = yield* during("library_load", cachedLoadStore(sources));
+              if (
+                stage1 &&
+                config.cueUrl &&
+                config.cuePreTool &&
+                identity.kind === "pre_tool" &&
+                identity.toolUseId !== null
+              ) {
+                const beforeCapture = clock.monotonicTimeNanosUnsafe();
+                try {
+                  handoff.pins = stage1.procedures(library);
+                  if (handoff.pins) capturePosition(stage1, "pre_tool");
+                } finally {
+                  handoff.captureMs =
+                    Number(clock.monotonicTimeNanosUnsafe() - beforeCapture) / 1e6;
+                }
+              }
               const selection = yield* during(
                 "selection",
                 Select.select(harness, raw.value, config, library),
@@ -1805,6 +1842,7 @@ const make = Effect.gen(function* () {
       return workMoment(handoff, request, mode).pipe(
         Effect.onExit((exit) =>
           Effect.sync(() => {
+            if (handoff.captureMs !== undefined) stage1?.registration(handoff.captureMs);
             if (handoff.cont && (!Exit.isSuccess(exit) || exit.value.afterReply !== handoff.cont))
               handoff.cont.cancel(handoff.timedOut ? "pre_return_timeout" : "pre_return_error");
           }),

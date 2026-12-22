@@ -182,6 +182,7 @@ export interface Unserved {
     | "bad_request"
     | "over_budget";
   readonly reason?: string;
+  readonly source?: string | null;
   readonly kind?: string;
   readonly session?: string;
   readonly toolUseId?: string | null;
@@ -360,7 +361,7 @@ interface Claim {
   readonly whole: boolean;
   candidateId: number;
   readonly pointerOnly?: boolean;
-  readonly carryId?: number;
+  readonly carry?: { id: number; candidate_id: number };
   readonly probe?: string;
 }
 
@@ -641,6 +642,7 @@ export class ServingState {
         startedAt: u.startedAt,
         ...(u.kind === undefined ? {} : { kind: u.kind }),
         ...(u.session === undefined ? {} : { session: u.session }),
+        source: u.source ?? null,
         toolUseId: u.toolUseId ?? null,
         threadId: u.threadId ?? null,
         runId: u.runId ?? null,
@@ -2162,8 +2164,8 @@ export class ServingState {
         outcome: "reserved",
         bytes: utf8(c.text),
       });
-      const carry = this.get<{ id: number }>(
-        "SELECT id FROM carries WHERE harness = ? AND session = ? AND run_id = ? AND entry = ? AND version = ? AND state = 'waiting'",
+      const carry = this.get<{ id: number; candidate_id: number }>(
+        "SELECT id, candidate_id FROM carries WHERE harness = ? AND session = ? AND run_id = ? AND entry = ? AND version = ? AND state = 'waiting'",
         sel.profile.harness,
         sel.moment.session,
         runId,
@@ -2177,7 +2179,7 @@ export class ServingState {
         rule: null,
         whole: true,
         candidateId: id,
-        ...(carry === undefined ? {} : { carryId: carry.id }),
+        ...(carry === undefined ? {} : { carry }),
       };
       out.add(c.text, claim);
       // Use the fresh file's exemption and the existing carry reservation/release lifecycle.
@@ -2306,17 +2308,25 @@ export class ServingState {
         c.probe ?? null,
         c.pointerOnly ? 1 : 0,
       );
-      const carryId = c.carryId;
-      if (carryId !== undefined) {
+      const carry = c.carry;
+      if (carry !== undefined) {
         this.run(
           "UPDATE carries SET state = 'reserved', delivery = ? WHERE id = ?",
           delivery,
-          carryId,
+          carry.id,
         );
         if (this.deciding) {
           const { momentId, now } = this.deciding;
           this.notify((sink) =>
-            sink.reserveCarry(carryId, c.candidateId, momentId, delivery, epoch, now),
+            sink.reserveCarry(
+              carry.id,
+              carry.candidate_id,
+              c.candidateId,
+              momentId,
+              delivery,
+              epoch,
+              now,
+            ),
           );
         }
       }
@@ -2941,7 +2951,7 @@ export class ServingState {
         rule: null,
         whole: true,
         candidateId: id,
-        carryId: w.id,
+        carry: { id: w.id, candidate_id: w.candidate_id },
         pointerOnly: w.pointer_only === 1,
       };
       out.add(w.text, claim, startup);

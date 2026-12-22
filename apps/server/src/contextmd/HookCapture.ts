@@ -1,7 +1,7 @@
 import type * as NodeSqlite from "node:sqlite";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
-import { KnowledgeQuery, readSnapshot } from "./KnowledgeQuery.ts";
+import { canRegisterTool, KnowledgeQuery, readSnapshot } from "./KnowledgeQuery.ts";
 import type { PendingRead, ReadCheck, ReadOwner } from "./ServingState.ts";
 
 // A recovered attempt can change native session in place. In that case only
@@ -118,7 +118,13 @@ export function checkReads(
     sql
       .unsafe<Command>(commands, [threadId, read.toolUseId])
       .pipe(Effect.map((items): ReadCheck => ({ ...read, ok: proof(items, session, read) }))),
-  ).pipe(Effect.orElseSucceed((): ReadCheck[] => []));
+  ).pipe(
+    Effect.catchCause((cause) =>
+      Effect.logWarning("ContextMD read check failed", { cause }).pipe(
+        Effect.as([] as ReadCheck[]),
+      ),
+    ),
+  );
 }
 
 type Hook = Parameters<KnowledgeQuery["capture"]>[0];
@@ -203,6 +209,8 @@ export class HookCapture extends KnowledgeQuery {
   override capture(hook: Hook): HookSnapshot {
     try {
       return readSnapshot(this.db, () => {
+        if (hook.kind === "pre_tool" && !canRegisterTool(this.db))
+          return { query_status: "partial", query: null };
         if (hook.kind === "user_message") this.user(hook);
         return super.capture(hook);
       });

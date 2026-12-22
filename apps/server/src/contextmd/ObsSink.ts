@@ -2,13 +2,13 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
+import * as DateTime from "effect/DateTime";
 import { transaction } from "./KnowledgeDatabase.ts";
 import type { ReadOwner } from "./ServingState.ts";
 
-const schema = `
-PRAGMA auto_vacuum = INCREMENTAL;
-PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
+// Carry ids are local to the source database. Archives can contain multiple hosts.
+const observations = (archive: boolean) => `
 CREATE TABLE IF NOT EXISTS obs_moment (
   obs_id TEXT PRIMARY KEY,
   moment_id INTEGER,
@@ -65,14 +65,8 @@ CREATE TABLE IF NOT EXISTS obs_carry (
   state TEXT NOT NULL CHECK (state IN
     ('waiting','reserved','printed','superseded','expired','cut_budget')),
   print_candidate_id INTEGER, print_moment_id INTEGER, print_delivery TEXT, attempts INTEGER NOT NULL DEFAULT 0,
-  updated_at REAL NOT NULL, PRIMARY KEY (carry_id, origin_candidate_id),
+  updated_at REAL NOT NULL, PRIMARY KEY (${archive ? "obs_id, " : ""}carry_id, origin_candidate_id),
   CHECK (state != 'printed' OR (delivery_epoch IS NOT NULL AND settled_at IS NOT NULL)));
-CREATE TABLE IF NOT EXISTS obs_read_pending (
-  harness TEXT NOT NULL, session_id TEXT NOT NULL, epoch INTEGER NOT NULL, path TEXT NOT NULL,
-  read_at REAL NOT NULL, pending_tool_use_id TEXT NOT NULL, kind TEXT NOT NULL, read_moment_id INTEGER NOT NULL,
-  run_id TEXT, attempt_id TEXT, provider_turn_id TEXT,
-  canonical_id TEXT NOT NULL, blob_sha TEXT NOT NULL, captured_at REAL NOT NULL,
-  PRIMARY KEY (harness, session_id, path, read_at, pending_tool_use_id));
 CREATE TABLE IF NOT EXISTS obs_read (
   harness TEXT NOT NULL, session_id TEXT NOT NULL, path TEXT NOT NULL, read_at REAL NOT NULL,
   epoch INTEGER NOT NULL, canonical_id TEXT NOT NULL, blob_sha TEXT NOT NULL, captured_at REAL NOT NULL,
@@ -85,6 +79,21 @@ CREATE INDEX IF NOT EXISTS obs_carry_print ON obs_carry(print_moment_id) WHERE s
 CREATE INDEX IF NOT EXISTS obs_moment_snapshot ON obs_moment(snapshot_fingerprint);
 CREATE INDEX IF NOT EXISTS obs_delivery_document ON obs_delivery(canonical_id) WHERE settlement_state='settled';
 CREATE INDEX IF NOT EXISTS obs_read_time ON obs_read(read_at);
+`;
+
+const schema = `
+PRAGMA busy_timeout = 5000;
+PRAGMA auto_vacuum = INCREMENTAL;
+PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+${observations(false)}
+CREATE TABLE IF NOT EXISTS obs_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS obs_read_pending (
+  harness TEXT NOT NULL, session_id TEXT NOT NULL, epoch INTEGER NOT NULL, path TEXT NOT NULL,
+  read_at REAL NOT NULL, pending_tool_use_id TEXT NOT NULL, kind TEXT NOT NULL, read_moment_id INTEGER NOT NULL,
+  run_id TEXT, attempt_id TEXT, provider_turn_id TEXT,
+  canonical_id TEXT NOT NULL, blob_sha TEXT NOT NULL, captured_at REAL NOT NULL,
+  PRIMARY KEY (harness, session_id, path, read_at, pending_tool_use_id));
 `;
 
 type Input = NodeSqlite.SQLInputValue;
@@ -115,6 +124,22 @@ type Proof = Identity & {
   captured_at: number;
 };
 const full = (kind: string) => kind === "read_tool" || kind === "shell_full";
+// All pending evidence awaits exit-code verification, so its verification rank is constant.
+function evidenceOrder(prefix: "" | "excluded.", pending: boolean) {
+  const fullRead = pending
+    ? "(" + prefix + "kind IN ('read_tool','shell_full'))"
+    : prefix + "full_read";
+  const exitCode = pending ? "1" : prefix + "verified_by='exit_code'";
+  return `(-${fullRead},${prefix}captured_at,${prefix}blob_sha,${exitCode},
+   ${prefix}epoch,${prefix}canonical_id,${prefix}read_moment_id IS NULL,${prefix}read_moment_id)`;
+}
+
+const mergeRead = ` ON CONFLICT DO UPDATE SET epoch=excluded.epoch,canonical_id=excluded.canonical_id,
+ blob_sha=excluded.blob_sha,captured_at=excluded.captured_at,full_read=excluded.full_read,
+ read_moment_id=excluded.read_moment_id,attributed_obs_id=excluded.attributed_obs_id,
+ delay_s=excluded.delay_s,read_kind=excluded.read_kind,verified_by=excluded.verified_by
+ WHERE ${evidenceOrder("excluded.", false)} < ${evidenceOrder("", false)}`;
+
 const MAX_BYTES = 512 * 1024 * 1024;
 
 export class ObsSink {
@@ -126,8 +151,8 @@ export class ObsSink {
   readonly #days: number;
   #throttled = false;
   #pressure = false;
+  readonly #daily = new Map<number, { eligible: number; sampled_out: number }>();
   readonly #directory: string | null;
-  #day: number | undefined;
   nightly: Promise<void> | undefined;
 
   constructor(
@@ -175,6 +200,17 @@ export class ObsSink {
   }
   preToolSample(configured: number) {
     return this.#pressure ? Math.min(configured, 0.5) : configured;
+  }
+
+  samplePreTool(configured: number, draw: number, receivedAt: number) {
+    const day = Math.floor(receivedAt / 86400);
+    const counts = this.#daily.get(day) ?? { eligible: 0, sampled_out: 0 };
+    this.#daily.set(day, counts);
+    counts.eligible++;
+    if (draw < this.preToolSample(configured)) return true;
+    counts.sampled_out++;
+    this.count("sampled_out");
+    return false;
   }
 
   insertMoment(row: Record<string, Input>, snapshot?: Uint8Array) {
@@ -294,6 +330,7 @@ export class ObsSink {
 
   reserveCarry(
     carryId: number,
+    originCandidateId: number,
     candidateId: number,
     momentId: number,
     delivery: string,
@@ -303,13 +340,14 @@ export class ObsSink {
     this.#observe(() =>
       this.#run(
         `UPDATE obs_carry SET state='reserved',print_candidate_id=?,print_moment_id=?,print_delivery=?,
- delivery_epoch=?,attempts=attempts+1,updated_at=? WHERE carry_id=? AND state='waiting'`,
+ delivery_epoch=?,attempts=attempts+1,updated_at=? WHERE carry_id=? AND origin_candidate_id=? AND state='waiting'`,
         candidateId,
         momentId,
         delivery,
         epoch,
         now,
         carryId,
+        originCandidateId,
       ),
     );
   }
@@ -356,7 +394,7 @@ export class ObsSink {
       }
       for (const row of this.db
         .prepare(
-          `SELECT obs_id,canonical_id,carry_id FROM obs_carry WHERE print_moment_id=? AND state='reserved'`,
+          `SELECT obs_id,canonical_id,carry_id,origin_candidate_id FROM obs_carry WHERE print_moment_id=? AND state='reserved'`,
         )
         .all(momentId)) {
         const obsId = String(row.obs_id);
@@ -364,16 +402,18 @@ export class ObsSink {
         if (state !== "settled") {
           this.#run(
             `UPDATE obs_carry SET state='waiting',print_candidate_id=NULL,print_moment_id=NULL,print_delivery=NULL,
- delivery_epoch=NULL,settled_at=NULL,updated_at=? WHERE carry_id=? AND state='reserved'`,
+ delivery_epoch=NULL,settled_at=NULL,updated_at=? WHERE carry_id=? AND origin_candidate_id=? AND state='reserved'`,
             now,
             row.carry_id!,
+            row.origin_candidate_id!,
           );
         } else {
           this.#run(
-            "UPDATE obs_carry SET state='printed',settled_at=?,updated_at=? WHERE carry_id=? AND state='reserved'",
+            "UPDATE obs_carry SET state='printed',settled_at=?,updated_at=? WHERE carry_id=? AND origin_candidate_id=? AND state='reserved'",
             now,
             now,
             row.carry_id!,
+            row.origin_candidate_id!,
           );
           this.#run(
             `UPDATE obs_delivery SET settlement_state='settled',updated_at=? WHERE obs_id=? AND canonical_id=? AND via_carry=1 AND settlement_state='pending'`,
@@ -409,11 +449,17 @@ export class ObsSink {
         this.#publish(captured, "immediate");
         return;
       }
+      const prev = this.db
+        .prepare(`SELECT epoch FROM obs_read_pending WHERE harness=? AND session_id=?
+ AND path=? AND read_at=? AND pending_tool_use_id=?`)
+        .get(read.harness, read.session, read.path, read.readAt, read.toolUseId);
+      if (prev && prev.epoch !== read.epoch) this.count("read_epoch_collision");
       this.#run(
         `INSERT INTO obs_read_pending VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
- ON CONFLICT DO UPDATE SET kind=excluded.kind,canonical_id=excluded.canonical_id,blob_sha=excluded.blob_sha,captured_at=excluded.captured_at
- WHERE excluded.kind IN ('read_tool','shell_full') AND kind NOT IN ('read_tool','shell_full')
- AND read_moment_id=excluded.read_moment_id AND epoch=excluded.epoch`,
+ ON CONFLICT DO UPDATE SET epoch=excluded.epoch,kind=excluded.kind,read_moment_id=excluded.read_moment_id,
+ run_id=excluded.run_id,attempt_id=excluded.attempt_id,provider_turn_id=excluded.provider_turn_id,
+ canonical_id=excluded.canonical_id,blob_sha=excluded.blob_sha,captured_at=excluded.captured_at
+ WHERE ${evidenceOrder("excluded.", true)} < ${evidenceOrder("", true)}`,
         read.harness,
         read.session,
         read.epoch,
@@ -525,13 +571,7 @@ export class ObsSink {
     // Compare complete evidence tuples, never splice fields from two reads sharing a PK.
     this.#run(
       `INSERT INTO obs_read VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
- ON CONFLICT DO UPDATE SET epoch=excluded.epoch,canonical_id=excluded.canonical_id,
- blob_sha=excluded.blob_sha,captured_at=excluded.captured_at,full_read=excluded.full_read,
- read_moment_id=excluded.read_moment_id,attributed_obs_id=excluded.attributed_obs_id,
- delay_s=excluded.delay_s,read_kind=excluded.read_kind,verified_by=excluded.verified_by
- WHERE (-excluded.full_read,excluded.captured_at,excluded.blob_sha,excluded.verified_by='exit_code',
- excluded.epoch,excluded.canonical_id,excluded.read_moment_id IS NULL,excluded.read_moment_id)
- < (-full_read,captured_at,blob_sha,verified_by='exit_code',epoch,canonical_id,read_moment_id IS NULL,read_moment_id)`,
+ ${mergeRead}`,
       ...key,
       r.epoch,
       r.canonical_id,
@@ -602,24 +642,39 @@ export class ObsSink {
           .prepare(`SELECT 1 WHERE EXISTS (SELECT 1 FROM obs_moment WHERE received_at<?)
       OR EXISTS (SELECT 1 FROM obs_read WHERE read_at<?)`)
           .get(cutoff, cutoff) !== undefined;
-      if (backlog) return;
+      if (backlog || this.nightly || !this.#host || !this.#directory) return;
       const day = Math.floor(now / 86400);
-      if (this.#day !== undefined && day > this.#day && this.#host && this.#directory) {
-        const date = String(
-          this.db.prepare("SELECT strftime('%Y%m%d',?,'unixepoch') as day").get(now)?.day,
-        );
-        this.nightly = this.export(
-          NodePath.join(this.#directory, "obs-export"),
-          this.#host,
-          date,
-        ).then(
-          () => this.count("exported"),
-          () => this.count("export_failed"),
-        );
-      }
-      this.#day = day;
+      const previous = this.db
+        .prepare(`SELECT value FROM obs_meta
+ WHERE key IN ('last_exported_day','first_day') ORDER BY key DESC LIMIT 1`)
+        .get();
+      const baseline = previous
+        ? Number(previous.value)
+        : Math.floor(Number(oldest ?? now) / 86400);
+      if (!previous) this.#run("INSERT INTO obs_meta VALUES ('first_day',?)", String(baseline));
+      if (day <= baseline) return;
+
+      const date = String(
+        this.db.prepare("SELECT strftime('%Y%m%d',?,'unixepoch') as day").get(now)?.day,
+      );
+      this.nightly = this.export(NodePath.join(this.#directory, "obs-export"), this.#host, date)
+        .then(() => {
+          this.#run("INSERT OR REPLACE INTO obs_meta VALUES ('last_exported_day',?)", String(day));
+          this.count("exported");
+        })
+        .catch(() => this.count("export_failed"))
+        .finally(() => {
+          this.nightly = undefined;
+        });
     });
+    for (const day of this.#daily.keys())
+      if (day < Math.floor(now / 86400) - this.#days) this.#daily.delete(day);
     return {
+      dailyCoverage: Array.from(this.#daily, ([day, counts]) => ({
+        day: DateTime.formatIsoDate(DateTime.makeUnsafe(day * 86400000)),
+        ...counts,
+        coverage: (counts.eligible - counts.sampled_out) / counts.eligible,
+      })),
       liveBytes,
       projectedBytes,
       backlog,
@@ -647,25 +702,75 @@ export class ObsSink {
         .all()) {
         if (typeof row.token === "string" && row.token.length >= 12) needles.add(row.token);
       }
-      copy.exec("DROP TABLE IF EXISTS obs_read_pending; VACUUM;");
+      copy.exec("DROP TABLE IF EXISTS obs_read_pending; DROP TABLE obs_meta; VACUUM;");
     }
     {
       using check = new NodeSqlite.DatabaseSync(file, { readOnly: true });
       if (check.prepare("SELECT 1 FROM sqlite_schema WHERE name='obs_read_pending'").get())
         throw new Error("Unsafe observation backup");
     }
-    const sentinels = Array.from(needles, (s) => Buffer.from(s));
-    const overlap = Math.max(...sentinels.map((s) => s.length)) - 1;
-    let tail = Buffer.alloc(0);
-    for await (const part of NodeFS.createReadStream(file)) {
-      const bytes = Buffer.concat([tail, part]);
-      if (sentinels.some((s) => bytes.includes(s))) throw new Error("Unsafe observation export");
-      tail = bytes.subarray(-overlap);
-    }
+    await scanExport(file, needles);
     NodeFS.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const target = NodePath.join(directory, host + "-" + day + ".sqlite");
     NodeFS.chmodSync(file, 0o600);
     NodeFS.linkSync(file, target);
     return target;
+  }
+}
+
+async function scanExport(file: string, needles: Set<string>) {
+  const sentinels = Array.from(needles, (s) => Buffer.from(s));
+  const overlap = Math.max(...sentinels.map((s) => s.length)) - 1;
+  let tail = Buffer.alloc(0);
+  for await (const part of NodeFS.createReadStream(file)) {
+    // SQLite header bytes 18 and 19 must both indicate rollback mode, not WAL.
+    if (!tail.length && (part[18] !== 1 || part[19] !== 1))
+      throw new Error("Unsafe observation export");
+    const bytes = Buffer.concat([tail, part]);
+    if (sentinels.some((s) => bytes.includes(s))) throw new Error("Unsafe observation export");
+    tail = bytes.subarray(-overlap);
+  }
+}
+
+/** Offline only: import the sanitized main file, never a live database or its journal. */
+export async function ingestSanitizedExport(file: string, destination: NodeSqlite.DatabaseSync) {
+  if (
+    !/^[a-zA-Z0-9._-]+-\d{8}\.sqlite$/.test(NodePath.basename(file)) ||
+    !NodeFS.lstatSync(file).isFile() ||
+    ["-wal", "-shm", "-journal"].some((ext) => NodeFS.existsSync(file + ext))
+  ) {
+    throw new Error("Unsafe observation export");
+  }
+  await scanExport(file, new Set(["obs_read_pending"]));
+  const source = NodeURL.pathToFileURL(file);
+  source.search = "?mode=ro&immutable=1";
+  destination.prepare("ATTACH ? AS sanitized").run(source.href);
+  try {
+    transaction(destination, () => {
+      if (
+        destination
+          .prepare(`SELECT 1 FROM sanitized.sqlite_schema WHERE
+ type IN ('view','trigger') OR (type='table' AND name NOT IN
+ ('obs_moment','obs_snapshot','obs_delivery','obs_carry','obs_read'))`)
+          .get()
+      )
+        throw new Error("Unsafe observation export");
+      destination.exec(observations(true));
+      destination.exec(`
+INSERT INTO obs_snapshot SELECT * FROM sanitized.obs_snapshot WHERE true ON CONFLICT DO NOTHING;
+INSERT INTO obs_moment SELECT * FROM sanitized.obs_moment WHERE true ON CONFLICT(obs_id) DO UPDATE SET
+ moment_id=excluded.moment_id, epoch=excluded.epoch WHERE moment_id IS NULL;
+INSERT INTO obs_delivery SELECT * FROM sanitized.obs_delivery WHERE true ON CONFLICT DO UPDATE SET
+ delivery_form=excluded.delivery_form,settlement_state=excluded.settlement_state,
+ via_carry=excluded.via_carry,updated_at=excluded.updated_at WHERE excluded.updated_at>updated_at;
+INSERT INTO obs_carry SELECT * FROM sanitized.obs_carry WHERE true ON CONFLICT DO UPDATE SET
+ delivery_epoch=excluded.delivery_epoch,settled_at=excluded.settled_at,state=excluded.state,
+ print_candidate_id=excluded.print_candidate_id,print_moment_id=excluded.print_moment_id,
+ print_delivery=excluded.print_delivery,attempts=excluded.attempts,updated_at=excluded.updated_at
+ WHERE excluded.updated_at>updated_at;
+INSERT INTO obs_read SELECT * FROM sanitized.obs_read WHERE true ${mergeRead};`);
+    });
+  } finally {
+    destination.exec("DETACH sanitized");
   }
 }

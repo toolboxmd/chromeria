@@ -20,6 +20,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Random from "effect/Random";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -31,6 +32,7 @@ import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as ServerActivation from "../serverActivation.ts";
+import { createPromachosVoiceContextmdSession } from "../promachos/voice/PromachosVoiceContextmd.ts";
 import * as ContextmdServing from "./ContextmdServing.ts";
 import { CueClient, type CueReply } from "./Cue.ts";
 import { Stage1 } from "./Stage1.ts";
@@ -170,6 +172,7 @@ const makeHarness = (
     Effect.void,
   activation: Effect.Effect<void> = Effect.never,
   mode?: "off" | "log" | "serve",
+  maxBytes = 536870912,
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -222,7 +225,7 @@ const makeHarness = (
           telemetry: {
             path: NodePath.join(config.stateDir, "contextmd-obs.sqlite"),
             retention_days: 14,
-            max_bytes: 536870912,
+            max_bytes: maxBytes,
             pre_tool_sample: 1,
             log_stage2_sample: 1,
           },
@@ -432,8 +435,15 @@ const startupHarness = (
     return { ...h, missing, request, persist, joined, index, lookups };
   });
 
-const stageHarness = Effect.fnUntraced(function* (mode: "off" | "log" | "serve") {
-  const h = yield* makeHarness(undefined, true, undefined, undefined, mode);
+const stageHarness = Effect.fnUntraced(function* (mode: "off" | "log" | "serve", pressure = false) {
+  const h = yield* makeHarness(
+    undefined,
+    true,
+    undefined,
+    undefined,
+    mode,
+    pressure ? 1000000 : undefined,
+  );
   const { sql } = h;
   h.service.stage1?.index.reconcile();
   yield* sql`INSERT INTO orchestration_v2_projection_runs
@@ -532,8 +542,8 @@ describe("ContextMD projected read proof", () => {
   );
 });
 
-const stageCue = Effect.fnUntraced(function* (mode: "log" | "serve") {
-  const h = yield* stageHarness(mode);
+const stageCue = Effect.fnUntraced(function* (mode: "log" | "serve", pressure = false) {
+  const h = yield* stageHarness(mode, pressure);
   const keys = NodePath.join(h.config.baseDir, "keys");
   const pin = (body: string) =>
     NodeFS.writeFileSync(
@@ -601,98 +611,249 @@ describe("ContextMD Stage 1 handoff", () => {
     { mode: "log", event: "PreToolUse" },
     { mode: "log", event: "PostToolUseFailure" },
     { mode: "serve", event: "PreToolUse" },
-  ] as const)("defers the $mode $event build under the frozen cutoff", ({ mode, event }) =>
+    { mode: "serve", event: "PreToolUse", pressure: true },
+    { mode: "log", event: "PreToolUse", pressure: true },
+  ] as const)(
+    "defers the $mode $event build under the frozen cutoff (pressure $pressure)",
+    (scenario) =>
+      withNode(
+        Effect.gen(function* () {
+          const { mode, event } = scenario;
+          const pressure = "pressure" in scenario;
+          using deck = vi
+            .spyOn(Stage1.prototype, "procedures")
+            .mockImplementation((library) => library.cue);
+          using build = vi.spyOn(KnowledgeQuery.prototype, "build");
+          using shortlist = vi.spyOn(Stage1.prototype, "shortlist");
+          using score = fixtureScore();
+          using start = vi
+            .spyOn(CueClient.prototype, "start")
+            .mockReturnValue({ status: "started", ms: null, waitMs: 0 });
+          let job: Promise<CueReply> | undefined;
+          const reserve = CueClient.prototype.reserve;
+          using reservation = vi.spyOn(CueClient.prototype, "reserve").mockImplementation(function (
+            this: CueClient,
+            key,
+            work,
+            ...args
+          ) {
+            return reserve.call(this, key, (signal) => (job = work(signal)), ...args);
+          });
+          const h = yield* stageCue(mode, pressure);
+          const stage = h.service.stage1!;
+          using registration = vi.spyOn(stage, "registration");
+          if (pressure) {
+            const stats = stage.obs.prune(0);
+            assert.isFalse(stats.throttled);
+            assert.equal(stage.obs.preToolSample(1), 0.5);
+          }
+          const { reply } = yield* h.hook(event).pipe(Random.withSeed(2));
+          assert.equal(registration.mock.calls.length, event === "PreToolUse" ? 1 : 0);
+          assert.equal(deck.mock.calls.length, 1);
+          assert.equal(reservation.mock.calls.length, 1);
+          assert.equal(build.mock.calls.length, 0);
+          assert.equal(shortlist.mock.calls.length, 0);
+          assert.equal(h.observation().length, 0);
+          if (mode === "log") {
+            const legacy =
+              event === "PreToolUse" ? start.mock.calls[0]?.[1] : score.mock.calls[0]?.[0];
+            assert.deepEqual(legacy?.entries, [
+              { id: "agentsmd-public", doc: "Fixture: public request", pinned: true },
+            ]);
+            assert.notProperty(legacy!, "prefilter_top_k");
+          }
+          yield* h.message("intervening", 2);
+          const cont = reply.afterReply!;
+          cont.run();
+          cont.cancel("reply_write_failed");
+          cont.run();
+          assert.isDefined(job);
+          yield* Effect.promise(() => job!);
+          assert.equal(build.mock.calls.length, 1);
+          assert.equal(build.mock.results[0]!.value.query, "prompt");
+          assert.equal(shortlist.mock.calls.length, 1);
+          const [obs] = h.observation();
+          if (pressure) {
+            assert.isUndefined(obs);
+            assert.equal(stage.obs.counters.get("sampled_out"), 1);
+            assert.deepEqual(stage.obs.prune(1).dailyCoverage, [
+              { day: "1970-01-01", eligible: 1, sampled_out: 1, coverage: 0 },
+            ]);
+          } else {
+            assert.equal(obs?.query_status, "ok");
+            assert.equal(obs?.exclusive_cutoff_ordinal, 2);
+          }
+          if (mode === "serve") {
+            h.pin("Changed procedure after scoring.");
+            yield* TestClock.adjust(4000);
+            const result = yield* h.hook("PostToolUse");
+            assert.equal(result.reply.status, 200);
+            if (result.reply.status === 200)
+              assert.include(result.reply.body, "The original procedure.");
+            const moment = h.db
+              .prepare("SELECT id,cue_json FROM moments WHERE delivery=?")
+              .get(result.delivery)!;
+            assert.equal(moment.cue_json, '{"attention":"flex"}');
+            if (pressure) {
+              assert.deepEqual(h.observation(), []);
+              assert.isUndefined(stage.obs.db.prepare("SELECT 1 FROM obs_delivery").get());
+              assert.isFalse(stage.obs.counters.has("obs_error"));
+            } else {
+              assert.equal(h.observation()[0]!.moment_id, moment.id);
+              assert.equal(h.observation()[0]!.obs_id, obs?.obs_id);
+            }
+            assert.equal(build.mock.calls.length, 1);
+          } else {
+            assert.equal(score.mock.calls.at(-1)?.[0].prefilter_top_k, 0);
+            if (event === "PreToolUse") {
+              // The live start had no result. A ready shadow cannot fill in for it.
+              const readiness = yield* Deferred.make<boolean>();
+              const observe = CueClient.prototype.observe;
+              using trial = vi.spyOn(CueClient.prototype, "observe").mockImplementation(function (
+                this: CueClient,
+                key,
+                wait,
+                record,
+              ) {
+                observe.call(this, key, wait, (ok) => {
+                  record(ok);
+                  Deferred.doneUnsafe(readiness, Effect.succeed(ok));
+                });
+              });
+              assert.equal((yield* h.hook("PostToolUse")).reply.status, 204);
+              assert.equal(trial.mock.calls.length, 1);
+              assert.isTrue(yield* Deferred.await(readiness));
+              const counters = h.service.stage1!.obs.counters;
+              assert.equal(counters.get("trial_collect"), 1);
+              assert.equal(counters.get("trial_legacy_miss"), 1);
+              assert.equal(counters.get("trial_shadow_ok"), 1);
+            }
+            using db = new NodeSqlite.DatabaseSync(h.obsPath, { readOnly: true });
+            assert.deepEqual(db.prepare("SELECT * FROM obs_delivery").all(), []);
+          }
+        }).pipe(Effect.scoped),
+      ),
+  );
+
+  it.effect(
+    "rejects exact-only procedures identically on hooks and voice before pre-tool capture",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          const h = yield* stageCue("log");
+          const stage = h.service.stage1!;
+          const keys = NodePath.join(h.config.baseDir, "keys");
+          NodeFS.writeFileSync(
+            h.configPath,
+            JSON.stringify({
+              exact_keys: [keys],
+              cue: [],
+              cue_url: "http://127.0.0.1:1",
+              cue_pre_tool: true,
+            }),
+          );
+          using capture = vi.spyOn(stage.hooks, "capture");
+          using _score = fixtureScore();
+          yield* h.hook("PreToolUse");
+          assert.equal(stage.obs.counters.get("deck_mismatch_foreign_root"), 1);
+          const session = yield* createPromachosVoiceContextmdSession({
+            workspaceRoot: null,
+            configPath: h.configPath,
+            stage1: stage,
+          });
+          yield* session.scoreUserSpeech({ entries: [], latestUserText: "hello" });
+          assert.equal(stage.obs.counters.get("deck_mismatch_foreign_root"), 2);
+          assert.equal(capture.mock.calls.length, 0);
+        }).pipe(Effect.scoped),
+      ),
+  );
+
+  it.effect(
+    "skips disabled capture and empty legacy tool result, counts failed capture latency",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          const h = yield* stageCue("log");
+          const stage = h.service.stage1!;
+          using capture = vi
+            .spyOn(stage.hooks, "capture")
+            .mockReturnValue({ query_status: "no_current", query: null });
+          using register = vi.spyOn(stage, "registration");
+          using _deck = vi.spyOn(stage, "procedures").mockImplementation((lib) => lib.cue);
+          using _start = vi
+            .spyOn(CueClient.prototype, "start")
+            .mockReturnValue({ status: "started", ms: null, waitMs: 0 });
+          const configure = (enabled: boolean) =>
+            NodeFS.writeFileSync(
+              h.configPath,
+              JSON.stringify({
+                exact_keys: [],
+                cue: [],
+                cue_url: "http://127.0.0.1:1",
+                cue_pre_tool: enabled,
+              }),
+            );
+          configure(false);
+          yield* h.hook("PreToolUse");
+          assert.equal(capture.mock.calls.length, 0);
+          configure(true);
+          yield* TestClock.adjust(4000);
+          const { delivery } = yield* h.hook("PostToolUse");
+          assert.isNull(
+            h.db.prepare("SELECT cue_status FROM moments WHERE delivery=?").get(delivery)
+              ?.cue_status,
+          );
+          NodeFS.writeFileSync(
+            h.configPath,
+            JSON.stringify({
+              cue: [NodePath.join(h.config.baseDir, "keys")],
+              cue_url: "http://127.0.0.1:1",
+              cue_pre_tool: true,
+            }),
+          );
+          yield* TestClock.adjust(4000);
+          yield* h.hook("PreToolUse");
+          assert.equal(capture.mock.calls.length, 1);
+          assert.equal(register.mock.calls.length, 1);
+        }).pipe(Effect.scoped),
+      ),
+  );
+
+  it.effect("persists an unjoined clear and excludes earlier history on a later join", () =>
     withNode(
       Effect.gen(function* () {
-        using deck = vi
-          .spyOn(Stage1.prototype, "procedures")
-          .mockImplementation((library) => library.cue);
-        using build = vi.spyOn(KnowledgeQuery.prototype, "build");
-        using shortlist = vi.spyOn(Stage1.prototype, "shortlist");
-        using score = fixtureScore();
-        using start = vi
-          .spyOn(CueClient.prototype, "start")
-          .mockReturnValue({ status: "started", ms: null, waitMs: 0 });
-        let job: Promise<CueReply> | undefined;
-        const reserve = CueClient.prototype.reserve;
-        using reservation = vi.spyOn(CueClient.prototype, "reserve").mockImplementation(function (
-          this: CueClient,
-          key,
-          work,
-          ...args
-        ) {
-          return reserve.call(this, key, (signal) => (job = work(signal)), ...args);
+        const h = yield* stageCue("serve");
+        yield* h.sql`DELETE FROM orchestration_v2_projection_run_attempts WHERE attempt_id='attempt-current'`;
+        const { delivery } = yield* h.moment(
+          "claude",
+          "current",
+          { hook_event_name: "SessionStart", source: "clear" },
+          false,
+        );
+        assert.deepEqual(
+          h.db.prepare("SELECT status,source FROM moments WHERE delivery=?").get(delivery),
+          { status: "unjoined", source: "clear" },
+        );
+        const stage = h.service.stage1!;
+        assert.equal(
+          stage.index.db
+            .prepare("SELECT clear_floor_ms FROM session_clear_floors WHERE session_id='current'")
+            .get()?.clear_floor_ms,
+          100,
+        );
+        yield* h.sql`INSERT INTO orchestration_v2_projection_run_attempts
+       (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_instance_id,provider_thread_id,provider_turn_id,status,payload_json)
+       VALUES ('attempt-current','thread','run',2,'root-current','fixture','fixture','shared','turn-current','running','{"nativeThreadId":"current"}')`;
+        const snapshot = stage.hooks.capture({
+          kind: "pre_tool",
+          session: "current",
+          harness: "claude",
+          arrival_ms: 200,
+          epoch: 1,
+          toolUseId: "missing",
         });
-        const h = yield* stageCue(mode);
-        const { reply } = yield* h.hook(event);
-        assert.equal(deck.mock.calls.length, 1);
-        assert.equal(reservation.mock.calls.length, 1);
-        assert.equal(build.mock.calls.length, 0);
-        assert.equal(shortlist.mock.calls.length, 0);
-        assert.equal(h.observation().length, 0);
-        if (mode === "log") {
-          const legacy =
-            event === "PreToolUse" ? start.mock.calls[0]?.[1] : score.mock.calls[0]?.[0];
-          assert.deepEqual(legacy?.entries, [
-            { id: "agentsmd-public", doc: "Fixture: public request", pinned: true },
-          ]);
-          assert.notProperty(legacy!, "prefilter_top_k");
-        }
-        yield* h.message("intervening", 2);
-        const cont = reply.afterReply!;
-        cont.run();
-        cont.cancel("reply_write_failed");
-        cont.run();
-        assert.isDefined(job);
-        yield* Effect.promise(() => job!);
-        assert.equal(build.mock.calls.length, 1);
-        assert.equal(build.mock.results[0]!.value.query, "prompt");
-        assert.equal(shortlist.mock.calls.length, 1);
-        const [obs] = h.observation();
-        assert.equal(obs?.query_status, "ok");
-        assert.equal(obs?.exclusive_cutoff_ordinal, 2);
-        if (mode === "serve") {
-          h.pin("Changed procedure after scoring.");
-          yield* TestClock.adjust(4000);
-          const result = yield* h.hook("PostToolUse");
-          assert.equal(result.reply.status, 200);
-          if (result.reply.status === 200)
-            assert.include(result.reply.body, "The original procedure.");
-          const moment = h.db
-            .prepare("SELECT id,cue_json FROM moments WHERE delivery=?")
-            .get(result.delivery)!;
-          assert.equal(moment.cue_json, '{"attention":"flex"}');
-          assert.equal(h.observation()[0]!.moment_id, moment.id);
-          assert.equal(h.observation()[0]!.obs_id, obs?.obs_id);
-          assert.equal(build.mock.calls.length, 1);
-        } else {
-          assert.equal(score.mock.calls.at(-1)?.[0].prefilter_top_k, 0);
-          if (event === "PreToolUse") {
-            // The live start had no result. A ready shadow cannot fill in for it.
-            const readiness = yield* Deferred.make<boolean>();
-            const observe = CueClient.prototype.observe;
-            using trial = vi.spyOn(CueClient.prototype, "observe").mockImplementation(function (
-              this: CueClient,
-              key,
-              wait,
-              record,
-            ) {
-              observe.call(this, key, wait, (ok) => {
-                record(ok);
-                Deferred.doneUnsafe(readiness, Effect.succeed(ok));
-              });
-            });
-            assert.equal((yield* h.hook("PostToolUse")).reply.status, 204);
-            assert.equal(trial.mock.calls.length, 1);
-            assert.isTrue(yield* Deferred.await(readiness));
-            const counters = h.service.stage1!.obs.counters;
-            assert.equal(counters.get("trial_collect"), 1);
-            assert.equal(counters.get("trial_legacy_miss"), 1);
-            assert.equal(counters.get("trial_shadow_ok"), 1);
-          }
-          using db = new NodeSqlite.DatabaseSync(h.obsPath, { readOnly: true });
-          assert.deepEqual(db.prepare("SELECT * FROM obs_delivery").all(), []);
-        }
+        if ("query_status" in snapshot) return assert.fail("expected joined snapshot");
+        assert.isNull(stage.hooks.build(snapshot).query);
       }).pipe(Effect.scoped),
     ),
   );

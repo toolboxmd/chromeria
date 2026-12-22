@@ -226,7 +226,7 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
 
     const sources: Array<Store.Source> = [
       ...(projectLibrary === null ? [] : [{ directory: projectLibrary, registered: false }]),
-      ...config.exactKeys.map((directory) => ({ directory, registered: true })),
+      ...config.exactKeys.map((directory) => ({ directory, registered: true, exactOnly: true })),
       ...config.cue.map((directory) => ({ directory, registered: true })),
     ];
     if (sources.length === 0) return { config, library: null, projectLibrary };

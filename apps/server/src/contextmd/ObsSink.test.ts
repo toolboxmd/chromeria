@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import { expect, it } from "@effect/vitest";
-import { ObsSink } from "./ObsSink.ts";
+import { ingestSanitizedExport, ObsSink } from "./ObsSink.ts";
 
 const moment = {
   obs_id: "one",
@@ -53,6 +53,7 @@ const lookup = () => doc;
 it("admits only the three disjoint moment shapes, including when SQLite would return NULL", () => {
   using sink = new ObsSink(":memory:");
   const db = sink.db;
+  expect(db.prepare("PRAGMA busy_timeout").get()?.timeout).toBe(5000);
   db.prepare("INSERT INTO obs_snapshot VALUES('fp',1,?)").run(snapshot);
   const insert = (values: Record<string, NodeSqlite.SQLInputValue>) => {
     const fields = Object.keys(values);
@@ -118,7 +119,7 @@ it("settles only the original observation across release, retry and compaction; 
   sink.insertMoment(ok, snapshot);
   sink.attach("one", 1, 7);
   sink.createCarry("one", 10, 2, 1, "doc", "12", true, 7, 1);
-  sink.reserveCarry(10, 4, 3, "x", 7, 2);
+  sink.reserveCarry(10, 2, 4, 3, "x", 7, 2);
   sink.settle(3, "doc", "released", 3);
   const carry = () => sink.db.prepare("SELECT * FROM obs_carry").get();
   expect(carry()).toMatchObject({
@@ -128,7 +129,7 @@ it("settles only the original observation across release, retry and compaction; 
     delivery_epoch: null,
     settled_at: null,
   });
-  sink.reserveCarry(10, 6, 5, "y", 8, 4);
+  sink.reserveCarry(10, 2, 6, 5, "y", 8, 4);
   sink.settle(3, "doc", "settled", 4);
   expect(carry()).toMatchObject({ state: "reserved", delivery_epoch: 8 });
   sink.read({ ...read, readAt: 4, epoch: 8 });
@@ -168,16 +169,37 @@ it("settles only the original observation across release, retry and compaction; 
   expect(sink.counters.size).toBe(0);
 });
 
+it("does not reserve, release or settle another origin under a reused carry id", () => {
+  using sink = new ObsSink(":memory:");
+  for (const id of [1, 2]) {
+    sink.insertMoment({ ...ok, obs_id: String(id) }, snapshot);
+    sink.createCarry(String(id), 10, id, id, "doc", "12", true, 7, 1);
+  }
+  const states = () =>
+    sink.db
+      .prepare("SELECT state FROM obs_carry ORDER BY origin_candidate_id")
+      .all()
+      .map((row) => row.state);
+  sink.reserveCarry(10, 1, 4, 3, "x", 7, 2);
+  expect(states()).toEqual(["reserved", "waiting"]);
+  sink.reserveCarry(10, 2, 6, 5, "y", 7, 3);
+  sink.settle(3, "doc", "released", 4);
+  expect(states()).toEqual(["waiting", "reserved"]);
+  sink.reserveCarry(10, 1, 8, 7, "z", 7, 5);
+  sink.settle(5, "doc", "settled", 6);
+  expect(states()).toEqual(["reserved", "printed"]);
+});
+
 it("retains terminal carry outcomes against late reserve, release and duplicate end events", () => {
   using sink = new ObsSink(":memory:");
   for (const [i, state] of (["superseded", "expired", "cut_budget"] as const).entries()) {
     sink.insertMoment({ ...ok, obs_id: state }, snapshot);
     sink.createCarry(state, i, 2, 1, "doc", "12", false, 7, 1);
-    sink.reserveCarry(i, 2, 3, "x", 7, 2);
+    sink.reserveCarry(i, 2, 2, 3, "x", 7, 2);
     sink.settle(3, "doc", "expired", 3);
     sink.endCarry(i, 2, state, 4);
     sink.endCarry(i, 2, "superseded", 5);
-    sink.reserveCarry(i, 2, 3, "x", 7, 6);
+    sink.reserveCarry(i, 2, 2, 3, "x", 7, 6);
     expect(sink.db.prepare("SELECT * FROM obs_carry WHERE carry_id=?").get(i)).toMatchObject({
       state,
       attempts: 1,
@@ -332,6 +354,47 @@ it("merges whole committed reads in total evidence order under every arrival per
   expect(sink.counters.has("obs_error")).toBe(false);
 });
 
+it("reconciles competing pending reads as whole evidence tuples before proof in either order", () => {
+  const best = { ...pending, ...doc, epoch: 2, momentId: 2, capturedAt: 12 };
+  for (const worse of [
+    { ...best, kind: "shell_partial", epoch: 1, momentId: 1, capturedAt: 11 },
+    { ...best, capturedAt: 13 },
+    { ...best, blob_sha: "B" },
+    { ...best, epoch: 3 },
+    { ...best, canonical_id: "z" },
+    { ...best, momentId: 3 },
+  ]) {
+    const other = { ...worse, runId: "other", attemptId: "other", providerTurnId: "other" };
+    for (const order of [
+      [best, other],
+      [other, best],
+    ]) {
+      let current = doc;
+      using sink = new ObsSink(":memory:", () => current);
+      for (const item of order) {
+        current = item;
+        sink.read(item);
+      }
+      expect(sink.counters.get("read_epoch_collision") ?? 0).toBe(
+        worse.epoch === best.epoch ? 0 : 1,
+      );
+      sink.proof("cli", "s", "u", 13, true, other);
+      expect(sink.db.prepare("SELECT 1 FROM obs_read").get()).toBeUndefined();
+      sink.proof("cli", "s", "u", 14, true, owner, [
+        { path: "/doc", kind: "shell_full", epoch: 2, moment_id: 2, read_at: 10 },
+      ]);
+      expect(sink.db.prepare("SELECT * FROM obs_read").get()).toMatchObject({
+        full_read: 1,
+        captured_at: 12,
+        blob_sha: "A",
+        epoch: 2,
+        canonical_id: doc.canonical_id,
+        read_moment_id: 2,
+      });
+    }
+  }
+});
+
 it("retains a full pending read against partial siblings and validates the captured evidence at proof", () => {
   for (const kinds of [
     ["shell_partial", "shell_full"],
@@ -442,6 +505,18 @@ it("signals another cleanup tick until age backlogs drain independently of the s
   expect(sink.counters.has("size_pruned")).toBe(false);
 });
 
+it("reports pre-tool sampling coverage separately across UTC midnight", () => {
+  using sink = new ObsSink(":memory:", lookup, 1000000);
+  sink.prune(86399);
+  expect(sink.samplePreTool(1, 0.5, 86399.99)).toBe(false);
+  expect(sink.samplePreTool(1, 0.499, 86400)).toBe(true);
+  expect(sink.samplePreTool(0.1, 0.3, 86401)).toBe(false);
+  expect(sink.prune(86402).dailyCoverage).toEqual([
+    { day: "1970-01-01", eligible: 1, sampled_out: 1, coverage: 0 },
+    { day: "1970-01-02", eligible: 2, sampled_out: 1, coverage: 0.5 },
+  ]);
+});
+
 it("preserves an oversized newest snapshot, throttles, and stops on a no-progress batch", () => {
   using sink = new ObsSink(":memory:", lookup, 100000);
   sink.insertMoment(ok, snapshot);
@@ -484,4 +559,80 @@ it("publishes one sanitized nightly export per date rollover and reports project
   expect(NodeFS.readdirSync(NodePath.join(tmp.path, "obs-export"))).toEqual([
     "host-19700102.sqlite",
   ]);
+});
+
+it("retries a failed nightly export after a midnight restart without advancing its day", async () => {
+  using tmp = NodeFS.mkdtempDisposableSync(NodePath.join(process.cwd(), "nightly-"));
+  const file = NodePath.join(tmp.path, "obs.sqlite");
+  const directory = NodePath.join(tmp.path, "obs-export");
+  const open = () => new ObsSink(file, lookup, undefined, 14, "host");
+  {
+    using first = open();
+    first.insertMoment(ok, snapshot);
+    first.prune(86399);
+  }
+  {
+    using next = open();
+    NodeFS.writeFileSync(directory, "blocked");
+    next.prune(86400);
+    await next.nightly;
+    expect(next.counters.get("export_failed")).toBe(1);
+    NodeFS.unlinkSync(directory);
+    next.prune(86401);
+    next.prune(86402);
+    await next.nightly;
+    expect(next.counters.get("exported")).toBe(1);
+    expect(next.counters.get("export_failed")).toBe(1);
+  }
+  using again = open();
+  again.prune(86403);
+  expect(again.nightly).toBeUndefined();
+  expect(NodeFS.readdirSync(directory)).toEqual(["host-19700102.sqlite"]);
+});
+
+it("ingests sanitized SQLite files by obs_id and refuses pending data and sidecars", async () => {
+  using tmp = NodeFS.mkdtempDisposableSync(NodePath.join(process.cwd(), "ingest-"));
+  using sink = new ObsSink(NodePath.join(tmp.path, "obs.sqlite"), lookup);
+  sink.insertMoment(ok, snapshot);
+  sink.createCarry("one", 10, 2, 1, "doc", "12", true, 7, 1);
+  sink.read({ ...read, kind: "shell_partial" });
+  sink.read(pending);
+  const file = await sink.export(NodePath.join(tmp.path, "obs-export"), "host", "20270108");
+  using dest = new NodeSqlite.DatabaseSync(":memory:");
+  for (const ext of ["-wal", "-shm", "-journal"]) {
+    NodeFS.writeFileSync(file + ext, "journal");
+    await expect(ingestSanitizedExport(file, dest)).rejects.toThrow("Unsafe");
+    await expect(ingestSanitizedExport(file + ext, dest)).rejects.toThrow("Unsafe");
+    NodeFS.unlinkSync(file + ext);
+  }
+  await ingestSanitizedExport(file, dest);
+  await ingestSanitizedExport(file, dest);
+  expect(dest.prepare("SELECT obs_id FROM obs_moment").all()).toEqual([{ obs_id: "one" }]);
+  expect(dest.prepare("SELECT obs_id FROM obs_delivery").all()).toEqual([{ obs_id: "one" }]);
+  expect(dest.prepare("SELECT path FROM obs_read").all()).toEqual([{ path: "/doc" }]);
+  expect(
+    dest.prepare("SELECT 1 FROM sqlite_schema WHERE name='obs_read_pending'").get(),
+  ).toBeUndefined();
+  sink.reserveCarry(10, 2, 4, 3, "x", 7, 2);
+  sink.settle(3, "doc", "settled", 3);
+  sink.read(read);
+  await ingestSanitizedExport(await sink.export(NodePath.dirname(file), "host", "20270109"), dest);
+  using other = new ObsSink(":memory:");
+  other.insertMoment({ ...ok, obs_id: "two", host: "other" }, snapshot);
+  other.createCarry("two", 10, 2, 1, "doc", "12", true, 7, 1);
+  await ingestSanitizedExport(
+    await other.export(NodePath.dirname(file), "other", "20270109"),
+    dest,
+  );
+  await ingestSanitizedExport(file, dest);
+  expect(dest.prepare("SELECT obs_id,state FROM obs_carry ORDER BY obs_id").all()).toEqual([
+    { obs_id: "one", state: "printed" },
+    { obs_id: "two", state: "waiting" },
+  ]);
+  expect(dest.prepare("SELECT full_read FROM obs_read").get()?.full_read).toBe(1);
+  {
+    using unsafe = new NodeSqlite.DatabaseSync(file);
+    unsafe.exec("CREATE TABLE obs_read_pending (path TEXT)");
+  }
+  await expect(ingestSanitizedExport(file, dest)).rejects.toThrow("Unsafe");
 });

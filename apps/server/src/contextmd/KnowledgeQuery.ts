@@ -118,19 +118,35 @@ const positionPayload = `CASE WHEN json_valid(payload_json) THEN json_object(
     AND NOT coalesce(json_extract(payload_json,'$.textOmitted'),0) THEN '' END
 ) ELSE '{}' END`;
 
-// Provision once off the hook path, not in the launcher or on a read-only projection.
-// Older projections also work: stream the existing typed and stream-id indexes below
-// with deadline checks between rows instead of filtering payloads inside SQLite.
+const prepared = new WeakSet<NodeSqlite.DatabaseSync>();
+const fresh = "json_valid(payload_json) AND json_extract(payload_json,'$.freshContext') = 1";
+
 export function prepareKnowledgeQueryIndexes(db: NodeSqlite.DatabaseSync) {
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS contextmd_message_position ON ${items}(
-      thread_id,ordinal,${positionPayload}) WHERE ${completedMessages};
+  if (prepared.has(db)) return;
+  try {
+    db.exec(`
     CREATE INDEX IF NOT EXISTS contextmd_tool_id ON ${items}(
       thread_id,json_extract(payload_json,'$.nativeItemRef.nativeId'))
       WHERE ${tools} AND json_valid(payload_json);
-    CREATE INDEX IF NOT EXISTS contextmd_attempt_changes ON orchestration_events(stream_id)
-      WHERE aggregate_kind='thread' AND ${changes};
-  `);
+    CREATE INDEX IF NOT EXISTS contextmd_attempt_native ON orchestration_events(
+      stream_id,json_extract(payload_json,'$.id'),json_extract(payload_json,'$.nativeThreadId'))
+      WHERE aggregate_kind='thread' AND ${changes} AND json_valid(payload_json);
+    CREATE INDEX IF NOT EXISTS orchestration_v2_projection_run_attempts_native_idx
+      ON ${attempts}(json_extract(payload_json,'$.nativeThreadId'), status)
+      WHERE json_valid(payload_json);
+    CREATE INDEX IF NOT EXISTS contextmd_attempt_root ON ${attempts}(thread_id,run_id,root_node_id);
+    CREATE INDEX IF NOT EXISTS contextmd_first_prompt ON ${items}(run_id,ordinal)
+      WHERE type='user_message';
+    CREATE INDEX IF NOT EXISTS contextmd_fresh_context ON ${projection}runs(thread_id,ordinal DESC)
+      WHERE ${fresh};
+    CREATE INDEX IF NOT EXISTS contextmd_message_position ON ${items}(
+      thread_id,ordinal,${positionPayload}) WHERE ${completedMessages};
+    `);
+  } catch (error) {
+    if (!(error && typeof error === "object" && "errcode" in error && error.errcode === 8))
+      throw error;
+  }
+  prepared.add(db);
 }
 
 type Check = () => void;
@@ -151,15 +167,34 @@ function bounded<T>(now: () => number, fn: (check: Check) => T) {
   }
 }
 
-function identities(db: NodeSqlite.DatabaseSync, thread: string, activeId: string, check: Check) {
+function remappedAttempt(db: NodeSqlite.DatabaseSync, thread: string, a: Attempt) {
+  // Seek either side of the current native id, even with many updates to one attempt.
+  const source = `SELECT 1 FROM orchestration_events INDEXED BY contextmd_attempt_native
+    WHERE aggregate_kind='thread' AND ${changes} AND json_valid(payload_json)
+      AND stream_id=? AND json_extract(payload_json,'$.id')=?
+      AND json_extract(payload_json,'$.nativeThreadId')`;
+  return db
+    .prepare(`${source} < ? UNION ALL ${source} > ? LIMIT 1`)
+    .get(thread, a.id, a.session, thread, a.id, a.session);
+}
+
+function identities(
+  db: NodeSqlite.DatabaseSync,
+  thread: string,
+  activeId: string,
+  check: Check,
+  scoped = false,
+) {
   const byId = new Map<string, Attempt>();
   const roots = new Map<string, Attempt | null>();
   const turns = new Map<string, Turn>();
   let invoking: string | undefined;
   let ambiguous = false;
   for (const row of db
-    .prepare(`SELECT ${attemptColumns} FROM ${attempts} WHERE thread_id=?`)
-    .iterate(thread)) {
+    .prepare(
+      `SELECT ${attemptColumns} FROM ${attempts} WHERE thread_id=? ${scoped ? "AND attempt_id=?" : ""}`,
+    )
+    .iterate(thread, ...(scoped ? [activeId] : []))) {
     check();
     const a = row as Attempt;
     byId.set(a.id, a);
@@ -170,8 +205,8 @@ function identities(db: NodeSqlite.DatabaseSync, thread: string, activeId: strin
   for (const entry of db
     .prepare(`SELECT provider_turn_id id, provider_thread_id provider, run_attempt_id attempt, node_id node,
     json_extract(payload_json, '$.nativeThreadRef.nativeId') session FROM ${projection}provider_turns
-    WHERE thread_id=? AND run_attempt_id IS NOT NULL`)
-    .iterate(thread)) {
+    WHERE thread_id=? AND run_attempt_id IS NOT NULL ${scoped ? "AND run_attempt_id=? LIMIT 2" : ""}`)
+    .iterate(thread, ...(scoped ? [activeId] : []))) {
     check();
     const t = entry as Turn;
     if (!t.attempt || !byId.has(t.attempt)) continue;
@@ -184,12 +219,17 @@ function identities(db: NodeSqlite.DatabaseSync, thread: string, activeId: strin
   // Recovery may rewrite nativeThreadId in place. The attempt projection alone cannot
   // prove the destination of a turnless prompt (or a turn without its own native ref).
   const remapped = new Set<string>();
+  if (scoped) {
+    const active = byId.get(activeId);
+    if (active && remappedAttempt(db, thread, active)) remapped.add(activeId);
+    return { byId, roots, remapped, turns, invoking, ambiguous };
+  }
   const indexed = db
-    .prepare("SELECT 1 FROM sqlite_master WHERE name='contextmd_attempt_changes'")
+    .prepare("SELECT 1 FROM sqlite_master WHERE name='contextmd_attempt_native'")
     .get();
   for (const event of db
     .prepare(`SELECT CASE WHEN ${changes} THEN payload_json END payload
-    FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=? ${indexed ? "AND " + changes : ""}`)
+    FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=? ${indexed ? "AND json_valid(payload_json) AND " + changes : ""}`)
     .iterate(thread)) {
     check();
     if (typeof event.payload !== "string") continue;
@@ -257,7 +297,7 @@ type Snapshot = Readonly<{
   active: Attempt;
   thread: string;
   identities: Identities;
-  runs: ReadonlySet<string>;
+  runs: ReadonlySet<string> | null;
   context_boundary_run_ordinal: number;
   clear_floor_ms: number;
   captured_at: number;
@@ -308,26 +348,27 @@ const ownerKey = (item: Item) => JSON.stringify([item.run, item.node, item.provi
 
 // Only fresh runs can advance the boundary. Preserve the earliest prompt lookup
 // (including a side task later steered) without decoding the rest of the thread.
-function contextBoundary(db: NodeSqlite.DatabaseSync, thread: string, check: Check) {
-  const first = db.prepare(`SELECT ${itemColumns} FROM ${items} WHERE run_id=? ORDER BY ordinal`);
+function contextBoundary(
+  db: NodeSqlite.DatabaseSync,
+  thread: string,
+  check: Check,
+  scoped: boolean,
+) {
+  const first = db.prepare(
+    `SELECT ${itemColumns} FROM ${items} WHERE run_id=? AND type='user_message' ORDER BY ordinal LIMIT 1`,
+  );
   const fallback = db.prepare(`SELECT ${itemColumns} FROM ${items} WHERE thread_id=?
     AND type IN ('user_message','assistant_message') AND json_valid(payload_json)
     AND json_extract(payload_json,'$.messageId')=? AND type='user_message' LIMIT 1`);
-  let boundary = 0;
+  let remaining = 16;
   for (const row of db
     .prepare(`SELECT payload_json FROM ${projection}runs WHERE thread_id=?
-    AND json_valid(payload_json) AND json_extract(payload_json,'$.freshContext') = 1`)
+    AND ${fresh} ORDER BY ordinal DESC`)
     .iterate(thread)) {
     check();
     const run = JSON.parse(String(row.payload_json)) as OrchestrationV2Run;
-    let item: Item | undefined;
-    for (const entry of first.iterate(run.id)) {
-      check();
-      if (entry.type === "user_message") {
-        item = entry as Item;
-        break;
-      }
-    }
+    if (scoped && --remaining < 0) throw expired;
+    let item = first.get(run.id) as Item | undefined;
     item ??= fallback.get(thread, run.userMessageId) as Item | undefined;
     const turnItems: OrchestrationV2TurnItem[] = [];
     if (item) {
@@ -341,9 +382,85 @@ function contextBoundary(db: NodeSqlite.DatabaseSync, thread: string, check: Che
         scheduledTaskId: body.scheduledTaskId ?? undefined,
       } as OrchestrationV2TurnItem);
     }
-    boundary = Math.max(boundary, contextBoundaryOrdinal({ runs: [run], turnItems }));
+    const boundary = contextBoundaryOrdinal({ runs: [run], turnItems });
+    if (boundary > 0) return boundary;
   }
-  return boundary;
+  return 0;
+}
+
+// A reused tool id or the latest arrival row can belong to another attempt.
+// Seek just that owner; never hydrate the thread for an anchor lookup.
+function candidateOwner(db: NodeSqlite.DatabaseSync, thread: string, ids: Identities, item: Item) {
+  if (item.turn !== null && ids.turns.has(item.turn)) return owner(ids, item);
+  if (!item.run || !item.provider) return;
+  let attempt: Attempt | undefined;
+  let session: string | null = null;
+  if (item.turn !== null) {
+    const turn = db
+      .prepare(`SELECT run_attempt_id,provider_thread_id,
+        json_extract(payload_json,'$.nativeThreadRef.nativeId') session
+      FROM ${projection}provider_turns WHERE thread_id=? AND provider_turn_id=?`)
+      .get(thread, item.turn);
+    if (
+      !turn ||
+      turn.provider_thread_id !== item.provider ||
+      typeof turn.run_attempt_id !== "string"
+    )
+      return;
+    attempt = db
+      .prepare(`SELECT ${attemptColumns} FROM ${attempts} WHERE thread_id=? AND attempt_id=?`)
+      .get(thread, turn.run_attempt_id) as Attempt | undefined;
+    session = turn.session as string | null;
+  } else {
+    if (item.type !== "user_message" || !item.node) return;
+    const matches = db
+      .prepare(`SELECT ${attemptColumns} FROM ${attempts}
+      WHERE thread_id=? AND run_id=? AND root_node_id=? LIMIT 2`)
+      .all(thread, item.run, item.node) as Attempt[];
+    if (matches.length !== 1) return;
+    attempt = matches[0];
+  }
+  if (
+    !attempt?.session ||
+    attempt.run !== item.run ||
+    attempt.provider !== item.provider ||
+    (session === null ? remappedAttempt(db, thread, attempt) : session !== attempt.session)
+  )
+    return;
+  return attempt;
+}
+
+function visibleRuns(db: NodeSqlite.DatabaseSync, thread: string, boundary: number, check: Check) {
+  const runs = new Set<string>();
+  for (const r of db
+    .prepare(`SELECT run_id FROM ${projection}runs WHERE thread_id=? AND ordinal>=?`)
+    .iterate(thread, boundary)) {
+    check();
+    runs.add(String(r.run_id));
+  }
+  return runs;
+}
+
+const hasRegistrationIndexes = (db: NodeSqlite.DatabaseSync) =>
+  !!db
+    .prepare(`SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN (
+    'contextmd_attempt_native','contextmd_tool_id','contextmd_attempt_root',
+    'contextmd_first_prompt','contextmd_fresh_context','orchestration_v2_projection_run_attempts_native_idx'
+  ) HAVING count(*)=6`)
+    .get();
+
+// Without indexes a large read-only projection cannot prove uniqueness in budget.
+export function canRegisterTool(db: NodeSqlite.DatabaseSync) {
+  return (
+    hasRegistrationIndexes(db) ||
+    [
+      attempts,
+      projection + "runs",
+      projection + "provider_turns",
+      items,
+      "orchestration_events",
+    ].every((table) => !db.prepare(`SELECT 1 FROM ${table} LIMIT 1 OFFSET 32`).get())
+  );
 }
 
 function capture(
@@ -353,6 +470,7 @@ function capture(
   check: Check,
   dispatch?: Dispatch,
 ): CaptureResult {
+  const scoped = hook.kind === "pre_tool" && hasRegistrationIndexes(db);
   const running = db
     .prepare(`SELECT attempt_id, thread_id FROM ${attempts}
     WHERE json_valid(payload_json) AND status='running' AND json_extract(payload_json,'$.nativeThreadId')=? LIMIT 2`)
@@ -360,7 +478,7 @@ function capture(
   if (running.length !== 1) return noCurrent;
   const thread = String(running[0]!.thread_id);
   const id = String(running[0]!.attempt_id);
-  const ids = identities(db, thread, id, check);
+  const ids = identities(db, thread, id, check, scoped);
   const active = invokingAttempt(ids, id);
   if (!active) return noCurrent;
   const row = db
@@ -369,28 +487,32 @@ function capture(
   if (!row) return noCurrent;
   const run = JSON.parse(String(row.payload_json)) as OrchestrationV2Run;
   if (run.activeAttemptId !== active.id) return noCurrent;
-  const boundary = contextBoundary(db, thread, check);
+  const boundary = contextBoundary(db, thread, check, scoped);
   if (run.ordinal < boundary) return noCurrent;
-  const runs = new Set<string>();
-  for (const r of db
-    .prepare(`SELECT run_id FROM ${projection}runs WHERE thread_id=? AND ordinal>=?`)
-    .iterate(thread, boundary)) {
-    check();
-    runs.add(String(r.run_id));
-  }
+  const runs = scoped ? null : visibleRuns(db, thread, boundary, check);
+  const visible = (run: string) =>
+    runs
+      ? runs.has(run)
+      : run === active.run ||
+        !!db
+          .prepare(`SELECT 1 FROM ${projection}runs WHERE thread_id=? AND run_id=? AND ordinal>=?`)
+          .get(thread, run, boundary);
+  const resolve = (item: Item) =>
+    scoped ? candidateOwner(db, thread, ids, item) : owner(ids, item);
   const floor = index
     .prepare("SELECT clear_floor_ms FROM session_clear_floors WHERE harness=? AND session_id=?")
     .get(hook.harness, hook.session);
-  // Freeze ownership, never message payloads. SQLite's cursor yields one row per
-  // step, so even a large history is interruptible between small reads.
+  // Registration freezes the active attempt, turn, boundary and anchor. Historical
+  // message ownership for tool hooks is resolved in the deferred build transaction.
   const owners = new Map<string, string>();
-  for (const m of db
-    .prepare(`SELECT ${identityColumns} FROM ${items}
+  if (!scoped)
+    for (const m of db
+      .prepare(`SELECT ${identityColumns} FROM ${items}
     WHERE thread_id=? AND type IN ('user_message','assistant_message')`)
-    .iterate(thread)) {
-    check();
-    owners.set(String(m.ref), ownerKey(m as Item));
-  }
+      .iterate(thread)) {
+      check();
+      owners.set(String(m.ref), ownerKey(m as Item));
+    }
   const snapshot: Snapshot = {
     active,
     thread,
@@ -417,16 +539,20 @@ function capture(
   }
   if (!active.turn || !hook.toolUseId) return noCurrent;
   let anchor: Item | undefined;
-  const indexed = db.prepare("SELECT 1 FROM sqlite_master WHERE name='contextmd_tool_id'").get();
-  const candidates = db.prepare(`SELECT ${itemColumns} FROM ${items}
+  let remaining = 16;
+  const indexed =
+    scoped || !!db.prepare("SELECT 1 FROM sqlite_master WHERE name='contextmd_tool_id'").get();
+  const candidates =
+    db.prepare(`SELECT ${itemColumns} FROM ${items} ${indexed ? "INDEXED BY contextmd_tool_id" : ""}
     WHERE thread_id=? AND ${tools} ${indexed ? "AND json_valid(payload_json) AND json_extract(payload_json,'$.nativeItemRef.nativeId')=?" : ""}`);
   for (const candidate of candidates.iterate(thread, ...(indexed ? [hook.toolUseId] : []))) {
     check();
     const item = candidate as Item;
-    if (item.run && !runs.has(item.run)) continue;
+    if (scoped && --remaining < 0) return partial;
+    if (item.run && !visible(item.run)) continue;
     const body = payload(item);
     if (body.nativeItemRef?.nativeId !== hook.toolUseId) continue;
-    const a = owner(ids, item);
+    const a = resolve(item);
     if (!a) return noCurrent;
     if (a !== active) continue;
     const ts = timestamp(body);
@@ -450,7 +576,8 @@ function capture(
     .iterate(thread)) {
     check();
     const item = entry as Item;
-    if (!item.run || !runs.has(item.run) || owner(ids, item)?.session !== hook.session) continue;
+    if (scoped && --remaining < 0) return partial;
+    if (!item.run || !visible(item.run) || resolve(item)?.session !== hook.session) continue;
     const ts = timestamp(payload(item));
     if (ts !== null && ts < snapshot.clear_floor_ms) continue;
     ordinal = item.ordinal;
@@ -483,6 +610,9 @@ function build(db: NodeSqlite.DatabaseSync, snapshot: Capture, check: Check): Re
     );
   };
   if (!invokingAttempt(latest, active.id) || !stable(active, active.turn)) return noCurrent;
+  const history = snapshot.runs ? ids : latest;
+  const runs =
+    snapshot.runs ?? visibleRuns(db, thread, snapshot.context_boundary_run_ordinal, check);
   const byRef = db.prepare(
     `SELECT ${itemColumns} FROM ${items} WHERE thread_id=? AND turn_item_id=?`,
   );
@@ -517,14 +647,14 @@ function build(db: NodeSqlite.DatabaseSync, snapshot: Capture, check: Check): Re
     .iterate(thread, ...(indexed ? [c.ordinal] : []))) {
     check();
     const item = entry as Item;
-    if (item.ordinal >= c.ordinal || !item.run || !snapshot.runs.has(item.run)) continue;
+    if (item.ordinal >= c.ordinal || !item.run || !runs.has(item.run)) continue;
     const previous = snapshot.owners.get(item.ref);
     if (previous !== undefined && previous !== ownerKey(item)) {
       if (dispatch && item.ref === c.ref) return noCurrent;
       incomplete = true;
       continue;
     }
-    const a = owner(ids, item);
+    const a = owner(history, item);
     if (a && a.session !== active.session) continue;
     const body = payload(item);
     const ts = timestamp(body);
@@ -533,7 +663,7 @@ function build(db: NodeSqlite.DatabaseSync, snapshot: Capture, check: Check): Re
       !a ||
       typeof body.text !== "string" ||
       body.textOmitted ||
-      !stable(a, item.turn) ||
+      (snapshot.runs && !stable(a, item.turn)) ||
       owner(latest, item)?.id !== a.id ||
       ts === null ||
       !Number.isFinite(ts)

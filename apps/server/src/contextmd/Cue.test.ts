@@ -9,6 +9,7 @@ import {
   CueClient,
   httpTransport,
   transcriptItems,
+  type CueReply,
   type CueRequest,
   type Transport,
 } from "./Cue.ts";
@@ -181,6 +182,30 @@ describe("Cue client", () => {
     assert.strictEqual((await c2.collect("call-2", 20)).status, "lost");
   });
 
+  it.each([600_000, 600_001])("preserves legacy start pruning at %d ms", async (age) => {
+    let now = 0;
+    const client = new CueClient(
+      async () => ({ kind: "reply", status: 200, body: OK }),
+      () => now,
+    );
+    client.start("old", REQ);
+    now = age;
+    client.start("next", REQ);
+    assert.equal((await client.collect("old")).status, age === 600_000 ? "ok" : "lost");
+  });
+
+  it("preserves legacy deletion even if a new start replaces the key while collecting", async () => {
+    const first = Promise.withResolvers<Awaited<ReturnType<Transport>>>();
+    const { transport } = scripted([first.promise, { kind: "timeout" }]);
+    const client = new CueClient(transport);
+    client.start("key", REQ);
+    const collecting = client.collect("key");
+    client.start("key", REQ);
+    first.resolve({ kind: "reply", status: 200, body: OK });
+    assert.equal((await collecting).status, "ok");
+    assert.equal((await client.collect("key")).status, "lost");
+  });
+
   it("never rejects or throws when the transport does, so the server keeps running", async () => {
     const throwing: Transport = () => {
       throw new Error("boom");
@@ -319,6 +344,91 @@ it("keeps all card fields outside legacy detail, exposing only validated SHA and
   assert.isUndefined((await client.score(REQ)).instruction_sha);
 });
 
+describe("deferred Cue collection", () => {
+  const snapshot = (obsId: string): CueReply => ({
+    status: "ok",
+    ms: 1,
+    waitMs: 0,
+    snapshot: { cueSet: [], obsId },
+  });
+
+  it("keeps a legacy request and reservation with the same key independent", async () => {
+    const client = new CueClient(async () => ({ kind: "reply", status: 200, body: OK }));
+    client
+      .reserve(
+        "k",
+        async () => snapshot("reserved"),
+        () => {},
+      )
+      .run();
+    client.start("k", REQ);
+    assert.deepEqual((await client.collect("k")).scores, { a: 1.25 });
+    assert.equal((await client.collect("k")).status, "lost");
+    assert.equal((await client.collectReserved("k")).snapshot?.obsId, "reserved");
+  });
+
+  it.each([600_000, 600_001])(
+    "checks ready slot age at collection without pruning at %d ms",
+    async (age) => {
+      let now = 0;
+      const client = new CueClient(
+        async () => ({ kind: "timeout" }),
+        () => now,
+      );
+      client
+        .reserve(
+          "k",
+          async () => snapshot("old"),
+          () => {},
+        )
+        .run();
+      await Promise.resolve();
+      now = age;
+      const reply = await client.collectReserved("k");
+      assert.equal(reply.status, age === 600_000 ? "ok" : "lost");
+      assert.equal(reply.snapshot?.obsId, age === 600_000 ? "old" : undefined);
+    },
+  );
+
+  it.each(["claimed", "replaced", "expired"])(
+    "rejects duplicate or stale snapshots while awaiting a reservation: %s",
+    async (action) => {
+      let now = 0;
+      const client = new CueClient(
+        async () => ({ kind: "timeout" }),
+        () => now,
+      );
+      const build = Promise.withResolvers<CueReply>();
+      client
+        .reserve(
+          "k",
+          () => build.promise,
+          () => {},
+        )
+        .run();
+      const first = client.collectReserved("k");
+      const second = client.collectReserved("k");
+      if (action === "expired") now = 600_001;
+      if (action === "replaced")
+        client
+          .reserve(
+            "k",
+            async () => snapshot("new"),
+            () => {},
+          )
+          .run();
+      build.resolve(snapshot("old"));
+      const [a, b] = await Promise.all([first, second]);
+      assert.equal(a.status, action === "claimed" ? "ok" : "lost");
+      assert.equal(a.snapshot?.obsId, action === "claimed" ? "old" : undefined);
+      assert.equal(b.status, "lost");
+      assert.isUndefined(b.snapshot);
+      if (action === "replaced")
+        assert.equal((await client.collectReserved("k")).snapshot?.obsId, "new");
+    },
+  );
+});
+
 it("never revives dropped, expired or replaced deferred jobs and keeps the new slot", async () => {
   let now = 0;
   const client = new CueClient(
@@ -336,7 +446,7 @@ it("never revives dropped, expired or replaced deferred jobs and keeps the new s
       (reason) => events.push(reason),
     );
   const first = reserve();
-  client.drop("k");
+  client.dropReserved("k");
   first.run();
   const second = reserve();
   now = 601000;
@@ -348,7 +458,7 @@ it("never revives dropped, expired or replaced deferred jobs and keeps the new s
   fourth.run();
   fourth.run();
   fourth.cancel("pre_return_error");
-  assert.equal((await client.collect("k")).status, "ok");
+  assert.equal((await client.collectReserved("k")).status, "ok");
   assert.deepEqual(events, ["tool_failure_drop", "slot_expired", "slot_replaced", "built"]);
 });
 
@@ -358,7 +468,7 @@ it("measures both trial results at the arrival deadline without changing legacy 
       async () => ({ kind: "reply", status: 200, body: OK }),
       () => ready,
     );
-    client.start("live", REQ);
+    client.start("live", REQ, true);
     client
       .reserve(
         "shadow",

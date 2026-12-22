@@ -441,6 +441,7 @@ export const identify = Effect.fn("contextmd.identify")(function* (
     failed,
     session,
     toolUseId: text(at(raw, f.toolUseId)),
+    source: text(at(raw, f.source)),
     output,
     notes,
   };
@@ -452,10 +453,8 @@ export const select = Effect.fn("contextmd.select")(function* (
   config: ServingConfig,
   library: Store.Library,
 ) {
-  const { harness, declared, kind, failed, session, toolUseId, output, notes } = yield* identify(
-    harnessName,
-    raw,
-  );
+  const { harness, declared, kind, failed, session, toolUseId, source, output, notes } =
+    yield* identify(harnessName, raw);
   const f = harness.fields;
   const tool = text(at(raw, f.tool));
   const cwd = text(at(raw, f.cwd));
@@ -547,7 +546,7 @@ export const select = Effect.fn("contextmd.select")(function* (
       session,
       tool_use_id: toolUseId,
       tool,
-      source: text(at(raw, f.source)),
+      source,
       transcript_path: nativeField(at(raw, f.transcript)),
       native_turn: nativeField(at(raw, f.turn)),
       failed,

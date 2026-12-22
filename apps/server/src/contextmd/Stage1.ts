@@ -15,7 +15,7 @@ import { sha256 } from "./Embedder.canaries.ts";
 import { HookCapture } from "./HookCapture.ts";
 import { invalidWireText, prepareCard, redact } from "./KnowledgeCard.ts";
 import { loadKnowledgeConfig, type KnowledgeConfig } from "./KnowledgeConfig.ts";
-import { recordClear } from "./KnowledgeQuery.ts";
+import { prepareKnowledgeQueryIndexes, recordClear } from "./KnowledgeQuery.ts";
 import { KnowledgeIndex } from "./KnowledgeIndex.ts";
 import { real, type KnowledgeRecord } from "./KnowledgeRecord.ts";
 import { ObsSink } from "./ObsSink.ts";
@@ -79,6 +79,7 @@ type Position = {
 };
 type Plan = {
   position: Position;
+  sampled?: boolean;
   pins: readonly CueEntry[];
   project: string | null;
   libraryMinScore: number | undefined;
@@ -209,6 +210,13 @@ export class Stage1 {
     this.#projection = new NodeSqlite.DatabaseSync(projection, { readOnly: true });
     let index: KnowledgeIndex | undefined;
     try {
+      try {
+        // Provision off the hook path. Keep the long-lived reader strictly read-only.
+        using writer = new NodeSqlite.DatabaseSync(projection);
+        prepareKnowledgeQueryIndexes(writer);
+      } catch {
+        process.emitWarning("ContextMD projection indexes unavailable");
+      }
       index = new KnowledgeIndex(config, home, serving);
       this.index = index;
       this.hooks = new HookCapture(this.#projection, this.index.db);
@@ -304,7 +312,7 @@ export class Stage1 {
     return { ranked, entries, hits, source };
   }
 
-  plan({ position: p, pins, project, libraryMinScore }: Plan) {
+  plan({ position: p, pins, project, libraryMinScore, sampled = true }: Plan) {
     const { config, obs } = this;
     // Node 26 provides UUIDv7 ahead of the workspace's @types/node.
     const obsId = (NodeCrypto as typeof NodeCrypto & { randomUUIDv7(): string }).randomUUIDv7();
@@ -325,16 +333,19 @@ export class Stage1 {
       cutoff_ref: p.c.ref,
       cutoff_source: p.cutoff_source,
     };
-    const cancel = (reason: CancelReason) =>
-      obs.insertMoment({ ...row, cue_status: "not_called", cancel_reason: reason });
+    const identity = sampled ? { obsId } : {};
+    const cancel = (reason: CancelReason) => {
+      if (sampled) obs.insertMoment({ ...row, cue_status: "not_called", cancel_reason: reason });
+    };
     const fail = (status: string) => {
-      obs.insertMoment({
-        ...row,
-        cue_status: "not_called",
-        query_builder_version: version,
-        query_status: status,
-      });
-      return { ...skipped, snapshot: { cueSet: [], obsId } };
+      if (sampled)
+        obs.insertMoment({
+          ...row,
+          cue_status: "not_called",
+          query_builder_version: version,
+          query_status: status,
+        });
+      return { ...skipped, snapshot: { cueSet: [], ...identity } };
     };
     const score = async (
       base: CueRequest,
@@ -385,6 +396,7 @@ export class Stage1 {
           obs.count("fixed_pack_oversize");
         if (card_v1 === 1 && (numeric(meta?.cards_admitted) ?? 0) < config.k[p.kind])
           obs.count("admission_shortfall");
+        if (!sampled) return { ...reply, snapshot: { cueSet } };
         try {
           const docs = dictionary(ranked, pins);
           const cand_blob = packed(obs, ranked, pins, hits, reply, libraryMinScore);

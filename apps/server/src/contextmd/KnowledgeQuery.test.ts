@@ -36,7 +36,7 @@ const runs = "orchestration_v2_projection_runs";
 function setup() {
   const db = new NodeSqlite.DatabaseSync(":memory:");
   db.exec(`CREATE TABLE ${items}(thread_id,turn_item_id TEXT PRIMARY KEY,run_id,node_id,provider_thread_id,provider_turn_id,type,status,ordinal INTEGER,payload_json);
-   CREATE TABLE ${attempts}(thread_id,attempt_id,run_id,root_node_id,provider_thread_id,provider_turn_id,status,payload_json);
+   CREATE TABLE ${attempts}(thread_id,attempt_id TEXT PRIMARY KEY,run_id,root_node_id,provider_thread_id,provider_turn_id,status,payload_json);
    CREATE TABLE ${turns}(thread_id,provider_turn_id TEXT PRIMARY KEY,run_attempt_id,provider_thread_id,node_id,payload_json);
    CREATE TABLE ${runs}(thread_id,payload_json,
      run_id TEXT GENERATED ALWAYS AS (json_extract(payload_json,'$.id')) UNIQUE,
@@ -211,6 +211,61 @@ describe("W4 hook snapshots", () => {
     expect(q.capture(tool)).toMatchObject({ query_status: "no_current" });
     expect(q.build(snap).query_status).toBe("no_current");
   });
+  it("bounds synchronous registration on a 2000-item projection without a tool anchor", () => {
+    using f = setup();
+    const { db, add } = f;
+    const history = db.prepare(
+      `INSERT INTO ${attempts} VALUES('thread',?,'r',?,'p',?,'completed','{"nativeThreadId":"other"}')`,
+    );
+    const turn = db.prepare(`INSERT INTO ${turns} VALUES ('thread',?,?,'p','node','{}')`);
+    const event = db.prepare(
+      `INSERT INTO orchestration_events VALUES ('thread','thread','run-attempt.updated',?)`,
+    );
+    db.exec("BEGIN");
+    for (let i = 1; i <= 2000; i++) {
+      const id = "old" + i;
+      history.run(id, id, id);
+      turn.run(id, id);
+      event.run(JSON.stringify({ id, nativeThreadId: "other" }));
+      add(id, i, i % 2 ? "user_message" : "command_execution", {
+        body: { nativeItemRef: { nativeId: id } },
+        text: "x".repeat(4096),
+      });
+    }
+    db.exec("COMMIT");
+    const hooks = new HookCapture(db, db);
+    expect(hooks.capture(tool)).toEqual({ query_status: "partial", query: null });
+    prepareKnowledgeQueryIndexes(db);
+    const capture = () => hooks.capture(tool);
+    const snap = capture();
+    expect(snap).toMatchObject({ cutoff_source: "arrival", c: { ordinal: 2001 } });
+    if ("query_status" in snap) throw new Error(snap.query_status);
+    expect(snap.identities.byId.size).toBe(1);
+    expect(snap.owners.size).toBe(0);
+    if (process.env.CONTEXTMD_QUERY_BENCH) {
+      const samples = Array.from({ length: 1000 }, () => {
+        performance.mark("registration");
+        const captured = capture();
+        const duration = performance.measure("missing anchor", "registration").duration;
+        expect(captured).toMatchObject({ cutoff_source: "arrival", c: { ordinal: 2001 } });
+        return duration;
+      }).sort((a, b) => a - b);
+      // oxlint-disable-next-line effecttsgo/global-console -- Opt-in benchmark reports timings, not payloads.
+      console.info({ p50Ms: samples[499], p99Ms: samples[989] });
+      expect(samples[989]).toBeLessThanOrEqual(1);
+    }
+  });
+  it("tolerates read-only projections without provisioning indexes", () => {
+    using dir = NodeFS.mkdtempDisposableSync("query-test-");
+    const path = dir.path + "/projection.sqlite";
+    using f = setup();
+    f.db.prepare("VACUUM INTO ?").run(path);
+    using projection = new NodeSqlite.DatabaseSync(path, { readOnly: true });
+    prepareKnowledgeQueryIndexes(projection);
+    expect(new HookCapture(projection, f.db).capture(tool)).toMatchObject({
+      cutoff_source: "arrival",
+    });
+  });
   if (process.env.CONTEXTMD_QUERY_BENCH)
     it("bounds capture and build separately on 5000 large projected messages", () => {
       using f = setup();
@@ -251,6 +306,7 @@ describe("W4 hook snapshots", () => {
   it("isolates restarted attempts within a run even on a shared provider thread with reused tool ids", () => {
     using f = setup();
     const { db, q, add } = f;
+    prepareKnowledgeQueryIndexes(db);
     db.exec(`INSERT INTO ${attempts} VALUES('thread','z','r','old','p','u','completed','{"nativeThreadId":"other"}');
  INSERT INTO ${turns} VALUES('thread','u','z','p','old','{}');`);
     add("foreign", 1, "user_message", { node: "old" });
@@ -282,6 +338,7 @@ describe("W4 hook snapshots", () => {
   it("rejects ambiguous roots, recovery remaps and conflicting provider turns", () => {
     using f = setup();
     const { db, q, add } = f;
+    prepareKnowledgeQueryIndexes(db);
     add("prompt", 1);
     db.exec(
       `INSERT INTO ${attempts} VALUES ('thread','z','r','node:run:r','p','u','completed','{"nativeThreadId":"other"}')`,
@@ -338,6 +395,7 @@ describe("W4 hook snapshots", () => {
   it("uses the first prompt of a steered fresh side run but excludes history before a real fresh run", () => {
     using f = setup();
     const { db, q, add } = f;
+    prepareKnowledgeQueryIndexes(db);
     db.exec(`INSERT INTO ${runs} VALUES ('thread','{"id":"earlier","ordinal":1}'),('thread','{"id":"side","ordinal":2,"freshContext":true,"userMessageId":"steer"}');
  INSERT INTO ${attempts} VALUES('thread','first','earlier','n1','p',null,'completed','{"nativeThreadId":"s"}')`);
     add("history", 1, "user_message", { node: "n1", run: "earlier" });
