@@ -4,7 +4,6 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import {
-  fireThreshold,
   scoreEntry,
   type CancelReason,
   type CueClient,
@@ -19,6 +18,7 @@ import { prepareKnowledgeQueryIndexes, recordClear } from "./KnowledgeQuery.ts";
 import { KnowledgeIndex } from "./KnowledgeIndex.ts";
 import { real, type KnowledgeRecord } from "./KnowledgeRecord.ts";
 import { ObsSink } from "./ObsSink.ts";
+import { resolvePolicy, type LegacyThresholds, type Policy } from "./Policy.ts";
 import { packCandidates } from "./PackedCandidates.ts";
 import { procedures } from "./Stage1.deck.ts";
 import type { CueEntry, Library } from "./Store.ts";
@@ -82,19 +82,13 @@ type Plan = {
   sampled?: boolean;
   pins: readonly CueEntry[];
   project: string | null;
-  libraryMinScore: number | undefined;
+  legacy: LegacyThresholds;
 };
 
 const skipped: CueReply = { status: "not_called", ms: null, waitMs: 0 };
 const numeric = (n: unknown) => (typeof n === "number" && Number.isFinite(n) ? n : null);
 const host = NodeOS.hostname().split(".")[0]!;
 const version = "w4_q_goal_plus_latest_3k/1";
-
-export function admitted(cueSet: readonly CueEntry[], reply: CueReply) {
-  return cueSet.filter(
-    (e) => !e.card || (reply.cardMeta?.card_v1 === true && reply.scoredIds?.includes(e.id)),
-  );
-}
 
 function dictionary({ dictionary }: Ranked, pins: readonly CueEntry[]) {
   const docs = dictionary.map(({ record: r, asks_source, asks_hash }) => ({
@@ -120,10 +114,13 @@ function packed(
   pins: readonly CueEntry[],
   hits: Hit[],
   reply: CueReply,
-  libraryMinScore: number | undefined,
+  entries: readonly CueEntry[],
+  policy: Policy,
 ) {
   const meta = reply.cardMeta?.card_meta as Record<string, { wrapped_tokens?: number }> | undefined;
-  const flags = (id: string) => {
+  const flags = (entry: CueEntry) => {
+    const { id } = entry;
+    const collection = policy.collection(entry);
     const score = numeric(reply.scores?.[id]);
     const excluded = reply.scoredIds !== undefined && !reply.scoredIds.includes(id);
     const state =
@@ -136,9 +133,9 @@ function packed(
             : "scored";
     const fired =
       state === "scored" &&
-      (pins.some((e) => e.id === id) || (reply.cardMeta?.card_v1 === true && !!reply.scoredIds)) &&
       score !== null &&
-      score >= fireThreshold(id, reply.threshold ?? Infinity, libraryMinScore);
+      policy.admitted(collection, id) &&
+      policy.fire(collection, score);
     return { score, state, fired } as const;
   };
   const indices = new Map(
@@ -146,9 +143,9 @@ function packed(
   );
   return packCandidates(
     {
-      pins: pins.map((e) => flags(e.id)),
-      knowledge: hits.map((h) => ({
-        ...flags(h.record.wire_id),
+      pins: pins.map(flags),
+      knowledge: hits.map((h, i) => ({
+        ...flags(entries[i]!),
         index: indices.get(h.id)!,
         bm25: h.bm25f,
         dense_doc: h.dense_doc,
@@ -313,7 +310,7 @@ export class Stage1 {
     return { ranked, entries, hits, source };
   }
 
-  plan({ position: p, pins, project, libraryMinScore, sampled = true }: Plan) {
+  plan({ position: p, pins, project, legacy, sampled = true }: Plan) {
     const { config, obs } = this;
     // Node 26 provides UUIDv7 ahead of the workspace's @types/node.
     const obsId = (NodeCrypto as typeof NodeCrypto & { randomUUIDv7(): string }).randomUUIDv7();
@@ -346,7 +343,10 @@ export class Stage1 {
           query_builder_version: version,
           query_status: status,
         });
-      return { ...skipped, snapshot: { cueSet: [], ...identity } };
+      return {
+        ...skipped,
+        snapshot: { cueSet: [], policy: resolvePolicy(skipped, legacy), ...identity },
+      };
     };
     const score = async (
       base: CueRequest,
@@ -388,6 +388,9 @@ export class Stage1 {
             : left <= 0
               ? { ...skipped, status: "timeout" as const }
               : await client.score(req, left, signal);
+        const policy = resolvePolicy(reply, legacy, { config, cueSet });
+        if (policy.mismatch) obs.count("policy_mismatch_" + policy.mismatch);
+        const snapshot = { cueSet, policy, ...identity };
         const meta = reply.cardMeta;
         const card_v1 =
           entries.length && reply.status === "ok" ? Number(meta?.card_v1 === true) : null;
@@ -397,10 +400,10 @@ export class Stage1 {
           obs.count("fixed_pack_oversize");
         if (card_v1 === 1 && (numeric(meta?.cards_admitted) ?? 0) < config.k[p.kind])
           obs.count("admission_shortfall");
-        if (!sampled) return { ...reply, snapshot: { cueSet } };
+        if (!sampled) return { ...reply, snapshot };
         try {
           const docs = dictionary(ranked, pins);
-          const cand_blob = packed(obs, ranked, pins, hits, reply, libraryMinScore);
+          const cand_blob = packed(obs, ranked, pins, hits, reply, entries, policy);
           obs.insertMoment(
             {
               ...row,
@@ -426,7 +429,8 @@ export class Stage1 {
               adapter: reply.adapter ?? null,
               backend: reply.backend ?? null,
               instruction_sha: reply.instruction_sha ?? null,
-              cue_status: reply.status,
+              policy_id: policy.policyId,
+              cue_status: policy.mismatch ? "policy_mismatch" : reply.status,
               card_v1,
               pack_tokens: numeric(meta?.pack_tokens),
               cards_admitted: numeric(meta?.cards_admitted),
@@ -441,7 +445,7 @@ export class Stage1 {
         } catch {
           obs.count("packed_rejected");
         }
-        return { ...reply, snapshot: { cueSet, obsId } };
+        return { ...reply, snapshot };
       } catch {
         return fail("build_failed");
       }

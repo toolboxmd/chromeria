@@ -70,6 +70,48 @@ it("keeps off as the default and decodes procedures, independent embedders and i
     section_hint: undefined,
     telemetry: { ...config.telemetry, log_stage2_sample: undefined },
   })!;
+  assert.isNull(loaded.policy);
+  assert.isNull(read({ ...config, policy: undefined })?.policy);
+  const policy = {
+    policy_id: "pilot-1",
+    adapter: "fixture",
+    backend: "flex",
+    instruction_sha: "a".repeat(64),
+    procedure_min: -2,
+    library_min: -0.5,
+    library_inline_min: 2.5,
+    runbook_min: 2,
+  };
+  for (const backend of ["flex", "sdpa"]) {
+    const tuple = { ...policy, backend };
+    assert.deepEqual(read({ ...config, policy: tuple })?.policy, tuple);
+  }
+  for (const invalid of [
+    [],
+    [policy],
+    true,
+    "policy",
+    { ...policy, extra: 0 },
+    ...Object.keys(policy).map((field) => ({ ...policy, [field]: undefined })),
+    ...["policy_id", "adapter"].flatMap((field) =>
+      ["", " ", " padded", "padded ", "a\nb", "a\u0080b", "a\u2028b", "a\ud800"].map((value) => ({
+        ...policy,
+        [field]: value,
+      })),
+    ),
+    { ...policy, backend: "flash" },
+    ...["a".repeat(63), "A".repeat(64), "z".repeat(64), policy.instruction_sha + "\n"].map(
+      (instruction_sha) => ({ ...policy, instruction_sha }),
+    ),
+    { ...policy, library_inline_min: -0.5 },
+    { ...policy, library_inline_min: -1 },
+    { ...policy, library_min: "-1" },
+    { ...policy, procedure_min: false },
+    { ...policy, runbook_min: null },
+  ])
+    assert.throws(() => read({ ...config, policy: invalid }));
+  NodeFS.writeFileSync(file, JSON.stringify({ ...config, policy }).replace("2.5", "1e999"));
+  assert.throws(() => loadKnowledgeConfig(file, home));
   assert.isFalse(loaded.section_hint);
   assert.equal(loaded.telemetry.log_stage2_sample, 0);
   assert.strictEqual(loaded.procedures.source, NodePath.join(home, "deck"));

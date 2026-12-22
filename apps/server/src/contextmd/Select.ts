@@ -14,7 +14,7 @@ import * as Hex from "effect/encoding/Hex";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { isProcedure } from "./Cue.ts";
+import { resolvePolicy, type Collection, type Policy } from "./Policy.ts";
 import { HARNESSES, type Harness } from "./Harnesses.ts";
 import { extract, firstMatch, Unsupported } from "./Matcher.ts";
 import { reads } from "./Reads.ts";
@@ -313,21 +313,25 @@ export const cueCandidate = (
   e: Store.CueEntry,
   profile: Profile,
   score: number,
-  libraryInlineMinScore = 2.5,
-): Candidate => ({
-  matcher: "intent",
-  entry: e.id,
-  version: e.version,
-  key: null,
-  ...cueText(
-    e,
-    profile.limit_bytes - Buffer.byteLength(profile.heads.context, "utf8") - 2,
-    isProcedure(e.id) || score >= libraryInlineMinScore,
-  ),
-  must_know: false,
-  rule: null,
-  target: e.target ?? e.self,
-});
+  policy: Policy = resolvePolicy({ status: "not_called", ms: null, waitMs: null }),
+): Candidate & { collection: Collection } => {
+  const collection = policy.collection(e);
+  return {
+    collection,
+    matcher: "intent",
+    entry: e.id,
+    version: e.version,
+    key: null,
+    ...cueText(
+      e,
+      profile.limit_bytes - Buffer.byteLength(profile.heads.context, "utf8") - 2,
+      collection === "procedure" || policy.canInline(collection, score),
+    ),
+    must_know: false,
+    rule: null,
+    target: e.target ?? e.self,
+  };
+};
 
 const denyCandidate = (e: Store.Entry, harness: Harness) => {
   if (!e.mustKnowBefore) return { rule: null, target: e.target, deny_text: null };

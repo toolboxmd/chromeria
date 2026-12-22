@@ -531,7 +531,14 @@ describe("Direct Promachos voice agent (#1272)", () => {
           adapter: "test",
           threshold: 0.5625,
           scores,
-          ...(stage1 ? { card_v1: true, scored_ids: Object.keys(scores) } : {}),
+          ...(stage1
+            ? {
+                card_v1: true,
+                attention: "sdpa",
+                instruction_sha: "b".repeat(64),
+                scored_ids: Object.keys(scores),
+              }
+            : {}),
         }),
       }),
     }).pipe(
@@ -635,7 +642,16 @@ describe("Direct Promachos voice agent (#1272)", () => {
                   active_embedder: "offline",
                   shadow_embedder: null,
                   asks: { allowed_generators: [] },
-                  policy: null,
+                  policy: {
+                    policy_id: "voice",
+                    adapter: "test",
+                    backend: "sdpa",
+                    instruction_sha: "b".repeat(64),
+                    procedure_min: 2,
+                    library_min: 1.5,
+                    library_inline_min: 3,
+                    runbook_min: -1,
+                  },
                   sidecar: NodePath.join(dir, "asks.sqlite"),
                   index: ":memory:",
                   telemetry: {
