@@ -1560,8 +1560,8 @@ it.live("keeps the original result when a follow-up queues during a Monitor upda
   ).pipe(Effect.provide(lifecycleServices)),
 );
 
-it.live.each(["original", "follow-up"])(
-  "destination Stop preserves the interrupted %s when a held message resumes",
+it.live.each(["original", "follow-up", "repeated Stop"])(
+  "destination Stop preserves interruption order on queue resume (%s)",
   (turn) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1572,35 +1572,55 @@ it.live.each(["original", "follow-up"])(
           cursor = (yield* observe(0)).cursor;
           yield* startDirectWork(b, childId, "direct-stop");
         }
+        const stopWithQueue = Effect.fnUntraced(function* (key: string) {
+          yield* b.threads.dispatch({
+            type: "message.dispatch",
+            threadId: childId,
+            commandId: CommandId.make(key),
+            messageId: MessageId.make(key),
+            text: "Next",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* b.threads.dispatch({
+            type: "thread.stop",
+            threadId: childId,
+            commandId: CommandId.make(`stop-${key}`),
+          });
+          yield* drainStops(b);
+          return (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+        });
+        const resume = (runId: import("@t3tools/contracts").RunId, key: string) =>
+          b.threads.dispatch({
+            type: "queued-run.start",
+            runId,
+            threadId: childId,
+            commandId: CommandId.make(`resume-${key}`),
+          });
         const stoppedRun = yield* activate(b, childId);
-        yield* b.threads.dispatch({
-          type: "message.dispatch",
-          threadId: childId,
-          commandId: CommandId.make("held"),
-          messageId: MessageId.make("held"),
-          text: "Next",
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          createdBy: "user",
-          creationSource: "web",
-        });
-        yield* b.threads.dispatch({
-          type: "thread.stop",
-          threadId: childId,
-          commandId: CommandId.make("stop-here"),
-        });
-        yield* drainStops(b);
-        const stopped = yield* observe(cursor);
-        if (turn === "original") expect(stopped.result).toBeUndefined();
-        else expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
-        const heldRun = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+        const heldRun = yield* stopWithQueue("held");
         expect(heldRun.queueHeld).toBe(true);
-        yield* b.threads.dispatch({
-          type: "queued-run.start",
-          runId: heldRun.id,
-          threadId: childId,
-          commandId: CommandId.make("resume-here"),
-        });
+        const stopped = yield* observe(cursor);
+        if (turn === "follow-up")
+          expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
+        else expect(stopped.result).toBeUndefined();
+        yield* resume(heldRun.id, "held");
+        if (turn === "repeated Stop") {
+          const second = yield* activate(b, childId);
+          const third = yield* stopWithQueue("third");
+          const pending = yield* observe(cursor);
+          expect(pending.result).toBeUndefined();
+          yield* resume(third.id, "third");
+          const final = yield* finishLifecycleRun(b, childId, "third-done");
+          const firstStop = yield* observe(pending.cursor);
+          expect(firstStop.result?.runId).toBe(stoppedRun);
+          const secondStop = yield* observe(firstStop.cursor);
+          expect(secondStop.result?.runId).toBe(second);
+          expect((yield* observe(secondStop.cursor)).result?.runId).toBe(final);
+          return;
+        }
         const next = yield* finishLifecycleRun(b, childId, "resumed-here");
         yield* startDirectWork(b, childId, "another-turn");
         const delayed = yield* observe(cursor);

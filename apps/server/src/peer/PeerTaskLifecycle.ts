@@ -897,7 +897,10 @@ const make = Effect.gen(function* () {
                 const closed =
                   snapshot.workState === "result_available" ||
                   (row.settled_through !== null && row.sequence <= row.settled_through);
-                if (!row.settled && !((run.ordinal > 1 || closed) && stoppedByRequest(run))) {
+                const interruptedByStop = stoppedByRequest(run);
+                if (!row.settled && !((run.ordinal > 1 || closed) && interruptedByStop)) {
+                  // A later Stop cannot advance the cursor past a held interruption.
+                  if (interruptedByStop && run.id !== resultRun?.id) break;
                   if (!closed && !publishStoppedRun) {
                     if (snapshot.stopExecution === undefined || resultRun === undefined) break;
                     const stopped = yield* sql`SELECT 1 FROM orchestration_events
