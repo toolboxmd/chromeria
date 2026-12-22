@@ -43,7 +43,7 @@ describe("promachosFeedRows", () => {
     const reply = row({
       type: "message",
       id: "reply",
-      message: { role: "assistant", streaming: false },
+      message: { role: "assistant", text: "All set.", streaming: false },
     });
     const rows = promachosFeedRows([
       user,
@@ -121,7 +121,7 @@ describe("promachosFeedRows", () => {
         type: "message",
         id: "b",
         createdAt: "2026-11-23T16:00:00.000Z",
-        message: { role: "assistant", streaming: false },
+        message: { role: "assistant", text: "Build fixed.", streaming: false },
       }),
     ]);
     expect(

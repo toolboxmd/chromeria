@@ -573,6 +573,15 @@ export const layer: Layer.Layer<
               currentRunOrdinal: input.runOrdinal,
             })
             .pipe(Effect.catchCause(() => Effect.succeed(input.inheritedBackgroundTurnItems))),
+        hasPersistedRunActionItem: () =>
+          projectionStore
+            .getThreadRecords(input.threadId, ["turnItems"], { turnItemRunId: input.runId })
+            .pipe(
+              Effect.map(({ turnItems }) =>
+                turnItems.some((item) => RunExecutionService.isRunActionTurnItem(item)),
+              ),
+              Effect.orElseSucceed(() => false),
+            ),
         readLatestProviderTurnOrdinal: (turn: {
           readonly threadId: ThreadId;
           readonly providerThreadId: OrchestrationV2ProviderThread["id"];
@@ -4002,6 +4011,7 @@ export const layer: Layer.Layer<
         ),
         recoverLostNativeSession,
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
+        hasPersistedRunActionItem: runControls.hasPersistedRunActionItem,
         relatedThreadIds: routableSubagents.flatMap((subagent) =>
           subagent.childThreadId === null ? [] : [subagent.childThreadId],
         ),

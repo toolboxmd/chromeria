@@ -5,7 +5,8 @@ import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
 import { makeTurnInstallationWait } from "./turnInstallationWait.ts";
 import { TurnInstallationWait } from "../provider/ProviderInstallationGate.ts";
 import * as StreamClock from "../prism/streamClock.ts";
-import { isFailedSendToUserToolItem } from "@t3tools/shared/noReply";
+import { isFailedSendToUserToolItem, trimAsciiWhitespace } from "@t3tools/shared/noReply";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   isDelegatedAppThread,
@@ -158,7 +159,14 @@ const NON_ACTION_TURN_ITEM_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> =
   "run_interrupt_result",
   "notification",
   "inbound_message",
+  "handoff",
 ]);
+
+export function isRunActionTurnItem(item: OrchestrationV2TurnItem): boolean {
+  if (NON_ACTION_TURN_ITEM_TYPES.has(item.type)) return false;
+  if (item.type === "dynamic_tool" && isFailedSendToUserToolItem(item)) return false;
+  return true;
+}
 
 function runOwesAnswer(
   input: Pick<RunExecutionServiceV2StartRootRunInput, "appThread" | "message" | "run">,
@@ -173,7 +181,11 @@ function runOwesAnswer(
   ) {
     return true;
   }
-  return isDelegatedAppThread(appThread) && message.createdBy === "agent";
+  return (
+    isDelegatedAppThread(appThread) &&
+    message.createdBy === "agent" &&
+    (message.creationSource === "mcp" || message.senderThreadId !== undefined)
+  );
 }
 
 function isSettledTurnItemStatus(status: OrchestrationV2TurnItem["status"]): boolean {
@@ -818,6 +830,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
   readonly loadRunInterruptReason?: () => Effect.Effect<string | undefined, never>;
   readonly hasWorkspaceMoved?: () => Effect.Effect<boolean, never>;
+  /** True when the run already persisted a server-side action item (e.g. delegated subagent). */
+  readonly hasPersistedRunActionItem?: () => Effect.Effect<boolean, never>;
   /** Restores inline context handoffs if the provider drops this turn's prompt before persisting it. */
   readonly loadDroppedInlineHandoffs?: () => Effect.Effect<
     ReadonlyArray<OrchestrationV2ContextHandoff>,
@@ -1580,6 +1594,7 @@ export const layer: Layer.Layer<
         >();
         const rootOtherActionItemIds = new Set<string>();
         const rootFailedSendToUserItemIds = new Set<TurnItemId>();
+        const rootSucceededSendToUserItemIds = new Set<TurnItemId>();
         // The last stored root snapshot still reports background work, by flag or task roster.
         let rootSnapshotPendingWork = false;
         // Owned child threads whose last snapshot reported pending work, such as a queued native
@@ -2453,11 +2468,15 @@ export const layer: Layer.Layer<
                     : (previous?.hasAttachments ?? false),
               });
             } else if (event.turnItem.type === "dynamic_tool") {
-              if (isFailedSendToUserToolItem(event.turnItem)) {
-                rootOtherActionItemIds.delete(event.turnItem.id);
-                rootFailedSendToUserItemIds.add(event.turnItem.id);
+              if (resolveT3McpToolId(event.turnItem.toolName) === "send_to_user") {
+                if (isFailedSendToUserToolItem(event.turnItem)) {
+                  rootSucceededSendToUserItemIds.delete(event.turnItem.id);
+                  rootFailedSendToUserItemIds.add(event.turnItem.id);
+                } else if (event.turnItem.status === "completed") {
+                  rootFailedSendToUserItemIds.delete(event.turnItem.id);
+                  rootSucceededSendToUserItemIds.add(event.turnItem.id);
+                }
               } else {
-                rootFailedSendToUserItemIds.delete(event.turnItem.id);
                 rootOtherActionItemIds.add(event.turnItem.id);
               }
             } else if (!NON_ACTION_TURN_ITEM_TYPES.has(event.turnItem.type)) {
@@ -2480,12 +2499,21 @@ export const layer: Layer.Layer<
               !rootSnapshotPendingWork
             ) {
               const hasSubstantiveReply = [...rootAssistantReplies.values()].some(
-                (reply) => reply.hasAttachments || reply.text.trim().length > 0,
+                (reply) => reply.hasAttachments || trimAsciiWhitespace(reply.text) !== "",
               );
-              const hasActionItem =
-                rootOtherActionItemIds.size > 0 || rootFailedSendToUserItemIds.size > 0;
-              const failedSendToUserOnly = rootFailedSendToUserItemIds.size > 0;
-              if (!hasSubstantiveReply && (!hasActionItem || failedSendToUserOnly)) {
+              const failedSendToUserWithoutDelivery =
+                rootFailedSendToUserItemIds.size > 0 && rootSucceededSendToUserItemIds.size === 0;
+              let hasActionItem =
+                rootOtherActionItemIds.size > 0 || rootSucceededSendToUserItemIds.size > 0;
+              if (
+                !hasSubstantiveReply &&
+                !hasActionItem &&
+                !failedSendToUserWithoutDelivery &&
+                input.hasPersistedRunActionItem !== undefined
+              ) {
+                hasActionItem = yield* input.hasPersistedRunActionItem();
+              }
+              if (!hasSubstantiveReply && (!hasActionItem || failedSendToUserWithoutDelivery)) {
                 const failureItemOrdinal =
                   Math.max(yield* Ref.get(latestTurnItemOrdinal), input.providerTurnOrdinal * 100) +
                   1;

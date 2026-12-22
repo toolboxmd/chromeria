@@ -40,7 +40,7 @@ export type AssistantReplyPresentation =
   | { readonly kind: "noReplyNote" }
   | { readonly kind: "text"; readonly text: string };
 
-function trimAsciiWhitespace(value: string): string {
+export function trimAsciiWhitespace(value: string): string {
   return value.replace(ASCII_WS_TRIM, "");
 }
 

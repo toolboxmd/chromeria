@@ -4918,11 +4918,13 @@ it.effect(
         key: string,
         opts: {
           readonly createdBy: "user" | "agent" | "system";
-          readonly creationSource: "web" | "mcp" | "server";
+          readonly creationSource: "web" | "mcp" | "server" | "provider";
           readonly delegated?: boolean;
           readonly messageId?: string;
+          readonly senderThreadId?: ThreadId;
           readonly scheduledTaskId?: string;
           readonly forkPrismContinuationSourceRunId?: RunId;
+          readonly hasPersistedRunActionItem?: () => Effect.Effect<boolean, never>;
           readonly events: (
             ids: BackgroundScenarioIds,
           ) => ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>;
@@ -5091,12 +5093,18 @@ it.effect(
               } as unknown as OrchestrationV2RunAttempt,
               attemptId: ids.attemptId,
               providerTurnOrdinal: 1,
+              ...(opts.hasPersistedRunActionItem === undefined
+                ? {}
+                : { hasPersistedRunActionItem: opts.hasPersistedRunActionItem }),
               message: {
                 messageId,
                 text: "Do the thing",
                 attachments: [],
                 createdBy: opts.createdBy,
                 creationSource: opts.creationSource,
+                ...(opts.senderThreadId === undefined
+                  ? {}
+                  : { senderThreadId: opts.senderThreadId }),
                 ...(opts.scheduledTaskId === undefined
                   ? {}
                   : { scheduledTaskId: opts.scheduledTaskId as never }),
@@ -5319,6 +5327,16 @@ it.effect(
           },
         ],
         [
+          "delegated-child-parent-sender-empty",
+          {
+            createdBy: "agent" as const,
+            creationSource: "server" as const,
+            delegated: true,
+            senderThreadId: ThreadId.make("parent:delegated-sender"),
+            events: () => [],
+          },
+        ],
+        [
           "prism-retry-empty",
           {
             createdBy: "system" as const,
@@ -5356,6 +5374,64 @@ it.effect(
                 streaming: false,
               }),
             ],
+          },
+        ],
+        [
+          "delegated-child-background-wake",
+          {
+            createdBy: "agent" as const,
+            creationSource: "server" as const,
+            delegated: true,
+            events: (ids: BackgroundScenarioIds) => [
+              streamedMessageEvent({
+                id: "msg-child-wake",
+                threadId: ids.threadId,
+                runId: ids.runId,
+                role: "assistant",
+                text: "\n",
+                streaming: false,
+              }),
+            ],
+          },
+        ],
+        [
+          "failed-then-succeeded-send-to-user",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            events: (ids: BackgroundScenarioIds) => [
+              {
+                type: "turn_item.updated" as const,
+                driver,
+                turnItem: {
+                  ...baseItem(ids, "send-fail-1", 1),
+                  type: "dynamic_tool" as const,
+                  status: "failed" as const,
+                  toolName: "mcp__t3-code__send_to_user",
+                  input: {},
+                },
+              },
+              {
+                type: "turn_item.updated" as const,
+                driver,
+                turnItem: {
+                  ...baseItem(ids, "send-ok-2", 2),
+                  type: "dynamic_tool" as const,
+                  status: "completed" as const,
+                  toolName: "mcp__t3-code__send_to_user",
+                  input: {},
+                },
+              },
+            ],
+          },
+        ],
+        [
+          "persisted-subagent-action",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            hasPersistedRunActionItem: () => Effect.succeed(true),
+            events: () => [],
           },
         ],
         [

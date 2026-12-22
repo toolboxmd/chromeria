@@ -1874,6 +1874,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
   ],
   "upstreamFiles": [
     "apps/server/benchmarks/transferBudgetV2.integration.test.ts",
+    "apps/server/testkit/story/ProviderEvents.ts",
     "packages/client-runtime/src/work-log/threadFeed.ts",
     "patches/react-native-keyboard-controller@1.23.0.patch",
     "apps/mobile/src/components/ui/Button.android.tsx",
