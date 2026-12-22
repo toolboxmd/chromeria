@@ -837,14 +837,16 @@ const make = Effect.gen(function* () {
               }>`WITH transitions AS (
                 SELECT sequence,json_extract(payload_json,'$.id') AS run_id,
                   json_extract(payload_json,'$.status') AS status,
-                  LAG(json_extract(payload_json,'$.status')) OVER (
-                    PARTITION BY json_extract(payload_json,'$.id') ORDER BY sequence
-                  ) AS previous_status
+                  LAG(json_extract(payload_json,'$.status')) OVER history AS previous_status,
+                  MAX(sequence) FILTER (WHERE json_extract(payload_json,'$.status')='preparing')
+                    OVER (history ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS later_preparation
                 FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence}
                   AND event_type IN ('run.created','run.updated')
+                WINDOW history AS (PARTITION BY json_extract(payload_json,'$.id') ORDER BY sequence)
               ), terminal AS (
                 SELECT sequence,run_id,status FROM transitions
                 WHERE status IN ('completed','failed','cancelled','interrupted')
+                  AND later_preparation IS NULL
                   AND (previous_status IS NULL OR previous_status<>status)
               ), excluded AS (
                 SELECT value FROM json_each(${json(excluded)})

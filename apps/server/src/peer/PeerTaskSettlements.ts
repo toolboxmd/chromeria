@@ -123,7 +123,10 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
     projections: ProjectionStoreV2Shape,
     events: ReadonlyArray<OrchestrationV2StoredEvent>,
   ) {
+    const preparing = new Set<RunId>();
     for (const { event } of events) {
+      if (event.type === "run.updated" && event.payload.status === "preparing")
+        preparing.add(event.payload.id);
       const release =
         event.type === "run.updated" &&
         event.payload.status === "queued" &&
@@ -165,5 +168,8 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
           !release && event.threadId === root.thread_id ? resumedRun : undefined,
         );
     }
+    // Workspace retry reopens the same run, even when this batch also releases its queue.
+    if (preparing.size > 0)
+      yield* sql`DELETE FROM peer_task_settlements WHERE run_id IN ${sql.in([...preparing])}`;
   });
 });

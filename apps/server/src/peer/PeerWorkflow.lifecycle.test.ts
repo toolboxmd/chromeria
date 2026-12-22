@@ -1406,6 +1406,53 @@ const failAtQuota = Effect.fnUntraced(function* (b: Node, recovering: ThreadId) 
   return { sourceRunId, resetAt };
 });
 
+it.live("a workspace retry cannot reuse the failed attempt's settlement", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { b, childId, observe } = yield* observedJob("retry-root");
+      const setup = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs[0]!;
+      const now = yield* DateTime.now;
+      // Workspace preparation retries reuse the original run ID.
+      for (const status of ["failed", "preparing", "starting"] as const) {
+        yield* b.sink.write({
+          events: [
+            {
+              id: EventId.make("setup-" + status),
+              type: "run.updated",
+              threadId: childId,
+              runId: setup.id,
+              occurredAt: now,
+              payload: { ...setup, status, completedAt: status === "failed" ? now : null },
+            },
+          ],
+        });
+      }
+      const run = yield* activate(b, childId);
+      expect(run).toBe(setup.id);
+      const receipt = yield* nativeCall(b, childId, "delegate_task", {
+        task: "Nested work",
+        target: { providerInstanceId: instanceId, model: selection.model },
+        clientRequestId: "retry-nested",
+      });
+      expect(receipt.isError, json(receipt.content)).not.toBe(true);
+      const { taskId } = yield* decodeTaskReceipt(receipt.structuredContent);
+      yield* finishLifecycleRun(b, childId, "retry-partial", "completed", "partial", run);
+      const pending = yield* observe(0);
+      expect(pending.snapshot.workState).toBe("waiting_for_children");
+      expect(pending.result).toBeUndefined();
+      const leaf = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!
+        .childThreadId!;
+      yield* finishLifecycleRun(b, leaf, "nested-done");
+      yield* nestedCompleted(b, childId, taskId);
+      yield* startDirectWork(b, childId, "read-retry");
+      const reader = yield* activate(b, childId);
+      yield* nativeCall(b, childId, "task_status", { taskId });
+      yield* finishLifecycleRun(b, childId, "retry-final", "completed", "done", reader);
+      expect((yield* observe(pending.cursor)).result?.runId).toBe(reader);
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
+
 const upgradeDestination = Effect.fnUntraced(function* (b: Node) {
   const sql = Context.get(b.database, SqlClient.SqlClient);
   yield* sql`DROP TABLE peer_task_settlements`;
