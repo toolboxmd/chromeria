@@ -808,6 +808,7 @@ const make = Effect.gen(function* () {
                 sequence: number;
                 legacy: number;
                 settled: number;
+                has_settlement: number;
                 settled_through: number | null;
                 run_id: OrchestrationV2Run["id"];
                 status: "completed" | "failed" | "cancelled" | "interrupted";
@@ -819,18 +820,20 @@ const make = Effect.gen(function* () {
                   ) AS previous_status
                 FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence}
                   AND event_type IN ('run.created','run.updated')
-              ), terminal AS (
-                SELECT t.sequence,t.run_id,t.status,
-                  t.sequence <= (SELECT legacy_through FROM peer_task_settlement_cutover) AS legacy,
-                  s.run_id IS NOT NULL AS settled,
-                  MAX(t.sequence) FILTER (WHERE s.run_id IS NOT NULL) OVER () AS settled_through
-                FROM transitions t LEFT JOIN peer_task_settlements s ON s.run_id=t.run_id
-                  AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
-                    WHERE r.run_id=s.run_id AND r.status=t.status)
-                WHERE t.status IN ('completed','failed','cancelled','interrupted')
-                  AND (t.previous_status IS NULL OR t.previous_status<>t.status)
+              ), settlements AS (
+                SELECT r.run_id,r.status FROM orchestration_v2_projection_runs r
+                JOIN peer_task_settlements s ON s.run_id=r.run_id
+                WHERE r.thread_id=${pair.childThreadId} AND r.status IN ('completed','failed','cancelled','interrupted')
               )
-              SELECT * FROM terminal WHERE sequence>${operation.after} ORDER BY sequence LIMIT 32`;
+              SELECT t.sequence,t.run_id,t.status,
+                t.sequence <= (SELECT legacy_through FROM peer_task_settlement_cutover) AS legacy,
+                s.run_id IS NOT NULL AS settled,
+                EXISTS (SELECT 1 FROM settlements) AS has_settlement,
+                MAX(t.sequence) FILTER (WHERE s.run_id IS NOT NULL) OVER () AS settled_through
+              FROM transitions t LEFT JOIN settlements s ON s.run_id=t.run_id AND s.status=t.status
+              WHERE t.sequence>${operation.after} AND t.status IN ('completed','failed','cancelled','interrupted')
+                AND (t.previous_status IS NULL OR t.previous_status<>t.status)
+              ORDER BY t.sequence LIMIT 32`;
 
               const resultRun =
                 progress.resultRun && monitors.has(progress.resultRun.id)
@@ -897,8 +900,8 @@ const make = Effect.gen(function* () {
                   (row.settled_through !== null && row.sequence <= row.settled_through);
                 const interruptedByStop = stoppedByRequest(run);
                 if (!closed) {
-                  // A restart can span several runs before the first result ever settles.
-                  if (row.settled_through === null) break;
+                  // A restart can span runs, and compaction can prune an already delivered result.
+                  if (!row.has_settlement) break;
                   // A late provider update can replace a stopped follow-up's interrupted status.
                   if (!interruptedByStop && !stoppedFollowUp) {
                     if (!snapshot.stopExecution || !resultRun) break;

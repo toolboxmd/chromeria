@@ -1560,17 +1560,22 @@ it.live("keeps the original result when a follow-up queues during a Monitor upda
   ).pipe(Effect.provide(lifecycleServices)),
 );
 
-it.live.each(["original", "follow-up", "repeated Stop"])(
+it.live.each(["original", "follow-up", "compacted follow-up", "repeated Stop"])(
   "destination Stop preserves interruption order on queue resume (%s)",
   (turn) =>
     Effect.scoped(
       Effect.gen(function* () {
         const { b, childId, observe } = yield* observedJob("destination-stop");
         let cursor = 0;
-        if (turn === "follow-up") {
+        const followUp = turn === "follow-up" || turn === "compacted follow-up";
+        if (followUp) {
           yield* finishLifecycleRun(b, childId, "first");
           cursor = (yield* observe(0)).cursor;
           yield* startDirectWork(b, childId, "direct-stop");
+          if (turn === "compacted follow-up") {
+            const sql = Context.get(b.database, SqlClient.SqlClient);
+            yield* sql`DELETE FROM orchestration_events WHERE stream_id=${childId} AND sequence=${cursor}`;
+          }
         }
         const stopWithQueue = Effect.fnUntraced(function* (key: string) {
           yield* b.threads.dispatch({
@@ -1603,7 +1608,7 @@ it.live.each(["original", "follow-up", "repeated Stop"])(
         const heldRun = yield* stopWithQueue("held");
         expect(heldRun.queueHeld).toBe(true);
         const stopped = yield* observe(cursor);
-        if (turn === "follow-up")
+        if (followUp)
           expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
         else expect(stopped.result).toBeUndefined();
         yield* resume(heldRun.id, "held");
