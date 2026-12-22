@@ -718,7 +718,6 @@ type MessagesTimelineRowContent =
       showAssistantMeta: boolean;
       /** The footer moved to an assistant-meta row below this run's trailing rows. */
       assistantMetaBelow?: boolean;
-      suppressEmptyResponse?: boolean;
       showAssistantCopyButton: boolean;
       assistantCopyStreaming: boolean;
       revertTurnCount?: number | undefined;
@@ -1177,34 +1176,6 @@ function isBlankSettledReply(message: ChatMessage): boolean {
     (message.attachments?.length ?? 0) === 0 &&
     !/\S/.test(message.text)
   );
-}
-
-/** A settled empty reply says nothing once its run has a real one. */
-function withoutSupersededBlankReplies(
-  timelineEntries: ReadonlyArray<TimelineEntry>,
-): ReadonlyArray<TimelineEntry> {
-  const isBlank = (entry: TimelineEntry) =>
-    entry.kind === "message" && isBlankSettledReply(entry.message);
-  if (!timelineEntries.some(isBlank)) return timelineEntries;
-  const answeredRunIds = new Set<RunId>();
-  for (const entry of timelineEntries) {
-    if (
-      entry.kind === "message" &&
-      entry.message.role === "assistant" &&
-      entry.message.runId != null &&
-      !isBlank(entry)
-    ) {
-      answeredRunIds.add(entry.message.runId);
-    }
-  }
-  const kept = timelineEntries.filter(
-    (entry) =>
-      entry.kind !== "message" ||
-      entry.message.runId == null ||
-      !answeredRunIds.has(entry.message.runId) ||
-      !isBlank(entry),
-  );
-  return kept.length === timelineEntries.length ? timelineEntries : kept;
 }
 
 function timelineEntryToTurnFoldReplyEntry(entry: TimelineEntry): TurnFoldReplyEntry | null {
@@ -1893,7 +1864,7 @@ function timelineRowEntries(
   >,
 ) {
   const visibility = input.toolCallVisibility ?? "showAll";
-  const entries = withoutSupersededBlankReplies(input.timelineEntries);
+  const entries = input.timelineEntries;
   let shown = entries;
   if (visibility === "zen") {
     const answering = input.isWorking && input.latestRun?.turnEnded !== true;
@@ -2056,25 +2027,6 @@ function deriveConversationRows(
     };
   }
   const timelineEntries = timelineRowEntries(input);
-  const embeddedResultRunIds = new Set<RunId>();
-  for (const entry of input.timelineEntries) {
-    if ((entry.kind === "html-render" || entry.kind === "mcp-app") && entry.runId !== null) {
-      embeddedResultRunIds.add(entry.runId);
-    } else if (
-      entry.kind === "event" &&
-      entry.projectedItem.item.type === "subagent" &&
-      entry.projectedItem.item.runId !== null
-    ) {
-      embeddedResultRunIds.add(entry.projectedItem.item.runId);
-    } else if (
-      entry.kind === "work" &&
-      (entry.entry.projectedItem?.item.type === "subagent" ||
-        entry.entry.itemType === "subagent") &&
-      entry.entry.runId != null
-    ) {
-      embeddedResultRunIds.add(entry.entry.runId);
-    }
-  }
   const isPendingApproval = (entry: WorkLogEntry) => {
     const item = entry.projectedItem?.item;
     return (
@@ -2939,10 +2891,6 @@ function deriveConversationRows(
         ? {}
         : { projectedItem: timelineEntry.projectedItem }),
       showAssistantMeta,
-      suppressEmptyResponse:
-        timelineEntry.message.role === "assistant" &&
-        timelineEntry.message.runId != null &&
-        embeddedResultRunIds.has(timelineEntry.message.runId),
       showAssistantCopyButton: showAssistantMeta,
       assistantCopyStreaming: timelineEntry.message.streaming || assistantResponseStillInProgress,
       revertTurnCount:
@@ -3595,7 +3543,6 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.projectedItem === bm.projectedItem &&
         a.showAssistantMeta === bm.showAssistantMeta &&
         a.assistantMetaBelow === bm.assistantMetaBelow &&
-        a.suppressEmptyResponse === bm.suppressEmptyResponse &&
         a.showAssistantCopyButton === bm.showAssistantCopyButton &&
         a.assistantCopyStreaming === bm.assistantCopyStreaming &&
         a.revertTurnCount === bm.revertTurnCount &&

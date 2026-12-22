@@ -478,6 +478,6 @@ it.effect(
         WHERE message_id = ${`${failedSendMsgId}:reply:1`}
       `;
       const blankReply = yield* listTaskRuns(taskId);
-      assert.strictEqual(blankReply.runs[0]?.summary, null);
+      assert.strictEqual(blankReply.runs[0]?.summary, "Earlier progress.");
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -49,6 +49,7 @@ export interface PromachosVoiceNarrationState {
   readonly runsWithFailedSendToUser: Set<string>;
   readonly runsWithRealReply: Set<string>;
   readonly runsWithMarkerOnlyReply: Set<string>;
+  readonly runsWithError: Set<string>;
 }
 
 export function createNarrationState(
@@ -66,6 +67,7 @@ export function createNarrationState(
     runsWithFailedSendToUser: new Set(),
     runsWithRealReply: new Set(),
     runsWithMarkerOnlyReply: new Set(),
+    runsWithError: new Set(),
   };
   if (initialTurnItems) rememberRunFacts(state, initialTurnItems);
   return state;
@@ -111,10 +113,9 @@ function formatDomainEvent(
     switch (status) {
       case "completed":
         if (
-          state.runsWithMarkerOnlyReply.has(event.payload.id) &&
           !state.runsWithRealReply.has(event.payload.id) &&
-          !state.runsWithUserMessage.has(event.payload.id) &&
-          !state.runsWithFailedSendToUser.has(event.payload.id)
+          !state.runsWithFailedSendToUser.has(event.payload.id) &&
+          !state.runsWithError.has(event.payload.id)
         ) {
           return null;
         }
@@ -174,6 +175,7 @@ function formatTurnItemForNarration(
         runHasUser,
         runHasFailedSendToUser,
         hasAttachments,
+        textOmitted: item.textOmitted === true,
       });
       if (presented.kind === "hidden") {
         state.seenItemStates.set(item.id, dedupeKey);
@@ -227,6 +229,9 @@ function formatTurnItemForNarration(
     case "error": {
       if (item.status !== "completed" && item.status !== "failed") return null;
       state.seenItemStates.set(item.id, dedupeKey);
+      if (item.runId !== null) {
+        state.runsWithError.add(item.runId);
+      }
       return `[Thread error] ${excerpt(item.failure.message)}`;
     }
 
@@ -261,7 +266,7 @@ function formatTurnItemForNarration(
   }
 }
 
-// A voice call can join arbitrarily far into a run. Blank replies and exact markers need
+// A voice call can join arbitrarily far into a run. Exact markers need
 // facts from before the event cursor, and a recent timeline page can miss them.
 export function makeThreadNarrator(
   projections: ProjectionStoreV2Shape,

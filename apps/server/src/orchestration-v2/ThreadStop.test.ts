@@ -3274,6 +3274,24 @@ it.effect.each([
 
         // The first run's provider never confirms the stop; the follow-up's turn ends normally.
         yield* Queue.offer(eventQueues.get(providerSessionId)!, {
+          type: "message.updated",
+          driver,
+          message: {
+            id: MessageId.make(`message:${followUp.attemptId}`),
+            threadId,
+            runId: followUp.runId,
+            nodeId: null,
+            role: "assistant",
+            text: "Done.",
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "provider",
+            createdAt: DateTime.makeUnsafe(0),
+            updatedAt: DateTime.makeUnsafe(0),
+          },
+        });
+        yield* Queue.offer(eventQueues.get(providerSessionId)!, {
           type: "turn.terminal",
           driver,
           providerThreadId: followUp.providerThread.id,

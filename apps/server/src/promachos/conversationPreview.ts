@@ -99,7 +99,7 @@ const EMPTY_REPLY_RUN_FACTS: SqlReplyRunFacts = {
 };
 
 /**
- * Loads run facts needed by `presentAssistantReply` for blank replies and exact markers,
+ * Loads run facts needed by `presentAssistantReply` for exact markers,
  * evaluating `isFailedSendToUserToolItem` in JS so SQL never duplicates tool/output parsing.
  */
 export const loadReplyRunFactsFromSql = Effect.fn("ConversationPreview.loadReplyRunFactsFromSql")(

@@ -272,23 +272,95 @@ export const ProviderEvents = {
       readonly childTurnsContinue?: true;
     } = {},
   ) =>
-    builder(threadId, "turn completed", (turn) =>
-      Effect.succeed({
-        events: [
-          {
-            type: "turn.terminal",
-            driver: turn.driver,
-            providerThreadId: turn.providerThreadId,
-            providerTurnId: turn.providerTurnId,
-            runOrdinal: turn.runOrdinal,
-            status: "completed",
-            failure: null,
-            threadDisposition: "reusable",
-            ...(options.childTurnsContinue === true ? { childTurnsContinue: true } : {}),
-            ...retained(options.retainRequests),
-          },
-        ],
-        ingested: runIs(turn, "completed"),
+    builder(
+      threadId,
+      "turn completed",
+      Effect.fn("Story.Provider.turnCompleted")(function* (turn, ctx) {
+        const { turnItems } = yield* projectionOf(ctx.orchestrator, turn.threadId);
+        const runItems = turnItems.filter((item) => item.runId === turn.runId);
+        const hasOutcome =
+          (options.retainRequests?.length ?? 0) > 0 ||
+          runItems.some(
+            (item) =>
+              (item.type === "assistant_message" &&
+                (item.text.trim().length > 0 || (item.attachments?.length ?? 0) > 0)) ||
+              (item.type !== "user_message" &&
+                item.type !== "assistant_message" &&
+                item.type !== "reasoning" &&
+                item.type !== "checkpoint" &&
+                item.type !== "error" &&
+                item.type !== "system_notice" &&
+                item.type !== "run_interrupt_request" &&
+                item.type !== "run_interrupt_result" &&
+                item.type !== "notification" &&
+                item.type !== "inbound_message" &&
+                item.type !== "handoff"),
+          );
+        const replyEvents: Array<ProviderAdapter.ProviderAdapterEvent> = [];
+        if (!hasOutcome) {
+          const now = yield* DateTime.now;
+          const messageId = ctx.nextMessageId("assistant");
+          const itemId = TurnItemId.make(`item:${messageId}`);
+          const scope = { threadId: turn.threadId, runId: turn.runId, nodeId: turn.rootNodeId };
+          replyEvents.push(
+            {
+              type: "message.updated",
+              driver: turn.driver,
+              message: {
+                id: messageId,
+                ...scope,
+                role: "assistant",
+                text: "Done.",
+                attachments: [],
+                streaming: false,
+                createdBy: "agent",
+                creationSource: "provider",
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+            {
+              type: "turn_item.updated",
+              driver: turn.driver,
+              turnItem: {
+                id: itemId,
+                ...scope,
+                providerThreadId: turn.providerThreadId,
+                providerTurnId: turn.providerTurnId,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: turn.runOrdinal * 100 + runItems.length + 1,
+                type: "assistant_message",
+                status: "completed",
+                title: null,
+                messageId,
+                text: "Done.",
+                streaming: false,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            },
+          );
+        }
+        return {
+          events: [
+            ...replyEvents,
+            {
+              type: "turn.terminal",
+              driver: turn.driver,
+              providerThreadId: turn.providerThreadId,
+              providerTurnId: turn.providerTurnId,
+              runOrdinal: turn.runOrdinal,
+              status: "completed",
+              failure: null,
+              threadDisposition: "reusable",
+              ...(options.childTurnsContinue === true ? { childTurnsContinue: true } : {}),
+              ...retained(options.retainRequests),
+            },
+          ],
+          ingested: runIs(turn, "completed"),
+        };
       }),
     ),
 

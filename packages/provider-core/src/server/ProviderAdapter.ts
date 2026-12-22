@@ -139,6 +139,7 @@ export const ProviderAdapterTurnMessage = Schema.Struct({
   creationSource: OrchestrationV2ConversationMessage.fields.creationSource,
   scheduledTaskId: OrchestrationV2ConversationMessage.fields.scheduledTaskId,
   senderThreadId: OrchestrationV2ConversationMessage.fields.senderThreadId,
+  notification: OrchestrationV2ConversationMessage.fields.notification,
   /** Pending steers included in this prompt, in delivery order. */
   carriedSteerMessageIds: Schema.optional(Schema.Array(MessageId)),
 });
@@ -942,6 +943,10 @@ export interface ProviderAdapterSessionRuntime {
   readonly hasPendingBackgroundWorkForThread?: (
     providerThread: OrchestrationV2ProviderThread,
     options?: { readonly includeSubagents?: boolean },
+  ) => Effect.Effect<boolean>;
+  /** Work ended but its wake turn has not started; the stored roster still lists it as running. */
+  readonly owesBackgroundWake?: (
+    providerThread: OrchestrationV2ProviderThread,
   ) => Effect.Effect<boolean>;
   /** Factual ownership of an ended root's stop: an explicit cut-in, or a
    * terminal still deferred for live descendants. Omitted when nothing is kept. */

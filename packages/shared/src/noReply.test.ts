@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   NO_REPLY_MARKER,
+  completedReplyNeedsRunFacts,
   deriveAssistantReplyRunFacts,
   isExactNoReplyMarker,
   isFailedSendToUserToolItem,
@@ -310,14 +311,31 @@ describe("presentAssistantReply", () => {
     expect(presentAssistantReply(text, options)).toEqual(expected);
   });
 
-  it.each(["", "\n", "   \t\n"])("preserves blank replies %j when hiding is unsafe", (text) => {
-    const expected = { kind: "text", text };
-    expect(presentAssistantReply(text, { runHasUser: true })).toEqual(expected);
-    expect(presentAssistantReply(text, { runHasUser: undefined })).toEqual(expected);
-    expect(presentAssistantReply(text, { ...wake, runHasFailedSendToUser: true })).toEqual(
-      expected,
-    );
-    expect(presentAssistantReply(text, { ...wake, hasAttachments: true })).toEqual(expected);
+  it.each(["", "\n", "   \t\n"])(
+    "hides completed blank replies %j regardless of run facts unless attachments or omitted text",
+    (text) => {
+      expect(presentAssistantReply(text, { runHasUser: true })).toEqual({ kind: "hidden" });
+      expect(presentAssistantReply(text, { runHasUser: undefined })).toEqual({ kind: "hidden" });
+      expect(presentAssistantReply(text, { ...wake, runHasFailedSendToUser: true })).toEqual({
+        kind: "hidden",
+      });
+      expect(presentAssistantReply(text, { ...wake, hasAttachments: true })).toEqual({
+        kind: "text",
+        text,
+      });
+      expect(presentAssistantReply(text, { runHasUser: true, textOmitted: true })).toEqual({
+        kind: "text",
+        text,
+      });
+    },
+  );
+
+  it("narrows completedReplyNeedsRunFacts to exact no-reply markers only", () => {
+    expect(completedReplyNeedsRunFacts(NO_REPLY_MARKER)).toBe(true);
+    expect(completedReplyNeedsRunFacts(` \n${NO_REPLY_MARKER}\t `)).toBe(true);
+    expect(completedReplyNeedsRunFacts("")).toBe(false);
+    expect(completedReplyNeedsRunFacts("\n")).toBe(false);
+    expect(completedReplyNeedsRunFacts("   \t\n")).toBe(false);
   });
 
   it("recognizes exact marker with ASCII whitespace only", () => {
@@ -378,6 +396,20 @@ describe("presentCodeViewAssistantReply", () => {
   ])("%s", (_name, text, streaming, expected) => {
     expect(presentCodeViewAssistantReply(text, { streaming })).toEqual(expected);
   });
+
+  it.each(["", "\n", "   \t\n"])(
+    "hides completed blank replies %j unless attachments or omitted text",
+    (text) => {
+      expect(presentCodeViewAssistantReply(text, { streaming: false })).toEqual({ kind: "hidden" });
+      expect(
+        presentCodeViewAssistantReply(text, { streaming: false, hasAttachments: true }),
+      ).toEqual({ kind: "text", text });
+      expect(presentCodeViewAssistantReply(text, { streaming: false, textOmitted: true })).toEqual({
+        kind: "text",
+        text,
+      });
+    },
+  );
 });
 
 describe("isFailedSendToUserToolItem", () => {

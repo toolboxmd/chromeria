@@ -4269,62 +4269,6 @@ describe("live subagents after their parent turn settles", () => {
       subagents: [{ item: { id: "done" } }, { item: { id: "live" } }],
     });
   });
-
-  it("suppresses empty-response placeholders on turns that delegated subagents, but not ordinary empty turns", () => {
-    const build = (
-      children: ReadonlyArray<OrchestrationV2TurnItem>,
-      toolCallVisibility?: "showAll" | "zen",
-    ) =>
-      deriveMessagesTimelineRows({
-        timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
-          visibleTurnItems: (
-            [
-              {
-                ...base("user", 0),
-                status: "completed",
-                type: "user_message",
-                messageId: MessageId.make("user"),
-                createdBy: "user",
-                creationSource: "web",
-                inputIntent: "turn_start",
-                text: "Delegate the task",
-                attachments: [],
-              },
-              ...children,
-              {
-                ...base("assistant", 5),
-                status: "completed",
-                type: "assistant_message",
-                messageId: MessageId.make("assistant"),
-                text: "   ",
-                streaming: false,
-              },
-            ] satisfies OrchestrationV2TurnItem[]
-          ).map(projected),
-          optimisticMessages: [],
-        }),
-        latestRun: {
-          runId,
-          status: "completed",
-          startedAt: DateTime.formatIso(at(0)),
-          completedAt: DateTime.formatIso(at(5)),
-        },
-        isWorking: false,
-        turnDiffSummaries: [],
-        supportsConversationRollback: false,
-        ...(toolCallVisibility === undefined ? {} : { toolCallVisibility }),
-      }).find((row) => row.kind === "message" && row.id === "assistant");
-
-    expect(build([child("delegated", 3, "running")])).toMatchObject({
-      suppressEmptyResponse: true,
-    });
-    expect(build([child("delegated", 3, "completed")], "zen")).toMatchObject({
-      suppressEmptyResponse: true,
-    });
-    expect(build([])).toMatchObject({
-      suppressEmptyResponse: false,
-    });
-  });
 });
 
 it("keeps compacted reasoning entries visible in work groups when textOmitted is set", () => {

@@ -1896,7 +1896,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
           },
         });
         assert.equal(reply !== null, createdBy === "user" && text !== "\n");
-        assert.equal(completion !== null, createdBy === "user");
+        assert.equal(completion !== null, createdBy === "user" && text !== "\n");
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 

@@ -52,18 +52,31 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     row.projectedItem?.item.id,
   );
   const text = liveText ?? row.message.text;
+  const hasAttachments =
+    (row.message.attachments?.length ?? 0) > 0 ||
+    (row.projectedItem?.item.type === "assistant_message" &&
+      (row.projectedItem.item.attachments?.length ?? 0) > 0);
+  const textOmitted =
+    row.projectedItem?.item.type === "assistant_message" &&
+    row.projectedItem.item.textOmitted === true;
   const presented = ctx.promachos
-    ? presentAssistantReply(text, { streaming: Boolean(row.message.streaming) })
-    : presentCodeViewAssistantReply(text, { streaming: Boolean(row.message.streaming) });
+    ? presentAssistantReply(text, {
+        streaming: Boolean(row.message.streaming),
+        hasAttachments,
+        textOmitted,
+      })
+    : presentCodeViewAssistantReply(text, {
+        streaming: Boolean(row.message.streaming),
+        hasAttachments,
+        textOmitted,
+      });
   if (presented.kind === "hidden") return null;
   const isNoReplyNote = presented.kind === "noReplyNote";
   const displayText = presented.kind === "text" ? presented.text : "";
   const effectiveMessage =
     displayText === row.message.text ? row.message : { ...row.message, text: displayText };
   const readAloudId = `${ctx.routeThreadKey}:${row.message.id}`;
-  const emptyResponse = !row.message.streaming && displayText.trim().length === 0;
-  const messageText =
-    emptyResponse && !row.suppressEmptyResponse ? gt`(empty response)` : displayText;
+  const hasText = displayText.trim().length > 0;
 
   return (
     <>
@@ -94,8 +107,8 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             >
               <ChatMarkdown
                 {...(ctx.promachos ? PROMACHOS_BUBBLE_MARKDOWN : {})}
-                text={messageText}
-                speechOffsets={ctx.readAloudEnabled && !emptyResponse}
+                text={displayText}
+                speechOffsets={ctx.readAloudEnabled && hasText}
                 renderInsights
                 previewMarkdownFences
                 cwd={ctx.markdownCwd}
@@ -122,7 +135,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
                 threadRef={ctx.threadRef ?? undefined}
                 isStreaming={Boolean(row.message.streaming)}
                 streamingId={row.message.id}
-                lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
+                lineBreaks={shouldPreserveAssistantLineBreaks(displayText)}
                 skills={ctx.skills}
                 headingLevelOffset={MESSAGE_HEADING_LEVEL}
                 onUseArtifactTemplate={ctx.onUseArtifactTemplate}
@@ -287,10 +300,23 @@ export function AssistantMetaTimelineRow({
   row: Extract<TimelineRow, { kind: "assistant-meta" }>;
 }) {
   const ctx = use(TimelineRowCtx);
+  const hasAttachments =
+    (row.message.attachments?.length ?? 0) > 0 ||
+    (row.projectedItem?.item.type === "assistant_message" &&
+      (row.projectedItem.item.attachments?.length ?? 0) > 0);
+  const textOmitted =
+    row.projectedItem?.item.type === "assistant_message" &&
+    row.projectedItem.item.textOmitted === true;
   const presented = ctx.promachos
-    ? presentAssistantReply(row.message.text, { streaming: Boolean(row.message.streaming) })
+    ? presentAssistantReply(row.message.text, {
+        streaming: Boolean(row.message.streaming),
+        hasAttachments,
+        textOmitted,
+      })
     : presentCodeViewAssistantReply(row.message.text, {
         streaming: Boolean(row.message.streaming),
+        hasAttachments,
+        textOmitted,
       });
   const displayText = presented.kind === "text" ? presented.text : "";
   const effectiveMessage =

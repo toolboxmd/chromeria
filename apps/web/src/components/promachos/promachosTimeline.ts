@@ -195,10 +195,14 @@ export function assistantReplyOptionsForTimelineRow(
     (row.message.attachments?.length ?? 0) > 0 ||
     (row.projectedItem?.item.type === "assistant_message" &&
       (row.projectedItem.item.attachments?.length ?? 0) > 0);
+  const textOmitted =
+    row.projectedItem?.item.type === "assistant_message" &&
+    row.projectedItem.item.textOmitted === true;
   return {
     runHasUser: facts?.runHasUser,
     runHasFailedSendToUser: facts?.runHasFailedSendToUser ?? false,
     hasAttachments,
+    textOmitted,
   };
 }
 
@@ -358,14 +362,6 @@ export function promachosTimelineRows(
             streaming: false,
           });
           if (presented.kind === "hidden") {
-            break;
-          }
-          if (
-            row.suppressEmptyResponse &&
-            presented.kind === "text" &&
-            presented.text.trim().length === 0 &&
-            !replyOptions.hasAttachments
-          ) {
             break;
           }
           push(row);

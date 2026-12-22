@@ -896,9 +896,24 @@ const ConversationTimeline = memo(function ConversationTimeline({
     if (row?.kind !== "message" || row.message.role !== "assistant" || row.message.streaming) {
       return null;
     }
+    const hasAttachments =
+      (row.message.attachments?.length ?? 0) > 0 ||
+      (row.projectedItem?.item.type === "assistant_message" &&
+        (row.projectedItem.item.attachments?.length ?? 0) > 0);
+    const textOmitted =
+      row.projectedItem?.item.type === "assistant_message" &&
+      row.projectedItem.item.textOmitted === true;
     const presented = promachos
-      ? presentAssistantReply(row.message.text, { streaming: false })
-      : presentCodeViewAssistantReply(row.message.text, { streaming: false });
+      ? presentAssistantReply(row.message.text, {
+          streaming: false,
+          hasAttachments,
+          textOmitted,
+        })
+      : presentCodeViewAssistantReply(row.message.text, {
+          streaming: false,
+          hasAttachments,
+          textOmitted,
+        });
     return presented.kind === "text" && presented.text.trim() ? presented.text : null;
   };
   const readFromHere =

@@ -420,8 +420,11 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
           { id: "u1", runId: "run-user", role: "user", text: "Any alerts left?", sec: 1 },
           { id: "a1", runId: "run-user", role: "assistant", text: "\n", sec: 2 },
         ];
-        assert.strictEqual(conversationPreviewFromProjection(makeProjection(blankUserReply)), null);
-        assert.strictEqual(yield* querySqlPreview(blankUserReply), null);
+        const jsBlankUser = conversationPreviewFromProjection(makeProjection(blankUserReply));
+        const sqlBlankUser = yield* querySqlPreview(blankUserReply);
+        assert.strictEqual(jsBlankUser?.id, MessageId.make("u1"));
+        assert.strictEqual(jsBlankUser?.text, "Any alerts left?");
+        assert.deepStrictEqual(sqlBlankUser, jsBlankUser);
 
         // Provider-labelled failed send_to_user ("t3-code · send_to_user complete").
         const failedSendMessages = [

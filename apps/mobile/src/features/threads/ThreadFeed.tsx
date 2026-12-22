@@ -2424,17 +2424,25 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
   const renderedText = liveText ?? message.text;
   // Only an agent's reply holds a Codex question block; plans and reasoning stay as written.
   const shownMarkdown = useMemo(() => blankCodexQuestionFences(renderedText), [renderedText]);
+  const textOmitted =
+    message.projectedItem?.item.type === "assistant_message" &&
+    message.projectedItem.item.textOmitted === true;
   const assistantPresented = props.promachos
-    ? presentAssistantReply(shownMarkdown, { streaming: message.streaming })
-    : presentCodeViewAssistantReply(shownMarkdown, { streaming: message.streaming });
-  if (assistantPresented.kind === "hidden" && attachments.length === 0) {
+    ? presentAssistantReply(shownMarkdown, {
+        streaming: message.streaming,
+        hasAttachments: attachments.length > 0,
+        textOmitted,
+      })
+    : presentCodeViewAssistantReply(shownMarkdown, {
+        streaming: message.streaming,
+        hasAttachments: attachments.length > 0,
+        textOmitted,
+      });
+  if (assistantPresented.kind === "hidden") {
     return null;
   }
   const isNoReplyNote = assistantPresented.kind === "noReplyNote";
   const assistantText = assistantPresented.kind === "text" ? assistantPresented.text : "";
-  if (!isNoReplyNote && assistantText.trim().length === 0 && attachments.length === 0) {
-    return null;
-  }
 
   // Android does not reposition children after maxWidth clamps bubbles; definite width prevents wide-block overlap.
   const hasWideBlock = hasWideMarkdownBlock(renderedText, WIDE_MARKDOWN_BLOCK_OPTIONS);

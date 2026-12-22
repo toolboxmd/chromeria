@@ -172,6 +172,26 @@ function makeRestartAdapter(
                 completedAt: occurredAt,
               },
             });
+            if (status === "completed") {
+              yield* Queue.offer(events, {
+                type: "message.updated",
+                driver,
+                message: {
+                  id: MessageId.make(`reply:${active.input.attemptId}`),
+                  threadId: active.input.threadId,
+                  runId: active.input.runId,
+                  nodeId: active.input.rootNodeId,
+                  role: "assistant",
+                  text: "Done.",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "provider",
+                  createdAt: occurredAt,
+                  updatedAt: occurredAt,
+                },
+              });
+            }
             yield* Queue.offer(events, {
               type: "turn.terminal",
               driver,

@@ -53,6 +53,7 @@ import * as SqlError from "effect/sql/SqlError";
 import { toPersistenceSqlError } from "../persistence/Errors.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointService from "./CheckpointService.ts";
+import * as DelegateLaunches from "./DelegateLaunches.ts";
 import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -2282,6 +2283,14 @@ it.effect("seeds inherited background items before their next update", () =>
     const observed = yield* runBackgroundItemScenario(
       key,
       (ids) => [
+        streamedMessageEvent({
+          id: `message:${key}:reply`,
+          threadId: ids.threadId,
+          runId: ids.runId,
+          role: "assistant",
+          text: "Done.",
+          streaming: false,
+        }),
         rootTerminalEvent(ids, "completed"),
         backgroundTurnItemEventForRun(ids, priorRunId, "subagent", "completed", 1),
       ],
@@ -4899,3 +4908,601 @@ function streamedMessageEvent(input: {
     },
   } as ProviderAdapter.ProviderAdapterEvent;
 }
+
+it.effect(
+  "upgrades zero-effect answer-owed completions to retryable EMPTY_RESPONSE failures while allowing tools, attachments, artifacts, markers, and silent wakes",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-07-21T12:00:00.000Z");
+      const runCase = (
+        key: string,
+        opts: {
+          readonly createdBy: "user" | "agent" | "system";
+          readonly creationSource: "web" | "mcp" | "server" | "provider";
+          readonly delegated?: boolean;
+          readonly messageId?: string;
+          readonly senderThreadId?: ThreadId;
+          readonly notification?: ProviderAdapter.ProviderAdapterTurnMessage["notification"];
+          readonly scheduledTaskId?: string;
+          readonly forkPrismContinuationSourceRunId?: RunId;
+          readonly hasPersistedRunActionItem?: () => Effect.Effect<boolean, never>;
+          readonly events: (
+            ids: BackgroundScenarioIds,
+          ) => ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>;
+        },
+      ) =>
+        Effect.gen(function* () {
+          const ids = backgroundScenarioIds(key);
+          const providerInstanceId = ProviderInstanceId.make("codex");
+          const finishCalls = yield* Ref.make<ReadonlyArray<boolean>>([]);
+          const finalized = yield* Deferred.make<void>();
+          const ingestedTerminals = yield* Ref.make<
+            ReadonlyArray<
+              Extract<ProviderAdapter.ProviderAdapterEvent, { readonly type: "turn.terminal" }>
+            >
+          >([]);
+          const finalizedRuns = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([]);
+          const layerTest = RunExecutionService.layer.pipe(
+            Layer.provide(
+              Layer.mock(DelegateLaunches.DelegateLaunches)({
+                accepted: () => Effect.void,
+                finish: (_attemptId, succeeded) =>
+                  Ref.update(finishCalls, (calls) => [...calls, succeeded]),
+                observe: () => Effect.void,
+              }),
+            ),
+            Layer.provide(NodeServices.layer),
+            Layer.provide(ThreadViewers.layer),
+            Layer.provide(
+              Layer.mergeAll(
+                McpAppModelContext.layerEmpty,
+                PreviewAgentActivity.layer,
+                Layer.mock(CheckpointService.CheckpointServiceV2)({
+                  captureBaseline: () => Effect.void,
+                }),
+                layerTurnItemPositionsTest,
+                mockEventSink({
+                  write: () => Effect.succeed([]),
+                  writeWithEffects: (writeInput) =>
+                    Effect.gen(function* () {
+                      const runs = writeInput.events.flatMap((event) =>
+                        event.type === "run.updated" ? [event.payload] : [],
+                      );
+                      if (runs.length > 0) {
+                        yield* Ref.update(finalizedRuns, (current) => [...current, ...runs]);
+                        yield* Deferred.succeed(finalized, undefined);
+                      }
+                      return [];
+                    }),
+                  writeIfRunCurrent: (writeInput) =>
+                    Effect.gen(function* () {
+                      const runs = writeInput.events.flatMap((event) =>
+                        event.type === "run.updated" ? [event.payload] : [],
+                      );
+                      if (runs.length > 0) {
+                        yield* Ref.update(finalizedRuns, (current) => [...current, ...runs]);
+                        yield* Deferred.succeed(finalized, undefined);
+                      }
+                      return { committed: true, storedEvents: [] };
+                    }),
+                }),
+                layerIdAllocator,
+                ThreadCommandExecutor.layer,
+                Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+                  ingestNormalized: (ingestInput) =>
+                    ingestInput.event.type === "turn.terminal"
+                      ? Ref.update(ingestedTerminals, (items) => [
+                          ...items,
+                          ingestInput.event as Extract<
+                            ProviderAdapter.ProviderAdapterEvent,
+                            { readonly type: "turn.terminal" }
+                          >,
+                        ]).pipe(Effect.as([]))
+                      : Effect.succeed([]),
+                }),
+                ServerSettings.layerTest(),
+              ),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+            const messageId = MessageId.make(opts.messageId ?? `message:${key}:user`);
+            const appThread = opts.delegated
+              ? ({
+                  id: ids.threadId,
+                  lineage: {
+                    parentThreadId: ThreadId.make(`parent:${key}`),
+                    relationshipToParent: "subagent",
+                    rootThreadId: ThreadId.make(`parent:${key}`),
+                  },
+                  delegatedFrom: null,
+                } as unknown as OrchestrationV2AppThread)
+              : rootAppThread(ids.threadId);
+            yield* runExecution.startRootRun({
+              commandId: CommandId.make(`cmd:${key}`),
+              appThread,
+              providerSessionId: ProviderSessionId.make(`session:${key}`),
+              session: {
+                providerSession: {
+                  id: ProviderSessionId.make(`session:${key}`),
+                  driver,
+                  providerInstanceId,
+                  capabilities: {
+                    sessions: { supportsMultipleProviderThreadsPerSession: false },
+                  },
+                },
+                events: Stream.fromIterable([
+                  ...opts.events(ids),
+                  rootTerminalEvent(ids, "completed"),
+                ]),
+                startTurn: () => Effect.void,
+                interruptTurn: () => Effect.void,
+              } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime,
+              run: {
+                id: ids.runId,
+                threadId: ids.threadId,
+                ordinal: 1,
+                status: "running",
+                providerInstanceId,
+                modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+                userMessageId: messageId,
+                requestedAt: now,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                ...(opts.forkPrismContinuationSourceRunId === undefined
+                  ? {}
+                  : { forkPrismContinuationSourceRunId: opts.forkPrismContinuationSourceRunId }),
+              } as unknown as OrchestrationV2Run,
+              rootNode: {
+                id: ids.rootNodeId,
+                threadId: ids.threadId,
+                runId: ids.runId,
+                parentNodeId: null,
+                kind: "root",
+                status: "running",
+                providerThreadId: ids.providerThreadId,
+                providerTurnId: ids.rootProviderTurnId,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              } as unknown as OrchestrationV2ExecutionNode,
+              checkpointScope: {
+                id: CheckpointScopeId.make(`scope:${key}`),
+                threadId: ids.threadId,
+                cwd: "/tmp",
+                gitEnabled: false,
+              } as unknown as OrchestrationV2CheckpointScope,
+              providerThread: {
+                id: ids.providerThreadId,
+                driver,
+                providerInstanceId,
+                nativeThreadRef: null,
+                createdAt: now,
+                updatedAt: now,
+              } as OrchestrationV2ProviderThread,
+              attempt: {
+                id: ids.attemptId,
+                runId: ids.runId,
+                ordinal: 1,
+                reason: "initial",
+                status: "running",
+                providerThreadId: ids.providerThreadId,
+                providerTurnId: ids.rootProviderTurnId,
+                startedAt: now,
+                completedAt: null,
+              } as unknown as OrchestrationV2RunAttempt,
+              attemptId: ids.attemptId,
+              providerTurnOrdinal: 1,
+              ...(opts.hasPersistedRunActionItem === undefined
+                ? {}
+                : { hasPersistedRunActionItem: opts.hasPersistedRunActionItem }),
+              message: {
+                messageId,
+                text: "Do the thing",
+                attachments: [],
+                createdBy: opts.createdBy,
+                creationSource: opts.creationSource,
+                ...(opts.senderThreadId === undefined
+                  ? {}
+                  : { senderThreadId: opts.senderThreadId }),
+                ...(opts.notification === undefined ? {} : { notification: opts.notification }),
+                ...(opts.scheduledTaskId === undefined
+                  ? {}
+                  : { scheduledTaskId: opts.scheduledTaskId as never }),
+              },
+              modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+              runtimePolicy: {
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: process.cwd(),
+                approvalPolicy: "never",
+                sandboxPolicy: {
+                  type: "readOnly",
+                  access: { type: "fullAccess" },
+                  networkAccess: false,
+                },
+              },
+            });
+            yield* Deferred.await(finalized);
+          }).pipe(Effect.provide(layerTest));
+          return {
+            finishCalls: yield* Ref.get(finishCalls),
+            terminal: (yield* Ref.get(ingestedTerminals)).at(-1),
+            finalRun: (yield* Ref.get(finalizedRuns)).at(-1),
+          };
+        });
+
+      const baseItem = (ids: BackgroundScenarioIds, id: string, ordinal: number) => ({
+        id: TurnItemId.make(id),
+        threadId: ids.threadId,
+        runId: ids.runId,
+        nodeId: ids.rootNodeId,
+        providerThreadId: ids.providerThreadId,
+        providerTurnId: ids.rootProviderTurnId,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal,
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      });
+
+      // 1. User-started turn launching a background command and ending with "\n" completes silently.
+      const bgCmd = yield* runCase("empty-resp-bg-cmd", {
+        createdBy: "user",
+        creationSource: "web",
+        events: (ids) => [
+          {
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              ...baseItem(ids, "cmd-1", 1),
+              type: "command_execution",
+              status: "running",
+              input: "rbw add",
+            },
+          },
+          streamedMessageEvent({
+            id: "msg-bg-blank",
+            threadId: ids.threadId,
+            runId: ids.runId,
+            role: "assistant",
+            text: "\n",
+            streaming: false,
+          }),
+        ],
+      });
+      assert.strictEqual(bgCmd.finalRun?.status, "completed", JSON.stringify(bgCmd.finalRun));
+      assert.deepStrictEqual(bgCmd.finishCalls, [true]);
+
+      // 2. Attachment-only and artifact-only user turns complete without error.
+      const attachmentOnly = yield* runCase("empty-resp-attachment", {
+        createdBy: "user",
+        creationSource: "web",
+        events: (ids) => [
+          {
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              ...baseItem(ids, "att-msg", 1),
+              type: "assistant_message",
+              status: "completed",
+              messageId: MessageId.make("msg-att"),
+              text: "",
+              streaming: false,
+              attachments: [
+                {
+                  type: "file",
+                  id: ChatAttachmentId.make("att-1"),
+                  name: "report.pdf",
+                  mimeType: "application/pdf",
+                  sizeBytes: 128,
+                },
+              ],
+            },
+          },
+        ],
+      });
+      assert.strictEqual(attachmentOnly.finalRun?.status, "completed");
+
+      const artifactOnly = yield* runCase("empty-resp-artifact", {
+        createdBy: "user",
+        creationSource: "web",
+        events: (ids) => [
+          {
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              ...baseItem(ids, "plan-1", 1),
+              type: "proposed_plan",
+              status: "completed",
+              planId: "plan:1" as never,
+              markdown: "# Plan",
+              streaming: false,
+            },
+          },
+        ],
+      });
+      assert.strictEqual(artifactOnly.finalRun?.status, "completed");
+
+      // 3. Zero-effect answer-owed turns fail with retryable EMPTY_RESPONSE.
+      for (const [name, opts] of [
+        [
+          "blank-newline",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            events: (ids: BackgroundScenarioIds) => [
+              streamedMessageEvent({
+                id: "msg-blank",
+                threadId: ids.threadId,
+                runId: ids.runId,
+                role: "assistant",
+                text: "\n",
+                streaming: false,
+              }),
+            ],
+          },
+        ],
+        [
+          "reasoning-only",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            events: (ids: BackgroundScenarioIds) => [
+              {
+                type: "turn_item.updated" as const,
+                driver,
+                turnItem: {
+                  ...baseItem(ids, "reason-1", 1),
+                  type: "reasoning" as const,
+                  status: "completed" as const,
+                  text: "Thinking...",
+                  streaming: false,
+                },
+              },
+            ],
+          },
+        ],
+        [
+          "zero-messages",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            events: () => [],
+          },
+        ],
+        [
+          "blank-replacement-after-stream",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            events: (ids: BackgroundScenarioIds) => [
+              streamedMessageEvent({
+                id: "msg-replaced",
+                threadId: ids.threadId,
+                runId: ids.runId,
+                role: "assistant",
+                text: "Draft",
+                streaming: true,
+              }),
+              streamedMessageEvent({
+                id: "msg-replaced",
+                threadId: ids.threadId,
+                runId: ids.runId,
+                role: "assistant",
+                text: "",
+                streaming: false,
+              }),
+            ],
+          },
+        ],
+        [
+          "failed-send-to-user-only",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            events: (ids: BackgroundScenarioIds) => [
+              {
+                type: "turn_item.updated" as const,
+                driver,
+                turnItem: {
+                  ...baseItem(ids, "send-1", 1),
+                  type: "dynamic_tool" as const,
+                  status: "failed" as const,
+                  toolName: "mcp__t3-code__send_to_user",
+                  input: {},
+                },
+              },
+            ],
+          },
+        ],
+        [
+          "delegated-child-empty",
+          {
+            createdBy: "agent" as const,
+            creationSource: "mcp" as const,
+            delegated: true,
+            events: () => [],
+          },
+        ],
+        [
+          "delegated-child-parent-sender-empty",
+          {
+            createdBy: "agent" as const,
+            creationSource: "server" as const,
+            delegated: true,
+            senderThreadId: ThreadId.make("parent:delegated-sender"),
+            events: () => [],
+          },
+        ],
+        [
+          "prism-retry-empty",
+          {
+            createdBy: "system" as const,
+            creationSource: "server" as const,
+            messageId: "prism-retry:thread:run-0",
+            forkPrismContinuationSourceRunId: RunId.make("run-0"),
+            events: () => [],
+          },
+        ],
+      ] as const) {
+        const res = yield* runCase(`empty-resp-${name}`, opts);
+        assert.strictEqual(res.finalRun?.status, "failed", `${name}: expected failed status`);
+        assert.strictEqual(res.terminal?.status, "failed", `${name}: expected failed terminal`);
+        if (res.terminal?.status === "failed") {
+          assert.strictEqual(res.terminal.failure.code, "EMPTY_RESPONSE", name);
+          assert.strictEqual(res.terminal.failure.retryable, true, name);
+        }
+        assert.deepStrictEqual(res.finishCalls, [false], name);
+      }
+
+      // 4. Silent wake, scheduled, keep-warm, and exact [[no-reply]] complete without error.
+      for (const [name, opts] of [
+        [
+          "silent-wake",
+          {
+            createdBy: "system" as const,
+            creationSource: "server" as const,
+            events: (ids: BackgroundScenarioIds) => [
+              streamedMessageEvent({
+                id: "msg-wake",
+                threadId: ids.threadId,
+                runId: ids.runId,
+                role: "assistant",
+                text: "\n",
+                streaming: false,
+              }),
+            ],
+          },
+        ],
+        [
+          "delegated-child-background-wake",
+          {
+            createdBy: "agent" as const,
+            creationSource: "server" as const,
+            delegated: true,
+            events: (ids: BackgroundScenarioIds) => [
+              streamedMessageEvent({
+                id: "msg-child-wake",
+                threadId: ids.threadId,
+                runId: ids.runId,
+                role: "assistant",
+                text: "\n",
+                streaming: false,
+              }),
+            ],
+          },
+        ],
+        [
+          "delegated-child-queued-child-notice",
+          {
+            createdBy: "agent" as const,
+            creationSource: "server" as const,
+            delegated: true,
+            senderThreadId: ThreadId.make("child:grandchild-notice"),
+            notification: {
+              source: {
+                kind: "subagent" as const,
+                childThreadId: ThreadId.make("child:grandchild-notice"),
+              },
+              outcome: "updated" as const,
+              summary: "The UI proof is ready.",
+              detail: "The UI proof is ready.",
+            },
+            events: (ids: BackgroundScenarioIds) => [
+              streamedMessageEvent({
+                id: "msg-child-notice-wake",
+                threadId: ids.threadId,
+                runId: ids.runId,
+                role: "assistant",
+                text: "\n",
+                streaming: false,
+              }),
+            ],
+          },
+        ],
+        [
+          "failed-then-succeeded-send-to-user",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            events: (ids: BackgroundScenarioIds) => [
+              {
+                type: "turn_item.updated" as const,
+                driver,
+                turnItem: {
+                  ...baseItem(ids, "send-fail-1", 1),
+                  type: "dynamic_tool" as const,
+                  status: "failed" as const,
+                  toolName: "mcp__t3-code__send_to_user",
+                  input: {},
+                },
+              },
+              {
+                type: "turn_item.updated" as const,
+                driver,
+                turnItem: {
+                  ...baseItem(ids, "send-ok-2", 2),
+                  type: "dynamic_tool" as const,
+                  status: "completed" as const,
+                  toolName: "mcp__t3-code__send_to_user",
+                  input: {},
+                },
+              },
+            ],
+          },
+        ],
+        [
+          "persisted-subagent-action",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            hasPersistedRunActionItem: () => Effect.succeed(true),
+            events: () => [],
+          },
+        ],
+        [
+          "scheduled-task",
+          {
+            createdBy: "user" as const,
+            creationSource: "server" as const,
+            scheduledTaskId: "sched-1",
+            events: () => [],
+          },
+        ],
+        [
+          "keep-warm",
+          {
+            createdBy: "agent" as const,
+            creationSource: "server" as const,
+            messageId: "keep-warm:thread:0:1",
+            events: () => [],
+          },
+        ],
+        [
+          "user-no-reply-marker",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            events: (ids: BackgroundScenarioIds) => [
+              streamedMessageEvent({
+                id: "msg-marker",
+                threadId: ids.threadId,
+                runId: ids.runId,
+                role: "assistant",
+                text: "[[no-reply]]",
+                streaming: false,
+              }),
+            ],
+          },
+        ],
+      ] as const) {
+        const res = yield* runCase(`empty-resp-${name}`, opts);
+        assert.strictEqual(res.finalRun?.status, "completed", `${name}: expected completed`);
+        assert.deepStrictEqual(res.finishCalls, [true], name);
+      }
+    }),
+);

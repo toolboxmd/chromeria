@@ -1661,6 +1661,23 @@ describe("CodexAdapter post-settle continuation", () => {
             outcome === "started-first" ||
             outcome === "stop-starting"
           ) {
+            if (outcome !== "stop-starting") {
+              entries.push({
+                type: "emit_inbound",
+                frame: {
+                  method: "item/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turnId: nativeTurnId(attempt),
+                    item: {
+                      type: "agentMessage",
+                      id: `msg-${nativeTurnId(attempt)}`,
+                      text: "Done.",
+                    },
+                  },
+                },
+              });
+            }
             entries.push({
               type: "emit_inbound",
               frame: {
