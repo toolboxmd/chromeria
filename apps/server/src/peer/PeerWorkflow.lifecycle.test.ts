@@ -16,6 +16,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as PeerTaskLifecycle from "./PeerTaskLifecycle.ts";
 import { RecoveryWaitState } from "./recoveryWait.ts";
+import { errorFor } from "../prism/recovery.testkit.ts";
 import * as RecoveryHistory from "../prism/RecoveryHistory.ts";
 import * as RecoverySignals from "./recoveryWaitSignals.ts";
 import { vi } from "vite-plus/test";
@@ -1329,6 +1330,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
         return response.observation;
       });
       let cursor = 0;
+      const localChildren: ThreadId[] = [];
       for (const label of ["original", "follow-up"]) {
         if (label === "follow-up") {
           const sent = yield* nativeCall(a, parentId, "t3_thread_send", {
@@ -1354,7 +1356,30 @@ it.live("returns only the settled run for nested remote work and its follow-up",
         expect(waiting.snapshot.workState).toBe("waiting_for_children");
         expect(waiting.result).toBeUndefined();
         yield* directWork(b, childId, `middle-${label}`);
-        yield* finishLifecycleRun(b, nested.childThreadId!, `nested-result-${label}`);
+        localChildren.push(nested.childThreadId!);
+        const nestedRun = yield* activate(b, nested.childThreadId!);
+        if (label === "original") {
+          const leaf = yield* nativeCall(b, nested.childThreadId!, "delegate_task", {
+            task: "Leaf work",
+            target: { providerInstanceId: instanceId, model: selection.model },
+            clientRequestId: "leaf",
+          });
+          const { taskId: leafId } = yield* decodeTaskReceipt(leaf.structuredContent);
+          const leafThread = (yield* b.threads.getThreadRecords(nested.childThreadId!, [
+            "subagents",
+          ])).subagents[0]!.childThreadId!;
+          yield* finishLifecycleRun(b, leafThread, "leaf-result");
+          yield* nestedCompleted(b, nested.childThreadId!, leafId);
+          yield* nativeCall(b, nested.childThreadId!, "task_status", { taskId: leafId });
+        }
+        yield* finishLifecycleRun(
+          b,
+          nested.childThreadId!,
+          `nested-result-${label}`,
+          "completed",
+          "done",
+          nestedRun,
+        );
         yield* nestedCompleted(b, childId, nestedId);
         yield* startDirectWork(b, childId, label);
         const final = yield* activate(b, childId);
@@ -1393,6 +1418,11 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       // A slow reader still gets each separately settled request, even after a Monitor wake.
       const first = yield* directWork(b, childId, "backlog-first");
       const second = yield* directWork(b, childId, "backlog-second");
+      yield* b.threads.dispatch({
+        type: "thread.archive",
+        threadId: localChildren[0]!,
+        commandId: CommandId.make("archive-previous-child"),
+      });
       const backlog = yield* observe(cursor);
       expect(backlog.result?.runId).toBe(first);
       yield* b.threads.dispatch({
@@ -1461,6 +1491,48 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       const resumed = yield* observe(afterMonitor.cursor);
       expect(resumed.result?.runId).toBe(reader);
       expect((yield* observe(resumed.cursor)).result).toBeUndefined();
+      const recovering = localChildren[1]!;
+      yield* startDirectWork(b, recovering, "local-reset");
+      const sourceRunId = yield* activate(b, recovering);
+      const records = yield* b.threads.getThreadRecords(recovering, ["runs"]);
+      const now = yield* DateTime.now;
+      const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 1 }));
+      const failed = { ...records.runs.at(-1)!, status: "failed" as const, completedAt: now };
+      const item = errorFor(failed);
+      if (item.type !== "error") return yield* Effect.die("Expected failure");
+      const base = { threadId: recovering, occurredAt: now };
+      yield* b.sink.write({
+        events: [
+          {
+            ...base,
+            id: EventId.make("local-reset-limit"),
+            type: "thread.metadata-updated",
+            payload: {
+              ...records.thread,
+              limitRecovery: { runId: sourceRunId, resetAt, autoResume: true, snooze: false },
+            },
+          },
+          {
+            ...base,
+            id: EventId.make("local-reset-error"),
+            type: "turn-item.updated",
+            runId: sourceRunId,
+            payload: { ...item, failure: { ...item.failure, class: "usage_limit", resetAt } },
+          },
+          {
+            ...base,
+            id: EventId.make("local-reset-failure"),
+            type: "run.updated",
+            runId: sourceRunId,
+            payload: failed,
+          },
+        ],
+      });
+      yield* directWork(b, childId, "waiting-for-reset");
+      yield* directWork(b, childId, "still-waiting-for-reset");
+      const reset = yield* observe(resumed.cursor);
+      expect(reset.snapshot.recoveryWaiting).toBe(true);
+      expect(reset.result).toBeUndefined();
     }),
   ).pipe(Effect.provide(lifecycleServices)),
 );

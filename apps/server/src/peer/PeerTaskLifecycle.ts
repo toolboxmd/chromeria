@@ -263,6 +263,7 @@ const make = Effect.gen(function* () {
     root: ThreadId,
     messages: ReadonlyMap<ThreadId, ReadonlyArray<OrchestrationV2ConversationMessage>>,
     monitors: ReadonlySet<string | null>,
+    recovering: ReadonlySet<string>,
     after: number,
     throughSequence: number,
   ) {
@@ -276,7 +277,16 @@ const make = Effect.gen(function* () {
         retired: boolean;
       }
     >();
-    for (const threadId of messages.keys()) {
+    // Archiving a branch removes its descendants from the live snapshot, not its history.
+    const historicalThreads = new Set([root]);
+    const jobMessages = new Map(messages);
+    for (const threadId of historicalThreads) {
+      if (!jobMessages.has(threadId)) {
+        const records = yield* threads.getThreadRecords(threadId, ["messages"], {
+          messageRoles: ["user"],
+        });
+        jobMessages.set(threadId, records.messages);
+      }
       state.set(threadId, {
         runs: new Map(),
         subagents: new Map(),
@@ -296,10 +306,21 @@ const make = Effect.gen(function* () {
           Stream.runForEach((stored) =>
             Effect.sync(() => {
               history.push(stored);
+              const event = stored.event;
+              if (event.type === "subagent.updated" && event.payload.childThreadId !== null)
+                historicalThreads.add(event.payload.childThreadId);
             }),
           ),
         );
       }
+    }
+    // A retry admitted after a boundary still means its source was waiting there.
+    const unfinished = new Set(recovering);
+    for (const { event } of history) {
+      if (event.type !== "run.created") continue;
+      const source =
+        event.payload.forkPrismContinuationSourceRunId ?? event.payload.restartContinuationOfRunId;
+      if (source !== undefined) unfinished.add(source);
     }
     const settled = new Set<string>();
     const settledRun = () => {
@@ -313,11 +334,16 @@ const make = Effect.gen(function* () {
         if (tasks.some(remoteWorkPending)) return undefined;
         const progress = delegatedTaskProgress({
           runs: [...thread.runs.values()],
-          messages: messages.get(id)!,
+          messages: jobMessages.get(id)!,
           subagents: tasks,
           providerThreads: [...thread.providers.values()],
         });
-        if (progress.state !== "result_available") return undefined;
+        if (
+          progress.state !== "result_available" ||
+          !progress.resultRun ||
+          unfinished.has(progress.resultRun.id)
+        )
+          return undefined;
         if (id === root) result = progress.resultRun;
         for (const task of tasks) {
           if (task.childThreadId !== null && task.result !== null) queue.add(task.childThreadId);
@@ -602,6 +628,7 @@ const make = Effect.gen(function* () {
                   .map((message) => message.runId),
               );
               const progress = delegatedTaskProgress(child);
+              const recovering = new Set<string>();
               let recoveryWaiting = false;
               for (const run of child.runs) {
                 if (!["completed", "failed", "interrupted", "cancelled"].includes(run.status))
@@ -612,7 +639,7 @@ const make = Effect.gen(function* () {
                   state.decision?.status === "pending" ||
                   restartCutView(run, child.runs)?.state === "continuation_pending"
                 )
-                  recoveryWaiting = true;
+                  recovering.add(run.id);
               }
               const revisions = yield* sql<{
                 request_id: string;
@@ -748,7 +775,7 @@ const make = Effect.gen(function* () {
                     state.decision?.status === "pending" ||
                     restartCutView(run, nested.runs)?.state === "continuation_pending"
                   )
-                    recoveryWaiting = true;
+                    recovering.add(run.id);
                 }
                 const nestedRevisions = yield* sql<{
                   request_id: string;
@@ -782,6 +809,7 @@ const make = Effect.gen(function* () {
               const pendingEffects = yield* sql<{
                 count: number;
               }>`SELECT COUNT(*) AS count FROM orchestration_v2_effect_outbox WHERE thread_id IN ${sql.in(executionThreads)} AND status IN ('pending','running') AND effect_type IN ${sql.in(executionEffects)}`;
+              recoveryWaiting ||= recovering.size > 0;
               executionSettled =
                 executionSettled &&
                 pendingEffects[0]?.count === 0 &&
@@ -944,6 +972,7 @@ const make = Effect.gen(function* () {
                     pair.childThreadId,
                     jobMessages,
                     monitors,
+                    recovering,
                     operation.after,
                     sequence,
                   )
