@@ -1503,7 +1503,9 @@ it.live.each(["original", "follow-up"])(
           commandId: CommandId.make("resume-here"),
         });
         const next = yield* finishLifecycleRun(b, childId, "resumed-here");
+        yield* startDirectWork(b, childId, "another-turn");
         const delayed = yield* observe(cursor);
+        expect(delayed.snapshot.workState).toBe("working");
         expect(delayed.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
         const afterStop = yield* observe(delayed.cursor);
         expect(afterStop.result?.runId).toBe(next);
@@ -1594,6 +1596,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
           const held = yield* observe(cursor);
           expect(held.snapshot.workState).toBe("waiting_for_children");
           expect(held.result).toBeUndefined();
+          expect((yield* observe(waiting.cursor)).result?.runId).toBe(final);
           yield* finishLifecycleRun(b, nested.childThreadId!, "local-done");
           yield* nestedCompleted(b, childId, nestedId, "local-done");
           yield* startDirectWork(b, childId, "read-local");

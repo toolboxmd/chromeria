@@ -803,9 +803,27 @@ const make = Effect.gen(function* () {
               const rows = yield* sql<{
                 sequence: number;
                 legacy: number;
+                settled: number;
+                settled_through: number | null;
                 run_id: OrchestrationV2Run["id"];
                 status: "completed" | "failed" | "cancelled" | "interrupted";
-              }>`WITH transitions AS (SELECT sequence,json_extract(payload_json,'$.id') AS run_id,json_extract(payload_json,'$.status') AS status,LAG(json_extract(payload_json,'$.status')) OVER (PARTITION BY json_extract(payload_json,'$.id') ORDER BY sequence) AS previous_status FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence} AND event_type IN ('run.created','run.updated')) SELECT sequence,run_id,status,sequence <= (SELECT legacy_through FROM peer_task_settlement_cutover) AS legacy FROM transitions WHERE sequence>${operation.after} AND status IN ('completed','failed','cancelled','interrupted') AND (previous_status IS NULL OR previous_status<>status) ORDER BY sequence LIMIT 32`;
+              }>`WITH transitions AS (
+                SELECT sequence,json_extract(payload_json,'$.id') AS run_id,
+                  json_extract(payload_json,'$.status') AS status,
+                  LAG(json_extract(payload_json,'$.status')) OVER (
+                    PARTITION BY json_extract(payload_json,'$.id') ORDER BY sequence
+                  ) AS previous_status
+                FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence}
+                  AND event_type IN ('run.created','run.updated')
+              )
+              SELECT t.sequence,t.run_id,t.status,
+                t.sequence <= (SELECT legacy_through FROM peer_task_settlement_cutover) AS legacy,
+                s.run_id IS NOT NULL AS settled,
+                MAX(t.sequence) FILTER (WHERE s.run_id IS NOT NULL) OVER () AS settled_through
+              FROM transitions t LEFT JOIN peer_task_settlements s ON s.run_id=t.run_id
+              WHERE t.sequence>${operation.after} AND t.status IN ('completed','failed','cancelled','interrupted')
+                AND (t.previous_status IS NULL OR t.previous_status<>t.status)
+              ORDER BY t.sequence LIMIT 32`;
 
               const resultRun =
                 progress.resultRun && monitors.has(progress.resultRun.id)
@@ -814,15 +832,6 @@ const make = Effect.gen(function* () {
                       runs: child.runs.filter((run) => !monitors.has(run.id)),
                     }).resultRun
                   : progress.resultRun;
-              const settledBeforeNextRun = new Set(
-                rows.length === 0
-                  ? []
-                  : (yield* sql<{
-                      run_id: string;
-                    }>`SELECT run_id FROM peer_task_settlements WHERE run_id IN ${sql.in(rows.map((row) => row.run_id))}`).map(
-                      (row) => row.run_id,
-                    ),
-              );
               // A destination Stop can leave the next message held without a peer Stop receipt.
               const interrupted = rows
                 .filter((row) => row.status === "interrupted")
@@ -836,14 +845,11 @@ const make = Effect.gen(function* () {
                       turnItemTypes: ["run_interrupt_request"],
                       turnItemRunIds: interrupted,
                     })).turnItems;
-              const publishableStop = (run: OrchestrationV2Run) =>
-                (run.ordinal > 1 || snapshot.workState === "result_available") &&
-                run.status === "interrupted" &&
-                interrupts.some((item) => item.runId === run.id);
+              const stoppedByRequest = (run: OrchestrationV2Run) =>
+                run.status === "interrupted" && interrupts.some((item) => item.runId === run.id);
               const predecessors = new Set(child.runs.map((run) => run.restartContinuationOfRunId));
-              let canPublishLatest =
-                snapshot.workState === "result_available" ||
-                (resultRun !== undefined && publishableStop(resultRun));
+              let publishStoppedRun =
+                resultRun !== undefined && resultRun.ordinal > 1 && stoppedByRequest(resultRun);
               let cursor = operation.after;
               let result: PeerTaskResult | undefined;
               for (const row of rows) {
@@ -881,20 +887,21 @@ const make = Effect.gen(function* () {
                   break;
                 // Until settlement a rollback can still make an earlier run the result.
                 // Stop disposes the wake but records its target while descendants wind down.
-                if (!settledBeforeNextRun.has(run.id) && !publishableStop(run)) {
-                  if (!canPublishLatest) {
+                // A later receipt closes the preceding work even if a new turn is already active.
+                const closed =
+                  snapshot.workState === "result_available" ||
+                  (row.settled_through !== null && row.sequence <= row.settled_through);
+                if (!row.settled && !((run.ordinal > 1 || closed) && stoppedByRequest(run))) {
+                  if (!closed && !publishStoppedRun) {
                     if (snapshot.stopExecution === undefined || resultRun === undefined) break;
                     const stopped = yield* sql`SELECT 1 FROM orchestration_events
                       WHERE command_id=${snapshot.stopExecution.commandId} AND stream_id=${pair.childThreadId}
                       AND event_type='turn-item.updated' AND json_extract(payload_json,'$.type')='run_interrupt_request'
                       AND json_extract(payload_json,'$.runId')=${resultRun.id} LIMIT 1`;
                     if (stopped.length === 0) break;
-                    canPublishLatest = true;
+                    publishStoppedRun = true;
                   }
-                  if (
-                    run.id !== resultRun?.id &&
-                    !(row.legacy && snapshot.workState === "result_available")
-                  ) {
+                  if (run.id !== resultRun?.id && !(row.legacy && closed)) {
                     cursor = row.sequence;
                     continue;
                   }
