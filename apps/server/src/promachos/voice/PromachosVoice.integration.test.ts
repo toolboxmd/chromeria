@@ -1775,13 +1775,14 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
   );
 
   it.live.each([
-    ["user", "[[no-reply]]"],
-    ["agent", "[[no-reply]]"],
-    ["user", "\n"],
-    ["agent", "\n"],
+    ["user", "[[no-reply]]", "reasoning", true],
+    ["user", "[[no-reply]]", "command_execution", false],
+    ["agent", "[[no-reply]]", "command_execution", false],
+    ["user", "\n", "command_execution", false],
+    ["agent", "\n", "command_execution", false],
   ] as const)(
-    "preserves %s reply %j and completion visibility after 101 tool items before voice startup",
-    ([createdBy, text]) =>
+    "classifies %s reply %j after 101 %s items before voice startup (visible=%s)",
+    ([createdBy, text, itemKind, expectVisible]) =>
       Effect.gen(function* () {
         const h = yield* makeHarness();
         const threadId = ThreadId.make("voice-long-run");
@@ -1848,15 +1849,25 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
               ...common,
               id: EventId.make("tool" + index),
               type: "turn-item.updated" as const,
-              payload: {
-                ...base,
-                id: TurnItemId.make("tool" + index),
-                ordinal: index + 2,
-                type: "command_execution" as const,
-                input: "git status",
-                output: "clean",
-                exitCode: 0,
-              },
+              payload:
+                itemKind === "reasoning"
+                  ? {
+                      ...base,
+                      id: TurnItemId.make("tool" + index),
+                      ordinal: index + 2,
+                      type: "reasoning" as const,
+                      text: "thinking",
+                      streaming: false,
+                    }
+                  : {
+                      ...base,
+                      id: TurnItemId.make("tool" + index),
+                      ordinal: index + 2,
+                      type: "command_execution" as const,
+                      input: "git status",
+                      output: "clean",
+                      exitCode: 0,
+                    },
             })),
           ],
         });
@@ -1889,8 +1900,8 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
             payload: { ...run, status: "completed", completedAt: now },
           },
         });
-        assert.equal(reply !== null, createdBy === "user" && text !== "\n");
-        assert.equal(completion !== null, createdBy === "user" && text !== "\n");
+        assert.equal(reply !== null, expectVisible);
+        assert.equal(completion !== null, expectVisible);
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 
