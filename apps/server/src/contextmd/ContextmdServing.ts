@@ -1387,7 +1387,7 @@ const make = Effect.gen(function* () {
               delivery: request.delivery ?? null,
               status,
               now,
-              startedAt: receivedAt,
+              startedAt: stage1 ? receivedAt : startedAt,
               ...extra,
             });
           }),

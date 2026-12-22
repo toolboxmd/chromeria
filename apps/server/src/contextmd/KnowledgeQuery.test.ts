@@ -41,6 +41,7 @@ function setup() {
    CREATE TABLE ${runs}(thread_id,payload_json,
      run_id TEXT GENERATED ALWAYS AS (json_extract(payload_json,'$.id')) UNIQUE,
      ordinal INTEGER GENERATED ALWAYS AS (json_extract(payload_json,'$.ordinal')));
+   CREATE UNIQUE INDEX run_ordinal ON ${runs}(thread_id,ordinal);
    CREATE INDEX item_key ON ${items}(thread_id,ordinal,turn_item_id);
    CREATE INDEX item_type ON ${items}(thread_id,type,status);
    CREATE INDEX item_run ON ${items}(run_id,ordinal);
@@ -121,16 +122,16 @@ function foreignCommands(
   }
 }
 
-function scheduledRuns({ db, add }: Fixture, count: number, offset = 0) {
+function scheduledRuns({ db, add }: Fixture, count: number, offset = 0, priorRuns = 0) {
   db.exec(
-    `UPDATE ${runs} SET payload_json=json_set(payload_json,'$.ordinal',${count + 1}) WHERE run_id='r'`,
+    `UPDATE ${runs} SET payload_json=json_set(payload_json,'$.ordinal',${priorRuns + count + 1}) WHERE run_id='r'`,
   );
   for (let i = 1; i <= count; i++) {
     const id = "scheduled" + i;
     db.prepare(`INSERT INTO ${runs} VALUES ('thread',?)`).run(
       JSON.stringify({
         id,
-        ordinal: i,
+        ordinal: priorRuns + i,
         status: "completed",
         freshContext: true,
         userMessageId: id,
@@ -282,6 +283,50 @@ describe("W4 hook snapshots", () => {
     },
   );
 
+  it("keeps an unresolved turn ambiguous after assignment to a foreign attempt", () => {
+    for (const indexed of [false, true]) {
+      using f = setup();
+      const { db, q, add } = f;
+      db.exec(`INSERT INTO ${attempts} VALUES ('thread','foreign','r','old','p',null,'completed','{"nativeThreadId":"other"}');
+        INSERT INTO ${turns} VALUES ('thread','past',NULL,'p','old','{}')`);
+      add("prompt", 1);
+      add("anchor", 9, "command_execution");
+      add("history", 4, "assistant_message", { turn: "past" });
+      if (indexed) prepareKnowledgeQueryIndexes(db);
+      const snapshot = q.capture(tool);
+      db.exec(`UPDATE ${turns} SET run_attempt_id='foreign' WHERE provider_turn_id='past'`);
+      expect(q.build(snapshot)).toEqual({ query_status: "partial", query: "prompt" });
+    }
+  });
+
+  it("freezes pending owners across block moves and accepts late projections only in captured runs", () => {
+    using dir = NodeFS.mkdtempDisposableSync("query-test-");
+    const path = dir.path + "/projection.sqlite";
+    using f = setup();
+    foreignCommands(f, 1);
+    f.add("prompt", 1);
+    f.add("pending", 33, "assistant_message", { status: "pending", turn: "foreign1" });
+    f.add("anchor", 99, "command_execution");
+    prepareKnowledgeQueryIndexes(f.db);
+    f.db.prepare("VACUUM INTO ?").run(path);
+    using reader = new NodeSqlite.DatabaseSync(path, { readOnly: true });
+    using writer = new NodeSqlite.DatabaseSync(path);
+    const q = new KnowledgeQuery(reader, f.db, () => 0);
+    const before = q.capture(tool);
+    writer.exec(`UPDATE ${items} SET ordinal=65,provider_turn_id='t',status='completed'
+      WHERE turn_item_id='pending'`);
+    expect(q.build(before)).toEqual({ query_status: "partial", query: "prompt" });
+    expect(q.build(q.capture(tool))).toEqual({ query_status: "ok", query: "prompt\n\npending" });
+    writer.exec(`DELETE FROM ${items} WHERE turn_item_id='pending'`);
+    const after = q.capture(tool);
+    writer.exec(`INSERT INTO ${items} VALUES ('thread','pending','r','new','p','t','assistant_message','completed',65,
+      '{"text":"late","startedAt":"1970-01-01T00:00:00.065Z"}');
+      INSERT INTO ${runs} VALUES ('thread','{"id":"future","ordinal":4}');
+      INSERT INTO ${items} VALUES ('thread','future','future','node','p',null,'user_message','completed',66,
+      '{"text":"future","startedAt":"1970-01-01T00:00:00.066Z"}')`);
+    expect(q.build(after)).toEqual({ query_status: "ok", query: "prompt\n\nlate" });
+  });
+
   it("finds the active anchor past 17 scheduled fresh runs", () => {
     using f = setup();
     scheduledRuns(f, 17);
@@ -337,6 +382,86 @@ describe("W4 hook snapshots", () => {
         // oxlint-disable-next-line effecttsgo/global-console -- Opt-in benchmark reports timings, not payloads.
         console.info({ run, p50Ms: samples[499], p99Ms: samples[989] });
         expect(samples[989]).toBeLessThanOrEqual(1);
+      }
+    });
+
+  if (process.env.CONTEXTMD_QUERY_BENCH)
+    it.each([
+      { workload: "distributed_328_runs", history: 328, messages: 1968, boundary: 0 },
+      { workload: "many_runs_3000", history: 2999, messages: 99, boundary: 0 },
+      { workload: "many_messages_20000", history: 15, messages: 19999, boundary: 0 },
+      { workload: "many_messages_20000", history: 15, messages: 19999, boundary: 9 },
+    ])("bounds $workload with boundary $boundary", ({ workload, history, messages, boundary }) => {
+      using f = setup();
+      const { db, add } = f;
+      const distributed = workload === "distributed_328_runs";
+      const text = "x".repeat(4096);
+      const run = db.prepare(`INSERT INTO ${runs} VALUES ('thread',?)`);
+      const attempt = db.prepare(
+        `INSERT INTO ${attempts} VALUES ('thread',?,?,?,'p',?,'completed','{"nativeThreadId":"s"}')`,
+      );
+      const turn = db.prepare(`INSERT INTO ${turns} VALUES ('thread',?,?,'p',?,'{}')`);
+      db.exec(
+        `BEGIN; UPDATE ${runs} SET payload_json=json_set(payload_json,'$.ordinal',${history + 1})`,
+      );
+      let ordinal = 0;
+      for (let i = 1; i <= history; i++) {
+        const id = "run" + i;
+        run.run(
+          JSON.stringify({
+            id,
+            ordinal: i,
+            status: "completed",
+            freshContext: i === boundary,
+            userMessageId: id,
+          }),
+        );
+        attempt.run(id, id, id, id);
+        turn.run(id, id, id);
+        const end = Math.floor((messages * i) / history);
+        const first = ordinal + 1;
+        while (ordinal < end) {
+          ordinal++;
+          const prompt = ordinal === first;
+          add(prompt ? id : "m" + ordinal, ordinal, prompt ? "user_message" : "assistant_message", {
+            run: id,
+            node: id,
+            turn: prompt ? null : id,
+            ...(prompt ? { body: { inputIntent: "turn_start" } } : {}),
+            ...(distributed ? { text } : {}),
+          });
+        }
+      }
+      if (distributed) {
+        scheduledRuns(f, 15, ordinal, history);
+        foreignCommands(f, 15, { output: "x".repeat(64 * 1024), offset: ordinal + 15 });
+        ordinal += 30;
+      }
+      add("prompt", ++ordinal);
+      add("anchor", ++ordinal, "command_execution");
+      db.exec("COMMIT");
+      prepareKnowledgeQueryIndexes(db);
+      const hooks = new HookCapture(db, db);
+      const mutate = db.prepare(
+        `UPDATE ${items} SET provider_turn_id=? WHERE turn_item_id='prompt'`,
+      );
+      for (const cache of ["cold", "warm"]) {
+        for (let i = 0; i < 100; i++) hooks.capture(tool);
+        const samples = Array.from({ length: 1000 }, (_, i) => {
+          if (cache === "cold") mutate.run(i % 2 ? null : "t");
+          performance.mark("registration");
+          const snapshot = hooks.capture(tool);
+          const duration = performance.measure(workload, "registration").duration;
+          expect(snapshot).toMatchObject({
+            cutoff_source: "tool_item",
+            context_boundary_run_ordinal: boundary,
+            c: { ref: "anchor", ordinal },
+          });
+          return duration;
+        }).sort((a, b) => a - b);
+        // oxlint-disable-next-line effecttsgo/global-console -- Opt-in benchmark reports timings, not payloads.
+        console.info({ workload, boundary, cache, p50Ms: samples[499], p99Ms: samples[989] });
+        expect(samples[989]).toBeLessThanOrEqual(distributed ? 0.5 : 1);
       }
     });
 
@@ -529,6 +654,11 @@ describe("W4 hook snapshots", () => {
     db.exec(`INSERT INTO ${runs} VALUES ('thread','{"id":"earlier","ordinal":1}'),('thread','{"id":"side","ordinal":2,"freshContext":true,"userMessageId":"steer"}');
  INSERT INTO ${attempts} VALUES('thread','first','earlier','n1','p',null,'completed','{"nativeThreadId":"s"}')`);
     add("history", 1, "user_message", { node: "n1", run: "earlier" });
+    add("early-steer", 1, "user_message", {
+      run: "side",
+      status: "failed",
+      body: { inputIntent: "steer" },
+    });
     const sidePrompt = (body: object) =>
       add("task", 2, "user_message", { run: "side", status: "failed", body });
     sidePrompt({ inputIntent: "turn_start", scheduledTaskId: "daily" });
