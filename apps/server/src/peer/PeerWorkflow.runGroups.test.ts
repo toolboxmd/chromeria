@@ -4,6 +4,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   CommandId,
+  EventId,
+  MessageId,
   NodeId,
   OrchestratorMcpRunGroupResult,
   ProviderDriverKind,
@@ -11,6 +13,7 @@ import {
   type OrchestrationV2Subagent,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
@@ -230,45 +233,82 @@ const startGroup = Effect.fn("runGroups.startGroup")(function* (
 const childOf = (task: OrchestrationV2Subagent) => task.remoteChild!.threadId!;
 const ids = (members: ReadonlyArray<OrchestrationV2Subagent>) => members.map((task) => task.id);
 
-it.live("cancelling the last member waits for its nested remote work before waking the group", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const { a, b, parentId } = yield* pair("rg-nested-stop");
-      const c = yield* makeNode(descriptorOf("rg-nested-stop-c", "C"));
-      yield* linkTo(b.links, c, "full-access");
-      const { members } = yield* startGroup(a, b, parentId, "rg-nested-stop");
-      const first = members[0]!;
-      const last = members[1]!;
-      yield* finishLifecycleRun(b, childOf(first), "first-done");
-      yield* recorded(a, parentId, first.id, (task) => task.result !== null);
-      yield* activate(b, childOf(last));
-      const inner = yield* delegate(b, c, childOf(last), "nested-work");
-      yield* activate(c, inner.childId);
-      const cancel = yield* nativeCall(a, parentId, "task_cancel", {
-        taskId: last.id,
-        clientRequestId: "cancel-last",
-      });
-      expect(cancel.isError, json(cancel.content)).not.toBe(true);
-      const pending = yield* recorded(
-        a,
-        parentId,
-        last.id,
-        (task) => task.remoteChild?.snapshot?.stopExecution?.state === "pending",
-      );
-      expect(pending.result).toBeNull();
-      expect((yield* committedWakes(a, parentId, ids(members))).size).toBe(0);
-      yield* drainStops(b);
-      yield* recorded(
-        b,
-        childOf(last),
-        inner.taskId,
-        (task) => task.remoteChild?.stop?.state === "acknowledged",
-      );
-      yield* drainStops(c);
-      yield* recorded(a, parentId, last.id, (task) => task.result !== null);
-      expect((yield* committedWakes(a, parentId, ids(members))).size).toBe(1);
-    }),
-  ).pipe(Effect.provide(services)),
+it.live.each(["original", "restart"])(
+  "cancelling the last member waits for nested remote work (%s)",
+  (phase) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { a, b, parentId } = yield* pair("rg-nested-stop");
+        const c = yield* makeNode(descriptorOf("rg-nested-stop-c", "C"));
+        yield* linkTo(b.links, c, "full-access");
+        const { members } = yield* startGroup(a, b, parentId, "rg-nested-stop");
+        const first = members[0]!;
+        const last = members[1]!;
+        yield* finishLifecycleRun(b, childOf(first), "first-done");
+        yield* recorded(a, parentId, first.id, (task) => task.result !== null);
+        yield* activate(b, childOf(last));
+        if (phase === "restart") {
+          const threadId = childOf(last);
+          const run = (yield* b.threads.getThreadRecords(threadId, ["runs"])).runs[0]!;
+          const now = yield* DateTime.now;
+          yield* b.sink.write({
+            events: [
+              {
+                id: EventId.make("group-restart"),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: {
+                  ...run,
+                  status: "cancelled",
+                  completedAt: now,
+                  restartCut: { continuation: "scheduled", cutAt: now },
+                },
+              },
+            ],
+          });
+          yield* b.orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "server",
+            commandId: CommandId.make("group-resume"),
+            threadId,
+            messageId: MessageId.make("group-resume"),
+            text: "Continue where you left off.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            restartContinuationOfRunId: run.id,
+          });
+          yield* activate(b, threadId);
+        }
+        const inner = yield* delegate(b, c, childOf(last), "nested-work");
+        yield* activate(c, inner.childId);
+        const cancel = yield* nativeCall(a, parentId, "task_cancel", {
+          taskId: last.id,
+          clientRequestId: "cancel-last",
+        });
+        expect(cancel.isError, json(cancel.content)).not.toBe(true);
+        const pending = yield* recorded(
+          a,
+          parentId,
+          last.id,
+          (task) => task.remoteChild?.snapshot?.stopExecution?.state === "pending",
+        );
+        expect(pending.result).toBeNull();
+        expect((yield* committedWakes(a, parentId, ids(members))).size).toBe(0);
+        yield* drainStops(b);
+        yield* recorded(
+          b,
+          childOf(last),
+          inner.taskId,
+          (task) => task.remoteChild?.stop?.state === "acknowledged",
+        );
+        yield* drainStops(c);
+        yield* recorded(a, parentId, last.id, (task) => task.result !== null);
+        expect((yield* committedWakes(a, parentId, ids(members))).size).toBe(1);
+      }),
+    ).pipe(Effect.provide(services)),
 );
 
 it.live(

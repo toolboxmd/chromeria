@@ -819,17 +819,18 @@ const make = Effect.gen(function* () {
                   ) AS previous_status
                 FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence}
                   AND event_type IN ('run.created','run.updated')
+              ), terminal AS (
+                SELECT t.sequence,t.run_id,t.status,
+                  t.sequence <= (SELECT legacy_through FROM peer_task_settlement_cutover) AS legacy,
+                  s.run_id IS NOT NULL AS settled,
+                  MAX(t.sequence) FILTER (WHERE s.run_id IS NOT NULL) OVER () AS settled_through
+                FROM transitions t LEFT JOIN peer_task_settlements s ON s.run_id=t.run_id
+                  AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
+                    WHERE r.run_id=s.run_id AND r.status=t.status)
+                WHERE t.status IN ('completed','failed','cancelled','interrupted')
+                  AND (t.previous_status IS NULL OR t.previous_status<>t.status)
               )
-              SELECT t.sequence,t.run_id,t.status,
-                t.sequence <= (SELECT legacy_through FROM peer_task_settlement_cutover) AS legacy,
-                s.run_id IS NOT NULL AS settled,
-                MAX(t.sequence) FILTER (WHERE s.run_id IS NOT NULL) OVER () AS settled_through
-              FROM transitions t LEFT JOIN peer_task_settlements s ON s.run_id=t.run_id
-                AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
-                  WHERE r.run_id=s.run_id AND r.status=t.status)
-              WHERE t.sequence>${operation.after} AND t.status IN ('completed','failed','cancelled','interrupted')
-                AND (t.previous_status IS NULL OR t.previous_status<>t.status)
-              ORDER BY t.sequence LIMIT 32`;
+              SELECT * FROM terminal WHERE sequence>${operation.after} ORDER BY sequence LIMIT 32`;
 
               const resultRun =
                 progress.resultRun && monitors.has(progress.resultRun.id)
@@ -854,8 +855,7 @@ const make = Effect.gen(function* () {
               const stoppedByRequest = (run: OrchestrationV2Run) =>
                 run.status === "interrupted" && interrupts.some((item) => item.runId === run.id);
               const predecessors = new Set(child.runs.map((run) => run.restartContinuationOfRunId));
-              let stoppedFollowUp =
-                resultRun !== undefined && resultRun.ordinal > 1 && stoppedByRequest(resultRun);
+              let stoppedFollowUp = resultRun !== undefined && stoppedByRequest(resultRun);
               let cursor = operation.after;
               let result: PeerTaskResult | undefined;
               for (const row of rows) {
@@ -897,10 +897,11 @@ const make = Effect.gen(function* () {
                   (row.settled_through !== null && row.sequence <= row.settled_through);
                 const interruptedByStop = stoppedByRequest(run);
                 if (!closed) {
-                  if (run.ordinal === 1) break;
+                  // A restart can span several runs before the first result ever settles.
+                  if (row.settled_through === null) break;
                   // A late provider update can replace a stopped follow-up's interrupted status.
                   if (!interruptedByStop && !stoppedFollowUp) {
-                    if (!snapshot.stopExecution || !resultRun || resultRun.ordinal === 1) break;
+                    if (!snapshot.stopExecution || !resultRun) break;
                     const stopped = yield* sql`SELECT 1 FROM orchestration_events
                       WHERE command_id=${snapshot.stopExecution.commandId} AND stream_id=${pair.childThreadId}
                       AND event_type='turn-item.updated' AND json_extract(payload_json,'$.type')='run_interrupt_request'
