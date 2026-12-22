@@ -113,7 +113,7 @@ flowchart TD
     %% PGR: #380 #1395 #1408 #1412 #1440
     XM --> PGR
     RTL["Remote delegated task lifecycle"]
-    %% RTL: #381 #1068 PR #392 PR #582 PR #641 PR #703 #1440
+    %% RTL: #381 #1068 PR #392 PR #582 PR #641 PR #703 #1440 #1480
     PGR --> RTL
     DNC["Destination child discovery"]
     %% DNC: PR #546 #379 #386

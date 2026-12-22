@@ -1,8 +1,5 @@
-import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import {
   CommandId,
-  EventId,
-  type TurnItemId,
   ProviderThreadId,
   RunAttemptId,
   RunId,
@@ -10,15 +7,18 @@ import {
   NodeId,
   ThreadId,
   type ProjectId,
+  EventId,
+  type TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import {
   type OrchestrationV2Run,
-  type OrchestrationV2TurnItem,
-  OrchestrationV2RunJson,
-  OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Subagent,
+  type OrchestrationV2TurnItem,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ProviderGoal,
   OrchestrationV2StoredEvent,
+  OrchestrationV2RunJson,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
 import { ThreadTokenUsageSnapshot } from "@t3tools/contracts/providerRuntime";
@@ -39,17 +39,13 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
-
 import { readStopDescendantIds } from "../childThreads/stopDescendants.ts";
-import type { RestartCutReason } from "@t3tools/shared/restartCut";
-import { ForkCommitGuardRejected, type ForkCommitPlan } from "../childThreads/ForkCommitPlan.ts";
-
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import { projectStoredEventForWire } from "./WireProjection.ts";
+import { makePeerSettlementRecorder } from "../peer/PeerTaskSettlements.ts";
 import { migrateLinkOrigins } from "../peer/migrateLinkOrigins.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
-
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { forkCommitSequence, validateForkStateOnlyCommand } from "../fork/commitSequence.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -57,6 +53,8 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import { RESTART_CUT_REASONS, type RestartCutReason } from "@t3tools/shared/restartCut";
+import { ForkCommitGuardRejected, type ForkCommitPlan } from "../childThreads/ForkCommitPlan.ts";
 
 const isForkCommitGuardRejected = Schema.is(ForkCommitGuardRejected);
 
@@ -365,6 +363,7 @@ const layerBase: Layer.Layer<
     const sql = yield* SqlClient.SqlClient;
     const threadViewers = yield* ThreadViewers.ThreadViewers;
     yield* migrateLinkOrigins.pipe(Effect.orDie);
+    const recordSettlements = yield* makePeerSettlementRecorder.pipe(Effect.orDie);
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
     const eventStore = yield* EventStore.EventStoreV2;
@@ -701,6 +700,7 @@ const layerBase: Layer.Layer<
     const applyStoredEvents =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
+        yield* recordSettlements(projectionStore, storedEvents);
         yield* projectionStore.applyStoredEvents(storedEvents);
         // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
         return yield* runOutcomes.prepare(storedEvents);

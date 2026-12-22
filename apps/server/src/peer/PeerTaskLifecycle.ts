@@ -44,6 +44,12 @@ import { restartCutView } from "@t3tools/shared/restartCut";
 
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Events from "../orchestration-v2/EventStore.ts";
+import {
+  MAX_PEER_TASK_THREADS,
+  peerStopRequests,
+  peerTaskProgress,
+  remoteWork,
+} from "./PeerTaskSettlements.ts";
 import { RecoveryWaitState } from "./recoveryWait.ts";
 
 export class PeerTaskLifecycle extends Context.Service<
@@ -213,13 +219,17 @@ const make = Effect.gen(function* () {
     // The same threads the job's snapshot sequence covers.
     const threadsOfJob = new Set<string>([rootThreadId]);
     const queue: Array<ThreadId> = [rootThreadId];
-    for (let index = 0; index < queue.length && threadsOfJob.size < 256; index++) {
+    for (
+      let index = 0;
+      index < queue.length && threadsOfJob.size < MAX_PEER_TASK_THREADS;
+      index++
+    ) {
       const records = yield* threads.getThreadRecords(queue[index]!, ["subagents"]);
       // Like `observe`, a retired descendant counts but its own work does not.
       if (index > 0 && (records.thread.archivedAt !== null || records.thread.deletedAt !== null))
         continue;
       for (const task of records.subagents) {
-        if (threadsOfJob.size >= 256) break;
+        if (threadsOfJob.size >= MAX_PEER_TASK_THREADS) break;
         if (task.childThreadId === null || threadsOfJob.has(task.childThreadId)) continue;
         threadsOfJob.add(task.childThreadId);
         queue.push(task.childThreadId);
@@ -477,18 +487,42 @@ const make = Effect.gen(function* () {
                   .filter((message) => message.notification?.source.kind === "monitor")
                   .map((message) => message.runId),
               );
-              const progress = delegatedTaskProgress(child);
+              const progress =
+                operation.type === "observe" && operation.hasOriginalResult === false
+                  ? delegatedTaskProgress(child)
+                  : peerTaskProgress(child);
+              const skipped = new Set<string>();
+              const recovering = new Set<string>();
               let recoveryWaiting = false;
               for (const run of child.runs) {
+                if (run.restartContinuationOfRunId) skipped.add(run.restartContinuationOfRunId);
+                if (
+                  monitors.has(run.id) ||
+                  run.status === "rolled_back" ||
+                  (run.startedAt === null &&
+                    run.ordinal !== 1 &&
+                    run.restartContinuationOfRunId === undefined &&
+                    run.restartCut === undefined)
+                )
+                  skipped.add(run.id);
                 if (!["completed", "failed", "interrupted", "cancelled"].includes(run.status))
                   continue;
                 const state = yield* recovery.read(pair.childThreadId, run.id);
                 if (
+                  state.admittedContinuations.some(
+                    (entry) => entry.threadId === pair.childThreadId,
+                  ) ||
+                  (state.decision?.status === "decided" && state.decision.outcome === "retried")
+                )
+                  skipped.add(run.id);
+                if (
                   state.pendingRecovery !== null ||
                   state.decision?.status === "pending" ||
                   restartCutView(run, child.runs)?.state === "continuation_pending"
-                )
+                ) {
+                  recovering.add(run.id);
                   recoveryWaiting = true;
+                }
               }
               const revisions = yield* sql<{
                 request_id: string;
@@ -535,10 +569,6 @@ const make = Effect.gen(function* () {
               const queue = [...child.subagents];
               const executionThreads = [pair.childThreadId];
               for (let index = 0; index < queue.length; index++) {
-                if (seen.size >= 256) {
-                  incomplete = true;
-                  break;
-                }
                 const task = queue[index]!;
                 if (
                   ["pending", "running", "waiting"].includes(task.status) ||
@@ -547,36 +577,23 @@ const make = Effect.gen(function* () {
                 )
                   pendingChildren++;
                 if (task.childThreadId === null) {
-                  if (task.remoteChild !== undefined) {
-                    if (
-                      task.remoteChild.stop !== undefined &&
-                      ["pending", "unconfirmed", "acknowledged"].includes(
-                        task.remoteChild.stop.state,
-                      )
-                    ) {
-                      executionSettled = false;
-                      pendingChildren++;
-                    }
-                    if (
-                      task.remoteChild.availability !== "current" ||
-                      task.remoteChild.snapshot?.incomplete !== false
-                    )
-                      incomplete = true;
-                    if (task.remoteChild.snapshot !== undefined) {
-                      const observed = task.remoteChild.snapshot;
-                      if (task.result !== null && observed.workState !== "result_available")
-                        pendingChildren++;
-                      pendingChildren += observed.pendingChildren;
+                  const work = remoteWork(task);
+                  if (work !== undefined) {
+                    if (work.stopping) executionSettled = false;
+                    incomplete ||= work.incomplete;
+                    pendingChildren += work.pendingChildren;
+                    recoveryWaiting ||= work.recoveryWaiting;
+                    if (work.remote.snapshot !== undefined) {
+                      const observed = work.remote.snapshot;
                       queuedRuns += observed.queuedRuns;
-                      recoveryWaiting ||= observed.recoveryWaiting;
                       if (!observed.executionSettled) executionSettled = false;
                       requests.push(
                         ...observed.requests.map((request) => ({
                           ...request,
                           route: [
                             {
-                              environmentId: task.remoteChild!.environmentId,
-                              threadId: task.remoteChild!.threadId!,
+                              environmentId: work.remote.environmentId,
+                              threadId: work.remote.threadId!,
                             },
                             ...(request.route ?? []),
                           ],
@@ -597,6 +614,10 @@ const make = Effect.gen(function* () {
                   continue;
                 }
                 if (seen.has(task.childThreadId)) continue;
+                if (seen.size >= MAX_PEER_TASK_THREADS) {
+                  incomplete = true;
+                  break;
+                }
                 seen.add(task.childThreadId);
                 executionThreads.push(task.childThreadId);
                 const nested = yield* threads.getThreadRecords(
@@ -811,50 +832,141 @@ const make = Effect.gen(function* () {
               }
               // Terminal transitions are durable identities. Checkpoint-only rewrites of
               // the same terminal status cannot manufacture another completion.
+              const excluded = [...skipped, ...recovering];
               const rows = yield* sql<{
                 sequence: number;
-                run_id: string;
+                legacy: number;
+                settled: number;
+                has_settlement: number;
+                settled_through: number | null;
+                run_id: OrchestrationV2Run["id"];
                 status: "completed" | "failed" | "cancelled" | "interrupted";
-              }>`WITH transitions AS (SELECT sequence,json_extract(payload_json,'$.id') AS run_id,json_extract(payload_json,'$.status') AS status,LAG(json_extract(payload_json,'$.status')) OVER (PARTITION BY json_extract(payload_json,'$.id') ORDER BY sequence) AS previous_status FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence} AND event_type IN ('run.created','run.updated')) SELECT sequence,run_id,status FROM transitions WHERE sequence>${operation.after} AND status IN ('completed','failed','cancelled','interrupted') AND (previous_status IS NULL OR previous_status<>status) ORDER BY sequence LIMIT 32`;
+              }>`WITH transitions AS (
+                SELECT sequence,json_extract(payload_json,'$.id') AS run_id,
+                  json_extract(payload_json,'$.status') AS status,
+                  LAG(json_extract(payload_json,'$.status')) OVER history AS previous_status,
+                  MAX(sequence) FILTER (WHERE json_extract(payload_json,'$.status')='preparing')
+                    OVER (history ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS later_preparation
+                FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence}
+                  AND event_type IN ('run.created','run.updated')
+                WINDOW history AS (PARTITION BY json_extract(payload_json,'$.id') ORDER BY sequence)
+              ), terminal AS (
+                SELECT sequence,run_id,status FROM transitions
+                WHERE status IN ('completed','failed','cancelled','interrupted')
+                  AND later_preparation IS NULL
+                  AND (previous_status IS NULL OR previous_status<>status)
+              ), excluded AS (
+                SELECT value FROM json_each(${json(excluded)})
+              ), settlements AS (
+                SELECT r.run_id,r.status FROM orchestration_v2_projection_runs r
+                JOIN peer_task_settlements s ON s.run_id=r.run_id
+                WHERE r.thread_id=${pair.childThreadId} AND r.status IN ('completed','failed','cancelled','interrupted')
+                  AND r.run_id NOT IN (SELECT value FROM excluded)
+              )
+              SELECT t.sequence,t.run_id,t.status,
+                t.sequence <= (SELECT legacy_through FROM peer_task_settlement_cutover) AS legacy,
+                s.run_id IS NOT NULL AS settled,
+                (EXISTS (
+                  SELECT 1 FROM settlements
+                  WHERE run_id NOT IN (SELECT run_id FROM terminal WHERE sequence > ${operation.after})
+                ) OR EXISTS (
+                  SELECT 1 FROM terminal prior
+                  WHERE prior.sequence<=MIN(${operation.after}, (SELECT legacy_through FROM peer_task_settlement_cutover))
+                    AND prior.run_id NOT IN (SELECT value FROM excluded)
+                )) AS has_settlement,
+                MAX(t.sequence) FILTER (WHERE s.run_id IS NOT NULL) OVER () AS settled_through
+              FROM terminal t LEFT JOIN settlements s ON s.run_id=t.run_id AND s.status=t.status
+              WHERE t.sequence>${operation.after}
+              ORDER BY t.sequence LIMIT 32`;
 
-              const predecessors = new Set(child.runs.map((run) => run.restartContinuationOfRunId));
+              const resultRun =
+                progress.resultRun && monitors.has(progress.resultRun.id)
+                  ? delegatedTaskProgress({
+                      ...child,
+                      runs: child.runs.filter((run) => !monitors.has(run.id)),
+                    }).resultRun
+                  : progress.resultRun;
+              // A destination Stop can leave the next message held without a peer Stop receipt.
+              const interrupted = rows
+                .filter((row) => row.status === "interrupted")
+                .map((row) => row.run_id);
+              if (
+                resultRun &&
+                (resultRun.status === "interrupted" || snapshot.stopExecution) &&
+                !interrupted.includes(resultRun.id)
+              )
+                interrupted.push(resultRun.id);
+              const interrupts =
+                interrupted.length === 0
+                  ? []
+                  : (yield* threads.getThreadRecords(
+                      pair.childThreadId,
+                      ["turnItems"],
+                      peerStopRequests(interrupted),
+                    )).turnItems;
+              const stoppedByRequest = (run: OrchestrationV2Run) =>
+                run.status === "interrupted" && interrupts.some((item) => item.runId === run.id);
+              let stoppedFollowUp = resultRun !== undefined && stoppedByRequest(resultRun);
               let cursor = operation.after;
               let result: PeerTaskResult | undefined;
               for (const row of rows) {
                 const run = child.runs.find((run) => run.id === row.run_id);
-                if (
-                  run === undefined ||
-                  monitors.has(run.id) ||
-                  predecessors.has(run.id) ||
-                  run.status === "rolled_back" ||
-                  (run.startedAt === null &&
-                    run.ordinal !== 1 &&
-                    run.restartContinuationOfRunId === undefined &&
-                    run.restartCut === undefined)
-                ) {
-                  cursor = row.sequence;
-                  continue;
-                }
-                if (!["completed", "failed", "interrupted", "cancelled"].includes(run.status))
-                  break;
-                const state = yield* recovery.read(pair.childThreadId, run.id);
-                if (
-                  state.admittedContinuations.some(
-                    (entry) => entry.threadId === pair.childThreadId,
-                  ) ||
-                  (state.decision?.status === "decided" && state.decision.outcome === "retried")
-                ) {
+                if (run === undefined || skipped.has(run.id)) {
                   cursor = row.sequence;
                   continue;
                 }
                 if (
-                  state.pendingRecovery !== null ||
-                  state.decision?.status === "pending" ||
-                  restartCutView(run, child.runs)?.state === "continuation_pending"
+                  !["completed", "failed", "interrupted", "cancelled"].includes(run.status) ||
+                  recovering.has(run.id)
                 )
                   break;
-                // The original job keeps the same whole-child barrier as local delegation.
-                if (run.ordinal === 1 && snapshot.workState !== "result_available") break;
+                const interruptedByStop = stoppedByRequest(run);
+                // Only the source knows what it received before an upgrade or compaction.
+                const followUp =
+                  operation.hasOriginalResult ??
+                  (row.legacy ? run.ordinal > 1 : row.has_settlement);
+                // A later request can settle independently while the original Stop still
+                // waits for a paused human message. Its receipt cannot release that Stop.
+                if (
+                  interruptedByStop &&
+                  !row.settled &&
+                  (!followUp || run.ordinal === 1) &&
+                  delegatedTaskProgress({
+                    ...child,
+                    runs: child.runs.filter(
+                      (r) =>
+                        r.id === run.id ||
+                        (r.ordinal > run.ordinal && r.queueHeld && r.status === "queued"),
+                    ),
+                  }).onlyAwaitsUserRun
+                )
+                  break;
+                // A later receipt closes preceding work even if a new turn is already active.
+                const closed =
+                  snapshot.workState === "result_available" ||
+                  (row.settled_through !== null && row.sequence <= row.settled_through);
+                if (!closed) {
+                  if (!followUp) break;
+                  // A late provider update can replace a stopped follow-up's interrupted status.
+                  if (!interruptedByStop && !stoppedFollowUp) {
+                    if (
+                      !snapshot.stopExecution ||
+                      !resultRun ||
+                      !interrupts.some((item) => item.runId === resultRun.id)
+                    )
+                      break;
+                    const stopped = yield* sql`SELECT 1 FROM orchestration_events
+                      WHERE command_id=${snapshot.stopExecution.commandId} AND stream_id=${pair.childThreadId}
+                      AND event_type='turn-item.updated' AND json_extract(payload_json,'$.type')='run_interrupt_request'
+                      AND json_extract(payload_json,'$.runId')=${resultRun.id} LIMIT 1`;
+                    if (stopped.length === 0) break;
+                    stoppedFollowUp = true;
+                  }
+                }
+                if (!row.settled && !interruptedByStop && !row.legacy && run.id !== resultRun?.id) {
+                  cursor = row.sequence;
+                  continue;
+                }
                 const stored = yield* events
                   .read({
                     threadId: pair.childThreadId,

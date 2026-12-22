@@ -1,37 +1,13 @@
-import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
-import { threadRequestNamespace } from "../mcp/requestIdentity.ts";
-import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import { routineSpan } from "@t3tools/shared/observability";
-import {
-  toolAllowlistsEqual,
-  toolPolicyModeRejection,
-} from "@t3tools/provider-core/server/toolPolicy";
-import * as ThreadMcpConfig from "../orchestration-v2/ThreadMcpConfig.ts";
-import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
-import * as SqlClient from "effect/sql/SqlClient";
-import * as PeerMcpClient from "./PeerMcpClient.ts";
-import { peerCapabilities } from "@t3tools/contracts/environment";
-import {
-  type PeerReturnPair,
-  type PeerTaskObservation,
-  type PeerTaskStop,
-  type PeerTaskStopRefusal,
-  type PeerTaskView,
-  type PeerTaskResource,
-  type PeerTaskLifecycleResult,
-  PeerTaskSnapshot,
-} from "@t3tools/contracts/peerTask";
-import * as Prism from "../prism/PrismService.ts";
-import * as PurposeAdmission from "../orchestration-v2/ExecutionPurpose.ts";
 import {
   CommandId,
-  type EnvironmentId,
   NodeId,
+  type EnvironmentId,
   type ProjectId,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
+import { threadRequestNamespace } from "../mcp/requestIdentity.ts";
 import type {
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2Subagent,
@@ -68,13 +44,36 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Tool from "effect/ai/Tool";
 import { withExecutedModelNote } from "@t3tools/provider-core/server/subagentProjection";
-
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { routineSpan } from "@t3tools/shared/observability";
+import {
+  toolAllowlistsEqual,
+  toolPolicyModeRejection,
+} from "@t3tools/provider-core/server/toolPolicy";
+import * as ThreadMcpConfig from "../orchestration-v2/ThreadMcpConfig.ts";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as PeerMcpClient from "./PeerMcpClient.ts";
+import { peerCapabilities } from "@t3tools/contracts/environment";
+import {
+  type PeerReturnPair,
+  type PeerTaskObservation,
+  type PeerTaskStop,
+  type PeerTaskStopRefusal,
+  type PeerTaskView,
+  type PeerTaskResource,
+  type PeerTaskLifecycleResult,
+  PeerTaskSnapshot,
+} from "@t3tools/contracts/peerTask";
+import * as Prism from "../prism/PrismService.ts";
+import * as PurposeAdmission from "../orchestration-v2/ExecutionPurpose.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
-  taskPrompt,
   resolveInteractionMode,
   resolveRuntimeMode,
+  taskPrompt,
   runtimeModeRank,
 } from "../mcp/delegatedTaskModes.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -1951,6 +1950,7 @@ const make = Effect.gen(function* () {
             }
           : {
               type: "observe",
+              hasOriginalResult: task.result !== null,
               ...stopObservation,
               after: remote.cursor ?? 0,
               afterSnapshot: remote.snapshot?.sequence ?? 0,
