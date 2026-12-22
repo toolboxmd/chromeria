@@ -836,7 +836,73 @@ describe("ContextMD startup run registration", () => {
 });
 
 describe("ContextMD Library callback scheduling", () => {
-  it.effect("releases invalidated and expired watches without reloading unrelated Libraries", () =>
+  it.effect(
+    "keeps unchanged parses through events, target refresh and missed-event reconciliation",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          const events = yield* Queue.unbounded<string>();
+          const handled = yield* Queue.unbounded<string>();
+          const reads: string[] = [];
+          const targets: string[] = [];
+          const h = yield* makeHarness((fs) => ({
+            ...fs,
+            watch: (root) =>
+              NodePath.basename(root) === "keys"
+                ? Stream.fromQueue(events).pipe(
+                    Stream.flatMap((path) =>
+                      Stream.concat(
+                        Stream.make({ _tag: "Update" as const, path }),
+                        Stream.fromEffectDrain(Queue.offer(handled, path)),
+                      ),
+                    ),
+                  )
+                : Stream.never,
+            readFile: (path) => {
+              if (path.endsWith(".md")) reads.push(NodePath.basename(path));
+              return fs.readFile(path);
+            },
+            realPath: (path) =>
+              fs.realPath(path).pipe(
+                Effect.tap((result) =>
+                  Effect.sync(() => {
+                    if (path.endsWith("/external")) targets.push(NodePath.basename(result));
+                  }),
+                ),
+              ),
+          }));
+          const root = h.config.baseDir;
+          const file = NodePath.join(root, "keys", "second.md");
+          const link = NodePath.join(root, "external");
+          for (const name of ["before", "after"])
+            NodeFS.writeFileSync(NodePath.join(root, name), "");
+          NodeFS.symlinkSync("before", link);
+          const entry = "---\nid: second\ncommand: two\ntarget: ../external\n---\n";
+          NodeFS.writeFileSync(file, entry + "original");
+          yield* h.moment();
+          reads.length = 0;
+          NodeFS.unlinkSync(link);
+          NodeFS.symlinkSync("after", link);
+          yield* TestClock.adjust("3 seconds");
+          for (let i = 0; i < 100; i++) yield* h.moment();
+          assert.deepEqual(reads, []);
+          assert.deepEqual(targets, ["before", "after"]);
+          for (const text of ["new text", "updated again"]) {
+            NodeFS.writeFileSync(file, entry + text);
+            yield* Queue.offer(events, "second.md");
+            yield* Queue.take(handled);
+            yield* h.moment();
+            assert.deepEqual(reads.splice(0), ["second.md"]);
+          }
+          NodeFS.writeFileSync(file, entry + "missed notification");
+          yield* TestClock.adjust("60 seconds");
+          yield* h.moment();
+          assert.deepEqual(reads, ["second.md"]);
+        }).pipe(Effect.scoped),
+      ),
+  );
+
+  it.effect("releases expired watches without reloading unrelated Libraries", () =>
     withNode(
       Effect.gen(function* () {
         const changed = yield* Deferred.make<void>();
@@ -868,7 +934,7 @@ describe("ContextMD Library callback scheduling", () => {
         assert.equal(yield* Queue.take(closed), first);
         yield* h.moment("claude", "again");
         assert.deepEqual(reads, [first, second]);
-        yield* TestClock.adjust("4 seconds");
+        yield* TestClock.adjust("61 seconds");
         NodeFS.writeFileSync(h.configPath, JSON.stringify({ exact_keys: [first] }));
         yield* h.moment("claude", "third");
         assert.equal(yield* Queue.take(closed), second);
