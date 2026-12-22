@@ -27,6 +27,8 @@ export interface CdpRelayTarget {
 export interface CdpRelayConnection {
   readonly receive: (raw: string) => void;
   readonly event: (method: string, params: unknown, sessionId: string | undefined) => void;
+  /** Resets frame-pacing state when the host stops or restarts the native screencast. */
+  readonly resetScreencastState: () => void;
 }
 
 const EXTRA_PAGE_NETWORK_EVENTS: ReadonlySet<string> = new Set([
@@ -380,6 +382,11 @@ export function createCdpRelayConnection(
   };
 
   return {
+    resetScreencastState: () => {
+      heldNativeFrames.length = 0;
+      unackedFrames.clear();
+      skippedFrames.clear();
+    },
     receive: (raw) => {
       if (closed) return;
       let command: unknown;

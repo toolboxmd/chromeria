@@ -256,6 +256,23 @@ describe("CDP relay extra sessions", () => {
     // Other events still reach a session while its frame is unacknowledged.
     relay.event("Page.loadEventFired", { timestamp: 1 }, undefined);
     expect(delivered().map(([session]) => session)).toEqual(["t3-preview-page", extra]);
+
+    // Resetting screencast state on a native restart clears unacked, skipped, and held frames
+    // so the next native frame delivers immediately without acking stale held frames.
+    frame(103);
+    frame(104);
+    nativeAcks.length = 0;
+    delivered();
+    relay.resetScreencastState();
+    ack(extra, 102);
+    await settle();
+    expect(nativeAcks).toEqual([]);
+    expect(delivered()).toEqual([]);
+    frame(1);
+    expect(delivered()).toEqual([
+      ["t3-preview-page", 1],
+      [extra, 1],
+    ]);
   });
 });
 
