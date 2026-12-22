@@ -24,7 +24,7 @@ links, can open as tabs here. On the desktop app this follows **Open links in**
 In the desktop app's own environment, tabs you open use the app's built-in
 browser. They display natively and use the panel's own logins. Tabs an agent
 opens use the environment's agent browser and appear in the panel as a live
-stream. The agent browser runs pinned Chrome for Testing 158 in new headless
+stream. The agent browser runs pinned Chrome for Testing 159 in new headless
 mode with hardware GPU rendering.
 
 With System appearance, streamed tabs use dark mode from 8 PM to 6 AM in the
