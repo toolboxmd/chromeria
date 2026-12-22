@@ -1,0 +1,139 @@
+import type {
+  OrchestrationV2StoredEvent,
+  OrchestrationV2Subagent,
+  ThreadId,
+  RunId,
+} from "@t3tools/contracts";
+import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentProjection";
+import { restartCutView } from "@t3tools/shared/restartCut";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+import type { ProjectionStoreV2Shape } from "../orchestration-v2/ProjectionStore.ts";
+import { readRecoveryState } from "../prism/RecoveryHistory.ts";
+
+export const remoteWork = (task: OrchestrationV2Subagent) => {
+  const remote = task.remoteChild;
+  if (remote === undefined) return undefined;
+  const snapshot = remote.snapshot;
+  const stopping =
+    remote.stop !== undefined &&
+    ["pending", "unconfirmed", "acknowledged"].includes(remote.stop.state);
+  const followingUp =
+    task.result !== null && snapshot !== undefined && snapshot.workState !== "result_available";
+  return {
+    remote,
+    stopping,
+    incomplete: remote.availability !== "current" || snapshot?.incomplete !== false,
+    pendingChildren: Number(stopping) + Number(followingUp) + (snapshot?.pendingChildren ?? 0),
+    recoveryWaiting: snapshot?.recoveryWaiting === true,
+  };
+};
+
+const remoteWorkPending = (task: OrchestrationV2Subagent) => {
+  const work = remoteWork(task);
+  return (
+    work !== undefined && (work.incomplete || work.pendingChildren > 0 || work.recoveryWaiting)
+  );
+};
+
+// The log is compacted and descendants can be purged. Remember the prior result
+// in the same transaction that starts more work, before applying its events.
+export const makePeerSettlementRecorder = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`CREATE TABLE IF NOT EXISTS peer_task_settlements (
+    run_id TEXT PRIMARY KEY REFERENCES orchestration_v2_projection_runs(run_id) ON DELETE CASCADE
+  )`;
+  const record = Effect.fn("PeerTaskSettlements.record")(function* (
+    projections: ProjectionStoreV2Shape,
+    root: ThreadId,
+    promotion?: RunId,
+  ) {
+    const queue = new Set([root]);
+    let result: RunId | undefined;
+    for (const id of queue) {
+      if (queue.size >= 256) return;
+      const records = yield* projections.getThreadRecords(
+        id,
+        ["runs", "subagents", "messages", "providerThreads"],
+        { messageRoles: ["user"] },
+      );
+      if (records.thread.archivedAt !== null || records.thread.deletedAt !== null) continue;
+      if (records.subagents.some(remoteWorkPending)) return;
+      let runs = records.runs;
+      if (id === root && promotion !== undefined) {
+        const requested = new Set(
+          records.messages
+            .filter((m) => m.notification === undefined && m.senderThreadId !== root)
+            .map((m) => m.id),
+        );
+        if (
+          !runs.some(
+            (run) =>
+              run.id === promotion && run.status === "queued" && requested.has(run.userMessageId),
+          )
+        )
+          return;
+        runs = runs.filter((run) => run.status !== "queued" || !requested.has(run.userMessageId));
+      }
+      const progress = delegatedTaskProgress({ ...records, runs });
+      if (progress.state !== "result_available" || !progress.resultRun) return;
+      const run = progress.resultRun;
+      if (restartCutView(run, runs)?.state === "continuation_pending") return;
+      if (run.status === "failed" || run.status === "interrupted") {
+        const recovery = yield* readRecoveryState(run.id).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+        );
+        if (recovery.pendingRecovery || recovery.decision?.status === "pending") return;
+      }
+      if (id === root) {
+        if (promotion && run.ordinal === 1) return;
+        const monitors = new Set(
+          records.messages
+            .filter((m) => m.notification?.source.kind === "monitor")
+            .map((m) => m.runId),
+        );
+        result = monitors.has(run.id)
+          ? delegatedTaskProgress({ ...records, runs: runs.filter((r) => !monitors.has(r.id)) })
+              .resultRun?.id
+          : run.id;
+        if (!result) return;
+      }
+      for (const task of records.subagents) {
+        if (task.childThreadId !== null && task.result !== null) queue.add(task.childThreadId);
+      }
+    }
+    if (result) yield* sql`INSERT OR IGNORE INTO peer_task_settlements(run_id) VALUES (${result})`;
+  });
+  return Effect.fnUntraced(function* (
+    projections: ProjectionStoreV2Shape,
+    events: ReadonlyArray<OrchestrationV2StoredEvent>,
+  ) {
+    for (const { event } of events) {
+      const promotion =
+        event.type === "run.updated" &&
+        ["preparing", "starting", "running"].includes(event.payload.status) &&
+        event.payload.ordinal > 1
+          ? event.payload.id
+          : undefined;
+      if (
+        promotion === undefined &&
+        !(event.type === "run.created" && event.payload.ordinal > 1) &&
+        !(
+          event.type === "subagent.updated" &&
+          event.payload.result !== null &&
+          remoteWorkPending(event.payload)
+        )
+      )
+        continue;
+      const [root] = yield* sql<{
+        thread_id: ThreadId;
+      }>`WITH RECURSIVE ancestors(thread_id,payload) AS (
+        SELECT thread_id,payload_json FROM orchestration_v2_projection_threads WHERE thread_id=${event.threadId}
+          ${promotion === undefined ? sql`` : sql`AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id=${promotion} AND status='queued')`}
+        UNION SELECT t.thread_id,t.payload_json FROM ancestors a JOIN orchestration_v2_projection_threads t
+          ON t.thread_id=json_extract(a.payload,'$.lineage.parentThreadId') WHERE json_extract(a.payload,'$.lineage.relationshipToParent')='subagent'
+      ) SELECT thread_id FROM ancestors WHERE json_extract(payload,'$.delegatedFrom.threadId') IS NOT NULL AND json_extract(payload,'$.linkOrigin.taskId') IS NOT NULL LIMIT 1`;
+      if (root) yield* record(projections, root.thread_id, promotion);
+    }
+  });
+});

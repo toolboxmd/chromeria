@@ -13,8 +13,6 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2TurnItem,
   type OrchestrationV2ProviderTurn,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2Subagent,
   type OrchestrationV2RuntimeRequest,
   type ThreadId,
   type PeerTaskLifecycleResult,
@@ -22,8 +20,6 @@ import {
   type PeerTaskStopRefusal,
   type PeerTaskResult,
   type OrchestrationV2DomainEvent,
-  type OrchestrationV2StoredEvent,
-  type OrchestrationV2ThreadProjection,
   EventId,
   CommandId,
 } from "@t3tools/contracts";
@@ -49,6 +45,7 @@ import { restartCutView } from "@t3tools/shared/restartCut";
 
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Events from "../orchestration-v2/EventStore.ts";
+import { remoteWork } from "./PeerTaskSettlements.ts";
 import { RecoveryWaitState } from "./recoveryWait.ts";
 
 export class PeerTaskLifecycle extends Context.Service<
@@ -81,31 +78,6 @@ const stopRefusal = (error: OrchestratorMcpFailure): PeerTaskStopRefusal | undef
       : error.code === "task_not_cancellable"
         ? "policy"
         : undefined;
-const remoteWork = (task: OrchestrationV2Subagent) => {
-  const remote = task.remoteChild;
-  if (remote === undefined) return undefined;
-  const snapshot = remote.snapshot;
-  const stopping =
-    remote.stop !== undefined &&
-    ["pending", "unconfirmed", "acknowledged"].includes(remote.stop.state);
-  const followingUp =
-    task.result !== null && snapshot !== undefined && snapshot.workState !== "result_available";
-  return {
-    remote,
-    stopping,
-    incomplete: remote.availability !== "current" || snapshot?.incomplete !== false,
-    pendingChildren: Number(stopping) + Number(followingUp) + (snapshot?.pendingChildren ?? 0),
-    recoveryWaiting: snapshot?.recoveryWaiting === true,
-  };
-};
-
-const remoteWorkPending = (task: OrchestrationV2Subagent) => {
-  const work = remoteWork(task);
-  return (
-    work !== undefined && (work.incomplete || work.pendingChildren > 0 || work.recoveryWaiting)
-  );
-};
-
 const lifecycleTypes = [
   "run.created",
   "run.updated",
@@ -257,224 +229,6 @@ const make = Effect.gen(function* () {
     }
     cacheDescendantRoot(rootThreadId, threadsOfJob);
     return threadsOfJob;
-  });
-  // A slow reader can miss several settlements. Rebuild the work tree immediately
-  // before new work starts anywhere in the tree.
-  const priorSettlements = Effect.fn("PeerTaskLifecycle.priorSettlements")(function* (
-    root: ThreadId,
-    projections: ReadonlyMap<
-      ThreadId,
-      Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "subagents" | "thread">
-    >,
-    monitors: ReadonlySet<string | null>,
-    recovering: ReadonlySet<string>,
-    after: number,
-    throughSequence: number,
-  ) {
-    const history: OrchestrationV2StoredEvent[] = [];
-    const state = new Map<
-      ThreadId,
-      {
-        runs: Map<string, OrchestrationV2Run>;
-        subagents: Map<string, OrchestrationV2Subagent>;
-        providers: Map<string, OrchestrationV2ProviderThread>;
-        retired: boolean;
-        awaitingReset: string | undefined;
-      }
-    >();
-    // Archiving a branch removes its descendants from the live snapshot, not its history.
-    const historicalThreads = new Set([root]);
-    const job = new Map(projections);
-    const compactedRuns = new Map<string, OrchestrationV2Run>();
-    const purged = new Map<ThreadId, string | undefined>();
-    for (const threadId of historicalThreads) {
-      const records =
-        job.get(threadId) ??
-        (yield* threads.getThreadRecords(threadId, ["messages", "runs", "subagents"], {
-          messageRoles: ["user"],
-        }));
-      job.set(threadId, records);
-      // Compaction keeps running events for usage history. Use the projection for
-      // runs whose only surviving events are those anchors.
-      for (const run of records.runs) compactedRuns.set(run.id, run);
-      // Retained events override the projection. Unchanged links may predate the
-      // retained log, including a whole branch above a newly resumed descendant.
-      const baseline = {
-        runs: new Map<string, OrchestrationV2Run>(),
-        subagents: new Map(records.subagents.map((task) => [task.id, task])),
-        providers: new Map<string, OrchestrationV2ProviderThread>(),
-        retired: records.thread.archivedAt !== null || records.thread.deletedAt !== null,
-        awaitingReset: undefined,
-      };
-      state.set(threadId, baseline);
-      // Purge retains run starts for usage accounting. Their matching completions
-      // survive on the parent task, not in the deleted thread's projection.
-      if (records.thread.deletedAt !== null && records.runs.length === 0)
-        purged.set(threadId, undefined);
-      for (const task of records.subagents)
-        if (task.childThreadId !== null) historicalThreads.add(task.childThreadId);
-      let firstRetirementChange = Number.POSITIVE_INFINITY;
-      for (const eventType of [
-        "run.created",
-        "run.updated",
-        "subagent.updated",
-        "provider-thread.updated",
-        "thread.metadata-updated",
-        "thread.settled",
-        "thread.archived",
-        "thread.unarchived",
-        "thread.deleted",
-      ] as const) {
-        if (purged.has(threadId) && eventType !== "run.updated" && !eventType.startsWith("thread."))
-          continue;
-        yield* events.read({ threadId, eventType, throughSequence }).pipe(
-          Stream.runForEach((stored) =>
-            Effect.sync(() => {
-              history.push(stored);
-              const event = stored.event;
-              if (
-                event.type === "run.created" ||
-                (event.type === "run.updated" && event.payload.status !== "running")
-              )
-                compactedRuns.delete(event.payload.id);
-              if (event.type === "subagent.updated") {
-                baseline.subagents.delete(event.payload.id);
-                if (event.payload.childThreadId !== null)
-                  historicalThreads.add(event.payload.childThreadId);
-              }
-              if (
-                stored.sequence < firstRetirementChange &&
-                (event.type === "thread.archived" ||
-                  event.type === "thread.deleted" ||
-                  event.type === "thread.unarchived")
-              ) {
-                firstRetirementChange = stored.sequence;
-                baseline.retired = event.type === "thread.unarchived";
-              }
-            }),
-          ),
-        );
-      }
-    }
-    // A retry admitted after a boundary still means its source was waiting there.
-    const unfinished = new Set(recovering);
-    for (const { event } of history) {
-      if (event.type !== "run.created") continue;
-      const source =
-        event.payload.forkPrismContinuationSourceRunId ?? event.payload.restartContinuationOfRunId;
-      if (source !== undefined) unfinished.add(source);
-    }
-    const settled = new Set<string>();
-    const requested = new Set(
-      job
-        .get(root)!
-        .messages.filter(
-          (message) =>
-            message.role === "user" &&
-            message.notification === undefined &&
-            message.senderThreadId !== root,
-        )
-        .map((message) => message.id),
-    );
-    const settledRun = (promotingRequest: boolean) => {
-      const queue = new Set([root]);
-      let result: OrchestrationV2Run | undefined;
-      for (const id of queue) {
-        const thread = state.get(id);
-        if (!thread) return undefined;
-        if (thread.retired) continue;
-        const tasks = [...thread.subagents.values()];
-        if (tasks.some(remoteWorkPending)) return undefined;
-        const progress = delegatedTaskProgress({
-          runs: [...thread.runs.values()].filter(
-            (run) =>
-              !(
-                promotingRequest &&
-                id === root &&
-                run.status === "queued" &&
-                requested.has(run.userMessageId)
-              ),
-          ),
-          messages: job.get(id)!.messages,
-          subagents: tasks,
-          providerThreads: [...thread.providers.values()],
-        });
-        if (
-          progress.state !== "result_available" ||
-          !progress.resultRun ||
-          thread.awaitingReset === progress.resultRun.id ||
-          unfinished.has(progress.resultRun.id)
-        )
-          return undefined;
-        if (id === root) result = progress.resultRun;
-        for (const task of tasks) {
-          if (task.childThreadId === null || task.result === null) continue;
-          if (purged.has(task.childThreadId)) {
-            const started = purged.get(task.childThreadId);
-            if (
-              !state.get(task.childThreadId)?.retired &&
-              started !== undefined &&
-              started !== task.completionSource?.runId
-            )
-              return undefined;
-          } else queue.add(task.childThreadId);
-        }
-      }
-      return result;
-    };
-    for (const { event, sequence } of history.sort((a, b) => a.sequence - b.sequence)) {
-      const thread = state.get(event.threadId)!;
-      if (event.type === "run.updated" && purged.has(event.threadId)) {
-        if (event.payload.status === "running" && purged.get(event.threadId) !== event.payload.id) {
-          const previous = sequence > after ? settledRun(false) : undefined;
-          if (previous) settled.add(previous.id);
-          purged.set(event.threadId, event.payload.id);
-        }
-        continue;
-      }
-      // A queued request starts after its creation. Check the preceding follow-up
-      // before promotion, ignoring only the queued requests themselves.
-      const promotingRequest =
-        event.threadId === root &&
-        event.type === "run.updated" &&
-        thread.runs.get(event.payload.id)?.status === "queued" &&
-        ["preparing", "starting", "running"].includes(event.payload.status) &&
-        requested.has(event.payload.userMessageId);
-      if (
-        sequence > after &&
-        (promotingRequest ||
-          event.type === "run.created" ||
-          (event.type === "subagent.updated" && remoteWorkPending(event.payload)))
-      ) {
-        const previous = settledRun(promotingRequest);
-        if (previous && (!promotingRequest || previous.ordinal > 1)) settled.add(previous.id);
-      }
-      switch (event.type) {
-        case "thread.metadata-updated":
-        case "thread.settled":
-          thread.awaitingReset = event.payload.limitRecovery?.autoResume
-            ? event.payload.limitRecovery.runId
-            : undefined;
-          break;
-        case "thread.archived":
-        case "thread.deleted":
-        case "thread.unarchived":
-          thread.retired = event.type !== "thread.unarchived";
-          break;
-        case "subagent.updated":
-          thread.subagents.set(event.payload.id, event.payload);
-          break;
-        case "provider-thread.updated":
-          thread.providers.set(event.payload.id, event.payload);
-          break;
-        case "run.created":
-        case "run.updated":
-          if (event.threadId === root && monitors.has(event.payload.id)) break;
-          thread.runs.set(event.payload.id, compactedRuns.get(event.payload.id) ?? event.payload);
-          break;
-      }
-    }
-    return settled;
   });
   // Result pages belong to a terminal commit, not today's mutable message projection.
   const resultAt = Effect.fn("PeerTaskLifecycle.resultAt", { attributes: routineSpan })(function* (
@@ -726,7 +480,6 @@ const make = Effect.gen(function* () {
                   .map((message) => message.runId),
               );
               const progress = delegatedTaskProgress(child);
-              const recovering = new Set<string>();
               let recoveryWaiting = false;
               for (const run of child.runs) {
                 if (!["completed", "failed", "interrupted", "cancelled"].includes(run.status))
@@ -737,7 +490,7 @@ const make = Effect.gen(function* () {
                   state.decision?.status === "pending" ||
                   restartCutView(run, child.runs)?.state === "continuation_pending"
                 )
-                  recovering.add(run.id);
+                  recoveryWaiting = true;
               }
               const revisions = yield* sql<{
                 request_id: string;
@@ -783,7 +536,6 @@ const make = Effect.gen(function* () {
               const seen = new Set([pair.childThreadId]);
               const queue = [...child.subagents];
               const executionThreads = [pair.childThreadId];
-              const jobRecords = new Map([[pair.childThreadId, child]]);
               for (let index = 0; index < queue.length; index++) {
                 if (seen.size >= 256) {
                   incomplete = true;
@@ -852,7 +604,6 @@ const make = Effect.gen(function* () {
                     turnItemTypes: requestItemTypes,
                   },
                 );
-                jobRecords.set(task.childThreadId, nested);
                 if (nested.thread.archivedAt !== null || nested.thread.deletedAt !== null) continue;
                 const nestedProgress = delegatedTaskProgress(nested);
                 queuedRuns += nested.runs.filter(
@@ -873,7 +624,7 @@ const make = Effect.gen(function* () {
                     state.decision?.status === "pending" ||
                     restartCutView(run, nested.runs)?.state === "continuation_pending"
                   )
-                    recovering.add(run.id);
+                    recoveryWaiting = true;
                 }
                 const nestedRevisions = yield* sql<{
                   request_id: string;
@@ -907,7 +658,6 @@ const make = Effect.gen(function* () {
               const pendingEffects = yield* sql<{
                 count: number;
               }>`SELECT COUNT(*) AS count FROM orchestration_v2_effect_outbox WHERE thread_id IN ${sql.in(executionThreads)} AND status IN ('pending','running') AND effect_type IN ${sql.in(executionEffects)}`;
-              recoveryWaiting ||= recovering.size > 0;
               executionSettled =
                 executionSettled &&
                 pendingEffects[0]?.count === 0 &&
@@ -1063,24 +813,15 @@ const make = Effect.gen(function* () {
                       runs: child.runs.filter((run) => !monitors.has(run.id)),
                     }).resultRun
                   : progress.resultRun;
-              // A new request can already be running while the last settled run is
-              // still the only terminal row. Only later lifecycle events can prove that.
-              const settledBeforeNextRun = rows.some(
-                (row) =>
-                  !monitors.has(row.run_id) &&
-                  (row.run_id !== resultRun?.id ||
-                    (snapshot.workState !== "result_available" &&
-                      row.sequence < snapshot.sequence)),
-              )
-                ? yield* priorSettlements(
-                    pair.childThreadId,
-                    jobRecords,
-                    monitors,
-                    recovering,
-                    operation.after,
-                    sequence,
-                  )
-                : new Set<string>();
+              const settledBeforeNextRun = new Set(
+                rows.length === 0
+                  ? []
+                  : (yield* sql<{
+                      run_id: string;
+                    }>`SELECT run_id FROM peer_task_settlements WHERE run_id IN ${sql.in(rows.map((row) => row.run_id))}`).map(
+                      (row) => row.run_id,
+                    ),
+              );
               // A destination Stop can leave the next message held without a peer Stop receipt.
               const interrupted = rows
                 .filter((row) => row.status === "interrupted")

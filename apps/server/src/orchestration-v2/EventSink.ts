@@ -45,6 +45,7 @@ import { ForkCommitGuardRejected, type ForkCommitPlan } from "../childThreads/Fo
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import { projectStoredEventForWire } from "./WireProjection.ts";
+import { makePeerSettlementRecorder } from "../peer/PeerTaskSettlements.ts";
 import { migrateLinkOrigins } from "../peer/migrateLinkOrigins.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 
@@ -361,6 +362,7 @@ const layerBase: Layer.Layer<
     const sql = yield* SqlClient.SqlClient;
     const threadViewers = yield* ThreadViewers.ThreadViewers;
     yield* migrateLinkOrigins.pipe(Effect.orDie);
+    const recordSettlements = yield* makePeerSettlementRecorder.pipe(Effect.orDie);
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
     const eventStore = yield* EventStore.EventStoreV2;
@@ -676,6 +678,7 @@ const layerBase: Layer.Layer<
     const applyStoredEvents =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
+        yield* recordSettlements(projectionStore, storedEvents);
         yield* projectionStore.applyStoredEvents(storedEvents);
         // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
         return yield* runOutcomes.prepare(storedEvents);

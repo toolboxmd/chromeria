@@ -1331,58 +1331,81 @@ const observedJob = Effect.fn("observedJob")(function* (name: string) {
   return { a, b, parentId, childId, observe };
 });
 
-it.live("keeps separately settled results after a completed descendant is purged", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const { b, childId, observe } = yield* observedJob("purged-child");
-      const run = yield* activate(b, childId);
-      const receipt = yield* nativeCall(b, childId, "delegate_task", {
-        task: "Leaf work",
-        target: { providerInstanceId: instanceId, model: selection.model },
-        clientRequestId: "purge-leaf",
-      });
-      const { taskId } = yield* decodeTaskReceipt(receipt.structuredContent);
-      const deleted = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!
-        .childThreadId!;
-      yield* finishLifecycleRun(b, deleted, "leaf-finished");
-      yield* nestedCompleted(b, childId, taskId);
-      yield* nativeCall(b, childId, "task_status", { taskId });
-      yield* finishLifecycleRun(b, childId, "initial", "completed", "done", run);
-      const initial = yield* observe(0);
-      expect(initial.result?.runId).toBe(run);
-      const first = yield* directWork(b, childId, "before-delete-first");
-      const second = yield* directWork(b, childId, "before-delete-second");
-      yield* startDirectWork(b, deleted, "resume-before-purge");
-      yield* activate(b, deleted);
-      yield* directWork(b, childId, "intermediate-before-purge");
-      yield* directWork(b, childId, "final-before-purge");
-      yield* b.threads.dispatch({
-        type: "thread.delete",
-        threadId: deleted,
-        commandId: CommandId.make("delete-completed-leaf"),
-      });
-      yield* drainStops(b);
-      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2.pipe(
-        Effect.provide(
-          ProjectionMaintenance.layer.pipe(Layer.provide(Layer.succeedContext(b.database))),
-        ),
-      );
-      expect(yield* maintenance.purgeDeletedThread(deleted)).toBeGreaterThan(0);
-      expect((yield* b.threads.getThreadRecords(deleted, ["runs"])).runs).toHaveLength(0);
-      const backlog = yield* observe(initial.cursor);
-      expect(backlog.result?.runId).toBe(first);
-      const next = yield* observe(backlog.cursor);
-      expect(next.result?.runId).toBe(second);
-      expect((yield* observe(next.cursor)).result).toBeUndefined();
-      yield* startDirectWork(b, childId, "read-deletion");
-      const final = yield* activate(b, childId);
-      yield* nativeCall(b, childId, "task_status", { taskId });
-      yield* finishLifecycleRun(b, childId, "after-purge", "completed", "done", final);
-      const settled = yield* observe(next.cursor);
-      expect(settled.result?.runId).toBe(final);
-      expect((yield* observe(settled.cursor)).result).toBeUndefined();
-    }),
-  ).pipe(Effect.provide(lifecycleServices)),
+it.live.each(["child", "grandchild"])(
+  "keeps settled results when a resumed %s loses its parent history",
+  (level) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { b, childId, observe } = yield* observedJob("purged-child");
+        const run = yield* activate(b, childId);
+        const receipt = yield* nativeCall(b, childId, "delegate_task", {
+          task: "Leaf work",
+          target: { providerInstanceId: instanceId, model: selection.model },
+          clientRequestId: "purge-leaf",
+        });
+        const { taskId } = yield* decodeTaskReceipt(receipt.structuredContent);
+        const deleted = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!
+          .childThreadId!;
+        const nestedRun = yield* activate(b, deleted);
+        let target = deleted;
+        if (level === "grandchild") {
+          const leaf = yield* nativeCall(b, deleted, "delegate_task", {
+            task: "Nested leaf",
+            target: { providerInstanceId: instanceId, model: selection.model },
+            clientRequestId: "purge-deeper",
+          });
+          const { taskId: leafId } = yield* decodeTaskReceipt(leaf.structuredContent);
+          target = (yield* b.threads.getThreadRecords(deleted, ["subagents"])).subagents[0]!
+            .childThreadId!;
+          yield* finishLifecycleRun(b, target, "deep-done");
+          yield* nestedCompleted(b, deleted, leafId);
+          yield* nativeCall(b, deleted, "task_status", { taskId: leafId });
+        }
+        yield* finishLifecycleRun(b, deleted, "leaf-finished", "completed", "done", nestedRun);
+        yield* nestedCompleted(b, childId, taskId);
+        yield* nativeCall(b, childId, "task_status", { taskId });
+        yield* finishLifecycleRun(b, childId, "initial", "completed", "done", run);
+        const initial = yield* observe(0);
+        expect(initial.result?.runId).toBe(run);
+        const first = yield* directWork(b, childId, "before-delete-first");
+        const second = yield* directWork(b, childId, "before-delete-second");
+        yield* startDirectWork(b, target, "resume-before-purge");
+        yield* activate(b, target);
+        yield* directWork(b, childId, "intermediate-before-purge");
+        const beforePurge = yield* directWork(b, childId, "final-before-purge");
+        yield* b.threads.dispatch({
+          type: "thread.delete",
+          threadId: deleted,
+          commandId: CommandId.make("delete-completed-leaf"),
+        });
+        yield* drainStops(b);
+        const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2.pipe(
+          Effect.provide(
+            ProjectionMaintenance.layer.pipe(Layer.provide(Layer.succeedContext(b.database))),
+          ),
+        );
+        expect(yield* maintenance.purgeDeletedThread(deleted)).toBeGreaterThan(0);
+        expect((yield* b.threads.getThreadRecords(deleted, ["runs"])).runs).toHaveLength(0);
+        const backlog = yield* observe(initial.cursor);
+        expect(backlog.result?.runId).toBe(first);
+        const next = yield* observe(backlog.cursor);
+        expect(next.result?.runId).toBe(second);
+        const afterPurge = yield* observe(next.cursor);
+        if (level === "grandchild") {
+          expect(afterPurge.result?.runId).toBe(beforePurge);
+          expect((yield* observe(afterPurge.cursor)).result).toBeUndefined();
+          return;
+        }
+        expect(afterPurge.result).toBeUndefined();
+        yield* startDirectWork(b, childId, "read-deletion");
+        const final = yield* activate(b, childId);
+        yield* nativeCall(b, childId, "task_status", { taskId });
+        yield* finishLifecycleRun(b, childId, "after-purge", "completed", "done", final);
+        const settled = yield* observe(next.cursor);
+        expect(settled.result?.runId).toBe(final);
+        expect((yield* observe(settled.cursor)).result).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(lifecycleServices)),
 );
 
 it.live("returns only the settled run for nested remote work and its follow-up", () =>
@@ -1714,6 +1737,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       yield* startDirectWork(b, descendant, "resume-compacted");
       yield* directWork(b, childId, "while-compacted-first");
       yield* directWork(b, childId, "while-compacted-second");
+      yield* startDirectWork(b, localChildren[0]!, "refresh-link");
       const duringResume = yield* observe(secondFresh.cursor);
       expect(duringResume.snapshot.workState).toBe("waiting_for_children");
       expect(duringResume.result).toBeUndefined();
