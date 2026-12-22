@@ -3,7 +3,7 @@ import * as NodeHttp from "node:http";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeWS from "@effect/platform-node/NodeWS";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -87,6 +87,7 @@ import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as SecretResolver from "../../secrets/SecretResolver.ts";
 import * as ServerSettingsModule from "../../serverSettings.ts";
 import { buildGeminiLiveSetupPayload } from "./GeminiLiveClient.ts";
+import * as VoiceContext from "./PromachosVoiceContextmd.ts";
 import * as PromachosVoiceConfig from "./PromachosVoiceConfig.ts";
 import {
   makeThreadNarrator,
@@ -3803,6 +3804,24 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
             ],
           });
 
+          const scored =
+            yield* Deferred.make<
+              Parameters<VoiceContext.PromachosVoiceContextmdSession["scoreUserSpeech"]>[0]
+            >();
+          const create = VoiceContext.createPromachosVoiceContextmdSession;
+          using _session = vi
+            .spyOn(VoiceContext, "createPromachosVoiceContextmdSession")
+            .mockImplementation((options) =>
+              create(options).pipe(
+                Effect.map((real) => ({
+                  ...real,
+                  scoreUserSpeech: (input) => {
+                    Deferred.doneUnsafe(scored, Effect.succeed(input));
+                    return real.scoreUserSpeech(input);
+                  },
+                })),
+              ),
+            );
           // Admit Call B at ordinal 0 (BEFORE /clear runs!).
           const startB = yield* h1.voice.startVoiceCall(s1, { threadId: threadClear });
           postClearCallId = startB.callId;
@@ -3818,7 +3837,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
             serverContent: {
               inputTranscription: {
                 text: "Before clear: MIDCALL_PRE_CLEAR_SECRET.",
-                finished: true,
+                finished: false,
               },
             },
           });
@@ -3826,7 +3845,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
             clientB.jsonFrames,
             (frame) =>
               frame.type === "transcript" &&
-              frame.final === true &&
+              frame.final === false &&
               typeof frame.text === "string" &&
               frame.text.includes("MIDCALL_PRE_CLEAR_SECRET"),
           );
@@ -3869,6 +3888,17 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
               },
             ],
           });
+
+          yield* connB.sendJson({
+            serverContent: { inputTranscription: { text: "", finished: true } },
+          });
+          yield* takeMatchingFrame(
+            clientB.jsonFrames,
+            (frame) => frame.type === "transcript" && frame.final === true,
+          );
+          const input = yield* Deferred.await(scored);
+          assert.equal(input.boundary, 1);
+          assert.isNull(VoiceContext.voiceWindow(input.entries, input.entryId, input.boundary));
 
           // User now speaks AFTER the manual /clear boundary -> checkpoint updates after_run_ordinal!
           yield* connB.sendJson({

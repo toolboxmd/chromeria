@@ -168,6 +168,7 @@ function authoredApplies(value: unknown) {
 }
 
 export interface Passage {
+  readonly section: string | undefined;
   readonly ix: number;
   readonly title: string;
   readonly header: string;
@@ -216,6 +217,7 @@ function passages(title: string, routing: string, body: string, offset: number) 
       const chunk = buf.slice(first, last).join("");
       const text = join(clipped, header, chunk);
       out.push({
+        section: [...path.values()].at(-1),
         ix: out.length,
         title: clipped,
         header,
@@ -282,6 +284,7 @@ export interface KnowledgeRecord {
   readonly card_title: string;
   readonly card_applies: string;
   readonly reviewed: boolean;
+  readonly displayApplies: string;
   readonly card: ReturnType<typeof cardFields>;
   readonly file: string;
   readonly self: string;
@@ -357,6 +360,7 @@ export function knowledgeRecord(
     card,
     card_title: card.card_title,
     card_applies: card.card_applies,
+    displayApplies: field("applies"),
     reviewed: authoredApplies(meta?.get("applies")),
     file,
     self: self || file,

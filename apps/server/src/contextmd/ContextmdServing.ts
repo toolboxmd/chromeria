@@ -1,3 +1,9 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Random from "effect/Random";
+import * as Exit from "effect/Exit";
+import { checkReads, readOwner, type HookSnapshot } from "./HookCapture.ts";
+
+import { Stage1, admitted } from "./Stage1.ts";
 import * as Digest from "effect/crypto/Digest";
 /**
  * ContextMD serving state: a hook posts each moment here; the service matches entries, joins the
@@ -36,6 +42,8 @@ import {
   PROBE_SECONDS,
   httpTransport,
   transcriptItems,
+  type AfterReply,
+  type CancelReason,
   type CueReply,
   type TranscriptRow,
 } from "./Cue.ts";
@@ -48,6 +56,7 @@ import type { ParseCache } from "./Store.ts";
 import {
   type CueMoment,
   ServingState,
+  isHoldout,
   type ReadCheck,
   type Reply,
   type RunJoin,
@@ -145,7 +154,16 @@ export class StateOpenError extends Schema.TaggedError<StateOpenError>()(
   }
 }
 
-export type MomentResponse = Reply | { readonly status: 400 } | { readonly status: 401 };
+export type MomentResponse = (Reply | { readonly status: 400 } | { readonly status: 401 }) & {
+  readonly afterReply?: AfterReply;
+};
+interface Handoff {
+  cont?: AfterReply;
+  attach?: (id: number) => void;
+  timedOut?: boolean;
+  captureMs?: number;
+  pins?: ReturnType<Stage1["procedures"]>;
+}
 
 export class SessionInstructionsError extends Schema.TaggedError<SessionInstructionsError>()(
   "ContextmdSessionInstructionsError",
@@ -198,6 +216,7 @@ interface PendingStartup {
   readonly bytes: number;
   readonly receivedAt: number;
   readonly finished: Deferred.Deferred<void>;
+  readonly write: PromiseWithResolvers<CancelReason | null>;
   registeredRunId: string | null;
   phase: "waiting" | "recovering";
 }
@@ -205,6 +224,7 @@ interface PendingStartup {
 export class ContextmdServing extends Context.Service<
   ContextmdServing,
   {
+    readonly stage1?: Stage1 | null;
     readonly moment: (request: MomentRequest) => Effect.Effect<MomentResponse>;
     /** Called only after the running attempt's native identity has committed. */
     readonly nativeSessionRegistered: (input: {
@@ -526,6 +546,32 @@ const make = Effect.gen(function* () {
     return client;
   };
   const servingConfig = yield* Select.configFile;
+  const home = yield* HostProcess.HomeDirectory;
+  const stage1 = yield* Effect.sync(() =>
+    Stage1.open(path.join(path.dirname(servingConfig), "knowledge.json"), home, config.dbPath, db),
+  ).pipe(
+    Effect.catchCause(() =>
+      Effect.logWarning("ContextMD knowledge disabled: startup failed").pipe(Effect.as(null)),
+    ),
+  );
+  if (stage1) {
+    state.setObserver(stage1.obs);
+    yield* Effect.addFinalizer(() => Effect.sync(() => stage1.close()));
+    yield* ServerActivation.forkParked(
+      Effect.promise(() => stage1.index.start()).pipe(
+        Effect.catchCause(() => Effect.logWarning("ContextMD index unavailable")),
+      ),
+    );
+  }
+  let shadow: { url: string; client: CueClient } | undefined;
+  const shadowClient = (url: string) => {
+    if (shadow?.url !== url)
+      shadow = {
+        url,
+        client: new CueClient(httpTransport(url), () => clock.currentTimeMillisUnsafe()),
+      };
+    return shadow.client;
+  };
   const mapped = yield* checkContract(sql);
   if (!mapped) {
     yield* Effect.logWarning("ContextMD serving is disabled: the run-attempt contract changed");
@@ -899,12 +945,25 @@ const make = Effect.gen(function* () {
           Effect.sync(() => {
             state.heartbeat(now);
             state.releaseStale(now);
+            if (stage1?.config.mode === "serve") activeCue?.client.prune();
+            shadow?.client.prune();
             if (pruneBacklog || now - lastPrunedAt >= PRUNE_INTERVAL_SECONDS) {
               const deleted = state.pruneOld(now);
               lastPrunedAt = now;
-              pruneBacklog = deleted >= 2000;
+              const stats = stage1?.prune(now);
+              pruneBacklog = deleted >= 2000 || stats?.backlog === true;
+              return stats;
             }
+            return undefined;
           }),
+        ),
+        Effect.flatMap((stats) =>
+          stats
+            ? (stats.throttled ? Effect.logWarning : Effect.logInfo)(
+                "ContextMD observations",
+                stats,
+              )
+            : Effect.void,
         ),
         Effect.andThen(pruneStore()),
         Effect.repeat(Schedule.spaced("30 seconds")),
@@ -914,6 +973,8 @@ const make = Effect.gen(function* () {
   // An unavailable Cue service is probed until it answers again.
   yield* ServerActivation.forkParked(
     Effect.gen(function* () {
+      const trial = shadow?.client;
+      if (trial && !trial.isAvailable()) yield* Effect.promise(() => trial.probe());
       const current = activeCue;
       if (!current || current.client.isAvailable()) return;
       const config = yield* Select.loadConfig(servingConfig, configCache);
@@ -1046,35 +1107,6 @@ const make = Effect.gen(function* () {
   );
 
   /**
-   * The projected exit status of earlier calls whose reads wait for proof (Codex reports no
-   * failure to its hook): a command item finished with exit code 0 proves them.
-   */
-  const checkReads = (harness: string, session: string, threadId: string) =>
-    Effect.forEach(state.pendingReads(harness, session), (toolUseId) =>
-      sql<{ readonly status: string; readonly exit_code: number | null }>`
-        SELECT status, json_extract(payload_json, '$.exitCode') AS exit_code
-        FROM orchestration_v2_projection_turn_items
-        WHERE thread_id = ${threadId} AND type = 'command_execution'
-          AND json_extract(payload_json, '$.nativeItemRef.nativeId') = ${toolUseId}
-        LIMIT 1`.pipe(
-        Effect.map((rows): ReadCheck => {
-          const item = rows[0];
-          if (item === undefined || !TERMINAL.has(item.status)) return { toolUseId, ok: null };
-          // Success needs an explicit exit code 0; a finished item without one proves nothing.
-          if (item.status === "completed" && item.exit_code === null)
-            return { toolUseId, ok: null };
-          return { toolUseId, ok: item.status === "completed" && item.exit_code === 0 };
-        }),
-      ),
-    ).pipe(
-      Effect.catchCause((cause) =>
-        Effect.logWarning("ContextMD read check failed", { cause }).pipe(
-          Effect.as([] as ReadCheck[]),
-        ),
-      ),
-    );
-
-  /**
    * The thread's items Cue's window is built from, oldest first. The window needs the last few user
    * messages and the agent's replies between them, then the agent's work since the current message, so
    * each part is read with its own bound: however long a turn runs, its user message stays in.
@@ -1110,11 +1142,25 @@ const make = Effect.gen(function* () {
       threadId: string,
       config: Select.ServingConfig,
       library: Store.Library,
+      capture: HookSnapshot | null,
+      project: string | null,
+      handoff: Handoff,
+      arrival: number,
       waitUntil: number,
       enterPhase: (phase: "cue_window" | "cue_wait") => void,
     ) {
       const m = selection.moment;
-      if (config.cueUrl === null || library.cue.length === 0) return null;
+      if (
+        config.cueUrl === null ||
+        (library.cue.length === 0 &&
+          (!stage1 || (m.kind === "tool_result" && stage1.config.mode === "log")))
+      )
+        return null;
+      const key = `${harness}\0${m.session}\0${m.tool_use_id ?? ""}`;
+      if (stage1 && m.kind === "tool_failure" && m.tool_use_id !== null) {
+        if (stage1.config.mode === "serve") activeCue?.client.dropReserved(key);
+        shadow?.client.dropReserved(key);
+      }
       const allowPreTool = config.cuePreTool === true;
       if (m.kind === "pre_tool" || m.kind === "tool_result") {
         if (!allowPreTool) return null;
@@ -1125,7 +1171,7 @@ const make = Effect.gen(function* () {
       }
       if (m.kind !== "user_message" && m.tool_use_id === null) return null;
       const client = cueClient(config.cueUrl);
-      const key = `${harness}\0${m.session}\0${m.tool_use_id ?? ""}`;
+      const paired = (m.kind === "tool_result" || m.kind === "pre_tool") && stage1?.paired(key);
       const request = (kind: string) =>
         Effect.suspend(() => {
           enterPhase("cue_window");
@@ -1149,24 +1195,105 @@ const make = Effect.gen(function* () {
       if (m.kind === "tool_result") {
         const wait = Math.min(COLLECT_MS, yield* left);
         enterPhase("cue_wait");
-        reply = yield* Effect.promise(() => client.collect(key, wait));
+        const trial = paired ? stage1?.obs : undefined;
+        // Count readiness from arrival, without shortening the authoritative legacy wait.
+        const deadline = Math.round(Math.min(arrival * 1000 + COLLECT_MS, waitUntil * 1000));
+        if (trial) {
+          trial.count("trial_collect");
+          shadowClient(config.cueUrl).observe(key, deadline, (ok) =>
+            trial.count(ok ? "trial_shadow_ok" : "trial_shadow_miss"),
+          );
+        }
+        reply = yield* Effect.promise(() =>
+          stage1?.config.mode === "serve" && client.hasReserved(key)
+            ? client.collectReserved(key, wait)
+            : client.collect(
+                key,
+                wait,
+                trial && {
+                  deadline,
+                  record: (ok) => trial.count(ok ? "trial_legacy_ok" : "trial_legacy_miss"),
+                },
+              ),
+        );
       } else {
         if (m.kind === "tool_failure") client.drop(key);
-        if (!client.isAvailable()) {
-          const skipped = { status: "not_called", ms: null, waitMs: 0 } as const;
-          const reply =
-            m.kind === "pre_tool"
-              ? client.start(key, { items: [], entries: [], moment: { kind: m.kind } })
-              : skipped;
-          return { moment: { reply, candidates: [] }, owners: library.owners };
+        const pins = m.kind === "pre_tool" ? handoff.pins : stage1?.procedures(library);
+        if (m.kind === "pre_tool" && stage1?.config.mode === "serve") {
+          if (pins) client.drop(key);
+          if (!pins || !capture) client.dropReserved(key);
         }
-        const req = yield* request(m.kind);
-        if (!req.items.some(([kind]) => kind === "user")) {
+        if (!pins && library.cue.length === 0) return null;
+        const available = client.isAvailable();
+        const req = available
+          ? yield* request(m.kind)
+          : { items: [], entries: [], moment: { kind: m.kind } };
+        let served: CueReply | undefined;
+        if (stage1 && pins && capture && !("query_status" in capture)) {
+          const { hook, c, cutoff_source } = capture;
+          const { telemetry, mode } = stage1.config;
+          const pre = m.kind === "pre_tool";
+          const beforeReserve = clock.monotonicTimeNanosUnsafe();
+          const trial = pre
+            ? paired
+            : mode === "log" && (yield* Random.next) < telemetry.log_stage2_sample;
+          const sampled =
+            !pre ||
+            stage1.obs.samplePreTool(
+              telemetry.pre_tool_sample,
+              yield* Random.next,
+              hook.arrival_ms / 1000,
+            );
+          if (mode === "serve" || trial || sampled) {
+            const plan = stage1.plan({
+              sampled,
+              position: {
+                ...hook,
+                receivedAt: hook.arrival_ms / 1000,
+                holdout: isHoldout(harness, m.session),
+                c,
+                cutoff_source,
+                build: () => stage1.hooks.build(capture),
+              },
+              pins,
+              project,
+              libraryMinScore: config.libraryMinScore,
+            });
+            if (mode === "log" || pre) {
+              const live = mode === "serve";
+              const slots = live ? client : shadowClient(config.cueUrl);
+              if (!live) handoff.attach = plan.attach;
+              handoff.cont = slots.reserve(
+                pre ? key : plan.obsId,
+                (signal) => plan.score(req, live || trial ? slots : null, 1500, signal),
+                plan.cancel,
+                pre && (live || !!trial),
+              );
+              if (live) served = { status: "started", ms: null, waitMs: 0 };
+            } else {
+              const wait = yield* left;
+              enterPhase("cue_wait");
+              served = yield* Effect.promise((signal) => plan.score(req, client, wait, signal));
+            }
+          }
+          if (pre)
+            handoff.captureMs =
+              (handoff.captureMs ?? 0) +
+              Number(clock.monotonicTimeNanosUnsafe() - beforeReserve) / 1e6;
+        } else if (pins && stage1?.config.mode === "serve") {
+          served = { status: "not_called", ms: null, waitMs: 0 };
+        }
+        if (served) reply = served;
+        else if (!available) {
+          const skipped = { status: "not_called", ms: null, waitMs: 0 } as const;
+          reply = m.kind === "pre_tool" ? client.start(key, req, !!paired) : skipped;
+          return { moment: { reply, candidates: [] }, owners: library.owners };
+        } else if (!req.items.some(([kind]) => kind === "user")) {
           // Nothing to score: the thread has no user message (a session started outside Chromeria).
           reply = { status: "no_window", ms: null, waitMs: 0 };
         } else if (m.kind === "pre_tool") {
           enterPhase("cue_wait");
-          reply = client.start(key, req);
+          reply = client.start(key, req, !!paired);
         } else {
           const wait = yield* left;
           enterPhase("cue_wait");
@@ -1177,13 +1304,15 @@ const make = Effect.gen(function* () {
         moment: {
           reply,
           libraryMinScore: config.libraryMinScore,
-          candidates: library.cue.map((e) =>
-            Select.cueCandidate(
-              e,
-              selection.profile,
-              reply.scores?.[e.id] ?? -Infinity,
-              config.libraryInlineMinScore,
-            ),
+          ...(reply.snapshot?.obsId ? { obsId: reply.snapshot.obsId } : {}),
+          candidates: (reply.snapshot ? admitted(reply.snapshot.cueSet, reply) : library.cue).map(
+            (e) =>
+              Select.cueCandidate(
+                e,
+                selection.profile,
+                reply.scores?.[e.id] ?? -Infinity,
+                config.libraryInlineMinScore,
+              ),
           ),
         } satisfies CueMoment,
         owners: library.owners,
@@ -1197,12 +1326,14 @@ const make = Effect.gen(function* () {
             candidates: [],
           } satisfies CueMoment,
           owners: {},
+          failed: true as const,
         }),
       ),
     ),
   );
 
-  const serveMoment: (
+  const workMoment: (
+    handoff: Handoff,
     request: MomentRequest,
     mode?:
       | { readonly type: "hook" }
@@ -1213,6 +1344,7 @@ const make = Effect.gen(function* () {
         },
   ) => Effect.Effect<MomentResponse> = Effect.fn("ContextmdServing.serveMoment")(
     function* (
+      handoff: Handoff,
       request: MomentRequest,
       mode:
         | { readonly type: "hook" }
@@ -1228,6 +1360,7 @@ const make = Effect.gen(function* () {
         startup === undefined ? Effect.void : Deferred.succeed(startup.finished, undefined),
       );
       const startedAt = yield* nowSeconds;
+      const receivedAt = mode.type === "hook" ? startedAt : mode.receivedAt;
       const phaseClock = yield* Clock.Clock;
       let phase: MomentPhase = "authorization";
       let phaseStarted = phaseClock.monotonicTimeNanosUnsafe();
@@ -1254,7 +1387,7 @@ const make = Effect.gen(function* () {
               delivery: request.delivery ?? null,
               status,
               now,
-              startedAt,
+              startedAt: stage1 ? receivedAt : startedAt,
               ...extra,
             });
           }),
@@ -1266,6 +1399,9 @@ const make = Effect.gen(function* () {
       // What the moment knew of itself when it was cut, so its log row reads like any other.
       let known: Partial<Unserved> = {};
       let extraMs = 0;
+      let capture: HookSnapshot | null = null;
+      let project: string | null = null;
+      let owner: Effect.Success<ReturnType<typeof readOwner>> = null;
       const prepared = yield* Effect.gen(function* () {
         if (!(yield* during("authorization", request.authorized))) {
           yield* unserved("unauthorized");
@@ -1309,8 +1445,8 @@ const make = Effect.gen(function* () {
           Effect.option(Select.identify(harness, raw.value)),
         );
         if (Option.isSome(identity)) {
-          const { kind, session, toolUseId } = identity.value;
-          known = { kind, session, toolUseId };
+          const { kind, session, toolUseId, source } = identity.value;
+          known = { kind, session, toolUseId, ...(kind === "session_start" ? { source } : {}) };
         }
         const selected = yield* during(
           "config",
@@ -1358,6 +1494,7 @@ const make = Effect.gen(function* () {
                         body: Effect.succeed(body),
                       },
                       finished: yield* Deferred.make<void>(),
+                      write: Promise.withResolvers<CancelReason | null>(),
                     };
                     startups.set(delivery, startup);
                   }
@@ -1367,6 +1504,13 @@ const make = Effect.gen(function* () {
                   return join;
                 }),
               );
+              if (
+                join.type !== "run" &&
+                identity.kind === "session_start" &&
+                identity.source === "clear"
+              ) {
+                stage1?.clear(harness, identity.session, receivedAt);
+              }
               if (startup !== undefined && join.type === "unjoined")
                 return {
                   type: "retained" as const,
@@ -1380,6 +1524,34 @@ const make = Effect.gen(function* () {
                   reason: undefined,
                 };
               }
+              if (identity.kind === "tool_result" || identity.kind === "tool_failure")
+                owner = yield* readOwner(sql, identity.session, join.runId, join.threadId);
+              const capturePosition = (
+                stage: Stage1,
+                kind: "user_message" | "tool_failure" | "pre_tool",
+              ) => {
+                const position = stage.hooks.capture({
+                  harness,
+                  session: identity.session,
+                  arrival_ms: Math.round(receivedAt * 1000),
+                  epoch: state.currentEpoch(harness, identity.session),
+                  ...(kind === "user_message"
+                    ? { kind }
+                    : { kind, toolUseId: identity.toolUseId! }),
+                });
+                if ("query_status" in position) stage.obs.count(position.query_status);
+                else if (position.thread === join.threadId && position.active.run === join.runId) {
+                  capture = position;
+                  if (position.cutoff_source === "arrival") stage.obs.count("arrival");
+                }
+              };
+              if (
+                stage1 &&
+                config.cueUrl &&
+                (identity.kind === "user_message" ||
+                  (identity.kind === "tool_failure" && identity.toolUseId !== null))
+              )
+                capturePosition(stage1, identity.kind);
               // Registration returns before recovery. The first subsequent hook waits here,
               // inside its own budget; neither the original hook nor recovery waits on itself.
               if (mode.type === "hook" && startup === undefined) {
@@ -1404,7 +1576,7 @@ const make = Effect.gen(function* () {
                 };
               }
               const directory = yield* during("project_directory", threadDirectory(join.threadId));
-              const project =
+              project =
                 directory === null
                   ? null
                   : yield* during("satrapy_discovery", cachedLibraryDir(directory));
@@ -1418,6 +1590,22 @@ const make = Effect.gen(function* () {
                 ...config.cue.map((directory) => ({ directory, registered: true })),
               ];
               const library = yield* during("library_load", cachedLoadStore(sources));
+              if (
+                stage1 &&
+                config.cueUrl &&
+                config.cuePreTool &&
+                identity.kind === "pre_tool" &&
+                identity.toolUseId !== null
+              ) {
+                const beforeCapture = clock.monotonicTimeNanosUnsafe();
+                try {
+                  handoff.pins = stage1.procedures(library);
+                  if (handoff.pins) capturePosition(stage1, "pre_tool");
+                } finally {
+                  handoff.captureMs =
+                    Number(clock.monotonicTimeNanosUnsafe() - beforeCapture) / 1e6;
+                }
+              }
               const selection = yield* during(
                 "selection",
                 Select.select(harness, raw.value, config, library),
@@ -1509,7 +1697,12 @@ const make = Effect.gen(function* () {
           );
           readChecks = yield* during(
             "read_checks",
-            checkReads(harness, selection.moment.session, join.threadId),
+            checkReads(
+              sql,
+              selection.moment.session,
+              join.threadId,
+              state.pendingReads(harness, selection.moment.session),
+            ),
           );
           // A recovered startup keeps the short limit: the run's next hook waits for it.
           if (mode.type === "hook" && selection.moment.kind === "user_message")
@@ -1520,6 +1713,10 @@ const make = Effect.gen(function* () {
             join.threadId,
             selected.config,
             selected.library,
+            capture,
+            project,
+            handoff,
+            startedAt,
             workBy + (extraMs - CUE_MARGIN_MS) / 1000,
             enterPhase,
           ).pipe(
@@ -1529,6 +1726,10 @@ const make = Effect.gen(function* () {
             Effect.provideService(Digest.Digest, digest),
           );
           if (asked !== null) {
+            if ("failed" in asked) {
+              handoff.cont?.cancel("pre_return_error");
+              delete handoff.cont;
+            }
             cue = asked.moment;
             selection = { ...selection, owners: { ...selection.owners, ...asked.owners } };
           }
@@ -1559,6 +1760,7 @@ const make = Effect.gen(function* () {
         ),
       );
       if (Option.isNone(prepared)) {
+        handoff.timedOut = true;
         yield* unserved("over_budget", {
           ...known,
           reason: encodeJson({
@@ -1580,6 +1782,16 @@ const make = Effect.gen(function* () {
           !("retainStartup" in prepared.value && prepared.value.retainStartup)
         )
           startups.delete(request.delivery);
+        if (
+          stage1 &&
+          startup &&
+          "retainStartup" in prepared.value &&
+          prepared.value.retainStartup
+        ) {
+          const { resolve } = startup.write;
+          handoff.cont = { run: () => resolve(null), cancel: (reason) => resolve(reason) };
+          return { ...prepared.value.reply, afterReply: handoff.cont };
+        }
         return prepared.value.reply;
       }
       const { delivery, harness, selection, join, readChecks, cue } = prepared.value.work;
@@ -1593,12 +1805,25 @@ const make = Effect.gen(function* () {
         selection,
         join,
         readChecks,
+        readOwner: owner,
         cue,
         now,
-        startedAt: mode.type === "hook" ? startedAt : mode.receivedAt,
+        startedAt: receivedAt,
         deliveryMode: mode.type,
       });
       startups.delete(delivery);
+      if (reply.momentId !== undefined) {
+        handoff.attach?.(reply.momentId);
+        if (
+          stage1 &&
+          selection.moment.kind === "session_start" &&
+          selection.moment.source === "clear"
+        ) {
+          stage1.clear(harness, selection.moment.session, receivedAt);
+        }
+      }
+      if (reply.momentId !== undefined && handoff.cont)
+        return Object.defineProperty(reply, "afterReply", { value: handoff.cont });
       return reply;
     },
     NodeSqliteClient.readOnly,
@@ -1609,6 +1834,20 @@ const make = Effect.gen(function* () {
     ),
     Effect.scoped,
   );
+
+  const serveMoment = (request: MomentRequest, mode?: Parameters<typeof workMoment>[2]) =>
+    Effect.suspend(() => {
+      const handoff: Handoff = {};
+      return workMoment(handoff, request, mode).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (handoff.captureMs !== undefined) stage1?.registration(handoff.captureMs);
+            if (handoff.cont && (!Exit.isSuccess(exit) || exit.value.afterReply !== handoff.cont))
+              handoff.cont.cancel(handoff.timedOut ? "pre_return_timeout" : "pre_return_error");
+          }),
+        ),
+      );
+    });
 
   const recoverStartups: ContextmdServing["Service"]["nativeSessionRegistered"] = Effect.fn(
     "ContextmdServing.recoverStartups",
@@ -1631,7 +1870,7 @@ const make = Effect.gen(function* () {
         yield* Deferred.await(entry.finished);
         if (startups.get(delivery) !== entry || entry.phase === "recovering") continue;
         entry.phase = "recovering";
-        yield* serveMoment(entry.request, {
+        const recovered = yield* serveMoment(entry.request, {
           type: "retained_startup",
           runId: input.runId,
           receivedAt: entry.receivedAt,
@@ -1642,6 +1881,12 @@ const make = Effect.gen(function* () {
             }),
           ),
         );
+        // Recovery can race the original socket's finish or close, in either order.
+        const cont = recovered.afterReply;
+        if (cont)
+          void entry.write.promise.then((reason) =>
+            reason ? cont.cancel(reason) : setImmediate(cont.run),
+          );
       }
     },
     NodeSqliteClient.readOnly,
@@ -1653,6 +1898,7 @@ const make = Effect.gen(function* () {
   const nativeSessionRegistered: ContextmdServing["Service"]["nativeSessionRegistered"] = Effect.fn(
     "ContextmdServing.nativeSessionRegistered",
   )(function* (input) {
+    stage1?.hooks.start(input);
     if (![...startups.values()].some((entry) => entry.session === input.nativeSessionId)) return;
     if (recovering.get(input.nativeSessionId)?.runId === input.runId) return;
     const recovery = { runId: input.runId, ready: yield* Deferred.make<void>() };
@@ -1684,7 +1930,9 @@ const make = Effect.gen(function* () {
 
   const release: ContextmdServing["Service"]["release"] = (delivery) =>
     Effect.sync(() =>
-      state.releaseReservation(delivery) ? ({ status: 204 } as const) : ({ status: 404 } as const),
+      state.releaseReservation(delivery, clock.currentTimeMillisUnsafe() / 1000)
+        ? ({ status: 204 } as const)
+        : ({ status: 404 } as const),
     ).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("ContextMD release failed", { cause }).pipe(
@@ -1717,6 +1965,7 @@ const make = Effect.gen(function* () {
       ),
     );
   return ContextmdServing.of({
+    stage1,
     moment: Effect.fn("ContextmdServing.moment")((request) => serveMoment(request)),
     nativeSessionRegistered,
     settle,

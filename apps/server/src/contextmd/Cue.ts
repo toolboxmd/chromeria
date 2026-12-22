@@ -4,6 +4,7 @@
  * request its `tool_result` collects; others score at once. A connect failure skips Cue machine-wide
  * until a health probe passes; timeouts, 4xx rejections and lost collects affect one call only.
  */
+import type { CueEntry } from "./Store.ts";
 import * as NodeHttp from "node:http";
 import { KEEP_WARM_PING_TEXT } from "@t3tools/contracts";
 
@@ -31,7 +32,9 @@ export type CueStatus =
 export interface CueRequest {
   readonly items: ReadonlyArray<readonly [kind: "user" | "asst" | "tool", text: string]>;
   readonly moment: { readonly kind: string; readonly call?: string; readonly output?: string };
+  readonly prefilter_top_k?: 0;
   readonly entries: ReadonlyArray<{
+    readonly card?: CueEntry["card"];
     readonly id: string;
     readonly doc: string;
     readonly pinned?: boolean;
@@ -60,6 +63,10 @@ export interface CueReply {
   /** How long the moment itself waited for it. */
   readonly waitMs: number | null;
   readonly adapter?: string;
+  readonly backend?: string;
+  readonly instruction_sha?: string;
+  readonly cardMeta?: Readonly<Record<string, unknown>>;
+  readonly snapshot?: { readonly cueSet: readonly CueEntry[]; readonly obsId?: string };
   readonly threshold?: number;
   readonly scoredIds?: ReadonlyArray<string>;
   readonly scores?: Readonly<Record<string, number>>;
@@ -153,10 +160,27 @@ export const httpTransport =
       req.end(body ?? undefined);
     });
 
+export type CancelReason =
+  | "reply_write_failed"
+  | "pre_return_timeout"
+  | "pre_return_error"
+  | "tool_failure_drop"
+  | "slot_expired"
+  | "slot_replaced";
+export interface AfterReply {
+  readonly run: () => void;
+  readonly cancel: (reason: CancelReason) => void;
+}
 interface Pending {
+  readyAt?: number;
   readonly startedAt: number;
   readonly result: Promise<CueReply>;
   readonly abort?: AbortController;
+}
+
+interface Reservation extends Pending {
+  collecting: boolean;
+  readonly invalidate: (reason: CancelReason) => void;
 }
 
 const parseScore = (status: number, body: string, ms: number): CueReply => {
@@ -188,13 +212,33 @@ const parseScore = (status: number, body: string, ms: number): CueReply => {
     ) {
       return { status: "error", ms, waitMs: null, detail: { reply: "shape" } };
     }
-    const { adapter, threshold, scores: _scores, ...detail } = out;
+    const { adapter, threshold, scores: _scores, backend: _backend, ...detail } = out;
+    const cardMeta: Record<string, unknown> = {};
+    for (const key of [
+      "card_v1",
+      "pack_tokens",
+      "cards_admitted",
+      "cards_capped",
+      "card_meta",
+      "instruction_sha",
+      "stage2_contract",
+      "policies",
+    ]) {
+      if (Object.hasOwn(detail, key)) {
+        cardMeta[key] = detail[key];
+        delete detail[key];
+      }
+    }
+    const sha = cardMeta["instruction_sha"];
     if (scoredIds === undefined) delete detail["scored_ids"];
     return {
       status: "ok",
       ms,
       waitMs: null,
       adapter: adapter as string,
+      ...(typeof detail["attention"] === "string" ? { backend: detail["attention"] } : {}),
+      ...(typeof sha === "string" && /^[0-9a-f]{64}$/u.test(sha) ? { instruction_sha: sha } : {}),
+      ...(Object.keys(cardMeta).length ? { cardMeta } : {}),
       threshold: threshold as number,
       ...(scoredIds === undefined ? {} : { scoredIds }),
       scores: scores as Record<string, number>,
@@ -218,6 +262,7 @@ const healthDocument = (body: string): boolean => {
 export class CueClient {
   private available: boolean;
   private probing = false;
+  private readonly reservations = new Map<string, Reservation>();
   private readonly pending = new Map<string, Pending>();
   private readonly transport: Transport;
   private readonly clock: () => number;
@@ -294,39 +339,147 @@ export class CueClient {
     }
   }
 
-  private prune(now: number) {
-    for (const [key, p] of this.pending) {
-      if (now - p.startedAt > PENDING_SECONDS * 1000 || this.pending.size > MAX_PENDING) {
-        p.abort?.abort();
-        this.pending.delete(key);
-      }
+  private remove(key: string, reason: CancelReason) {
+    const token = this.reservations.get(key);
+    this.reservations.delete(key);
+    token?.invalidate(reason);
+  }
+
+  prune(now = this.clock()) {
+    for (const [key, token] of this.reservations) {
+      if (now - token.startedAt > PENDING_SECONDS * 1000 || this.reservations.size > MAX_PENDING)
+        this.remove(key, "slot_expired");
     }
   }
 
-  /** Start scoring for a call; its tool result collects it. Never waits. */
-  start(key: string, req: CueRequest): CueReply {
+  dropReserved(key: string) {
+    this.remove(key, "tool_failure_drop");
+  }
+
+  hasReserved(key: string) {
+    return this.reservations.has(key);
+  }
+
+  reserve(
+    key: string,
+    build: (signal: AbortSignal) => Promise<CueReply>,
+    cancelled: (reason: CancelReason) => void,
+    collectable = true,
+  ): AfterReply {
+    this.remove(key, "slot_replaced");
+    const abort = new AbortController();
+    const { promise, resolve } = Promise.withResolvers<CueReply>();
+    let started = false;
+    const token: Reservation = {
+      startedAt: this.clock(),
+      result: promise,
+      collecting: false,
+      invalidate: (reason) => {
+        abort.abort();
+        resolve({ status: "lost", ms: null, waitMs: null });
+        if (!started) cancelled(reason);
+      },
+    };
+    this.reservations.set(key, token);
+    this.prune();
+    const cancel = (reason: CancelReason) => {
+      if (!started && this.reservations.get(key) === token) this.remove(key, reason);
+    };
+    const run = () => {
+      if (started || !this.valid(key, token, this.clock())) return;
+      started = true;
+      const runPending = async () => {
+        try {
+          const reply = await build(abort.signal);
+          token.readyAt = this.clock();
+          resolve(reply);
+        } catch {
+          resolve({ status: "error", ms: null, waitMs: null });
+        } finally {
+          if (!collectable && this.reservations.get(key) === token) this.reservations.delete(key);
+        }
+      };
+      void runPending();
+    };
+    return { run, cancel };
+  }
+
+  private valid(key: string, token: Reservation, now: number) {
+    if (this.reservations.get(key) !== token) return false;
+    if (now - token.startedAt <= PENDING_SECONDS * 1000) return true;
+    this.remove(key, "slot_expired");
+    return false;
+  }
+
+  async collectReserved(key: string, waitMs = COLLECT_MS): Promise<CueReply> {
+    const token = this.reservations.get(key);
+    const start = this.clock();
+    if (!token || token.collecting || !this.valid(key, token, start)) {
+      return { status: "lost", ms: null, waitMs: 0 };
+    }
+    // Keep the claimed token visible so replacement, drop and expiry can invalidate the waiter.
+    token.collecting = true;
+    const reply = await this.within(token.result, waitMs);
     const now = this.clock();
-    this.prune(now);
+    const waited = now - start;
+    if (!this.valid(key, token, now)) return { status: "lost", ms: null, waitMs: waited };
+    if (reply === null) {
+      this.remove(key, "slot_expired");
+      return { status: "timeout", ms: null, waitMs: waited };
+    }
+    this.reservations.delete(key);
+    return { ...reply, waitMs: waited };
+  }
+
+  // A shadow collection uses the live deadline but never blocks the live response.
+  observe(key: string, deadline: number, record: (ok: boolean) => void) {
+    const token = this.reservations.get(key);
+    void this.collectReserved(key, Math.max(0, deadline - this.clock())).then((reply) => {
+      record(reply.status === "ok" && (token?.readyAt ?? Infinity) <= deadline);
+    });
+  }
+
+  /** Start scoring for a call; its tool result collects it. Never waits. */
+  start(key: string, req: CueRequest, trackReadiness = false): CueReply {
+    const now = this.clock();
+    for (const [k, p] of this.pending) {
+      if (now - p.startedAt > PENDING_SECONDS * 1000 || this.pending.size > MAX_PENDING) {
+        p.abort?.abort();
+        this.pending.delete(k);
+      }
+    }
     if (!this.available) {
       const skipped: CueReply = { status: "not_called", ms: null, waitMs: null };
       this.pending.set(key, { startedAt: now, result: Promise.resolve(skipped) });
       return skipped;
     }
     const abort = new AbortController();
-    this.pending.set(key, { startedAt: now, result: this.request(req, abort.signal), abort });
+    const pending: Pending = { startedAt: now, result: this.request(req, abort.signal), abort };
+    this.pending.set(key, pending);
+    if (trackReadiness) {
+      void pending.result.then(() => {
+        pending.readyAt = this.clock();
+      });
+    }
     return { status: "started", ms: null, waitMs: 0 };
   }
 
   /** The score a pre-tool moment started, waiting at most `waitMs` for it. */
-  async collect(key: string, waitMs: number = COLLECT_MS): Promise<CueReply> {
+  async collect(
+    key: string,
+    waitMs: number = COLLECT_MS,
+    trial?: { deadline: number; record: (ok: boolean) => void },
+  ): Promise<CueReply> {
     const p = this.pending.get(key);
     if (p === undefined) {
+      trial?.record(false);
       return { status: this.available ? "lost" : "not_called", ms: null, waitMs: 0 };
     }
     const t0 = this.clock();
     const r = await this.within(p.result, waitMs);
     const waited = this.clock() - t0;
     this.pending.delete(key);
+    trial?.record(r?.status === "ok" && (p.readyAt ?? Infinity) <= trial.deadline);
     if (r === null) {
       p.abort?.abort();
       return { status: "timeout", ms: null, waitMs: waited };
@@ -342,12 +495,19 @@ export class CueClient {
   }
 
   /** Score now and wait at most `waitMs`. */
-  async score(req: CueRequest, waitMs = DEADLINE_MS): Promise<CueReply> {
+  async score(req: CueRequest, waitMs = DEADLINE_MS, signal?: AbortSignal): Promise<CueReply> {
     if (!this.available) return { status: "not_called", ms: null, waitMs: 0 };
     const t0 = this.clock();
     const abort = new AbortController();
     const deadlineMs = Math.max(100, Math.floor(waitMs));
-    const r = await this.within(this.request(req, abort.signal, deadlineMs), waitMs);
+    const r = await this.within(
+      this.request(
+        req,
+        signal ? AbortSignal.any([signal, abort.signal]) : abort.signal,
+        deadlineMs,
+      ),
+      waitMs,
+    );
     const waited = this.clock() - t0;
     if (r === null) {
       abort.abort();

@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Separate offline index startup, not serving.json parsing.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import type { EmbedderConfig } from "./Embedder.canaries.ts";
@@ -26,12 +27,12 @@ const full = Schema.Struct({
   procedures: Schema.Struct({ source: name, deck_id: name }),
   k: Schema.Struct({
     user_message: k,
-    tool_failure: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 32 })),
+    tool_failure: Schema.Literals([0, 3]),
     pre_tool: k,
     voice: k,
   }),
   matched_source: Schema.Literal("lexical_window"),
-  section_hint: Schema.Literal(false),
+  section_hint: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   embedders: Schema.Record(name, embedder),
   active_embedder: name,
   shadow_embedder: Schema.NullOr(name),
@@ -44,7 +45,7 @@ const full = Schema.Struct({
     retention_days: positive,
     max_bytes: positive,
     pre_tool_sample: fraction,
-    log_stage2_sample: fraction,
+    log_stage2_sample: fraction.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
   }),
   sources: Schema.Array(
     Schema.Struct({

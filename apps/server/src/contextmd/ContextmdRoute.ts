@@ -3,6 +3,8 @@
  * or nothing (204), `settle/<delivery>` confirms the reply was written, `release/<delivery>` frees a
  * dropped one. Hooks authenticate with an environment session holding `orchestration:read`.
  */
+import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
+import type { AfterReply } from "./Cue.ts";
 import * as ByteSize from "effect/ByteSize";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
@@ -18,6 +20,27 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { CROSS_PROCESS_REVOCATION_POLL_INTERVAL } from "../auth/forkCrossProcessRevocation.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ContextmdServing from "./ContextmdServing.ts";
+
+export function afterWrite(
+  getResponse: () => ReturnType<typeof NodeHttpServerRequest.toServerResponse>,
+  cont: AfterReply,
+) {
+  const fail = () => cont.cancel("reply_write_failed");
+  try {
+    const res = getResponse();
+    if (res.destroyed || res.closed) {
+      fail();
+      return;
+    }
+    res.once("finish", () => setImmediate(cont.run));
+    res.once("close", () => {
+      if (!res.writableFinished) fail();
+    });
+    res.once("error", fail);
+  } catch {
+    fail();
+  }
+}
 
 const PREFIX = "/contextmd/v1";
 const AUTH_CACHE_TTL_MS = 30_000;
@@ -179,6 +202,8 @@ export const layer = HttpRouter.use((router) =>
             Effect.orElseSucceed(() => null),
           ),
         });
+        if (reply.afterReply)
+          afterWrite(() => NodeHttpServerRequest.toServerResponse(request), reply.afterReply);
         return reply.status === 200
           ? HttpServerResponse.text(reply.body, { status: 200, contentType: "application/json" })
           : HttpServerResponse.empty({ status: reply.status });
