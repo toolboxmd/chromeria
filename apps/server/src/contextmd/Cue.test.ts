@@ -2,6 +2,7 @@
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 
+import { resolvePolicy } from "./Policy.ts";
 import { KEEP_WARM_PING_TEXT } from "@t3tools/contracts/threadIdleMode";
 import { assert, describe, it } from "@effect/vitest";
 
@@ -64,6 +65,26 @@ describe("Cue client", () => {
       assert.deepStrictEqual(JSON.parse(calls[0]!.body!).entries, REQ.entries);
     },
   );
+
+  it("leaves a missing adapter for policy fallback only on card requests", async () => {
+    const body = JSON.stringify({ threshold: 1, scores: { a: 2 } });
+    const answer = { kind: "reply", status: 200, body } as const;
+    const client = new CueClient(scripted([answer, answer]).transport);
+    const card = {
+      type: "library",
+      title: "Test",
+      scope: "library",
+      applies: "",
+      matched: "",
+    } as const;
+    const reply = await client.score({
+      ...REQ,
+      entries: [...REQ.entries, { id: "b", doc: "b", card }],
+    });
+    assert.equal(reply.status, "ok");
+    assert.isUndefined(reply.adapter);
+    assert.equal((await client.score(REQ)).status, "error");
+  });
 
   it("rejects a non-array shortlist", async () => {
     const body = JSON.stringify({ ...JSON.parse(OK), scored_ids: "a" });
@@ -349,7 +370,7 @@ describe("deferred Cue collection", () => {
     status: "ok",
     ms: 1,
     waitMs: 0,
-    snapshot: { cueSet: [], obsId },
+    snapshot: { cueSet: [], obsId, policy: resolvePolicy({ status: "ok", ms: 1, waitMs: 0 }) },
   });
 
   it("keeps a legacy request and reservation with the same key independent", async () => {

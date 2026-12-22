@@ -10,7 +10,8 @@ import { assert, describe, it } from "@effect/vitest";
 import type { Candidate, MomentKind, Profile, Selection } from "./Selection.ts";
 import { cueCandidate } from "./Select.ts";
 import { ObsSink } from "./ObsSink.ts";
-import { CueClient, type CueReply } from "./Cue.ts";
+import { resolvePolicy } from "./Policy.ts";
+import { CueClient, isProcedure, type CueReply } from "./Cue.ts";
 import {
   DENY_BUDGET_BYTES,
   PRUNE_OLD_SQL,
@@ -1349,7 +1350,11 @@ describe("ServingState log", () => {
   });
 });
 
-const cueEntry = (id: string, text = `${id} applies when: x\nprocedure ${id}`): Candidate => ({
+const cueEntry = (
+  id: string,
+  text = `${id} applies when: x\nprocedure ${id}`,
+): CueMoment["candidates"][number] => ({
+  collection: isProcedure(id) ? "procedure" : "library",
   matcher: "intent",
   entry: id,
   version: "c1",
@@ -1360,11 +1365,21 @@ const cueEntry = (id: string, text = `${id} applies when: x\nprocedure ${id}`): 
   target: null,
 });
 
-const cueOk = (scores: Record<string, number>, threshold = 0.5): CueMoment => ({
-  libraryMinScore: threshold,
-  reply: { status: "ok", ms: 340, waitMs: 340, adapter: "q4b-w8a8c", threshold, scores },
-  candidates: Object.keys(scores).map((id) => cueEntry(id)),
-});
+const cueOk = (scores: Record<string, number>, threshold = 0.5): CueMoment => {
+  const reply: CueReply = {
+    status: "ok",
+    ms: 340,
+    waitMs: 340,
+    adapter: "q4b-w8a8c",
+    threshold,
+    scores,
+  };
+  return {
+    policy: resolvePolicy(reply, { libraryMinScore: threshold }),
+    reply,
+    candidates: Object.keys(scores).map((id) => cueEntry(id)),
+  };
+};
 
 /** The first session id, counting up, that the holdout hash puts in (or out of) the holdout arm. */
 const sessionIn = (holdout: boolean, harness = "claude") => {
@@ -2035,7 +2050,10 @@ describe("ServingState Cue", () => {
     h.fire({
       kind: "user_message",
       session: sessionIn(false),
-      cue: { ...cue, reply: { ...cue.reply, scoredIds, detail: { scored_ids: scoredIds } } },
+      cue: {
+        candidates: cue.candidates,
+        reply: { ...cue.reply, scoredIds, detail: { scored_ids: scoredIds } },
+      },
     });
     const json = h.db.prepare("SELECT cue_json FROM moments").get()?.["cue_json"];
     assert.deepStrictEqual(JSON.parse(String(json)).scored_ids, scoredIds);

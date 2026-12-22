@@ -3,7 +3,8 @@ import * as Random from "effect/Random";
 import * as Exit from "effect/Exit";
 import { checkReads, readOwner, type HookSnapshot } from "./HookCapture.ts";
 
-import { Stage1, admitted } from "./Stage1.ts";
+import { resolvePolicy } from "./Policy.ts";
+import { Stage1 } from "./Stage1.ts";
 import * as Digest from "effect/crypto/Digest";
 /**
  * ContextMD serving state: a hook posts each moment here; the service matches entries, joins the
@@ -1257,7 +1258,7 @@ const make = Effect.gen(function* () {
               },
               pins,
               project,
-              libraryMinScore: config.libraryMinScore,
+              legacy: config,
             });
             if (mode === "log" || pre) {
               const live = mode === "serve";
@@ -1300,19 +1301,14 @@ const make = Effect.gen(function* () {
           reply = yield* Effect.promise(() => client.score(req, wait));
         }
       }
+      const policy = reply.snapshot?.policy ?? resolvePolicy(reply, config);
       return {
         moment: {
           reply,
-          libraryMinScore: config.libraryMinScore,
+          policy,
           ...(reply.snapshot?.obsId ? { obsId: reply.snapshot.obsId } : {}),
-          candidates: (reply.snapshot ? admitted(reply.snapshot.cueSet, reply) : library.cue).map(
-            (e) =>
-              Select.cueCandidate(
-                e,
-                selection.profile,
-                reply.scores?.[e.id] ?? -Infinity,
-                config.libraryInlineMinScore,
-              ),
+          candidates: (reply.snapshot?.cueSet ?? library.cue).map((e) =>
+            Select.cueCandidate(e, selection.profile, reply.scores?.[e.id] ?? -Infinity, policy),
           ),
         } satisfies CueMoment,
         owners: library.owners,
