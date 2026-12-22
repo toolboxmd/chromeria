@@ -11360,7 +11360,6 @@
   "cf13d3cec58613fb": "Nenhum projeto",
   "7ac4455553fe632a": "Continuar",
   "dbdefddd97dbdbac": "Mover thread",
-  "2eb5dc55455e0d27": "(resposta vazia)",
   "afe99176d9110617": "Criar fork a partir desta resposta",
   "11fc20f20336b19a": "Responder a esta resposta",
   "f6958f38dc87c712": "Criar fork a partir desta resposta",
@@ -25051,11 +25050,21 @@
     " nas configurações de Controle de versão."
   ],
   "a21254b9f28477f8": ["Conta do ", ["label"], " para ", ["repository"]],
-  "ee6b90e6f14ca6b5": ["Padrão (", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "Padrão (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "Padrão",
   "9074ac3bf0bf490a": [
     "Este login não está mais conectado, então ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " usa a conta padrão."
   ],
   "4e1b110c75783939": "Remover substituição",

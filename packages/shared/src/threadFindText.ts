@@ -417,9 +417,7 @@ export function searchableMessageSegments(
     streaming: message.streaming,
   });
   if (presented.kind !== "text") return [];
-  const text =
-    !message.streaming && presented.text.trim().length === 0 ? "(empty response)" : presented.text;
-  return markdownThreadFindText(text, {
+  return markdownThreadFindText(presented.text, {
     cwd,
     skills,
     lineBreaks: shouldPreserveAssistantLineBreaks(presented.text),

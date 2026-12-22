@@ -5,12 +5,14 @@ import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
 import { makeTurnInstallationWait } from "./turnInstallationWait.ts";
 import { TurnInstallationWait } from "../provider/ProviderInstallationGate.ts";
 import * as StreamClock from "../prism/streamClock.ts";
+import { isFailedSendToUserToolItem } from "@t3tools/shared/noReply";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
   CommandId,
   type EventId,
+  type MessageId,
   type ModelSelection,
   type NodeId,
   type OrchestrationV2AppThread,
@@ -26,6 +28,7 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
   type OrchestrationV2StoredEvent,
+  PositiveInt,
   type ProviderSessionId,
   type ProviderThreadId,
   type ProviderTurnId,
@@ -143,6 +146,35 @@ const backgroundCapableTurnItemTypes: ReadonlySet<OrchestrationV2TurnItem["type"
   "dynamic_tool",
   "subagent",
 ]);
+
+const NON_ACTION_TURN_ITEM_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> = new Set([
+  "user_message",
+  "assistant_message",
+  "reasoning",
+  "checkpoint",
+  "error",
+  "system_notice",
+  "run_interrupt_request",
+  "run_interrupt_result",
+  "notification",
+  "inbound_message",
+]);
+
+function runOwesAnswer(
+  input: Pick<RunExecutionServiceV2StartRootRunInput, "appThread" | "message" | "run">,
+): boolean {
+  const { message, appThread, run } = input;
+  if (message.scheduledTaskId !== undefined) return false;
+  if (String(message.messageId).startsWith("keep-warm:")) return false;
+  if (message.createdBy === "user") return true;
+  if (
+    run.forkPrismContinuationSourceRunId !== undefined &&
+    String(message.messageId).startsWith("prism-retry:")
+  ) {
+    return true;
+  }
+  return isDelegatedAppThread(appThread) && message.createdBy === "agent";
+}
 
 function isSettledTurnItemStatus(status: OrchestrationV2TurnItem["status"]): boolean {
   return !isOrchestrationV2WorkActive(status);
@@ -1541,6 +1573,13 @@ export const layer: Layer.Layer<
         const openRunOwnedSubagents = yield* Ref.make(emptyOpenRunOwnedSubagentProjection());
         // Open tool calls on the root thread, to end from their stored rows if the runtime is lost.
         const openRootToolCalls = new Set<TurnItemId>();
+        // Final-state outcome tracking for EMPTY_RESPONSE detection on answer-owed runs.
+        const rootAssistantReplies = new Map<
+          MessageId,
+          { readonly text: string; readonly hasAttachments: boolean }
+        >();
+        const rootOtherActionItemIds = new Set<string>();
+        const rootFailedSendToUserItemIds = new Set<TurnItemId>();
         // The last stored root snapshot still reports background work, by flag or task roster.
         let rootSnapshotPendingWork = false;
         // Owned child threads whose last snapshot reported pending work, such as a queued native
@@ -2381,15 +2420,102 @@ export const layer: Layer.Layer<
           yield* scheduleIdleFlush;
         });
         const ingestEvent = Effect.fnUntraced(function* ({
-          event,
+          event: rawEvent,
           accepted,
         }: {
           event: ProviderAdapter.ProviderAdapterEvent;
           accepted: boolean;
         }) {
           if (!accepted) return;
+          let event = rawEvent;
+          if (
+            event.type === "message.updated" &&
+            event.message.role === "assistant" &&
+            event.message.threadId === input.run.threadId &&
+            event.message.runId === input.run.id
+          ) {
+            rootAssistantReplies.set(event.message.id, {
+              text: event.message.text,
+              hasAttachments: event.message.attachments.length > 0,
+            });
+          } else if (
+            event.type === "turn_item.updated" &&
+            event.turnItem.threadId === input.run.threadId &&
+            event.turnItem.runId === input.run.id
+          ) {
+            if (event.turnItem.type === "assistant_message") {
+              const previous = rootAssistantReplies.get(event.turnItem.messageId);
+              rootAssistantReplies.set(event.turnItem.messageId, {
+                text: event.turnItem.text,
+                hasAttachments:
+                  event.turnItem.attachments !== undefined
+                    ? event.turnItem.attachments.length > 0
+                    : (previous?.hasAttachments ?? false),
+              });
+            } else if (event.turnItem.type === "dynamic_tool") {
+              if (isFailedSendToUserToolItem(event.turnItem)) {
+                rootOtherActionItemIds.delete(event.turnItem.id);
+                rootFailedSendToUserItemIds.add(event.turnItem.id);
+              } else {
+                rootFailedSendToUserItemIds.delete(event.turnItem.id);
+                rootOtherActionItemIds.add(event.turnItem.id);
+              }
+            } else if (!NON_ACTION_TURN_ITEM_TYPES.has(event.turnItem.type)) {
+              rootOtherActionItemIds.add(event.turnItem.id);
+            }
+          } else if (event.type === "plan.updated") {
+            rootOtherActionItemIds.add(`plan:${event.plan.id}`);
+          } else if (event.type === "runtime_request.updated") {
+            rootOtherActionItemIds.add(`request:${event.runtimeRequest.id}`);
+          } else if (event.type === "subagent.updated") {
+            rootOtherActionItemIds.add(`subagent:${event.subagent.id}`);
+          }
           const now = DateTime.toEpochMillis(yield* DateTime.now);
           if (event.type === "turn.terminal") {
+            if (
+              event.status === "completed" &&
+              runOwesAnswer(input) &&
+              (event.retainedRuntimeRequestIds?.length ?? 0) === 0 &&
+              pendingBackgroundProviderTurns.size === 0 &&
+              !rootSnapshotPendingWork
+            ) {
+              const hasSubstantiveReply = [...rootAssistantReplies.values()].some(
+                (reply) => reply.hasAttachments || reply.text.trim().length > 0,
+              );
+              const hasActionItem =
+                rootOtherActionItemIds.size > 0 || rootFailedSendToUserItemIds.size > 0;
+              const failedSendToUserOnly = rootFailedSendToUserItemIds.size > 0;
+              if (!hasSubstantiveReply && (!hasActionItem || failedSendToUserOnly)) {
+                const failureItemOrdinal =
+                  Math.max(yield* Ref.get(latestTurnItemOrdinal), input.providerTurnOrdinal * 100) +
+                  1;
+                event = {
+                  type: "turn.terminal",
+                  driver: event.driver,
+                  providerThreadId: event.providerThreadId,
+                  providerTurnId: event.providerTurnId,
+                  runOrdinal: event.runOrdinal,
+                  failureItemOrdinal: PositiveInt.make(failureItemOrdinal),
+                  status: "failed",
+                  ...(event.backgroundWork === undefined
+                    ? {}
+                    : { backgroundWork: event.backgroundWork }),
+                  failure: makeProviderFailure({
+                    class: "provider_error",
+                    code: "EMPTY_RESPONSE",
+                    retryable: true,
+                    message: "The provider completed the turn without a response.",
+                  }),
+                  threadDisposition: event.threadDisposition,
+                  ...(event.promptDropped === undefined
+                    ? {}
+                    : { promptDropped: event.promptDropped }),
+                  ...(event.retainedRuntimeRequestIds === undefined
+                    ? {}
+                    : { retainedRuntimeRequestIds: event.retainedRuntimeRequestIds }),
+                };
+              }
+            }
             yield* Ref.set(terminalEvent, event);
             const pending = usage.finish();
             if (pending) yield* flushUsage(pending);
