@@ -258,7 +258,7 @@ const make = Effect.gen(function* () {
     return threadsOfJob;
   });
   // A slow reader can miss several settlements. Rebuild the work tree immediately
-  // before each new root run, when all earlier runs still have their original state.
+  // before new work starts anywhere in the tree.
   const priorSettlements = Effect.fn("PeerTaskLifecycle.priorSettlements")(function* (
     root: ThreadId,
     messages: ReadonlyMap<ThreadId, ReadonlyArray<OrchestrationV2ConversationMessage>>,
@@ -358,6 +358,14 @@ const make = Effect.gen(function* () {
     };
     for (const { event, sequence } of history.sort((a, b) => a.sequence - b.sequence)) {
       const thread = state.get(event.threadId)!;
+      if (
+        sequence > after &&
+        (event.type === "run.created" ||
+          (event.type === "subagent.updated" && remoteWorkPending(event.payload)))
+      ) {
+        const previous = settledRun();
+        if (previous) settled.add(previous.id);
+      }
       switch (event.type) {
         case "thread.metadata-updated":
         case "thread.settled":
@@ -379,10 +387,6 @@ const make = Effect.gen(function* () {
         case "run.created":
         case "run.updated":
           if (event.threadId === root && monitors.has(event.payload.id)) break;
-          if (event.threadId === root && event.type === "run.created" && sequence > after) {
-            const previous = settledRun();
-            if (previous) settled.add(previous.id);
-          }
           thread.runs.set(event.payload.id, event.payload);
           break;
       }
@@ -631,7 +635,7 @@ const make = Effect.gen(function* () {
                   "providerTurns",
                   "runtimeRequests",
                 ],
-                { turnItemTypes: requestItemTypes },
+                { turnItemTypes: [...requestItemTypes, "run_interrupt_request"] },
               );
               const monitors = new Set(
                 child.messages
@@ -988,8 +992,17 @@ const make = Effect.gen(function* () {
                     sequence,
                   )
                 : new Set<string>();
+              // A destination Stop can leave the next message held without a peer Stop receipt.
+              const stoppedFollowUp = (run: OrchestrationV2Run) =>
+                run.ordinal > 1 &&
+                run.status === "interrupted" &&
+                child.turnItems.some(
+                  (item) => item.type === "run_interrupt_request" && item.runId === run.id,
+                );
               const predecessors = new Set(child.runs.map((run) => run.restartContinuationOfRunId));
-              let canPublishLatest = snapshot.workState === "result_available";
+              let canPublishLatest =
+                snapshot.workState === "result_available" ||
+                (resultRun !== undefined && stoppedFollowUp(resultRun));
               let cursor = operation.after;
               let result: PeerTaskResult | undefined;
               for (const row of rows) {
@@ -1027,7 +1040,7 @@ const make = Effect.gen(function* () {
                   break;
                 // Until settlement a rollback can still make an earlier run the result.
                 // Stop disposes the wake but records its target while descendants wind down.
-                if (!settledBeforeNextRun.has(run.id)) {
+                if (!settledBeforeNextRun.has(run.id) && !stoppedFollowUp(run)) {
                   if (!canPublishLatest) {
                     if (snapshot.stopExecution === undefined || resultRun === undefined) break;
                     const stopped = yield* sql`SELECT 1 FROM orchestration_events

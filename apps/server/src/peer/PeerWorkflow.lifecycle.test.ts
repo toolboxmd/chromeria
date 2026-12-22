@@ -1410,7 +1410,9 @@ it.live("returns only the settled run for nested remote work and its follow-up",
           const reader = yield* activate(b, childId);
           yield* nativeCall(b, childId, "task_status", { taskId: nestedId });
           yield* finishLifecycleRun(b, childId, "read-local-done", "completed", "done", reader);
-          const resumed = yield* observe(cursor);
+          const delayed = yield* observe(waiting.cursor);
+          expect(delayed.result?.runId).toBe(final);
+          const resumed = yield* observe(delayed.cursor);
           expect(resumed.result?.runId).toBe(reader);
           cursor = resumed.cursor;
         }
@@ -1446,6 +1448,40 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       expect(afterMonitor.result?.runId).toBe(second);
       expect((yield* observe(afterMonitor.cursor)).result).toBeUndefined();
 
+      yield* startDirectWork(b, childId, "direct-stop");
+      const stoppedRun = yield* activate(b, childId);
+      yield* b.threads.dispatch({
+        type: "message.dispatch",
+        threadId: childId,
+        commandId: CommandId.make("held"),
+        messageId: MessageId.make("held"),
+        text: "Next",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* b.threads.dispatch({
+        type: "thread.stop",
+        threadId: childId,
+        commandId: CommandId.make("stop-here"),
+      });
+      yield* drainStops(b);
+      const stopped = yield* observe(afterMonitor.cursor);
+      expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
+      const heldRun = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+      expect(heldRun.queueHeld).toBe(true);
+      yield* b.threads.dispatch({
+        type: "queued-run.start",
+        runId: heldRun.id,
+        threadId: childId,
+        commandId: CommandId.make("resume-here"),
+      });
+      const next = yield* finishLifecycleRun(b, childId, "resumed-here");
+      expect((yield* observe(afterMonitor.cursor)).result?.runId).toBe(stoppedRun);
+      const afterStop = yield* observe(stopped.cursor);
+      expect(afterStop.result?.runId).toBe(next);
+
       // A completed remote grandchild can be working again while its original result stays put.
       const c = yield* makeNode(descriptorOf("nested-results-c", "C"));
       yield* linkTo(b.links, c, "full-access");
@@ -1479,7 +1515,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
         );
       yield* finishLifecycleRun(b, childId, "outer-first", "completed", "partial", outer);
       yield* directWork(b, childId, "outer-second");
-      const delayed = yield* observe(afterMonitor.cursor);
+      const delayed = yield* observe(afterStop.cursor);
       expect(delayed.snapshot.workState).toBe("waiting_for_children");
       expect(delayed.result).toBeUndefined();
       yield* finishLifecycleRun(c, inner.childId, "inner-done");
@@ -1488,7 +1524,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       const reader = yield* activate(b, childId);
       yield* nativeCall(b, childId, "task_status", { taskId: inner.taskId });
       yield* finishLifecycleRun(b, childId, "outer-done", "completed", "done", reader);
-      const resumed = yield* observe(afterMonitor.cursor);
+      const resumed = yield* observe(afterStop.cursor);
       expect(resumed.result?.runId).toBe(reader);
       expect((yield* observe(resumed.cursor)).result).toBeUndefined();
       const recovering = localChildren[1]!;
