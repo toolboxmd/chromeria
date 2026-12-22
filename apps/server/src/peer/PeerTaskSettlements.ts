@@ -63,29 +63,24 @@ export function peerTaskProgress(
 ) {
   const progress = delegatedTaskProgress(records);
   if (progress.state !== "working" || (!progress.onlyAwaitsUserRun && !promotion)) return progress;
-  // Stop can leave an older human message paused across independent requests.
-  // Only work queued for the current request belongs to its completion barrier.
+  // A queued clarification continues the same task. Only a separate sender
+  // can start an independent request while the destination queue is paused.
   const requests = new Set(
     records.messages
-      .filter((m) => m.notification === undefined && m.senderThreadId !== m.threadId)
+      .filter(
+        (m) =>
+          !m.notification &&
+          (m.linkedSender !== undefined ||
+            (m.senderThreadId !== undefined && m.senderThreadId !== m.threadId)),
+      )
       .map((m) => m.id),
   );
-  if (
-    promotion &&
-    progress.resultRun &&
+  const promotingRequest =
+    promotion !== undefined &&
     records.runs.some(
       (run) => run.id === promotion && run.status === "queued" && requests.has(run.userMessageId),
-    )
-  ) {
-    return delegatedTaskProgress({
-      ...records,
-      runs: records.runs.filter(
-        (run) => run.status !== "queued" || !requests.has(run.userMessageId),
-      ),
-    });
-  }
-  if (!progress.onlyAwaitsUserRun) return progress;
-  const latest = records.runs.reduce(
+    );
+  const latestRequest = records.runs.reduce(
     (ordinal, run) =>
       run.startedAt !== null && run.status !== "rolled_back" && requests.has(run.userMessageId)
         ? Math.max(ordinal, run.ordinal)
@@ -94,9 +89,11 @@ export function peerTaskProgress(
   );
   return delegatedTaskProgress({
     ...records,
-    runs: records.runs.filter(
-      (run) => run.status !== "queued" || !run.queueHeld || run.ordinal > latest,
-    ),
+    runs: records.runs.filter((run) => {
+      if (run.status !== "queued") return true;
+      if (promotingRequest && requests.has(run.userMessageId)) return false;
+      return !run.queueHeld || run.ordinal > latestRequest;
+    }),
   });
 }
 

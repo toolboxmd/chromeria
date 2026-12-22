@@ -1673,46 +1673,73 @@ it.live("retains a settled result at the 256-thread observation limit", () =>
   ).pipe(Effect.provide(lifecycleServices)),
 );
 
-it.live("keeps the original result when a follow-up queues during a Monitor update", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const { a, b, parentId, childId, observe } = yield* observedJob("queued-monitor");
-      const original = yield* activate(b, childId);
-      yield* b.threads.dispatch({
-        type: "message.dispatch",
-        threadId: childId,
-        commandId: CommandId.make("queued-monitor"),
-        messageId: MessageId.make("queued-monitor"),
-        text: "New PR comment",
-        attachments: [],
-        notification: {
-          source: { kind: "monitor" },
-          outcome: "updated",
-          summary: "New PR comment",
-        },
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "agent",
-        creationSource: "server",
-      });
-      yield* finishLifecycleRun(b, childId, "original", "completed", "original", original);
-      const monitor = yield* activate(b, childId);
-      const sent = yield* nativeCall(a, parentId, "t3_thread_send", {
-        environmentId: b.environmentId,
-        threadId: childId,
-        message: "Next request",
-        mode: "queue",
-        clientRequestId: "after-monitor",
-      });
-      expect(sent.isError, json(sent.content)).not.toBe(true);
-      yield* finishLifecycleRun(b, childId, "monitor", "completed", "ack", monitor);
-      const next = yield* finishLifecycleRun(b, childId, "next-request");
-      const first = yield* observe(0);
-      expect(first.result?.runId).toBe(original);
-      const second = yield* observe(first.cursor);
-      expect(second.result?.runId).toBe(next);
-      expect((yield* observe(second.cursor)).result).toBeUndefined();
-    }),
-  ).pipe(Effect.provide(lifecycleServices)),
+it.live.each(["clarification", "parent request", "parent request during Monitor"])(
+  "distinguishes queued input before the original settles (%s)",
+  (input) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { a, b, parentId, childId, observe } = yield* observedJob("queued-monitor");
+        const original = yield* activate(b, childId);
+        if (input === "clarification") {
+          yield* b.threads.dispatch({
+            type: "message.dispatch",
+            threadId: childId,
+            commandId: CommandId.make("clarify"),
+            messageId: MessageId.make("clarify"),
+            text: "Include the second project too",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        }
+        let active = original;
+        if (input === "parent request during Monitor") {
+          yield* b.threads.dispatch({
+            type: "message.dispatch",
+            threadId: childId,
+            commandId: CommandId.make("queued-monitor"),
+            messageId: MessageId.make("queued-monitor"),
+            text: "New PR comment",
+            attachments: [],
+            notification: {
+              source: { kind: "monitor" },
+              outcome: "updated",
+              summary: "New PR comment",
+            },
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          yield* finishLifecycleRun(b, childId, "original", "completed", "original", original);
+          active = yield* activate(b, childId);
+        }
+        if (input !== "clarification") {
+          const sent = yield* nativeCall(a, parentId, "t3_thread_send", {
+            environmentId: b.environmentId,
+            threadId: childId,
+            message: "Next request",
+            mode: "queue",
+            clientRequestId: "after-monitor",
+          });
+          expect(sent.isError, json(sent.content)).not.toBe(true);
+        }
+        yield* finishLifecycleRun(b, childId, "before-input", "completed", "ack", active);
+        const next = yield* activate(b, childId);
+        if (input === "clarification") expect((yield* observe(0, false)).result).toBeUndefined();
+        yield* finishLifecycleRun(b, childId, "next-request", "completed", "done", next);
+        const first = yield* observe(0);
+        if (input === "clarification") {
+          expect(first.result?.runId).toBe(next);
+          expect((yield* observe(first.cursor)).result).toBeUndefined();
+          return;
+        }
+        expect(first.result?.runId).toBe(original);
+        const second = yield* observe(first.cursor);
+        expect(second.result?.runId).toBe(next);
+        expect((yield* observe(second.cursor)).result).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(lifecycleServices)),
 );
 
 it.live.each([
