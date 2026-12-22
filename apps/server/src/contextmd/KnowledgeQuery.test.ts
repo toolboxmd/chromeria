@@ -387,12 +387,73 @@ describe("W4 hook snapshots", () => {
     expect(f.q.build(f.q.capture(tool))).toEqual({ query_status: "ok", query: "prompt" });
   });
 
+  it("refreshes a replaced run across the WAL boundary with recursive triggers off", () => {
+    using dir = NodeFS.mkdtempDisposableSync("query-test-");
+    const path = NodePath.join(dir.path, "projection.sqlite");
+    using writer = setup(path);
+    using full = setup();
+    writer.db.exec("PRAGMA journal_mode=WAL; PRAGMA recursive_triggers=OFF");
+    for (const f of [writer, full]) {
+      f.db.exec(`UPDATE ${runs} SET payload_json=json_set(payload_json,'$.ordinal',4);
+        INSERT INTO ${runs} VALUES ('thread','{"id":"old","ordinal":3}');
+        INSERT INTO ${runs}(rowid,thread_id,payload_json)
+          VALUES (31,'thread','{"id":"fresh","ordinal":2,"freshContext":true,"status":"completed"}');
+        INSERT INTO ${attempts} VALUES ('thread','old','old','old','p',null,'completed','{"nativeThreadId":"s"}')`);
+      f.add("history", 1, "user_message", { run: "old", node: "old" });
+      f.add("prompt", 4);
+      f.add("anchor", 9, "command_execution");
+    }
+    prepareKnowledgeQueryIndexes(writer.db);
+    using reader = new NodeSqlite.DatabaseSync(path, { readOnly: true });
+    const hooks = new HookCapture(reader, full.db);
+    const before = hooks.capture(tool);
+    expect(before).toMatchObject({
+      context_boundary_run_ordinal: 2,
+      history: { maxEventSequence: 0 },
+    });
+    expect(hooks.build(before)).toEqual({ query_status: "ok", query: "history\n\nprompt" });
+    for (const f of [writer, full])
+      f.db.exec(`INSERT OR REPLACE INTO ${runs} VALUES ('thread','{"id":"old","ordinal":1}')`);
+    const expected = full.q.build(full.q.capture(tool));
+    expect(expected).toEqual({ query_status: "ok", query: "prompt" });
+    expect(hooks.build(hooks.capture(tool))).toEqual(expected);
+    expect(hooks.build(before)).toEqual({ query_status: "ok", query: "history\n\nprompt" });
+  });
+
+  it("only advances history revisions for packet changes", () => {
+    using f = setup();
+    const { db } = f;
+    f.add("prompt", 1);
+    prepareKnowledgeQueryIndexes(db);
+    const rev = () =>
+      Number(
+        db.prepare("SELECT rev FROM contextmd_history_rev WHERE thread_id='thread'").get()?.rev,
+      );
+    const initial = rev();
+    db.exec(`UPDATE ${runs} SET payload_json=json_set(payload_json,'$.status','completed');
+      UPDATE ${attempts} SET status='completed';
+      UPDATE ${turns} SET payload_json='{"updatedAt":1}';
+      UPDATE ${items} SET ordinal=65,status='pending'`);
+    expect(rev()).toBe(initial);
+    for (const change of [
+      `UPDATE ${runs} SET payload_json=json_set(payload_json,'$.ordinal',4)`,
+      `UPDATE ${attempts} SET provider_turn_id='t'`,
+      `UPDATE ${attempts} SET payload_json='{"nativeThreadId":"other"}'`,
+      `UPDATE ${turns} SET payload_json='{"nativeThreadRef":{"nativeId":"other"}}'`,
+      `UPDATE ${items} SET type='assistant_message'`,
+    ]) {
+      const before = rev();
+      db.exec(change);
+      expect(rev()).toBe(before + 1);
+    }
+  });
+
   it("keeps every WAL capture equivalent to its unindexed snapshot across dirty and emptied buckets", () => {
     using dir = NodeFS.mkdtempDisposableSync("query-test-");
     const path = NodePath.join(dir.path, "projection.sqlite");
     using writer = setup(path);
     using full = setup();
-    writer.db.exec("PRAGMA journal_mode=WAL");
+    writer.db.exec("PRAGMA journal_mode=WAL; PRAGMA recursive_triggers=OFF");
     for (const f of [writer, full]) {
       f.add("prompt", 4);
       f.add("anchor", 99, "command_execution");
@@ -400,16 +461,22 @@ describe("W4 hook snapshots", () => {
     }
     prepareKnowledgeQueryIndexes(writer.db);
     using reader = new NodeSqlite.DatabaseSync(path, { readOnly: true });
-    const q = new KnowledgeQuery(reader, full.db, () => 0);
+    const q = new HookCapture(reader, full.db);
     const snapshots: [ReturnType<typeof q.capture>, ReturnType<typeof q.capture>][] = [];
     for (const change of [
       "",
       `INSERT INTO ${runs}(rowid,thread_id,payload_json) VALUES(64,'thread','{"id":"old","ordinal":1}')`,
       `INSERT INTO ${attempts}(rowid,thread_id,attempt_id,run_id,root_node_id,provider_thread_id,provider_turn_id,status,payload_json)
-        VALUES(64,'thread','old','old','root','p','past','completed','{"nativeThreadId":"s"}')`,
+        VALUES(32,'thread','old','old','root','p','past','completed','{"nativeThreadId":"s"}')`,
       `INSERT INTO ${turns}(rowid,thread_id,provider_turn_id,run_attempt_id,provider_thread_id,node_id,payload_json)
-        VALUES(64,'thread','past','old','p','root','{}')`,
+        VALUES(32,'thread','past','old','p','root','{}')`,
       `INSERT INTO ${items} VALUES ('thread','past','old','root','p','past','user_message','completed',33,
+        '{"text":"history","startedAt":"1970-01-01T00:00:00.001Z"}')`,
+      `INSERT OR REPLACE INTO ${attempts}(rowid,thread_id,attempt_id,run_id,root_node_id,provider_thread_id,provider_turn_id,status,payload_json)
+        VALUES(64,'thread','old','old','new-root','p','past','completed','{"nativeThreadId":"s"}')`,
+      `INSERT OR REPLACE INTO ${turns}(rowid,thread_id,provider_turn_id,run_attempt_id,provider_thread_id,node_id,payload_json)
+        VALUES(64,'thread','past','old','p','new-root','{}')`,
+      `INSERT OR REPLACE INTO ${items} VALUES ('thread','past','old','new-root','p','past','user_message','completed',1,
         '{"text":"history","startedAt":"1970-01-01T00:00:00.001Z"}')`,
       `UPDATE ${runs} SET payload_json='{"id":"old","ordinal":2}' WHERE rowid=64`,
       `UPDATE ${attempts} SET payload_json='{"nativeThreadId":"other"}' WHERE rowid=64`,
@@ -421,6 +488,7 @@ describe("W4 hook snapshots", () => {
       `DELETE FROM ${attempts} WHERE rowid=64`,
       `DELETE FROM ${runs} WHERE rowid=64`,
       `DELETE FROM ${items} WHERE turn_item_id='past'`,
+      `INSERT OR REPLACE INTO ${items} VALUES ('thread','prompt','r','root','p','t','file_change','completed',4,'{}')`,
     ]) {
       writer.db.exec(change);
       full.db.exec(change);
@@ -453,7 +521,10 @@ describe("W4 hook snapshots", () => {
         );
         const owners = new Map(actual.owners);
         for (const [refs, ...key] of actual.history.rows<[string[], ...unknown[]]>("owner"))
-          for (const ref of refs) owners.set(ref, JSON.stringify(key));
+          for (const ref of refs) {
+            expect(owners.has(ref)).toBe(false);
+            owners.set(ref, JSON.stringify(key));
+          }
         expect(owners).toEqual(expected.owners);
         expect(q.build(actual)).toEqual(full.q.build(expected));
       }
@@ -473,16 +544,17 @@ describe("W4 hook snapshots", () => {
     const ids = () => {
       const snap = q.capture(tool);
       if ("query_status" in snap || !snap.history) throw new Error("Missing history");
-      return Array.from(snap.history.rows<[string, number]>("run"), ([id]) => id);
+      return Array.from(snap.history.rows<[string, number]>("run"), ([id]) => id).sort();
     };
-    expect(ids()).toEqual(["r", "old"]);
+    expect(ids()).toEqual(["old", "r"]);
     db.exec(`BEGIN; DELETE FROM ${runs} WHERE run_id='old'`);
     expect(ids()).toEqual(["r"]);
     db.exec(
       `ROLLBACK; UPDATE ${runs} SET payload_json='{"id":"new","ordinal":1}' WHERE run_id='old'`,
     );
-    expect(ids()).toEqual(["r", "new"]);
+    expect(ids()).toEqual(["new", "r"]);
     for (const object of [
+      "INDEX contextmd_owner_bucket",
       "TABLE contextmd_history_rev",
       "TABLE contextmd_history_blocks",
       "TRIGGER contextmd_turn_update",
@@ -490,7 +562,7 @@ describe("W4 hook snapshots", () => {
     ]) {
       db.exec("DROP " + object);
       prepareKnowledgeQueryIndexes(db);
-      expect(ids()).toEqual(["r", "new"]);
+      expect(ids()).toEqual(["new", "r"]);
     }
     expect(q.build(before)).toEqual({ query_status: "ok", query: "prompt" });
   });
@@ -583,27 +655,33 @@ describe("W4 hook snapshots", () => {
 
   if (process.env.CONTEXTMD_QUERY_BENCH)
     it.each([
-      { count: 3000, messages: 3000, boundary: 0, events: 3 },
-      { count: 3000, messages: 100, boundary: 0, events: 3 },
-      { count: 3000, messages: 100, boundary: 0, events: 10 },
-      { count: 1500, messages: 100, boundary: 0, events: 10 },
-      { count: 328, messages: 1968, boundary: 0, events: 3 },
-      { count: 16, messages: 20000, boundary: 0, events: 3 },
-      { count: 16, messages: 20000, boundary: 9, events: 3 },
+      { threads: 31, count: 3000, messages: 3000, boundary: 0, events: 3 },
+      { threads: 1, count: 3000, messages: 3000, boundary: 0, events: 3 },
+      { threads: 1, count: 3000, messages: 100, boundary: 0, events: 3 },
+      { threads: 1, count: 3000, messages: 100, boundary: 0, events: 10 },
+      { threads: 1, count: 1500, messages: 100, boundary: 0, events: 10 },
+      { threads: 1, count: 328, messages: 1968, boundary: 0, events: 3 },
+      { threads: 1, count: 16, messages: 20000, boundary: 0, events: 3 },
+      { threads: 1, count: 16, messages: 20000, boundary: 9, events: 3 },
     ])(
-      "UUID WAL: $count runs, $messages messages, boundary $boundary, $events events",
+      "UUID WAL: $threads threads, $count runs, $messages messages, boundary $boundary, $events events",
       (fixture) => {
-        const { count, messages, boundary, events } = fixture;
+        const { threads, count, messages, boundary, events } = fixture;
         using dir = NodeFS.mkdtempDisposableSync("query-bench-");
         const path = NodePath.join(dir.path, "projection.sqlite");
         using f = setup(path);
         const { db } = f;
         expect(db.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode).toBe("wal");
         db.exec(`BEGIN; DELETE FROM ${attempts}; DELETE FROM ${runs}; DELETE FROM ${turns}`);
-        const threadId = ThreadId.make(NodeCrypto.randomUUID());
+        const makeThread = () => ({
+          threadId: ThreadId.make(NodeCrypto.randomUUID()),
+          session: NodeCrypto.randomUUID(),
+          ordinal: 0,
+        });
+        const target = makeThread();
+        const others = Array.from({ length: threads - 1 }, makeThread);
         const driver = ProviderDriverKind.make("codex");
-        const session = NodeCrypto.randomUUID();
-        const request = { ...tool, session };
+        const request = { ...tool, session: target.session };
         const run = db.prepare(`INSERT INTO ${runs} VALUES (?,?)`);
         const attempt = db.prepare(`INSERT INTO ${attempts} VALUES (?,?,?,?,?,?,?,?)`);
         const turn = db.prepare(`INSERT INTO ${turns} VALUES (?,?,?,?,?,?)`);
@@ -613,8 +691,13 @@ describe("W4 hook snapshots", () => {
         const scheduled = distributed ? 15 : 0;
         const text = "x".repeat(distributed ? 4096 : 32);
         const startedAt = DateTime.formatIso(DateTime.makeUnsafe(1));
-        let ordinal = 0;
-        function identity(i: number, nativeThreadId: string, active = false, attemptOrdinal = 1) {
+        function identity(
+          i: number,
+          nativeThreadId: string,
+          active = false,
+          attemptOrdinal = 1,
+          threadId = target.threadId,
+        ) {
           const runId = derive.run({ threadId, ordinal: i });
           const id = derive.runAttempt({ runId, attemptOrdinal });
           const node =
@@ -644,11 +727,14 @@ describe("W4 hook snapshots", () => {
           );
           return { runId, id, node, provider, t, status };
         }
-        function addRun(i: number, n: number, side = false, active = false) {
+        function addRun(i: number, n: number, side = false, active = false, thread = target) {
+          const { threadId, session } = thread;
           const { runId, id, node, provider, t, status } = identity(
             i,
             side ? NodeCrypto.randomUUID() : session,
             active,
+            1,
+            threadId,
           );
           const messageId = MessageId.make(NodeCrypto.randomUUID());
           const ref = derive.userTurnItem({ messageId });
@@ -673,7 +759,7 @@ describe("W4 hook snapshots", () => {
               provider,
               j ? t : null,
               j ? "assistant_message" : "user_message",
-              ++ordinal,
+              ++thread.ordinal,
               JSON.stringify({
                 text,
                 startedAt,
@@ -686,7 +772,8 @@ describe("W4 hook snapshots", () => {
         }
         for (let i = 1; i <= history; i++) {
           const end = Math.floor(((distributed ? messages : messages - 1) * i) / history);
-          addRun(i, end - ordinal);
+          for (const other of others) addRun(i, 1, false, false, other);
+          addRun(i, end - target.ordinal);
         }
         for (let i = 1; i <= scheduled; i++) addRun(history + i, 1, true);
         const last = history + scheduled + 1;
@@ -699,14 +786,14 @@ describe("W4 hook snapshots", () => {
             nativeItemId: NodeCrypto.randomUUID(),
           });
           item.run(
-            threadId,
+            target.threadId,
             ref,
             runId,
             node,
             provider,
             t,
             "command_execution",
-            ++ordinal,
+            ++target.ordinal,
             JSON.stringify({ startedAt, output, nativeItemRef: { nativeId: tool.toolUseId } }),
           );
           return ref;
@@ -715,17 +802,25 @@ describe("W4 hook snapshots", () => {
           const foreign = identity(last, NodeCrypto.randomUUID(), false, i + 1);
           command(foreign, "x".repeat(65536));
         }
+        for (const other of others) addRun(last, 1, false, false, other);
         const active = addRun(last, 1, false, true);
         const anchor = command(active, "");
-        const eventCount = events * (last + scheduled);
+        const eventCount = events * (last + scheduled) * threads;
         for (let i = 0; i < events; i++) {
           db.prepare(`INSERT INTO orchestration_events
-          SELECT NULL,'thread',thread_id,?,json_set(payload_json,'$.id',attempt_id) FROM ${attempts}`).run(
+          SELECT NULL,'thread',thread_id,?,json_set(payload_json,'$.id',attempt_id) FROM ${attempts} ORDER BY rowid`).run(
             i === 0 ? "run-attempt.created" : "run-attempt.updated",
           );
         }
         db.exec("COMMIT");
         prepareKnowledgeQueryIndexes(db);
+        if (threads > 1) {
+          expect(
+            db
+              .prepare("SELECT count(*) n FROM contextmd_history_blocks WHERE thread_id=?")
+              .get(target.threadId)?.n,
+          ).toBeLessThanOrEqual(512);
+        }
         using index = new NodeSqlite.DatabaseSync(":memory:");
         initClearFloors(index);
         const mutate = db.prepare(`UPDATE ${items} SET provider_turn_id=? WHERE turn_item_id=?`);
@@ -741,7 +836,7 @@ describe("W4 hook snapshots", () => {
               cutoff_source: "tool_item",
               context_boundary_run_ordinal: boundary,
               history: { maxEventSequence: eventCount },
-              c: { ref: anchor, ordinal },
+              c: { ref: anchor, ordinal: target.ordinal },
             });
             return duration;
           };
@@ -752,7 +847,7 @@ describe("W4 hook snapshots", () => {
           );
           // oxlint-disable-next-line effecttsgo/global-console -- Opt-in benchmark reports timings, not payloads.
           console.info({ ...fixture, series, coldMs, p50Ms: samples[499], p99Ms: samples[989] });
-          expect(samples[989]).toBeLessThanOrEqual(1);
+          expect(samples[989]).toBeLessThanOrEqual(threads > 1 ? 0.5 : 1);
         }
       },
     );

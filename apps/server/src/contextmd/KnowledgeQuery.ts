@@ -139,7 +139,6 @@ function statement(db: NodeSqlite.DatabaseSync, sql: string) {
 const fresh = "json_valid(payload_json) AND json_extract(payload_json,'$.freshContext') = 1";
 
 const messageTypes = "type IN ('user_message','assistant_message')";
-const ownerColumns = "run_id,node_id,provider_thread_id,provider_turn_id";
 const toolId = "json_extract(payload_json,'$.nativeItemRef.nativeId')";
 // Preserve the difference between an explicitly untimed anchor and malformed timestamps.
 const itemTime = `CASE WHEN json_valid(payload_json) THEN
@@ -153,85 +152,118 @@ const boundaryColumns = `json_extract(payload_json,'$.status') status,
 const prompt = `type='user_message' AND json_valid(payload_json)
   AND json_extract(payload_json,'$.inputIntent') IN ('turn_start','queued_turn')`;
 const scheduled = "json_extract(payload_json,'$.scheduledTaskId') IS NOT NULL";
-const packedAttempt = `json_array(attempt_id,run_id,root_node_id,provider_thread_id,provider_turn_id,
-  json_extract(payload_json,'$.nativeThreadId'))`;
-const packedTurn = `json_array(provider_turn_id,run_attempt_id,node_id,provider_thread_id,
-  json_extract(payload_json,'$.nativeThreadRef.nativeId'))`;
 const attemptEvents = `aggregate_kind='thread' AND ${changes} AND json_valid(payload_json)`;
 
-// Keep each projection write bounded to a 32-row range. Owners still use
-// ordinal ranges so the covering index groups repeated owner keys without bodies.
 const historySources = [
-  { kind: "run", table: projection + "runs", packet: "json_array(run_id,ordinal)" },
-  { kind: "attempt", table: attempts, packet: packedAttempt },
-  { kind: "turn", table: projection + "provider_turns", packet: packedTurn },
+  { kind: "run", table: projection + "runs", id: "run_id", fields: ["ordinal"] },
+  {
+    kind: "attempt",
+    table: attempts,
+    id: "attempt_id",
+    fields: ["run_id", "root_node_id", "provider_thread_id", "provider_turn_id"],
+    session: "$.nativeThreadId",
+  },
+  {
+    kind: "turn",
+    table: projection + "provider_turns",
+    id: "provider_turn_id",
+    fields: ["run_attempt_id", "node_id", "provider_thread_id"],
+    session: "$.nativeThreadRef.nativeId",
+  },
   {
     kind: "owner",
     table: items,
-    packet: `json_array(json_group_array(turn_item_id),${ownerColumns})`,
+    id: "turn_item_id",
+    fields: ["run_id", "node_id", "provider_thread_id", "provider_turn_id"],
   },
 ] as const;
 type Source = (typeof historySources)[number];
 
+// Decimal suffix weights spread sequential IDs as well as UUIDs. A stable key survives
+// VACUUM and same-thread REPLACE even when SQLite skips the implicit DELETE trigger.
+// ProjectionStore.ts uses ON CONFLICT DO UPDATE, not cross-PK REPLACE on secondary keys.
+function historyBucket(id: string) {
+  return `(coalesce(length(${id})*31 + unicode(substr(${id},1,1))*7
+    + unicode(substr(${id},max(1,length(${id})/2),1))*13
+    + unicode(substr(${id},-1,1))
+    + coalesce(unicode(substr(${id},-2,1)),0)*10
+    + coalesce(unicode(substr(${id},-3,1)),0)*100
+    + coalesce(unicode(substr(${id},-4,1)),0)*1000,0) & 127)`;
+}
+
+function historyFields(source: Source, prefix = "") {
+  const fields = source.fields.map((column) => prefix + column);
+  if ("session" in source) fields.push(`json_extract(${prefix}payload_json,'${source.session}')`);
+  return fields.join(",");
+}
+
+function historyPacket(source: Source) {
+  const key = source.kind === "owner" ? `json_group_array(${source.id})` : source.id;
+  return `json_array(${key},${historyFields(source)})`;
+}
+
 function blockRows(source: Source, range = "") {
-  const { table, kind, packet } = source;
+  const { table, kind, id } = source;
   const owner = kind === "owner";
-  const key = owner ? "ordinal" : "rowid";
-  return `SELECT thread_id,${key} >> 5 bucket,${packet} packet FROM ${table}
-    ${owner ? "INDEXED BY contextmd_message_range" : "NOT INDEXED"}
+  const bucket = historyBucket(id);
+  const group = range ? "" : `thread_id,${bucket},`;
+  return `SELECT thread_id,${bucket} bucket,${historyPacket(source)} packet
+    FROM ${table} INDEXED BY contextmd_${kind}_bucket
     WHERE ${owner ? messageTypes : "1"} ${range}
-    ${owner ? `GROUP BY thread_id,ordinal >> 5,${ownerColumns}` : ""}`;
+    ${owner ? `GROUP BY ${group}${historyFields(source)}` : ""}`;
 }
 
 function historyTriggers(source: Source) {
-  const { table, kind } = source;
+  const { table, kind, id } = source;
   const owner = kind === "owner";
-  const key = owner ? "ordinal" : "rowid";
   const refresh = (row: "new" | "old") => {
     const thread = row + ".thread_id";
-    const position = row + "." + key;
-    const rows = blockRows(
-      source,
-      `AND thread_id=${thread} AND ${key} BETWEEN (${position} & ~31) AND (${position} | 31)`,
-    );
+    const bucket = historyBucket(row + "." + id);
+    const rows = blockRows(source, `AND thread_id=${thread} AND ${historyBucket(id)}=${bucket}`);
     // An empty bucket is a tombstone: a reader can be many commits behind.
     return `INSERT INTO contextmd_history_rev VALUES (${thread},1)
         ON CONFLICT(thread_id) DO UPDATE SET rev=rev+1;
       INSERT INTO contextmd_history_blocks VALUES (
-        ${thread},'${kind}',${position} >> 5,
+        ${thread},'${kind}',${bucket},
         (SELECT rev FROM contextmd_history_rev WHERE thread_id=${thread}),
         (SELECT coalesce(group_concat(packet),'') FROM (${rows})))
         ON CONFLICT(thread_id,kind,bucket) DO UPDATE SET rev=excluded.rev,payload=excluded.payload;`;
   };
   const relevant = (row: string) => (owner ? row + "." + messageTypes : "1");
-  const changed = owner
-    ? `(old.type,old.turn_item_id,old.run_id,old.node_id,old.provider_thread_id,old.provider_turn_id)
-    IS NOT (new.type,new.turn_item_id,new.run_id,new.node_id,new.provider_thread_id,new.provider_turn_id)`
-    : "1";
-  const moved = `(old.thread_id,old.${key} >> 5) IS NOT (new.thread_id,new.${key} >> 5)`;
+  const packet = (row: string) =>
+    `(${row}.thread_id,${row}.${id},${owner ? row + ".type," : ""}${historyFields(source, row + ".")})`;
+  const changed = `${packet("old")} IS NOT ${packet("new")}`;
+  const moved = `old.thread_id IS NOT new.thread_id OR (old.${id} IS NOT new.${id}
+    AND ${historyBucket("old." + id)} IS NOT ${historyBucket("new." + id)})`;
   const trigger = (name: string, operation: string, when: string, row: "new" | "old") => ({
     name: `contextmd_${kind}_${name}`,
     table,
     sql: `AFTER ${operation} ON ${table} WHEN ${when} BEGIN ${refresh(row)} END;`,
   });
   return [
-    trigger("insert", "INSERT", relevant("new"), "new"),
+    // REPLACE can also turn a message into a non-message without firing DELETE.
+    trigger("insert", "INSERT", "1", "new"),
     trigger("delete", "DELETE", relevant("old"), "old"),
-    trigger("move", "UPDATE", `${moved} AND ${relevant("old")}`, "old"),
-    trigger(
-      "update",
-      "UPDATE",
-      `(${relevant("old")} OR ${relevant("new")}) AND (${moved} OR ${changed})`,
-      "new",
-    ),
+    trigger("move", "UPDATE", `${relevant("old")} AND (${moved})`, "old"),
+    trigger("update", "UPDATE", `(${relevant("old")} OR ${relevant("new")}) AND ${changed}`, "new"),
   ];
 }
 const triggers = historySources.flatMap(historyTriggers);
 const historySchema = `SELECT count(*) FROM sqlite_schema WHERE
   (type='table' AND name IN ('contextmd_history_blocks','contextmd_history_rev'))
   OR (type='index' AND name='contextmd_history_dirty' AND tbl_name='contextmd_history_blocks')
+  OR (type='index' AND (name,tbl_name) IN (${historySources.map(({ kind, table }) => `('contextmd_${kind}_bucket','${table}')`).join(",")}))
   OR (type='trigger' AND (name,tbl_name) IN (${triggers.map(({ name, table }) => `('${name}','${table}')`).join(",")}))
-  HAVING count(*)=${triggers.length + 3}`;
+  HAVING count(*)=${triggers.length + historySources.length + 3}`;
+
+function historyIndex(source: Source) {
+  // Index the complete packet so json_array never has to fetch payload_json for its subtype.
+  const owner = source.kind === "owner";
+  const covering = owner ? `${historyFields(source)},${source.id}` : historyPacket(source);
+  return `CREATE INDEX IF NOT EXISTS contextmd_${source.kind}_bucket
+    ON ${source.table}(thread_id,${historyBucket(source.id)},${covering})
+    ${owner ? "WHERE " + messageTypes : ""};`;
+}
 
 function prepareHistoryBlocks(db: NodeSqlite.DatabaseSync) {
   db.exec("SAVEPOINT contextmd_history");
@@ -239,6 +271,7 @@ function prepareHistoryBlocks(db: NodeSqlite.DatabaseSync) {
     if (db.prepare(historySchema).get()) return;
     db.exec(`
       ${triggers.map(({ name }) => `DROP TRIGGER IF EXISTS ${name};`).join("")}
+      DROP INDEX IF EXISTS contextmd_message_range;
       DROP TABLE IF EXISTS contextmd_owner_blocks;
       DROP TABLE IF EXISTS contextmd_history_blocks;
       DROP TABLE IF EXISTS contextmd_history_rev;
@@ -251,7 +284,8 @@ function prepareHistoryBlocks(db: NodeSqlite.DatabaseSync) {
       ) WITHOUT ROWID;
       ${historySources
         .map(
-          (source) => `INSERT INTO contextmd_history_blocks
+          (source) => `${historyIndex(source)}
+        INSERT INTO contextmd_history_blocks
         SELECT thread_id,'${source.kind}',bucket,1,group_concat(packet)
         FROM (${blockRows(source)}) GROUP BY thread_id,bucket;`,
         )
@@ -274,8 +308,6 @@ export function prepareKnowledgeQueryIndexes(db: NodeSqlite.DatabaseSync) {
     CREATE INDEX IF NOT EXISTS contextmd_tool_anchor ON ${items}(
       thread_id,${toolId},${registrationColumns}) WHERE ${tools} AND json_valid(payload_json);
     CREATE INDEX IF NOT EXISTS contextmd_arrival ON ${items}(thread_id,${registrationColumns});
-    CREATE INDEX IF NOT EXISTS contextmd_message_range ON ${items}(
-      thread_id,ordinal,${ownerColumns},turn_item_id) WHERE ${messageTypes};
     CREATE INDEX IF NOT EXISTS contextmd_attempt_native ON orchestration_events(
       stream_id,json_extract(payload_json,'$.id'),json_extract(payload_json,'$.nativeThreadId'))
       WHERE aggregate_kind='thread' AND ${changes} AND json_valid(payload_json);
@@ -677,8 +709,8 @@ function hasRegistrationIndexes(db: NodeSqlite.DatabaseSync) {
     `SELECT count(*) FROM sqlite_schema WHERE name IN (
     'contextmd_attempt_native','contextmd_tool_anchor','contextmd_root_owner','idx_orch_events_stream_sequence','contextmd_turn_attempt',
     'contextmd_run_start','contextmd_start_id','contextmd_boundary','orchestration_v2_projection_run_attempts_native_idx',
-    'contextmd_arrival','contextmd_message_range','contextmd_attempt_owner','contextmd_turn_owner'
-  ) HAVING count(*)=13 AND EXISTS (${historySchema})`,
+    'contextmd_arrival','contextmd_attempt_owner','contextmd_turn_owner'
+  ) HAVING count(*)=12 AND EXISTS (${historySchema})`,
   ).get();
   if (indexed && reading.has(db)) indexedSchema.set(db, schema);
   return indexed;
