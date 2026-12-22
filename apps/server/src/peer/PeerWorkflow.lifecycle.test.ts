@@ -1664,6 +1664,7 @@ it.live.each([
   "older source during follow-up",
   "declined restart before follow-up",
   "older source during recovery",
+  "request after original Stop",
   "repeated Stop",
 ])("destination Stop preserves interruption order on queue resume (%s)", (turn) =>
   Effect.scoped(
@@ -1798,7 +1799,7 @@ it.live.each([
       if (followUp)
         expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
       else expect(stopped.result).toBeUndefined();
-      if (turn === "follow-up") {
+      if (turn === "follow-up" || turn === "request after original Stop") {
         const send = Effect.fnUntraced(function* (message: string) {
           const sent = yield* nativeCall(a, parentId, "t3_thread_send", {
             environmentId: b.environmentId,
@@ -1810,15 +1811,18 @@ it.live.each([
           return yield* finishLifecycleRun(b, childId, message);
         });
         const first = yield* send("request-A");
-        const immediate = yield* observe(stopped.cursor, true);
-        expect(immediate.result?.runId).toBe(first);
+        const immediate = yield* observe(stopped.cursor, followUp);
+        if (followUp) expect(immediate.result?.runId).toBe(first);
+        else expect(immediate.result).toBeUndefined();
         const second = yield* send("request-B");
-        expect((yield* observe(immediate.cursor, true)).result?.runId).toBe(second);
+        const nextRead = yield* observe(immediate.cursor, followUp);
+        if (followUp) expect(nextRead.result?.runId).toBe(second);
+        else expect(nextRead.result).toBeUndefined();
         yield* resume(heldRun.id, "held");
         const human = yield* finishLifecycleRun(b, childId, "human-done");
         let after = stopped.cursor;
-        for (const expected of [first, second, human]) {
-          const read = yield* observe(after, true);
+        for (const expected of [...(followUp ? [] : [stoppedRun]), first, second, human]) {
+          const read = yield* observe(after, expected !== stoppedRun);
           expect(read.result?.runId).toBe(expected);
           after = read.cursor;
         }

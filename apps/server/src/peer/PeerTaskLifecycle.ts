@@ -483,7 +483,10 @@ const make = Effect.gen(function* () {
                   .filter((message) => message.notification?.source.kind === "monitor")
                   .map((message) => message.runId),
               );
-              const progress = peerTaskProgress(child);
+              const progress =
+                operation.type === "observe" && operation.hasOriginalResult === false
+                  ? delegatedTaskProgress(child)
+                  : peerTaskProgress(child);
               const skipped = new Set<string>();
               const recovering = new Set<string>();
               let recoveryWaiting = false;
@@ -905,16 +908,32 @@ const make = Effect.gen(function* () {
                   recovering.has(run.id)
                 )
                   break;
+                const interruptedByStop = stoppedByRequest(run);
+                // Only the source knows what it received before an upgrade or compaction.
+                const followUp =
+                  operation.hasOriginalResult ??
+                  (row.legacy ? run.ordinal > 1 : row.has_settlement);
+                // A later request can settle independently while the original Stop still
+                // waits for a paused human message. Its receipt cannot release that Stop.
+                if (
+                  interruptedByStop &&
+                  !row.settled &&
+                  (!followUp || run.ordinal === 1) &&
+                  delegatedTaskProgress({
+                    ...child,
+                    runs: child.runs.filter(
+                      (r) =>
+                        r.id === run.id ||
+                        (r.ordinal > run.ordinal && r.queueHeld && r.status === "queued"),
+                    ),
+                  }).onlyAwaitsUserRun
+                )
+                  break;
                 // A later receipt closes preceding work even if a new turn is already active.
                 const closed =
                   snapshot.workState === "result_available" ||
                   (row.settled_through !== null && row.sequence <= row.settled_through);
-                const interruptedByStop = stoppedByRequest(run);
                 if (!closed) {
-                  // Only the source knows what it received before an upgrade or compaction.
-                  const followUp =
-                    operation.hasOriginalResult ??
-                    (row.legacy ? run.ordinal > 1 : row.has_settlement);
                   if (!followUp) break;
                   // A late provider update can replace a stopped follow-up's interrupted status.
                   if (!interruptedByStop && !stoppedFollowUp) {
