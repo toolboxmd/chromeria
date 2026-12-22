@@ -65,7 +65,6 @@ export function peerTaskProgress(
   if (
     promotion &&
     progress.resultRun &&
-    progress.resultRun.status !== "interrupted" &&
     records.runs.some(
       (run) => run.id === promotion && run.status === "queued" && requests.has(run.userMessageId),
     )
@@ -124,6 +123,14 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
       if (progress.state !== "result_available" || !progress.resultRun) return;
       const run = progress.resultRun;
       if (restartCutView(run, runs)?.state === "continuation_pending") return;
+      if (id === root && promotion && run.status === "interrupted") {
+        // A provider hook can interrupt a settled request without a user Stop.
+        const { turnItems } = yield* projections.getThreadRecords(id, ["turnItems"], {
+          turnItemTypes: ["run_interrupt_request"],
+          turnItemRunIds: [run.id],
+        });
+        if (turnItems.length > 0) return;
+      }
       if (run.status === "failed" || run.status === "interrupted") {
         const recovery = yield* readRecoveryState(run.id).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),

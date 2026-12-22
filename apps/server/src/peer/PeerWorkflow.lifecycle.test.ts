@@ -2071,22 +2071,33 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       expect(afterMonitor.result?.runId).toBe(second);
       expect((yield* observe(afterMonitor.cursor)).result).toBeUndefined();
 
-      yield* startDirectWork(b, childId, "before-queued");
-      const preceding = yield* activate(b, childId);
-      const queuedSend = yield* nativeCall(a, parentId, "t3_thread_send", {
-        environmentId: b.environmentId,
-        threadId: childId,
-        message: "Queued request",
-        mode: "queue",
-        clientRequestId: "queued-request",
-      });
-      expect(queuedSend.isError, json(queuedSend.content)).not.toBe(true);
-      yield* finishLifecycleRun(b, childId, "preceding", "completed", "preceding", preceding);
-      const queuedResult = yield* finishLifecycleRun(b, childId, "queued-result");
-      const beforeQueue = yield* observe(afterMonitor.cursor);
-      expect(beforeQueue.result?.runId).toBe(preceding);
-      const afterQueue = yield* observe(beforeQueue.cursor);
-      expect(afterQueue.result?.runId).toBe(queuedResult);
+      let queueCursor = afterMonitor.cursor;
+      for (const status of ["completed", "interrupted"] as const) {
+        yield* startDirectWork(b, childId, `before-queued-${status}`);
+        const preceding = yield* activate(b, childId);
+        const queuedSend = yield* nativeCall(a, parentId, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: childId,
+          message: "Queued request",
+          mode: "queue",
+          clientRequestId: `queued-request-${status}`,
+        });
+        expect(queuedSend.isError, json(queuedSend.content)).not.toBe(true);
+        yield* finishLifecycleRun(
+          b,
+          childId,
+          `preceding-${status}`,
+          status,
+          "preceding",
+          preceding,
+        );
+        const queuedResult = yield* finishLifecycleRun(b, childId, `queued-result-${status}`);
+        const beforeQueue = yield* observe(queueCursor);
+        expect(beforeQueue.result?.runId).toBe(preceding);
+        const afterQueue = yield* observe(beforeQueue.cursor);
+        expect(afterQueue.result?.runId).toBe(queuedResult);
+        queueCursor = afterQueue.cursor;
+      }
 
       yield* startDirectWork(b, childId, "before-self");
       const self = yield* activate(b, childId);
@@ -2099,7 +2110,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       expect(queuedSelf.isError, json(queuedSelf.content)).not.toBe(true);
       yield* finishLifecycleRun(b, childId, "self-partial", "completed", "partial", self);
       const continued = yield* finishLifecycleRun(b, childId, "self-done");
-      const afterSelf = yield* observe(afterQueue.cursor);
+      const afterSelf = yield* observe(queueCursor);
       expect(afterSelf.result?.runId).toBe(continued);
 
       // A completed remote grandchild can be working again while its original result stays put.
