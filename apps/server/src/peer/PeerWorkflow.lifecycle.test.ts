@@ -1461,6 +1461,58 @@ it.live.each(["child", "grandchild"])(
     ).pipe(Effect.provide(lifecycleServices)),
 );
 
+it.live.each(["original", "follow-up"])(
+  "destination Stop preserves the interrupted %s when a held message resumes",
+  (turn) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { b, childId, observe } = yield* observedJob("destination-stop");
+        let cursor = 0;
+        if (turn === "follow-up") {
+          yield* finishLifecycleRun(b, childId, "first");
+          cursor = (yield* observe(0)).cursor;
+          yield* startDirectWork(b, childId, "direct-stop");
+        }
+        const stoppedRun = yield* activate(b, childId);
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          threadId: childId,
+          commandId: CommandId.make("held"),
+          messageId: MessageId.make("held"),
+          text: "Next",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* b.threads.dispatch({
+          type: "thread.stop",
+          threadId: childId,
+          commandId: CommandId.make("stop-here"),
+        });
+        yield* drainStops(b);
+        const stopped = yield* observe(cursor);
+        if (turn === "original") expect(stopped.result).toBeUndefined();
+        else expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
+        const heldRun = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+        expect(heldRun.queueHeld).toBe(true);
+        yield* b.threads.dispatch({
+          type: "queued-run.start",
+          runId: heldRun.id,
+          threadId: childId,
+          commandId: CommandId.make("resume-here"),
+        });
+        const next = yield* finishLifecycleRun(b, childId, "resumed-here");
+        const delayed = yield* observe(cursor);
+        expect(delayed.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
+        const afterStop = yield* observe(delayed.cursor);
+        expect(afterStop.result?.runId).toBe(next);
+
+        expect((yield* observe(afterStop.cursor)).result).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(lifecycleServices)),
+);
+
 it.live("returns only the settled run for nested remote work and its follow-up", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1672,40 +1724,6 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       expect(afterMonitor.result?.runId).toBe(second);
       expect((yield* observe(afterMonitor.cursor)).result).toBeUndefined();
 
-      yield* startDirectWork(b, childId, "direct-stop");
-      const stoppedRun = yield* activate(b, childId);
-      yield* b.threads.dispatch({
-        type: "message.dispatch",
-        threadId: childId,
-        commandId: CommandId.make("held"),
-        messageId: MessageId.make("held"),
-        text: "Next",
-        attachments: [],
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "user",
-        creationSource: "web",
-      });
-      yield* b.threads.dispatch({
-        type: "thread.stop",
-        threadId: childId,
-        commandId: CommandId.make("stop-here"),
-      });
-      yield* drainStops(b);
-      const stopped = yield* observe(afterMonitor.cursor);
-      expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
-      const heldRun = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
-      expect(heldRun.queueHeld).toBe(true);
-      yield* b.threads.dispatch({
-        type: "queued-run.start",
-        runId: heldRun.id,
-        threadId: childId,
-        commandId: CommandId.make("resume-here"),
-      });
-      const next = yield* finishLifecycleRun(b, childId, "resumed-here");
-      expect((yield* observe(afterMonitor.cursor)).result?.runId).toBe(stoppedRun);
-      const afterStop = yield* observe(stopped.cursor);
-      expect(afterStop.result?.runId).toBe(next);
-
       yield* startDirectWork(b, childId, "before-queued");
       const preceding = yield* activate(b, childId);
       const queuedSend = yield* nativeCall(a, parentId, "t3_thread_send", {
@@ -1718,7 +1736,7 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       expect(queuedSend.isError, json(queuedSend.content)).not.toBe(true);
       yield* finishLifecycleRun(b, childId, "preceding", "completed", "preceding", preceding);
       const queuedResult = yield* finishLifecycleRun(b, childId, "queued-result");
-      const beforeQueue = yield* observe(afterStop.cursor);
+      const beforeQueue = yield* observe(afterMonitor.cursor);
       expect(beforeQueue.result?.runId).toBe(preceding);
       const afterQueue = yield* observe(beforeQueue.cursor);
       expect(afterQueue.result?.runId).toBe(queuedResult);

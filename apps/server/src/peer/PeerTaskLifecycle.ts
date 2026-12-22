@@ -836,14 +836,14 @@ const make = Effect.gen(function* () {
                       turnItemTypes: ["run_interrupt_request"],
                       turnItemRunIds: interrupted,
                     })).turnItems;
-              const stoppedFollowUp = (run: OrchestrationV2Run) =>
-                run.ordinal > 1 &&
+              const publishableStop = (run: OrchestrationV2Run) =>
+                (run.ordinal > 1 || snapshot.workState === "result_available") &&
                 run.status === "interrupted" &&
                 interrupts.some((item) => item.runId === run.id);
               const predecessors = new Set(child.runs.map((run) => run.restartContinuationOfRunId));
               let canPublishLatest =
                 snapshot.workState === "result_available" ||
-                (resultRun !== undefined && stoppedFollowUp(resultRun));
+                (resultRun !== undefined && publishableStop(resultRun));
               let cursor = operation.after;
               let result: PeerTaskResult | undefined;
               for (const row of rows) {
@@ -881,7 +881,7 @@ const make = Effect.gen(function* () {
                   break;
                 // Until settlement a rollback can still make an earlier run the result.
                 // Stop disposes the wake but records its target while descendants wind down.
-                if (!settledBeforeNextRun.has(run.id) && !stoppedFollowUp(run)) {
+                if (!settledBeforeNextRun.has(run.id) && !publishableStop(run)) {
                   if (!canPublishLatest) {
                     if (snapshot.stopExecution === undefined || resultRun === undefined) break;
                     const stopped = yield* sql`SELECT 1 FROM orchestration_events
