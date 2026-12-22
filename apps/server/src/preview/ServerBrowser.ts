@@ -125,6 +125,7 @@ import * as DesktopBrowserChannel from "./DesktopBrowserChannel.ts";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
 import * as PreviewManager from "./Manager.ts";
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
+import type { PreviewFrameDelivery } from "./PreviewFrameWindow.ts";
 import * as PreviewBrowser from "./PreviewBrowser.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import { ServerCookieMirrorProfiles } from "./ServerCookieMirrorProfiles.ts";
@@ -198,9 +199,13 @@ const encodeSavedProfiles = Schema.encodeSync(SavedProfilesJson);
 // 30 fps however many unacked frames the host allows (headless Chromium three, desktop one).
 const SCREENCAST_ACK_INTERVAL_MS = 33;
 const SCREENCAST_SETTLE_MS = 200;
-const SCREENCAST_MOTION_FRAMES = 4;
-const SCREENCAST_MOTION_WINDOW_MS = 300;
 const SCREENCAST_MOTION_QUALITY = 50;
+const SCREENCAST_DOWNSCALE_THRESHOLD_MS = 175;
+const SCREENCAST_RECOVER_THRESHOLD_MS = 100;
+const SCREENCAST_DOWNSCALE_STREAK = 3;
+const SCREENCAST_RECOVER_STREAK = 5;
+const SCREENCAST_DOWNSCALE_MIN_DWELL_MS = 2_000;
+const SCREENCAST_FULL_FRAME_WINDOW = 7;
 const HOST_RECONNECT_DELAY = "1 second";
 const DESKTOP_ATTACH_TIMEOUT = "10 seconds";
 // A viewer still is best-effort; a capture Chromium never answers must not hold the capture lock.
@@ -385,6 +390,10 @@ export interface ServerBrowserViewer {
   readonly setPaused: (paused: boolean) => Effect.Effect<void>;
   /** Changes the frame size cap without detaching, so control stays with this viewer. */
   readonly setFrameCap: (maxWidth: number, maxHeight: number) => Effect.Effect<void>;
+  /** Reports a clean single-frame delivery sample, or null for an unprobed/stale frame. */
+  readonly reportDelivery?: (sample: PreviewFrameDelivery | null) => void;
+  /** Whether the viewer is currently downscaled and needs fresh single-frame probes to recover. */
+  readonly isDownscaled?: () => boolean;
 }
 
 export type ProfileReporter = (input: PreviewReportProfilesInput) => Effect.Effect<void>;
@@ -495,7 +504,6 @@ interface ViewerState {
   readonly pause: () => Promise<void>;
   readonly resume: () => Promise<void>;
   paused: boolean;
-  scrolledAt: number;
   /** Set once the viewer starts detaching; it can no longer receive a human claim. */
   leaving: boolean;
 
@@ -5540,7 +5548,6 @@ const make = Effect.gen(function* () {
         return;
       }
       case "wheel":
-        viewer.scrolledAt = Date.now();
         // The offered options sit where the select was; a scroll moves it away from them.
         withdrawSelectMenu(viewer);
         await session.send("Input.dispatchMouseEvent", {
@@ -5767,7 +5774,20 @@ const make = Effect.gen(function* () {
     };
     let mayHaveDropped = false;
     let motion = false;
-    const recentFrames: Array<number> = [];
+    let slowStreak = 0;
+    let fastStreak = 0;
+    let downscaledAt = 0;
+    const fullFrameSamples: Array<number> = [];
+    const recordFullFrameBytes = (bytes: number) => {
+      if (bytes <= 0) return;
+      fullFrameSamples.push(bytes);
+      if (fullFrameSamples.length > SCREENCAST_FULL_FRAME_WINDOW) fullFrameSamples.shift();
+    };
+    const medianFullFrameBytes = () => {
+      if (fullFrameSamples.length === 0) return null;
+      const sorted = [...fullFrameSamples].sort((a, b) => a - b);
+      return sorted[Math.floor(sorted.length / 2)]!;
+    };
     let lastFrameData: Buffer | null = null;
     const isDuplicateFrame = (data: Buffer) =>
       data.byteLength > 0 && lastFrameData !== null && data.equals(lastFrameData);
@@ -5819,11 +5839,17 @@ const make = Effect.gen(function* () {
       if (settleTimer !== null) clearTimeout(settleTimer);
       settleTimer = setTimeout(() => {
         settleTimer = null;
-        if (viewerClosed || streamPaused || (!motion && !mayHaveDropped)) return;
+        if (viewerClosed || streamPaused) return;
+        if (framesInFlight > 0) {
+          scheduleSettle();
+          return;
+        }
+        slowStreak = 0;
+        fastStreak = 0;
+        if (!motion && !mayHaveDropped) return;
         mayHaveDropped = false;
         if (motion) {
           motion = false;
-          recentFrames.length = 0;
           restartScreencast(1);
         }
         void pushStill(true);
@@ -5865,7 +5891,12 @@ const make = Effect.gen(function* () {
         }
         return;
       }
-      if (pushFrame(Buffer.from(data, "base64"), Effect.void) === "dropped" && !crispRecovery) {
+      const buffer = Buffer.from(data, "base64");
+      if (buffer.byteLength > 0) {
+        if (crispRecovery) fullFrameSamples.length = 0;
+        recordFullFrameBytes(buffer.byteLength);
+      }
+      if (pushFrame(buffer, Effect.void) === "dropped" && !crispRecovery) {
         mayHaveDropped = true;
         scheduleSettle();
       }
@@ -5938,7 +5969,6 @@ const make = Effect.gen(function* () {
       },
       resume: () => startScreencast(screencastScale),
       paused: streamPaused,
-      scrolledAt: 0,
       leaving: false,
       requestedSize: null,
     };
@@ -6005,22 +6035,8 @@ const make = Effect.gen(function* () {
         if (!motion || settleTimer === null) scheduleSettle();
         return;
       }
-      const arrivedAt = Date.now();
-      recentFrames.push(arrivedAt);
-      while (recentFrames[0]! < arrivedAt - SCREENCAST_MOTION_WINDOW_MS) recentFrames.shift();
-      if (!motion && recentFrames.length >= SCREENCAST_MOTION_FRAMES) {
-        motion = true;
-        restartScreencast(0.5);
-      } else if (
-        motion &&
-        recentFrames.length <= 2 &&
-        arrivedAt - viewer.scrolledAt > SCREENCAST_SETTLE_MS
-      ) {
-        motion = false;
-        // The arriving frame is still downscaled; ensure settle sends a crisp still if idle.
-        mayHaveDropped = true;
-        recentFrames.length = 0;
-        restartScreencast(1);
+      if (screencastScale >= 1 && data.byteLength > 0) {
+        recordFullFrameBytes(data.byteLength);
       }
       if (pushFrame(data, ack) === "dropped") mayHaveDropped = true;
       scheduleSettle();
@@ -6055,7 +6071,10 @@ const make = Effect.gen(function* () {
             }
             motion = false;
             mayHaveDropped = false;
-            recentFrames.length = 0;
+            slowStreak = 0;
+            fastStreak = 0;
+            downscaledAt = 0;
+            fullFrameSamples.length = 0;
             screencastScale = 1;
             lastFrameData = null;
             const stopping = viewer.pause();
@@ -6089,6 +6108,7 @@ const make = Effect.gen(function* () {
           if (viewerClosed || (nextWidth === maxWidth && nextHeight === maxHeight)) return;
           maxWidth = nextWidth;
           maxHeight = nextHeight;
+          if (!motion) fullFrameSamples.length = 0;
           if (streamPaused) return;
           const currentStreamGeneration = streamGeneration;
           const generationBeforeStart = liveFrameGeneration;
@@ -6242,10 +6262,61 @@ const make = Effect.gen(function* () {
       })();
       return Effect.promise(() => work);
     });
+    const reportDelivery: NonNullable<ServerBrowserViewer["reportDelivery"]> = (sample) => {
+      if (viewerClosed || streamPaused) return;
+      if (sample === null) {
+        slowStreak = 0;
+        fastStreak = 0;
+        return;
+      }
+      const { bytes, transferMs } = sample;
+      if (!Number.isFinite(bytes) || bytes <= 0 || !Number.isFinite(transferMs) || transferMs < 0) {
+        return;
+      }
+      if (!motion) {
+        const baselineBytes = medianFullFrameBytes() ?? bytes;
+        const predictedFullMs = (baselineBytes * transferMs) / bytes;
+        if (predictedFullMs > SCREENCAST_DOWNSCALE_THRESHOLD_MS) {
+          slowStreak += 1;
+          if (slowStreak >= SCREENCAST_DOWNSCALE_STREAK) {
+            motion = true;
+            downscaledAt = Date.now();
+            slowStreak = 0;
+            fastStreak = 0;
+            restartScreencast(0.5);
+            scheduleSettle();
+          }
+        } else {
+          slowStreak = 0;
+        }
+        return;
+      }
+      const baselineBytes = medianFullFrameBytes();
+      if (baselineBytes === null) return;
+      const predictedFullMs = (baselineBytes * transferMs) / bytes;
+      if (predictedFullMs < SCREENCAST_RECOVER_THRESHOLD_MS) {
+        fastStreak += 1;
+        if (
+          fastStreak >= SCREENCAST_RECOVER_STREAK &&
+          Date.now() - downscaledAt >= SCREENCAST_DOWNSCALE_MIN_DWELL_MS
+        ) {
+          motion = false;
+          mayHaveDropped = true;
+          slowStreak = 0;
+          fastStreak = 0;
+          restartScreencast(1);
+          scheduleSettle();
+        }
+      } else {
+        fastStreak = 0;
+      }
+    };
     return {
       output,
       setPaused,
       setFrameCap,
+      reportDelivery,
+      isDownscaled: () => motion,
       input: (raw: unknown) => prepareInput(raw).pipe(Effect.flatten),
       enqueueInput: (raw: unknown) =>
         prepareInput(raw).pipe(

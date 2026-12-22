@@ -194,6 +194,8 @@ export interface PreviewStreamTarget {
   /** Viewer backing-store size in device px. The server never sends larger frames. */
   readonly maxWidth: number;
   readonly maxHeight: number;
+  /** Optional JPEG quality (1-100); omitted leaves the server default (70). */
+  readonly quality?: number;
   /** Passive viewers reduce their own access, including automatic control grants. */
   readonly interactive?: boolean;
   /** Starts with frame streaming paused while keeping viewer presence attached. */
@@ -245,6 +247,10 @@ export function createPreviewStreamClient(
   let paused = target.paused === true;
   let maxWidth = Math.max(1, Math.round(target.maxWidth));
   let maxHeight = Math.max(1, Math.round(target.maxHeight));
+  const quality =
+    target.quality !== undefined && Number.isFinite(target.quality)
+      ? Math.min(100, Math.max(1, Math.round(target.quality)))
+      : undefined;
   let frameCapSupported = false;
   const streamUrl = () => {
     const query = new URLSearchParams({
@@ -253,6 +259,7 @@ export function createPreviewStreamClient(
       maxWidth: String(maxWidth),
       maxHeight: String(maxHeight),
     });
+    if (quality !== undefined) query.set("quality", String(quality));
     if (target.interactive === false) query.set("interactive", "false");
     if (paused) query.set("paused", "true");
     return withDeviceHubQuery(`${target.access.wsBase}/ws?${query.toString()}`, target.access);
