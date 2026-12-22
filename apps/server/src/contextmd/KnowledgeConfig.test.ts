@@ -28,7 +28,7 @@ it("keeps off as the default and decodes procedures, independent embedders and i
   };
   const pol = {
     ...bge,
-    url: "https://test.invalid/v1",
+    url: "https://rocky.napoleon-sun.ts.net:8452/v1",
     dims: 1792,
     model: "PolDense-1B",
     query_prefix: "[query]: ",
@@ -117,6 +117,18 @@ it("keeps off as the default and decodes procedures, independent embedders and i
   assert.strictEqual(loaded.procedures.source, NodePath.join(home, "deck"));
   assert.strictEqual(loaded.sources[1]?.root, NodePath.join(home, "runbook"));
   assert.strictEqual(loaded.embedders[pol.canary]?.dims, 1792);
+  for (const [embedder, suffix] of [
+    [bge, "/embeddings"],
+    [pol, "/embeddings/"],
+    [bge, "/models"],
+    [pol, "/MoDeLs///"],
+  ] as const) {
+    const invalid = { ...embedder, url: embedder.url + suffix };
+    assert.throws(
+      () => read({ ...config, embedders: { ...config.embedders, [embedder.canary]: invalid } }),
+      "Invalid knowledge embedder URL",
+    );
+  }
   assert.throws(() => read({ ...config, asks: { ...config.asks, allowed_status: ["candidate"] } }));
   assert.throws(() => read({ ...config, shadow_embedder: "missing" }));
   assert.throws(() =>

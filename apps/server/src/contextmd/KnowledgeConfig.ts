@@ -106,7 +106,8 @@ export function loadKnowledgeConfig(path: string, home: string): KnowledgeConfig
       url.username ||
       url.password ||
       url.search ||
-      url.hash
+      url.hash ||
+      /\/(?:embeddings|models)\/*$/iu.test(url.pathname)
     )
       throw new Error("Invalid knowledge embedder URL");
   }
