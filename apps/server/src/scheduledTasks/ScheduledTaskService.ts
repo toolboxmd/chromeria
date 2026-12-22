@@ -1,19 +1,3 @@
-import * as RemoteSecretRequests from "../secrets/RemoteSecretRequests.ts";
-import { requestDigest } from "../mcp/McpRequestReceipts.ts";
-import { SavedPurposeIntent, type ExecutionPurpose } from "@t3tools/contracts/executionPurpose";
-import { linkOriginIsFenced } from "@t3tools/contracts/orchestrationV2";
-import * as PurposeAdmission from "../orchestration-v2/ExecutionPurpose.ts";
-import * as MutationReceipts from "./mutationReceipts.ts";
-import * as CommandReceipts from "../orchestration-v2/CommandReceiptStore.ts";
-import { type RequestIdentity } from "../mcp/McpRequestReceipts.ts";
-import { BareReadGrant } from "../orchestration-v2/bareReadGrant.ts";
-import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
-import {
-  decodeScheduledBare,
-  encodeScheduledBare,
-  readScheduledBare,
-  type ScheduledBareLaunch,
-} from "./bareState.ts";
 import {
   CommandId,
   MessageId,
@@ -29,10 +13,15 @@ import {
 } from "@t3tools/contracts/managedPolicy";
 import { McpManualRunReceipt, McpScheduledMutationReceipt } from "@t3tools/contracts/mcpRequest";
 import {
-  OrchestrationV2LinkOrigin,
+  type OrchestrationV2Run,
   OrchestrationV2ThreadReference,
+  linkOriginIsFenced,
+  OrchestrationV2LinkOrigin,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import * as PurposeAdmission from "../orchestration-v2/ExecutionPurpose.ts";
+import * as MutationReceipts from "./mutationReceipts.ts";
+import * as CommandReceipts from "../orchestration-v2/CommandReceiptStore.ts";
 import {
   ScheduledTask,
   ScheduledTaskError,
@@ -81,7 +70,6 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
-
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as Predicate from "effect/Predicate";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -145,6 +133,17 @@ import { describeFailedWebhookFilter, findFailedWebhookFilter } from "./webhookF
 import { constantTimeEquals, verifyWebhookSignature } from "./webhookVerification.ts";
 import { withLocalTracing } from "@t3tools/shared/relayTracing";
 import { routineSpan } from "@t3tools/shared/observability";
+import * as RemoteSecretRequests from "../secrets/RemoteSecretRequests.ts";
+import { requestDigest, type RequestIdentity } from "../mcp/McpRequestReceipts.ts";
+import { BareReadGrant } from "../orchestration-v2/bareReadGrant.ts";
+import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
+import {
+  decodeScheduledBare,
+  encodeScheduledBare,
+  readScheduledBare,
+  type ScheduledBareLaunch,
+} from "./bareState.ts";
+import { SavedPurposeIntent, type ExecutionPurpose } from "@t3tools/contracts/executionPurpose";
 
 export const WEBHOOK_ROUTE_PREFIX = "/api/hooks";
 
@@ -153,10 +152,6 @@ export const scheduledTaskIdForCommand = (commandId: CommandId) =>
   ScheduledTaskId.make(`scheduled-task:${commandId}`);
 const directRunFireKey = (taskId: ScheduledTaskId, startedAt: DateTime.DateTime, trigger: string) =>
   `${taskId}:${DateTime.toEpochMillis(startedAt)}:${trigger}`;
-const directRunCommandIds = (taskId: ScheduledTaskId, startedAt: DateTime.DateTime) =>
-  ["scheduled", "manual"].map(
-    (trigger) => `scheduled-task:${directRunFireKey(taskId, startedAt, trigger)}`,
-  );
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 const isOrchestratorThreadMovedError = Schema.is(OrchestratorThreadMovedError);
@@ -1164,10 +1159,21 @@ export const layer = Layer.effect(
         ),
       );
 
+    const directRunReceipt = (task: ScheduledTask, startedAt: DateTime.DateTime) => {
+      const scheduled = `scheduled-task:${directRunFireKey(task.id, startedAt, "scheduled")}`;
+      const manual = `scheduled-task:${directRunFireKey(task.id, startedAt, "manual")}`;
+      const slot = forkFireKey(task, "scheduled", startedAt);
+      const scheduledIds = slot === null ? [scheduled] : [scheduled, `scheduled-task:${slot}`];
+      // The range covers :manual:<nonce> without treating characters in task IDs as wildcards.
+      const matches = sql`(r.command_id IN ${sql.in([...scheduledIds, manual])}
+        OR (r.command_id > ${manual + ":"} AND r.command_id < ${manual + ";"}))`;
+      return { matches, scheduledIds };
+    };
+
     // Recover a first binding before releasing an unedited launch. The queued snapshot
     // predates the mode chosen at dispatch, and a later edit may have unbound the thread.
     // A timed run or Run now keys its launch by its start instead of a delivery.
-    const recoveredThread = (directRunIds: ReadonlyArray<string>) => sql`
+    const recoveredThread = (matches = sql`0`) => sql`
       CASE WHEN last_run_status = 'running' AND thread_id IS NULL AND thread_mode != 'new_thread'
         AND enabled = 1 AND updated_at = last_run_at
       THEN (
@@ -1176,12 +1182,12 @@ export const layer = Layer.effect(
         WHERE (r.command_id = 'scheduled-task:' || scheduled_tasks.task_id
             || ':webhook:' || scheduled_tasks.last_run_webhook_delivery_id
           OR (scheduled_tasks.last_run_webhook_delivery_id IS NULL
-            AND r.command_id IN ${sql.in(directRunIds)}))
+            AND ${matches}))
           AND r.status = 'accepted' AND r.command_type = 'thread.create'
           AND t.project_id = scheduled_tasks.project_id AND t.deleted_at IS NULL
       ) ELSE thread_id END
     `;
-    const recoveredWebhookThread = recoveredThread([]);
+    const recoveredWebhookThread = recoveredThread();
 
     // A failure between markRunning and markCompleted must still write a terminal record:
     // runDueTasks skips 'running' rows forever, and the dispatch may already have gone out,
@@ -1198,12 +1204,12 @@ export const layer = Layer.effect(
         const reread = yield* Effect.result(findTask(task.id));
         if (Result.isSuccess(reread) && reread.success === null) return;
         const source = Result.isSuccess(reread) && reread.success !== null ? reread.success : task;
-        const runCommandIds = directRunCommandIds(task.id, DateTime.makeUnsafe(startedAtIso));
+        const receipt = directRunReceipt(task, DateTime.makeUnsafe(startedAtIso));
         yield* sql`
           UPDATE scheduled_tasks
           SET last_run_status = 'failed',
               last_run_error = ${message},
-              thread_id = ${recoveredThread(runCommandIds)},
+              thread_id = ${recoveredThread(receipt.matches)},
               next_run_at = ${nextRunAfterRun({ ...source, lastRunAt: startedAtIso }, now, keepCadence ? source.nextRunAt : null)},
               updated_at = ${iso(now)},
               run_count = run_count + CASE WHEN EXISTS (
@@ -2398,6 +2404,7 @@ export const layer = Layer.effect(
         const schedule = yield* Effect.option(decodeScheduleJson(row.schedule_json));
         const saved = DateTime.make(row.next_run_at);
         if (Option.isNone(schedule) || Option.isNone(saved)) continue;
+        if (schedule.value.type !== "fixed_time") continue;
         const slot = rezonedFixedTimeSlot(schedule.value, saved.value, now);
         if (slot === null) continue;
         yield* sql`
@@ -2550,23 +2557,17 @@ export const layer = Layer.effect(
                           DateTime.toEpochMillis(startedAt.value)
                       ? scheduledNext
                       : Option.none();
-              const runCommandIds = Option.isSome(startedAt)
-                ? directRunCommandIds(task.id, startedAt.value)
-                : [];
+              const receipt = Option.isSome(startedAt)
+                ? directRunReceipt(task, startedAt.value)
+                : undefined;
               // An edit during dispatch can move the interval slot into the future. Its receipt
               // still determines cadence even though that slot cannot be retried.
               const accepted =
                 (Option.isSome(retryAt) || hasIntervalSlot) &&
-                Option.isSome(startedAt) &&
+                receipt !== undefined &&
                 (yield* sql<{ readonly command_id: string }>`
-                  SELECT command_id FROM orchestration_command_receipts
-                  WHERE status = 'accepted' AND (command_id IN ${sql.in([
-                    ...runCommandIds,
-                    // Fork: slot-keyed fixed-time runs and nonce-suffixed Run Now keys.
-                    ...[forkFireKey(task, "scheduled", startedAt.value)].flatMap((key) =>
-                      key === null ? [] : [`scheduled-task:${key}`],
-                    ),
-                  ])} OR command_id LIKE ${`scheduled-task:${directRunFireKey(task.id, startedAt.value, "manual")}:%`})
+                  SELECT r.command_id FROM orchestration_command_receipts r
+                  WHERE r.status = 'accepted' AND ${receipt.matches}
                 `.pipe(
                   NodeSqliteClient.readOnly,
                   Effect.map((rows) => rows.map((row) => row.command_id)),
@@ -2574,22 +2575,13 @@ export const layer = Layer.effect(
                 ));
               const retry = Option.isSome(retryAt) && accepted !== false && accepted.length === 0;
               // A dispatched scheduled run keeps the cadence of its slot, as when it finishes.
-              // Fork: a slot-keyed fixed-time run is a scheduled run too.
-              const forkScheduledKey = Option.isSome(startedAt)
-                ? forkFireKey(task, "scheduled", startedAt.value)
-                : null;
               const keepCadence =
-                accepted !== false &&
-                accepted.some(
-                  (id) =>
-                    id.endsWith(":scheduled") ||
-                    (forkScheduledKey !== null && id === `scheduled-task:${forkScheduledKey}`),
-                );
+                accepted !== false && accepted.some((id) => receipt?.scheduledIds.includes(id));
               yield* sql`
                 UPDATE scheduled_tasks
                 SET last_run_status = 'failed',
                     last_run_error = 'Run was interrupted by a server restart.',
-                    thread_id = ${recoveredThread(runCommandIds)},
+                    thread_id = ${recoveredThread(receipt?.matches)},
                     next_run_at = ${retry ? iso(retryAt.value) : keepCadence ? nextRunAfterRun(task, now, task.nextRunAt) : next},
                     updated_at = ${iso(now)},
                     run_count = run_count + CASE WHEN ${retry ? 1 : 0} = 1 THEN 0 WHEN EXISTS (

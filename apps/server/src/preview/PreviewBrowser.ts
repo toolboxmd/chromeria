@@ -29,37 +29,37 @@ import { openZipArchive } from "../zipArchive.ts";
 // Update version, sizes and hashes from each platform's full chrome zip in Chrome for Testing's
 // known-good-versions-with-downloads.json; sites fingerprint chrome-headless-shell as a bot. Never
 // pin below 156.0.8078.70: older builds lack the CRLSet that blocks compromised eMudhra intermediates.
-const VERSION = "158.0.8127.88";
+const VERSION = "159.0.8154.112";
 const MAC_EXECUTABLE = "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
 const ARCHIVES = {
   linux64: {
-    bytes: 208_082_347,
-    sha256: "59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e",
+    bytes: 209_036_698,
+    sha256: "6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb",
     executable: "chrome",
   },
   "linux-arm64": {
-    bytes: 205_794_810,
-    sha256: "91669b5de79af808d498037dd974e4b09461776a1b5240b3bb656abd17e5d3ab",
+    bytes: 207_265_436,
+    sha256: "e843c235a8544e90d5db31d8113d49b3cffc40e57e3701280791a455c2994b5d",
     executable: "chrome",
   },
   "mac-arm64": {
-    bytes: 200_337_306,
-    sha256: "6caf16b007aafaf6d4a4db252262be8ebbf0d91a2af005257e388996dbe463d6",
+    bytes: 201_509_367,
+    sha256: "5e17989f49537c43cc79c976d395f59fdae24d3e5c819922fd7ead662d9ad743",
     executable: MAC_EXECUTABLE,
   },
   "mac-x64": {
-    bytes: 213_548_436,
-    sha256: "4529a2bdbea10cf69f79b8b0ff43a5a23e8dc8b033da85cbe873afb81855579a",
+    bytes: 213_195_981,
+    sha256: "01d22a50096e9d46979845ec0b71ae54c2bc13334a474575ef7c7bd3f6c3a2dd",
     executable: MAC_EXECUTABLE,
   },
   win32: {
-    bytes: 196_213_788,
-    sha256: "b994ff42d7b4b6c90bf66e13d7f4653ee4bb88dd5677e08241c2f3f01a61e877",
+    bytes: 188_857_715,
+    sha256: "4b85a4c0fec21bafff337ccc9dc79d8d1a1daedc6a7c761ffb5d8fe5b5f9d0f1",
     executable: "chrome.exe",
   },
   win64: {
-    bytes: 214_931_627,
-    sha256: "fda73ca9ffc7f02c5c85165cb472152540a76a7cecd8ec11314ea781e4454109",
+    bytes: 218_390_088,
+    sha256: "15213afbf51b58d415731ad42d53fac7e2151b534c4325c2b14c5899e9ca9f31",
     executable: "chrome.exe",
   },
 } as const;

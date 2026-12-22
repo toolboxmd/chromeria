@@ -3274,10 +3274,12 @@ it.live(
         expect(changed.isError).toBe(true);
         expect(yield* Ref.get(node.settingsWrites)).toBe(writes);
         const later = yield* nativeCall(node, parent, "t3_environment_preferences_update", {
+          environmentName: "Build machine",
           sourceControlWritingStyle: { customInstructions: "ISOLATED_LATER_INDEPENDENT_EDIT_382" },
         });
         expect(later.isError, json(later)).not.toBe(true);
         expect(later.structuredContent).toMatchObject({
+          environmentName: "Build machine",
           sourceControlWritingStyle: { customInstructions: "ISOLATED_LATER_INDEPENDENT_EDIT_382" },
         });
         expect(later.structuredContent).not.toHaveProperty("type");
@@ -3290,6 +3292,7 @@ it.live(
         const current = yield* nativeCall(node, parent, "t3_environment_read", {});
         expect(current.structuredContent).toMatchObject({
           preferences: {
+            environmentName: "Build machine",
             sourceControlWritingStyle: {
               customInstructions: "ISOLATED_LATER_INDEPENDENT_EDIT_382",
             },

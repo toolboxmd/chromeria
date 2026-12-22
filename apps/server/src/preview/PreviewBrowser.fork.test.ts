@@ -47,9 +47,9 @@ it.each([
   (platform, arch, archivePlatform, executable) => {
     const release = PreviewBrowser.previewBrowserRelease(platform, arch)!;
     expect(release).toMatchObject({
-      version: "158.0.8127.88",
+      version: "159.0.8154.112",
       platform: archivePlatform,
-      url: `https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/${archivePlatform}/chrome-${archivePlatform}.zip`,
+      url: `https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/${archivePlatform}/chrome-${archivePlatform}.zip`,
       executable,
     });
     const contexts = new ServerBrowserContexts({
@@ -60,11 +60,11 @@ it.each([
       version: release.version,
       host: { platform, arch },
     });
-    expect(contexts.identity.userAgent).toContain("Chrome/158.0.0.0");
+    expect(contexts.identity.userAgent).toContain("Chrome/159.0.0.0");
     expect(contexts.identity.userAgentMetadata.fullVersionList).toEqual(
       expect.arrayContaining([
-        { brand: "Chromium", version: "158.0.8127.88" },
-        { brand: "Google Chrome", version: "158.0.8127.88" },
+        { brand: "Chromium", version: "159.0.8154.112" },
+        { brand: "Google Chrome", version: "159.0.8154.112" },
       ]),
     );
   },
