@@ -867,7 +867,10 @@ const make = Effect.gen(function* () {
               SELECT t.sequence,t.run_id,t.status,
                 t.sequence <= (SELECT legacy_through FROM peer_task_settlement_cutover) AS legacy,
                 s.run_id IS NOT NULL AS settled,
-                (EXISTS (SELECT 1 FROM settlements) OR EXISTS (
+                (EXISTS (
+                  SELECT 1 FROM settlements
+                  WHERE run_id NOT IN (SELECT run_id FROM terminal WHERE sequence > ${operation.after})
+                ) OR EXISTS (
                   SELECT 1 FROM terminal prior
                   WHERE prior.sequence<=MIN(${operation.after}, (SELECT legacy_through FROM peer_task_settlement_cutover))
                     AND prior.run_id NOT IN (SELECT value FROM excluded)

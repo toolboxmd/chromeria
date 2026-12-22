@@ -1725,6 +1725,7 @@ it.live.each([
   "declined restart before follow-up",
   "older source during recovery",
   "request after original Stop",
+  "older source after restart and original Stop",
   "restart then repeated Stop",
   "repeated Stop",
 ])("destination Stop preserves interruption order on queue resume (%s)", (turn) =>
@@ -1807,10 +1808,11 @@ it.live.each([
         turn === "upgraded during follow-up" ||
         turn === "older source during follow-up" ||
         turn === "declined restart before follow-up" ||
-        turn === "restart then repeated Stop"
+        turn === "restart then repeated Stop" ||
+        turn === "older source after restart and original Stop"
       ) {
         const run = yield* cut(false);
-        if (turn !== "restart then repeated Stop") yield* upgradeDestination(b);
+        if (followUp) yield* upgradeDestination(b);
         if (turn === "upgraded during follow-up") {
           const sql = Context.get(b.database, SqlClient.SqlClient);
           yield* sql`DELETE FROM orchestration_events WHERE stream_id=${childId} AND sequence=${cursor}`;
@@ -1861,7 +1863,8 @@ it.live.each([
       if (followUp)
         expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
       else expect(stopped.result).toBeUndefined();
-      if (turn === "follow-up" || turn === "request after original Stop") {
+      if (turn === "follow-up" || turn.endsWith("original Stop")) {
+        const hasOriginal = turn.startsWith("older source") ? undefined : followUp;
         const send = Effect.fnUntraced(function* (message: string) {
           const sent = yield* nativeCall(a, parentId, "t3_thread_send", {
             environmentId: b.environmentId,
@@ -1873,18 +1876,21 @@ it.live.each([
           return yield* finishLifecycleRun(b, childId, message);
         });
         const first = yield* send("request-A");
-        const immediate = yield* observe(stopped.cursor, followUp);
+        const immediate = yield* observe(stopped.cursor, hasOriginal);
         if (followUp) expect(immediate.result?.runId).toBe(first);
         else expect(immediate.result).toBeUndefined();
         const second = yield* send("request-B");
-        const nextRead = yield* observe(immediate.cursor, followUp);
+        const nextRead = yield* observe(immediate.cursor, hasOriginal);
         if (followUp) expect(nextRead.result?.runId).toBe(second);
         else expect(nextRead.result).toBeUndefined();
         yield* resume(heldRun.id, "held");
         const human = yield* finishLifecycleRun(b, childId, "human-done");
         let after = stopped.cursor;
         for (const expected of [...(followUp ? [] : [stoppedRun]), first, second, human]) {
-          const read = yield* observe(after, expected !== stoppedRun);
+          const read = yield* observe(
+            after,
+            hasOriginal === undefined ? undefined : expected !== stoppedRun,
+          );
           expect(read.result?.runId).toBe(expected);
           after = read.cursor;
         }
