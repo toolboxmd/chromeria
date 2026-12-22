@@ -102,6 +102,7 @@ import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/hand
 import { makeThreadFind, findProjectedThreadItems } from "./ThreadFind.ts";
 import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
+import { isRunActionTurnItem, NON_ACTION_TURN_ITEM_TYPES } from "@t3tools/shared/noReply";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
 import {
   latestRootProviderFailure,
@@ -5865,8 +5866,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ${filter?.turnItemRequestIds === undefined ? sql`` : sql`AND json_extract(payload_json, '$.requestId') IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemRequestIds)}))`}
         ${
           filter?.replyFactCandidatesOnly
-            ? sql`AND (type = 'user_message' OR
-          (type = 'dynamic_tool' AND instr(json_extract(payload_json, '$.toolName'), 'send_to_user') > 0))`
+            ? sql`AND (type = 'user_message' OR type NOT IN ${sql.in([...NON_ACTION_TURN_ITEM_TYPES])})`
             : sql``
         }
         ${filter?.turnItemTypes === undefined ? sql`` : sql`AND type IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemTypes)}))`}
@@ -17560,7 +17560,8 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
                   (row.nodeId !== null && filter.turnItemNodeIds.includes(row.nodeId))) &&
                 (!filter?.replyFactCandidatesOnly ||
                   row.type === "user_message" ||
-                  (row.type === "dynamic_tool" && row.toolName?.includes("send_to_user"))) &&
+                  row.type === "dynamic_tool" ||
+                  isRunActionTurnItem(row)) &&
                 (filter?.turnItemTypes === undefined || filter.turnItemTypes.includes(row.type)) &&
                 (filter?.turnItemStatuses === undefined ||
                   filter.turnItemStatuses.includes(row.status)) &&

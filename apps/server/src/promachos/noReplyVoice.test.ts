@@ -320,7 +320,7 @@ describe("Promachos voice no-reply marker readers", () => {
       "[Thread update] The agent run completed.",
     );
 
-    // 5b. User-started run that launches a background command and ends with "\n" suppresses premature completion.
+    // 5b. User-started run that launches a background command and ends with "\n" or [[no-reply]] suppresses premature completion.
     const userSilentBgRun = RunId.make("run-user-silent-bg");
     assert.isNull(
       formatThreadEventForNarration(
@@ -355,6 +355,63 @@ describe("Promachos voice no-reply marker readers", () => {
       ),
     );
     assert.isNull(formatThreadEventForNarration(makeRunCompletedEvent(14, userSilentBgRun), state));
+
+    const delegatedState = createNarrationState(0);
+    const userDelegatedNoReplyRun = RunId.make("run-user-delegated-no-reply");
+    assert.isNull(
+      formatThreadEventForNarration(
+        makeTurnItemEvent(
+          1,
+          makeTurnItem({
+            id: TurnItemId.make("item-user-del"),
+            runId: userDelegatedNoReplyRun,
+            ordinal: 1,
+            type: "user_message",
+            createdBy: "user",
+            text: "check that page",
+          }),
+        ),
+        delegatedState,
+      ),
+    );
+    assert.isNull(
+      formatThreadEventForNarration(
+        makeTurnItemEvent(
+          2,
+          makeTurnItem({
+            id: TurnItemId.make("item-user-del-tool"),
+            runId: userDelegatedNoReplyRun,
+            ordinal: 2,
+            type: "dynamic_tool",
+            toolName: "mcp__t3-code__delegate_task",
+            status: "completed",
+          }),
+        ),
+        delegatedState,
+      ),
+    );
+    assert.isNull(
+      formatThreadEventForNarration(
+        makeTurnItemEvent(
+          3,
+          makeTurnItem({
+            id: TurnItemId.make("item-user-del-marker"),
+            runId: userDelegatedNoReplyRun,
+            ordinal: 3,
+            type: "assistant_message",
+            text: NO_REPLY_MARKER,
+            streaming: false,
+          }),
+        ),
+        delegatedState,
+      ),
+    );
+    assert.isNull(
+      formatThreadEventForNarration(
+        makeRunCompletedEvent(4, userDelegatedNoReplyRun),
+        delegatedState,
+      ),
+    );
 
     // 5c. EMPTY_RESPONSE error item + failed run still narrates the error and run failure.
     const emptyErrRun = RunId.make("run-empty-err");

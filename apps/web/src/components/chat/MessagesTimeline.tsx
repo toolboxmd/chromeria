@@ -32,7 +32,11 @@ import {
   promachosTimelineRows,
   resolvePromachosTimelineDisclosures,
 } from "../promachos/promachosTimeline";
-import { presentAssistantReply, presentCodeViewAssistantReply } from "@t3tools/shared/noReply";
+import {
+  canHideNoReplyMarker,
+  presentAssistantReply,
+  presentCodeViewAssistantReply,
+} from "@t3tools/shared/noReply";
 import { useStreamingAssistantReplyHidden } from "../../state/entities";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext } from "./markdownFindContext";
@@ -63,13 +67,6 @@ import { flushSync } from "react-dom";
 import { observeResize } from "~/lib/observeResize";
 import { preserveReadingPosition } from "~/lib/preserveReadingPosition";
 import { useStableCallback } from "~/hooks/useStableCallback";
-
-const NOOP_USE_ARTIFACT_TEMPLATE = () => {};
-const EMPTY_PENDING_APPROVALS: ReadonlyArray<PendingApproval> = [];
-const EMPTY_RESPONDING_REQUEST_IDS: TimelineRowSharedState["respondingRequestIds"] = [];
-
-const NOOP_OPEN_ATTACHMENT = (_attachment: ChatFileAttachment) => {};
-
 import { resolveChatListAnchoredEndSpace } from "@t3tools/shared/chatList";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import {
@@ -101,11 +98,11 @@ import {
   BotIcon,
   CircleAlertIcon,
   MessageSquareIcon,
-  FlameIcon,
   MessagesSquareIcon,
   Minimize2Icon,
   ChevronDownIcon,
   ChevronRightIcon,
+  FlameIcon,
 } from "lucide-react";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty";
 import { Skeleton } from "../ui/skeleton";
@@ -134,9 +131,9 @@ import {
   timelineTurnFoldRunIdsByEntryId,
   timelineRowHistoryEndOrdinal,
   liveAnswerPreview,
-  liveWorkEntryLabel,
   type MessagesTimelineRow,
   type TimelineLatestRun,
+  liveWorkEntryLabel,
 } from "./MessagesTimeline.logic";
 import { type ThreadFindMatch } from "./threadFind";
 import { useThreadFindNavigation } from "./useThreadFindNavigation";
@@ -148,7 +145,6 @@ import { cn } from "~/lib/utils";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
 import { type HandoffTimelineRun } from "./V2LifecycleRow";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
-
 import { TimelineMinimap } from "./TimelineMinimap";
 import {
   type TimelineRowSharedState,
@@ -200,6 +196,12 @@ import { useStableHandoffRuns, useIncrementalTimelineRows, useStableRows } from 
 import { useClientSettings } from "../../hooks/useSettings";
 import { useAtomValue } from "@effect/atom-react";
 import { serverEnvironment } from "../../state/server";
+
+const NOOP_USE_ARTIFACT_TEMPLATE = () => {};
+const EMPTY_PENDING_APPROVALS: ReadonlyArray<PendingApproval> = [];
+const EMPTY_RESPONDING_REQUEST_IDS: TimelineRowSharedState["respondingRequestIds"] = [];
+
+const NOOP_OPEN_ATTACHMENT = (_attachment: ChatFileAttachment) => {};
 
 function timelineListStateFor(identity: string): {
   readonly identity: string;
@@ -794,7 +796,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     pendingApprovalRequestIds,
     latestRun,
     runningRunId,
-    expandedRunIds: promachosDisclosures?.runs ?? visibleExpandedRunIds,
+    expandedRunIds: promachosDisclosures?.runs ?? expandedRunIds,
     subagentRequests,
     expandedAttemptIds: promachosDisclosures?.attempts ?? visibleExpandedAttemptIds,
     expandedWorkGroupIds: promachosDisclosures?.workGroups ?? paintedExpandedWorkGroupIds,
@@ -830,7 +832,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
         streamingAssistantRow,
         promachosReplyRunFacts,
       );
-      return opts.runHasUser === false && !opts.runHasFailedSendToUser && !opts.hasAttachments;
+      return canHideNoReplyMarker(opts);
     })();
   const streamingAssistantHidden = useStreamingAssistantReplyHidden(
     streamingAssistantCanHide ? citationThreadRef : null,

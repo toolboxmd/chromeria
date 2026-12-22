@@ -506,6 +506,39 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
         assert.strictEqual(jsUser?.text, NO_REPLY_MARKER);
         assert.deepStrictEqual(sqlUser, jsUser);
 
+        // User-started run with a delegated action item hides exact [[no-reply]] in both JS and SQL.
+        const delegatedMessages = [
+          {
+            id: "u-del",
+            runId: "run-del",
+            role: "user" as const,
+            text: "Check the page in the background",
+            sec: 1,
+          },
+          {
+            id: "a-del",
+            runId: "run-del",
+            role: "assistant" as const,
+            text: NO_REPLY_MARKER,
+            sec: 2,
+          },
+        ];
+        const delegatedTools: ReadonlyArray<PreviewTestTool> = [
+          {
+            id: "ti-del-tool",
+            runId: "run-del",
+            toolName: "mcp__t3-code__delegate_task",
+            status: "completed",
+          },
+        ];
+        const jsDelegated = conversationPreviewFromProjection(
+          makeProjection(delegatedMessages, delegatedTools),
+        );
+        const sqlDelegated = yield* querySqlPreview(delegatedMessages, delegatedTools);
+        assert.strictEqual(jsDelegated?.id, MessageId.make("u-del"));
+        assert.strictEqual(jsDelegated?.text, "Check the page in the background");
+        assert.deepStrictEqual(sqlDelegated, jsDelegated);
+
         // Exceeding MAX_PREVIEW_CANDIDATE_PAGES stops scanning and falls back to an empty preview.
         const beyondPageCap: Array<PreviewTestMessage> = [
           { id: "m0", role: "assistant", text: "Ancient reply past cap.", sec: 1 },

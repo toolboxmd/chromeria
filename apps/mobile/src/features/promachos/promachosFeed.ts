@@ -15,6 +15,7 @@ import type {
 import {
   deriveAssistantReplyRunFacts,
   isFailedSendToUserToolItem,
+  isRunActionTurnItem,
   presentAssistantReply,
   type AssistantReplyRunFactEntry,
   type AssistantReplyRunFacts,
@@ -108,7 +109,9 @@ function derivePromachosFeedRunFacts(
             runId: item.runId ?? entry.runId,
             itemId: activity.projectedItem.sourceItemId,
             ordinal: item.ordinal,
+            isActionItem: isRunActionTurnItem(item),
             isFailedSendToUser: isFailedSendToUserToolItem(item),
+            isDeferredFold: item.deferredWork !== undefined,
           });
         }
         break;
@@ -121,7 +124,7 @@ function derivePromachosFeedRunFacts(
       case "home-widget":
       case "sent-message":
       case "mcp-app":
-        factEntries.push({ runId: entry.runId, itemId: entry.id });
+        factEntries.push({ runId: entry.runId, itemId: entry.id, isActionItem: true });
         break;
       default:
         break;
@@ -172,6 +175,7 @@ export function promachosFeedRows(
             const presented = presentAssistantReply(row.message.text ?? "", {
               streaming: true,
               runHasUser: facts?.runHasUser,
+              runHasActionItem: facts?.runHasActionItem,
               runHasFailedSendToUser: facts?.runHasFailedSendToUser ?? false,
               hasAttachments,
               textOmitted,
@@ -184,6 +188,7 @@ export function promachosFeedRows(
           const presented = presentAssistantReply(row.message.text ?? "", {
             streaming: false,
             runHasUser: facts?.runHasUser,
+            runHasActionItem: facts?.runHasActionItem,
             runHasFailedSendToUser: facts?.runHasFailedSendToUser ?? false,
             hasAttachments,
             textOmitted,
