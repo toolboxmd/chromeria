@@ -3,6 +3,7 @@ import type {
   OrchestrationV2Subagent,
   ThreadId,
   RunId,
+  MessageId,
 } from "@t3tools/contracts";
 import {
   delegatedTaskProgress,
@@ -58,7 +59,8 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
   const record = Effect.fn("PeerTaskSettlements.record")(function* (
     projections: ProjectionStoreV2Shape,
     root: ThreadId,
-    promotion?: RunId,
+    events: ReadonlyArray<OrchestrationV2StoredEvent>,
+    request?: MessageId,
   ) {
     const queue = new Set([root]);
     let result: RunId | undefined;
@@ -72,19 +74,19 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
       if (records.subagents.some(remoteWorkPending)) return;
       let runs = records.runs;
       let progress = delegatedTaskProgress(records);
-      if (id === root && promotion !== undefined && progress.state === "working") {
+      if (id === root && request !== undefined && progress.state === "working") {
+        // A held human message can outlive several independent requests from the parent.
         const requested = new Set(
-          records.messages
+          [
+            ...records.messages,
+            ...events.flatMap(({ event }) =>
+              event.type === "message.updated" && event.threadId === root ? [event.payload] : [],
+            ),
+          ]
             .filter((m) => m.notification === undefined && m.senderThreadId !== root)
             .map((m) => m.id),
         );
-        if (
-          !runs.some(
-            (run) =>
-              run.id === promotion && run.status === "queued" && requested.has(run.userMessageId),
-          )
-        )
-          return;
+        if (!requested.has(request)) return;
         runs = runs.filter((run) => run.status !== "queued" || !requested.has(run.userMessageId));
         progress = delegatedTaskProgress({ ...records, runs });
         if (progress.resultRun?.ordinal === 1) return;
@@ -161,12 +163,17 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
         UNION SELECT t.thread_id,t.payload_json FROM ancestors a JOIN orchestration_v2_projection_threads t
           ON t.thread_id=json_extract(a.payload,'$.lineage.parentThreadId') WHERE json_extract(a.payload,'$.lineage.relationshipToParent')='subagent'
       ) SELECT thread_id FROM ancestors WHERE json_extract(payload,'$.delegatedFrom.threadId') IS NOT NULL AND json_extract(payload,'$.linkOrigin.taskId') IS NOT NULL LIMIT 1`;
-      if (root)
-        yield* record(
-          projections,
-          root.thread_id,
-          !release && event.threadId === root.thread_id ? resumedRun : undefined,
-        );
+      if (!root) continue;
+      const start =
+        event.type === "run.created" || event.type === "run.updated" ? event.payload : undefined;
+      yield* record(
+        projections,
+        root.thread_id,
+        events,
+        start && start.status !== "queued" && event.threadId === root.thread_id
+          ? start.userMessageId
+          : undefined,
+      );
     }
     // Workspace retry reopens the same run, even when this batch also releases its queue.
     if (preparing.size > 0)

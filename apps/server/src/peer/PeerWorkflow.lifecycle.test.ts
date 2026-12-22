@@ -1668,7 +1668,7 @@ it.live.each([
 ])("destination Stop preserves interruption order on queue resume (%s)", (turn) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { b, childId, observe } = yield* observedJob("destination-stop");
+      const { a, b, parentId, childId, observe } = yield* observedJob("destination-stop");
       let cursor = 0;
       const cut = Effect.fnUntraced(function* (declined: boolean) {
         yield* activate(b, childId);
@@ -1798,6 +1798,30 @@ it.live.each([
       if (followUp)
         expect(stopped.result).toMatchObject({ runId: stoppedRun, status: "interrupted" });
       else expect(stopped.result).toBeUndefined();
+      if (turn === "follow-up") {
+        const send = Effect.fnUntraced(function* (message: string) {
+          const sent = yield* nativeCall(a, parentId, "t3_thread_send", {
+            environmentId: b.environmentId,
+            threadId: childId,
+            message,
+            clientRequestId: message,
+          });
+          expect(sent.isError, json(sent.content)).not.toBe(true);
+          return yield* finishLifecycleRun(b, childId, message);
+        });
+        const first = yield* send("request-A");
+        const second = yield* send("request-B");
+        yield* resume(heldRun.id, "held");
+        const human = yield* finishLifecycleRun(b, childId, "human-done");
+        let after = stopped.cursor;
+        for (const expected of [first, second, human]) {
+          const read = yield* observe(after, true);
+          expect(read.result?.runId).toBe(expected);
+          after = read.cursor;
+        }
+        expect((yield* observe(after, true)).result).toBeUndefined();
+        return;
+      }
       yield* resume(heldRun.id, "held");
       if (turn === "repeated Stop") {
         const second = yield* activate(b, childId);
