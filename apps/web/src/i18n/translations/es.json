@@ -11327,7 +11327,6 @@
   "cf13d3cec58613fb": "Sin proyecto",
   "7ac4455553fe632a": "Continuar",
   "dbdefddd97dbdbac": "Mover hilo",
-  "2eb5dc55455e0d27": "(respuesta vacía)",
   "afe99176d9110617": "Bifurcar desde esta respuesta",
   "11fc20f20336b19a": "Responder a esta respuesta",
   "f6958f38dc87c712": "Bifurcar desde esta respuesta",
@@ -25053,11 +25052,21 @@
     " en la configuración de Control de versiones."
   ],
   "a21254b9f28477f8": ["Cuenta de ", ["label"], " para ", ["repository"]],
-  "ee6b90e6f14ca6b5": ["Predeterminada (", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "Predeterminada (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "Predeterminada",
   "9074ac3bf0bf490a": [
     "Este inicio de sesión ya no está activo, así que ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " usa la cuenta predeterminada."
   ],
   "4e1b110c75783939": "Quitar anulación",

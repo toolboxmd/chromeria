@@ -420,3 +420,10 @@ it("keeps inline and prose drive paths as written on a host that cannot open the
     "Open app.ts · C:/work · L42, a.md and app.ts · work/src.",
   ]);
 });
+
+it("indexes completed blank assistant replies as empty instead of '(empty response)'", () => {
+  expect(searchableMessageSegments({ role: "assistant", text: "", streaming: false })).toEqual([]);
+  expect(
+    searchableMessageSegments({ role: "assistant", text: " \n\t ", streaming: false }),
+  ).toEqual([]);
+});

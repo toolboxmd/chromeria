@@ -163,12 +163,16 @@ export function promachosFeedRows(
             (row.message.attachments?.length ?? 0) > 0 ||
             (row.message.projectedItem?.item.type === "assistant_message" &&
               (row.message.projectedItem.item.attachments?.length ?? 0) > 0);
+          const textOmitted =
+            row.message.projectedItem?.item.type === "assistant_message" &&
+            row.message.projectedItem.item.textOmitted === true;
           if (row.message.streaming) {
             const presented = presentAssistantReply(row.message.text ?? "", {
               streaming: true,
               runHasUser: facts?.runHasUser,
               runHasFailedSendToUser: facts?.runHasFailedSendToUser ?? false,
               hasAttachments,
+              textOmitted,
             });
             if (presented.kind !== "hidden") {
               status = { ...statusRow(row, undefined, status), id: PROMACHOS_TYPING_ROW_ID };
@@ -180,6 +184,7 @@ export function promachosFeedRows(
             runHasUser: facts?.runHasUser,
             runHasFailedSendToUser: facts?.runHasFailedSendToUser ?? false,
             hasAttachments,
+            textOmitted,
           });
           if (presented.kind === "hidden") {
             break;

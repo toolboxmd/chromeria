@@ -84,6 +84,25 @@ it.live.each(["stop", "open-failure", "restart-open-failure"] as const)(
                       completedAt: status === "running" ? null : occurredAt,
                     },
                   });
+                  if (status === "completed")
+                    yield* Queue.offer(events, {
+                      type: "message.updated",
+                      driver,
+                      message: {
+                        id: MessageId.make(`reply:${turn.attemptId}`),
+                        threadId: turn.threadId,
+                        runId: turn.runId,
+                        nodeId: turn.rootNodeId,
+                        role: "assistant",
+                        text: "Done.",
+                        attachments: [],
+                        streaming: false,
+                        createdBy: "agent",
+                        creationSource: "provider",
+                        createdAt: occurredAt,
+                        updatedAt: occurredAt,
+                      },
+                    });
                   if (status !== "running")
                     yield* Queue.offer(events, {
                       type: "turn.terminal",

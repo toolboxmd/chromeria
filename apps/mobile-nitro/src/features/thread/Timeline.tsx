@@ -946,13 +946,19 @@ const AssistantMessage = memo(function AssistantMessage(props: {
   );
   const onCite = useCiteSelection(message.id);
   const text = liveText ?? message.text;
-  const presented = presentCodeViewAssistantReply(text, { streaming: message.streaming });
+  const attachments = message.attachments ?? [];
+  const textOmitted =
+    message.projectedItem?.item.type === "assistant_message" &&
+    message.projectedItem.item.textOmitted === true;
+  const presented = presentCodeViewAssistantReply(text, {
+    streaming: message.streaming,
+    hasAttachments: attachments.length > 0,
+    textOmitted,
+  });
+  if (presented.kind === "hidden") return null;
   const isNoReplyNote = presented.kind === "noReplyNote";
   const displayText = presented.kind === "text" ? presented.text : "";
-  const attachments = message.attachments ?? [];
   const hasText = displayText.trim().length > 0;
-  if (presented.kind === "hidden" && attachments.length === 0) return null;
-  if (!isNoReplyNote && !hasText && attachments.length === 0) return null;
   return (
     <View layout={props.showMeta ? ASSISTANT_OUTER_META : ASSISTANT_OUTER_COMPACT}>
       {isNoReplyNote ? (

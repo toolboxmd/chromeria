@@ -20,12 +20,19 @@ export interface PresentAssistantReplyOptions {
   readonly streaming?: boolean | undefined;
   /**
    * Whether the run contains a user-created message.
-   * Only `false` allows hiding blank replies, exact markers or streaming prefixes.
-   * Unknown history preserves text and shows `noReplyNote` for exact markers.
+   * Only `false` allows hiding exact markers or streaming marker prefixes.
+   * Unknown history preserves streaming prefixes and shows `noReplyNote` for exact markers.
    */
   readonly runHasUser?: boolean | undefined;
   readonly runHasFailedSendToUser?: boolean | undefined;
   readonly hasAttachments?: boolean | undefined;
+  readonly textOmitted?: boolean | undefined;
+}
+
+export interface PresentCodeViewAssistantReplyOptions {
+  readonly streaming?: boolean | undefined;
+  readonly hasAttachments?: boolean | undefined;
+  readonly textOmitted?: boolean | undefined;
 }
 
 export type AssistantReplyPresentation =
@@ -33,7 +40,7 @@ export type AssistantReplyPresentation =
   | { readonly kind: "noReplyNote" }
   | { readonly kind: "text"; readonly text: string };
 
-function trimAsciiWhitespace(value: string): string {
+export function trimAsciiWhitespace(value: string): string {
   return value.replace(ASCII_WS_TRIM, "");
 }
 
@@ -42,8 +49,7 @@ export function isExactNoReplyMarker(text: string): boolean {
 }
 
 export function completedReplyNeedsRunFacts(text: string): boolean {
-  const trimmed = trimAsciiWhitespace(text);
-  return trimmed === "" || trimmed === NO_REPLY_MARKER;
+  return isExactNoReplyMarker(text);
 }
 
 /** True while streaming text could still finish as an exact `NO_REPLY_MARKER` (incl. trailing whitespace). */
@@ -121,12 +127,13 @@ function isLineInsideMarkdownCodeBlock(
 
 /**
  * Classifies an assistant reply for Code view, copy, and in-thread find:
- * hides streaming marker prefixes (including trailing-whitespace variants) until they diverge
- * or complete, renders exact markers as `noReplyNote`, and leaves all other text unmodified.
+ * hides streaming marker prefixes until they diverge or complete, hides completed
+ * whitespace-only replies without attachments or omitted text, renders exact markers
+ * as `noReplyNote`, and leaves all other text unmodified.
  */
 export function presentCodeViewAssistantReply(
   text: string,
-  options: { readonly streaming?: boolean | undefined } = {},
+  options: PresentCodeViewAssistantReplyOptions = {},
 ): AssistantReplyPresentation {
   if (options.streaming) {
     if (isStreamingNoReplyPrefix(text)) {
@@ -137,13 +144,17 @@ export function presentCodeViewAssistantReply(
   if (isExactNoReplyMarker(text)) {
     return { kind: "noReplyNote" };
   }
+  if (!options.textOmitted && trimAsciiWhitespace(text) === "" && !options.hasAttachments) {
+    return { kind: "hidden" };
+  }
   return { kind: "text", text };
 }
 
 /**
  * Classifies and cleans an assistant reply against `NO_REPLY_MARKER`.
- * Blank replies, exact markers and streaming prefixes hide when allowed (`runHasUser === false`, no failed
- * `send_to_user`, no attachments); standalone first/last lines strip; mid-text and code stay.
+ * Completed blank replies without attachments or omitted text always hide; exact markers
+ * and streaming prefixes hide when allowed (`runHasUser === false`, no failed `send_to_user`,
+ * no attachments); standalone first/last lines strip; mid-text and code stay.
  */
 export function presentAssistantReply(
   text: string,
@@ -157,7 +168,14 @@ export function presentAssistantReply(
     return canHide ? { kind: "hidden" } : { kind: "noReplyNote" };
   }
 
-  if (trimmed === "" || (options.streaming && isStreamingNoReplyPrefix(text))) {
+  if (!options.streaming) {
+    if (!options.textOmitted && trimmed === "" && !options.hasAttachments) {
+      return { kind: "hidden" };
+    }
+    if (trimmed === "") {
+      return { kind: "text", text };
+    }
+  } else if (trimmed === "" || isStreamingNoReplyPrefix(text)) {
     return canHide ? { kind: "hidden" } : { kind: "text", text };
   }
 

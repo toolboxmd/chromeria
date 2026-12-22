@@ -1288,14 +1288,14 @@ describe("Promachos V2 timeline", () => {
     ]);
   });
 
-  it("drops suppressed empty assistant rows with unknown run history while keeping non-empty and unsuppressed empty rows", () => {
+  it("hides completed blank assistant rows without attachments while keeping non-empty and attachment-only rows", () => {
     const rows = promachosTimelineRows([
       {
         kind: "message",
-        id: "suppressed-empty",
+        id: "blank-whitespace",
         createdAt: at(1),
         message: {
-          id: MessageId.make("suppressed-empty"),
+          id: MessageId.make("blank-whitespace"),
           role: "assistant",
           text: "  \n ",
           createdAt: at(1),
@@ -1304,16 +1304,15 @@ describe("Promachos V2 timeline", () => {
           runId: null,
         },
         showAssistantMeta: true,
-        suppressEmptyResponse: true,
         showAssistantCopyButton: true,
         assistantCopyStreaming: false,
       },
       {
         kind: "message",
-        id: "suppressed-with-text",
+        id: "with-text",
         createdAt: at(2),
         message: {
-          id: MessageId.make("suppressed-with-text"),
+          id: MessageId.make("with-text"),
           role: "assistant",
           text: "Delegated the worker.",
           createdAt: at(2),
@@ -1322,30 +1321,37 @@ describe("Promachos V2 timeline", () => {
           runId: null,
         },
         showAssistantMeta: true,
-        suppressEmptyResponse: true,
         showAssistantCopyButton: true,
         assistantCopyStreaming: false,
       },
       {
         kind: "message",
-        id: "unsuppressed-empty",
+        id: "blank-with-attachment",
         createdAt: at(3),
         message: {
-          id: MessageId.make("unsuppressed-empty"),
+          id: MessageId.make("blank-with-attachment"),
           role: "assistant",
           text: "",
           createdAt: at(3),
           updatedAt: at(3),
           streaming: false,
           runId: null,
+          attachments: [
+            {
+              type: "image",
+              id: "att-1",
+              name: "chart.png",
+              mimeType: "image/png",
+              sizeBytes: 128,
+            },
+          ],
         },
         showAssistantMeta: true,
-        suppressEmptyResponse: false,
         showAssistantCopyButton: true,
         assistantCopyStreaming: false,
       },
     ]).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
 
-    expect(rows.map((row) => row.id)).toEqual(["suppressed-with-text", "unsuppressed-empty"]);
+    expect(rows.map((row) => row.id)).toEqual(["with-text", "blank-with-attachment"]);
   });
 });
