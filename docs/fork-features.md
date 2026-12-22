@@ -5097,18 +5097,28 @@ sources and reasons.
 {
   "id": "plain-text-copy",
   "purpose": "Copy a Markdown blockquote as plain text in one click, and copy a reply as plain text or as Markdown from its Copy menu on web (Code and Promachos mode) and iOS.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/1446"],
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/1446",
+    "https://github.com/toolboxmd/chromeria/issues/1495"
+  ],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/main...feat/1446-plain-text-copy"],
   "newFiles": [
     "apps/mobile/src/features/threads/MessageCopyMenuButton.tsx",
+    "apps/mobile/src/lib/copyConfirmation.logic.test.ts",
+    "apps/mobile/src/lib/copyConfirmation.logic.ts",
+    "apps/mobile/src/lib/copyConfirmation.ts",
     "apps/web/src/components/chat/CopyableBlockquote.tsx",
     "apps/web/src/components/chat/MessageCopyMenuButton.tsx",
     "packages/shared/src/markdownPlainText.test.ts",
     "packages/shared/src/markdownPlainText.ts"
   ],
-  "upstreamFiles": [],
+  "upstreamFiles": [
+    "apps/mobile/src/lib/copyTextWithHaptic.ts",
+    "apps/mobile/src/native/HighlightedCodeBlock.tsx"
+  ],
   "sharedFiles": [
     "apps/mobile/src/features/threads/ThreadFeed.tsx",
+    "apps/mobile/src/native/EnrichedMarkdownText.tsx",
     "apps/web/src/components/ChatMarkdown.tsx",
     "apps/web/src/components/chat/MessagesTimeline.browser.test.tsx",
     "apps/web/src/components/chat/TimelineAssistantRows.tsx",
