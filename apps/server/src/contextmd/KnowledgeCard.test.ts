@@ -51,6 +51,27 @@ it("masks either fragment of a winning 320-point window without changing the ori
   expect(hit.matched.endsWith("[redacted]")).toBe(true);
 });
 
+it("keeps matched text, offsets and wire cards identical across cold and repeated queries", () => {
+  const front = "---\nname: 📕\napplies: password=abcdefghijkl\n---\n";
+  for (const body of [
+    "",
+    "first " + "😀".repeat(240) + "ghp_" + "q".repeat(24) + "\ud800\x00 last",
+    "first " + "a".repeat(320) + "\u2028last Bearer\x85abcdefghijkl",
+  ]) {
+    const fields = cardFields(front + body, "stem");
+    const read = (card: typeof fields, query: string) => {
+      const hit = lexicalWindow(card, query);
+      return {
+        ...hit,
+        ...prepareCard("runbook", card.card_title, "ops", card.card_applies, hit.matched),
+      };
+    };
+    for (const query of ["first", "last", "", "last", "first"]) {
+      expect(read(fields, query)).toStrictEqual(read(cardFields(front + body, "stem"), query));
+    }
+  }
+});
+
 it("masks through heading removal and the 450-point lead, including across lines", () => {
   const prefix = "😀".repeat(443);
   const card = cardFields(
@@ -90,6 +111,7 @@ it("stabilizes every full card field and fallback before clipping, preserving bo
     expect(card[field]).toBe(prefix + "[redacted]");
     expect(doc).toBe(prefix + "[redacted]: " + prefix + "[redacted]");
   }
+  expect(prepareCard("library", "password", "", "abcdefghijkl", "").doc).toBe("[redacted]");
   const value = "a".repeat(2500);
   const { card, doc } = prepareCard("library", value, value, value, value);
   expect(card.title.length + card.scope.length + card.applies.length + card.matched.length).toBe(

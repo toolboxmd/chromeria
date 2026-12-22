@@ -90,6 +90,23 @@ it.effect("retains foreign and duplicate claims before Store dedup in either ord
   }).pipe(Effect.provide(services)),
 );
 
+const pointer = "---\ncommand: diagnose\n---\nx";
+
+function servingSources(source: string) {
+  const exact = NodePath.join(source, "contextmd");
+  const shared = NodePath.join(source, "library");
+  NodeFS.mkdirSync(exact);
+  NodeFS.mkdirSync(shared);
+  NodeFS.writeFileSync(NodePath.join(exact, "agentsmd-diagnosis.md"), pointer);
+  const sources = [
+    { directory: exact, registered: true, exactOnly: true },
+    { directory: shared, registered: true, exactOnly: true },
+    source,
+    shared,
+  ];
+  return { exact, shared, sources };
+}
+
 it.effect(
   "pins the ordered reviewed manifest and fails closed on changed, extra or absent claims",
   () =>
@@ -103,10 +120,31 @@ it.effect(
       const config = { source, deck_id: reviewedDeckId };
       const text = "---\nname: Different\napplies: Tests\n---\nx";
       for (const [id] of manifest) NodeFS.writeFileSync(NodePath.join(source, id + ".md"), text);
-      assert.deepStrictEqual(procedures(yield* load([source], new Map()), config), {
+      const { exact, shared, sources } = servingSources(source);
+      const project = NodePath.join(source, "project");
+      NodeFS.mkdirSync(project);
+      const roots = [{ directory: project, registered: false }, ...sources];
+      const library = yield* load(roots, new Map());
+      assert.strictEqual(library.entries[0]?.id, "agentsmd-diagnosis");
+      assert.strictEqual(library.provenance.length, manifest.length);
+      assert.deepStrictEqual(procedures(library, config), {
         deck_status: "mismatch",
         reason: "digest",
       });
+      for (const [root, content, reason] of [
+        [exact, text.replace("name:", "command: extra\nname:"), "foreign_root"],
+        [shared, pointer, "foreign_root"],
+        [project, pointer, "foreign_root"],
+        [source, pointer, "missing_doc"],
+      ] as const) {
+        const file = NodePath.join(root, "agentsmd-extra.md");
+        NodeFS.writeFileSync(file, content);
+        assert.deepStrictEqual(procedures(yield* load(roots, new Map()), config), {
+          deck_status: "mismatch",
+          reason,
+        });
+        NodeFS.unlinkSync(file);
+      }
       NodeFS.writeFileSync(NodePath.join(source, "agentsmd-extra.md"), text);
       assert.deepStrictEqual(procedures(yield* load([source], new Map()), config), {
         deck_status: "mismatch",
@@ -140,7 +178,7 @@ if (scratch)
           );
         }
         const config = { source, deck_id: reviewedDeckId };
-        const library = yield* load([source], new Map());
+        const library = yield* load(servingSources(source).sources, new Map());
         const result = procedures(library, config);
         assert.deepStrictEqual(
           result.deck_status === "ok" && result.entries.map((e) => e.id),
