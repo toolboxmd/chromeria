@@ -989,6 +989,7 @@ const make = Effect.gen(function* () {
                   )
                 : new Set<string>();
               const predecessors = new Set(child.runs.map((run) => run.restartContinuationOfRunId));
+              let canPublishLatest = snapshot.workState === "result_available";
               let cursor = operation.after;
               let result: PeerTaskResult | undefined;
               for (const row of rows) {
@@ -1024,23 +1025,22 @@ const make = Effect.gen(function* () {
                   restartCutView(run, child.runs)?.state === "continuation_pending"
                 )
                   break;
-                // The latest result supersedes intermediate runs, including on follow-up.
-                if (run.id !== resultRun?.id && !settledBeforeNextRun.has(run.id)) {
-                  cursor = row.sequence;
-                  continue;
-                }
-                // Stop disposes the wake, but the parent still records the interrupted run
-                // and any late terminal update for it while descendants wind down.
-                if (
-                  snapshot.workState !== "result_available" &&
-                  !settledBeforeNextRun.has(run.id)
-                ) {
-                  if (snapshot.stopExecution === undefined) break;
-                  const stopped = yield* sql`SELECT 1 FROM orchestration_events
-                    WHERE command_id=${snapshot.stopExecution.commandId} AND stream_id=${pair.childThreadId}
-                    AND event_type='turn-item.updated' AND json_extract(payload_json,'$.type')='run_interrupt_request'
-                    AND json_extract(payload_json,'$.runId')=${run.id} LIMIT 1`;
-                  if (stopped.length === 0) break;
+                // Until settlement a rollback can still make an earlier run the result.
+                // Stop disposes the wake but records its target while descendants wind down.
+                if (!settledBeforeNextRun.has(run.id)) {
+                  if (!canPublishLatest) {
+                    if (snapshot.stopExecution === undefined || resultRun === undefined) break;
+                    const stopped = yield* sql`SELECT 1 FROM orchestration_events
+                      WHERE command_id=${snapshot.stopExecution.commandId} AND stream_id=${pair.childThreadId}
+                      AND event_type='turn-item.updated' AND json_extract(payload_json,'$.type')='run_interrupt_request'
+                      AND json_extract(payload_json,'$.runId')=${resultRun.id} LIMIT 1`;
+                    if (stopped.length === 0) break;
+                    canPublishLatest = true;
+                  }
+                  if (run.id !== resultRun?.id) {
+                    cursor = row.sequence;
+                    continue;
+                  }
                 }
                 const stored = yield* events
                   .read({

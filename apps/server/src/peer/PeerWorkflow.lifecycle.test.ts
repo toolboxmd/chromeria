@@ -1541,6 +1541,25 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       const archived = yield* observe(resumed.cursor);
       expect(archived.result?.text).toBe("still-waiting-for-reset");
       expect((yield* observe(archived.cursor)).result).toBeUndefined();
+
+      // A reader still at the recovery wait must see the surviving run after a rollback.
+      const last = (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.at(-1)!;
+      const rolledBackAt = yield* DateTime.now;
+      yield* b.sink.write({
+        events: [
+          {
+            id: EventId.make("rollback-held-run"),
+            type: "run.updated",
+            threadId: childId,
+            runId: last.id,
+            occurredAt: rolledBackAt,
+            payload: { ...last, status: "rolled_back", completedAt: rolledBackAt },
+          },
+        ],
+      });
+      const surviving = yield* observe(reset.cursor);
+      expect(surviving.result?.text).toBe("waiting-for-reset");
+      expect((yield* observe(surviving.cursor)).result).toBeUndefined();
     }),
   ).pipe(Effect.provide(lifecycleServices)),
 );
