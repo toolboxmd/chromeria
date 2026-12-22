@@ -549,6 +549,41 @@ it.effect("a server stop after a continue task's first launch was accepted keeps
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect.each([
+  { name: "fixed-time slot", suffix: "weekly:2026-09-09T12:00:00.000Z" },
+  { name: "Run Now", suffix: "1788955201000:manual:1af546ba-caf0-431c-b46b-fdbded81745a" },
+])("restart restores the first Continue thread from a $name receipt", ({ suffix }) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const startedAt = "2026-09-09T12:00:01.000Z";
+    const threadId = ThreadId.make("thread:continue-first");
+    const layer = makeScheduledTaskServiceLayer({ sql });
+    yield* TestClock.setTime(Date.parse(startedAt));
+    yield* seedThread(threadId, ProjectId.make("project:test")).pipe(Effect.provide(layer));
+    yield* insertRow(
+      sql,
+      {
+        id: "continue-interrupted",
+        next: "2026-09-09T12:00:00.000Z",
+        enabled: 1,
+        status: "running",
+        scheduleJson: '{"type":"fixed_time","timeOfDay":"12:00","timeZone":"UTC"}',
+      },
+      startedAt,
+    );
+    yield* sql`UPDATE scheduled_tasks SET thread_mode = 'continue', last_run_at = ${startedAt}
+      WHERE task_id = 'continue-interrupted'`;
+    yield* sql`INSERT INTO orchestration_command_receipts
+      (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+      VALUES (${"scheduled-task:continue-interrupted:" + suffix}, 'thread', ${threadId}, 'thread.create', ${startedAt}, 1, 'accepted', NULL)`;
+    yield* Effect.scoped(Layer.build(layer));
+    const [row] = yield* sql<{
+      thread_id: string | null;
+    }>`SELECT thread_id FROM scheduled_tasks WHERE task_id = 'continue-interrupted'`;
+    assert.equal(row?.thread_id, threadId);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 const restartAfterInterruptedFixedTimeRun = (options: {
   readonly accepted: boolean;
   readonly slotAlreadyCompleted?: boolean;
