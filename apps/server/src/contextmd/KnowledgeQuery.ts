@@ -89,13 +89,16 @@ const attempts = projection + "run_attempts";
 const attemptColumns = `attempt_id id, run_id run, root_node_id root, provider_thread_id provider,
   provider_turn_id turn, json_extract(payload_json, '$.nativeThreadId') session`;
 
+const reading = new WeakSet<NodeSqlite.DatabaseSync>();
 // One snapshot per capture and per build. Respect a caller's enclosing read transaction.
 export function readSnapshot<T>(db: NodeSqlite.DatabaseSync, fn: () => T) {
   if (db.isTransaction) return fn();
   db.exec("BEGIN");
+  reading.add(db);
   try {
     return fn();
   } finally {
+    reading.delete(db);
     db.exec("ROLLBACK");
   }
 }
@@ -156,50 +159,112 @@ const packedTurn = `json_array(provider_turn_id,run_attempt_id,node_id,provider_
   json_extract(payload_json,'$.nativeThreadRef.nativeId'))`;
 const attemptEvents = `aggregate_kind='thread' AND ${changes} AND json_valid(payload_json)`;
 
-// A per-row group_concat alone exceeds the hook budget at 20k messages.
-// Keep 32-ordinal blocks in a clustered index, updated transactionally.
-function blockRows(range: string) {
-  return `INSERT INTO contextmd_owner_blocks SELECT thread_id,block,group_concat(packet)
-    FROM (SELECT thread_id,ordinal >> 5 block,json_array(json_group_array(turn_item_id),${ownerColumns}) packet
-      FROM ${items} INDEXED BY contextmd_message_range WHERE ${messageTypes} ${range}
-      GROUP BY thread_id,ordinal >> 5,${ownerColumns}) GROUP BY thread_id,block;`;
-}
-function refreshBlock(row: "new" | "old") {
-  const range = `AND thread_id=${row}.thread_id AND ordinal BETWEEN (${row}.ordinal & ~31) AND (${row}.ordinal | 31)`;
-  return `DELETE FROM contextmd_owner_blocks WHERE thread_id=${row}.thread_id AND block=(${row}.ordinal >> 5);
-    ${blockRows(range)}`;
+// Keep each projection write bounded to a 32-row range. Owners still use
+// ordinal ranges so the covering index groups repeated owner keys without bodies.
+const historySources = [
+  { kind: "run", table: projection + "runs", packet: "json_array(run_id,ordinal)" },
+  { kind: "attempt", table: attempts, packet: packedAttempt },
+  { kind: "turn", table: projection + "provider_turns", packet: packedTurn },
+  {
+    kind: "owner",
+    table: items,
+    packet: `json_array(json_group_array(turn_item_id),${ownerColumns})`,
+  },
+] as const;
+type Source = (typeof historySources)[number];
+
+function blockRows(source: Source, range = "") {
+  const { table, kind, packet } = source;
+  const owner = kind === "owner";
+  const key = owner ? "ordinal" : "rowid";
+  return `SELECT thread_id,${key} >> 5 bucket,${packet} packet FROM ${table}
+    ${owner ? "INDEXED BY contextmd_message_range" : "NOT INDEXED"}
+    WHERE ${owner ? messageTypes : "1"} ${range}
+    ${owner ? `GROUP BY thread_id,ordinal >> 5,${ownerColumns}` : ""}`;
 }
 
-function prepareOwnerBlocks(db: NodeSqlite.DatabaseSync) {
-  db.exec("SAVEPOINT contextmd_owners");
+function historyTriggers(source: Source) {
+  const { table, kind } = source;
+  const owner = kind === "owner";
+  const key = owner ? "ordinal" : "rowid";
+  const refresh = (row: "new" | "old") => {
+    const thread = row + ".thread_id";
+    const position = row + "." + key;
+    const rows = blockRows(
+      source,
+      `AND thread_id=${thread} AND ${key} BETWEEN (${position} & ~31) AND (${position} | 31)`,
+    );
+    // An empty bucket is a tombstone: a reader can be many commits behind.
+    return `INSERT INTO contextmd_history_rev VALUES (${thread},1)
+        ON CONFLICT(thread_id) DO UPDATE SET rev=rev+1;
+      INSERT INTO contextmd_history_blocks VALUES (
+        ${thread},'${kind}',${position} >> 5,
+        (SELECT rev FROM contextmd_history_rev WHERE thread_id=${thread}),
+        (SELECT coalesce(group_concat(packet),'') FROM (${rows})))
+        ON CONFLICT(thread_id,kind,bucket) DO UPDATE SET rev=excluded.rev,payload=excluded.payload;`;
+  };
+  const relevant = (row: string) => (owner ? row + "." + messageTypes : "1");
+  const changed = owner
+    ? `(old.type,old.turn_item_id,old.run_id,old.node_id,old.provider_thread_id,old.provider_turn_id)
+    IS NOT (new.type,new.turn_item_id,new.run_id,new.node_id,new.provider_thread_id,new.provider_turn_id)`
+    : "1";
+  const moved = `(old.thread_id,old.${key} >> 5) IS NOT (new.thread_id,new.${key} >> 5)`;
+  const trigger = (name: string, operation: string, when: string, row: "new" | "old") => ({
+    name: `contextmd_${kind}_${name}`,
+    table,
+    sql: `AFTER ${operation} ON ${table} WHEN ${when} BEGIN ${refresh(row)} END;`,
+  });
+  return [
+    trigger("insert", "INSERT", relevant("new"), "new"),
+    trigger("delete", "DELETE", relevant("old"), "old"),
+    trigger("move", "UPDATE", `${moved} AND ${relevant("old")}`, "old"),
+    trigger(
+      "update",
+      "UPDATE",
+      `(${relevant("old")} OR ${relevant("new")}) AND (${moved} OR ${changed})`,
+      "new",
+    ),
+  ];
+}
+const triggers = historySources.flatMap(historyTriggers);
+const historySchema = `SELECT count(*) FROM sqlite_schema WHERE
+  (type='table' AND name IN ('contextmd_history_blocks','contextmd_history_rev'))
+  OR (type='index' AND name='contextmd_history_dirty' AND tbl_name='contextmd_history_blocks')
+  OR (type='trigger' AND (name,tbl_name) IN (${triggers.map(({ name, table }) => `('${name}','${table}')`).join(",")}))
+  HAVING count(*)=${triggers.length + 3}`;
+
+function prepareHistoryBlocks(db: NodeSqlite.DatabaseSync) {
+  db.exec("SAVEPOINT contextmd_history");
   try {
-    const complete = db
-      .prepare(`SELECT count(*) FROM sqlite_schema
-      WHERE (type='table' AND name='contextmd_owner_blocks') OR (type='trigger' AND tbl_name='${items}'
-        AND name IN ('contextmd_owner_insert','contextmd_owner_delete','contextmd_owner_update'))
-      HAVING count(*)=4`)
-      .get();
+    if (db.prepare(historySchema).get()) return;
     db.exec(`
-      CREATE TABLE IF NOT EXISTS contextmd_owner_blocks (
-        thread_id TEXT NOT NULL, block INTEGER NOT NULL, ledger TEXT NOT NULL,
-        PRIMARY KEY(thread_id,block)
+      ${triggers.map(({ name }) => `DROP TRIGGER IF EXISTS ${name};`).join("")}
+      DROP TABLE IF EXISTS contextmd_owner_blocks;
+      DROP TABLE IF EXISTS contextmd_history_blocks;
+      DROP TABLE IF EXISTS contextmd_history_rev;
+      CREATE TABLE contextmd_history_rev (
+        thread_id TEXT PRIMARY KEY, rev INTEGER NOT NULL
       ) WITHOUT ROWID;
-      ${complete ? "" : `DELETE FROM contextmd_owner_blocks; ${blockRows("")}`}
-      CREATE TRIGGER IF NOT EXISTS contextmd_owner_insert AFTER INSERT ON ${items} WHEN new.${messageTypes}
-        BEGIN ${refreshBlock("new")} END;
-      CREATE TRIGGER IF NOT EXISTS contextmd_owner_delete AFTER DELETE ON ${items} WHEN old.${messageTypes}
-        BEGIN ${refreshBlock("old")} END;
-      CREATE TRIGGER IF NOT EXISTS contextmd_owner_update AFTER UPDATE ON ${items}
-        WHEN (old.${messageTypes} OR new.${messageTypes}) AND
-          (old.thread_id,old.ordinal,old.type,old.turn_item_id,old.run_id,old.node_id,old.provider_thread_id,old.provider_turn_id)
-          IS NOT (new.thread_id,new.ordinal,new.type,new.turn_item_id,new.run_id,new.node_id,new.provider_thread_id,new.provider_turn_id)
-        BEGIN ${refreshBlock("old")} ${refreshBlock("new")} END;
+      CREATE TABLE contextmd_history_blocks (
+        thread_id TEXT NOT NULL, kind TEXT NOT NULL, bucket INTEGER NOT NULL,
+        rev INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(thread_id,kind,bucket)
+      ) WITHOUT ROWID;
+      ${historySources
+        .map(
+          (source) => `INSERT INTO contextmd_history_blocks
+        SELECT thread_id,'${source.kind}',bucket,1,group_concat(packet)
+        FROM (${blockRows(source)}) GROUP BY thread_id,bucket;`,
+        )
+        .join("")}
+      INSERT INTO contextmd_history_rev SELECT DISTINCT thread_id,1 FROM contextmd_history_blocks;
+      CREATE INDEX contextmd_history_dirty ON contextmd_history_blocks(thread_id,rev);
+      ${triggers.map(({ name, sql }) => `CREATE TRIGGER ${name} ${sql}`).join("")}
     `);
   } catch (error) {
-    db.exec("ROLLBACK TO contextmd_owners");
+    db.exec("ROLLBACK TO contextmd_history");
     throw error;
   } finally {
-    db.exec("RELEASE contextmd_owners");
+    db.exec("RELEASE contextmd_history");
   }
 }
 
@@ -217,11 +282,8 @@ export function prepareKnowledgeQueryIndexes(db: NodeSqlite.DatabaseSync) {
     CREATE INDEX IF NOT EXISTS orchestration_v2_projection_run_attempts_native_idx
       ON ${attempts}(json_extract(payload_json,'$.nativeThreadId'), status)
       WHERE json_valid(payload_json);
-    CREATE INDEX IF NOT EXISTS contextmd_attempt_tuple ON ${attempts}(thread_id,${packedAttempt});
-    CREATE INDEX IF NOT EXISTS contextmd_turn_tuple ON ${projection}provider_turns(thread_id,${packedTurn});
     CREATE INDEX IF NOT EXISTS idx_orch_events_stream_sequence
       ON orchestration_events(aggregate_kind,stream_id,sequence);
-    CREATE INDEX IF NOT EXISTS contextmd_visible_runs ON ${projection}runs(thread_id,ordinal,run_id);
     CREATE INDEX IF NOT EXISTS contextmd_root_owner ON ${attempts}(
       thread_id,run_id,root_node_id,provider_thread_id,attempt_id,json_extract(payload_json,'$.nativeThreadId'));
     CREATE INDEX IF NOT EXISTS contextmd_attempt_owner ON ${attempts}(
@@ -230,10 +292,10 @@ export function prepareKnowledgeQueryIndexes(db: NodeSqlite.DatabaseSync) {
       provider_turn_id,thread_id,provider_thread_id,run_attempt_id,json_extract(payload_json,'$.nativeThreadRef.nativeId'));
     CREATE INDEX IF NOT EXISTS contextmd_turn_attempt ON ${projection}provider_turns(
       run_attempt_id,thread_id,provider_turn_id,provider_thread_id,node_id,json_extract(payload_json,'$.nativeThreadRef.nativeId'));
-    CREATE INDEX IF NOT EXISTS contextmd_run_start ON ${items}(run_id,ordinal,${scheduled})
+    CREATE INDEX IF NOT EXISTS contextmd_run_start ON ${items}(run_id,ordinal,turn_item_id,${scheduled})
       WHERE ${prompt};
     CREATE INDEX IF NOT EXISTS contextmd_start_id ON ${items}(
-      thread_id,json_extract(payload_json,'$.messageId'),ordinal,${scheduled})
+      thread_id,json_extract(payload_json,'$.messageId'),ordinal,turn_item_id,${scheduled})
       WHERE ${prompt};
     CREATE INDEX IF NOT EXISTS contextmd_boundary ON ${projection}runs(
       thread_id,ordinal DESC,run_id,json_extract(payload_json,'$.userMessageId'),
@@ -243,7 +305,7 @@ export function prepareKnowledgeQueryIndexes(db: NodeSqlite.DatabaseSync) {
     CREATE INDEX IF NOT EXISTS contextmd_message_position ON ${items}(
       thread_id,ordinal,${positionPayload}) WHERE ${completedMessages};
     `);
-    prepareOwnerBlocks(db);
+    prepareHistoryBlocks(db);
   } catch (error) {
     if (!(error && typeof error === "object" && "errcode" in error && error.errcode === 8))
       throw error;
@@ -282,13 +344,46 @@ const nativeChanges = (
 const changesForAttempt = nativeChanges("a.thread_id", "+a.attempt_id");
 const changedSession = `EXISTS (${changesForAttempt} < ${nativeSession} UNION ALL ${changesForAttempt} > ${nativeSession})`;
 const changesForId = nativeChanges("?", "?");
-function pack(db: NodeSqlite.DatabaseSync, sql: string, thread: string) {
-  return String(statement(db, sql).get(thread)?.ledger ?? "");
+type Blocks = ReadonlyMap<string, string>;
+type CachedHistory = { schema: number; rev: number; blocks: Blocks };
+const histories = new WeakMap<NodeSqlite.DatabaseSync, Map<string, CachedHistory>>();
+
+function historyBlocks(db: NodeSqlite.DatabaseSync, thread: string): Blocks {
+  const schema = Number(statement(db, "PRAGMA main.schema_version").get()?.schema_version);
+  const rev = Number(
+    statement(db, "SELECT rev FROM contextmd_history_rev WHERE thread_id=?").get(thread)?.rev ?? 0,
+  );
+  // A caller-owned transaction could roll back and reuse an uncommitted revision.
+  let cache = histories.get(db);
+  if (!cache) {
+    cache = new Map();
+    histories.set(db, cache);
+  }
+  const previous = reading.has(db) ? cache.get(thread) : undefined;
+  const base = previous && previous.schema === schema && previous.rev <= rev ? previous : undefined;
+  if (base?.rev === rev) return base.blocks;
+  const blocks = new Map(base?.blocks);
+  const dirty = statement(
+    db,
+    `SELECT kind || ':' || bucket key,payload FROM contextmd_history_blocks
+    ${base ? "INDEXED BY contextmd_history_dirty" : ""} WHERE thread_id=? ${base ? "AND rev>?" : ""}`,
+  );
+  for (const { key, payload } of dirty.iterate(thread, ...(base ? [base.rev] : []))) {
+    if (payload) blocks.set(String(key), String(payload));
+    else blocks.delete(String(key));
+  }
+  if (reading.has(db)) {
+    cache.delete(thread);
+    if (cache.size >= 16) cache.delete(cache.keys().next().value!);
+    cache.set(thread, { schema, rev, blocks });
+  }
+  return blocks;
 }
 
-// Only the event log is append-only. Mutable projection identities must be
-// copied in this transaction even if they are outside the current item window.
+// Only the log is append-only. Close over immutable blocks, never a live
+// projection cursor or the cache entry that the next capture will replace.
 function freezeHistory(db: NodeSqlite.DatabaseSync, thread: string) {
+  const blocks = historyBlocks(db, thread);
   return {
     maxEventSequence: Number(
       statement(
@@ -297,27 +392,14 @@ function freezeHistory(db: NodeSqlite.DatabaseSync, thread: string) {
         INDEXED BY idx_orch_events_stream_sequence WHERE aggregate_kind='thread' AND stream_id=?`,
       ).get(thread)?.last,
     ),
-    attempts: pack(
-      db,
-      `SELECT group_concat(${packedAttempt}) ledger FROM ${attempts}
-      INDEXED BY contextmd_attempt_tuple WHERE thread_id=?`,
-      thread,
-    ),
-    turns: pack(
-      db,
-      `SELECT group_concat(${packedTurn}) ledger FROM ${projection}provider_turns
-      INDEXED BY contextmd_turn_tuple WHERE thread_id=?`,
-      thread,
-    ),
-    messageOwners: pack(
-      db,
-      "SELECT group_concat(ledger) ledger FROM contextmd_owner_blocks WHERE thread_id=?",
-      thread,
-    ),
+    *rows<T>(kind: Source["kind"]) {
+      for (const [key, payload] of blocks) {
+        if (key.startsWith(kind + ":")) yield* JSON.parse(`[${payload}]`) as T[];
+      }
+    },
   };
 }
 type History = ReturnType<typeof freezeHistory>;
-const unpack = <T>(ledger: string) => JSON.parse(`[${ledger}]`) as T[];
 
 function identities(
   db: NodeSqlite.DatabaseSync,
@@ -336,7 +418,8 @@ function identities(
   const packed = activeOnly ? undefined : history;
   const params = activeOnly ? [thread, activeId] : [thread];
   const attemptRows = packed
-    ? unpack<[string, string, string, string, string | null, string | null]>(packed.attempts).map(
+    ? Array.from(
+        packed.rows<[string, string, string, string, string | null, string | null]>("attempt"),
         ([id, run, root, provider, turn, session]) => ({ id, run, root, provider, turn, session }),
       )
     : statement(
@@ -352,7 +435,8 @@ function identities(
     roots.set(key, roots.has(key) ? null : a);
   }
   const turnRows = packed
-    ? unpack<[string, string | null, string, string, string | null]>(packed.turns).map(
+    ? Array.from(
+        packed.rows<[string, string | null, string, string, string | null]>("turn"),
         ([id, attempt, node, provider, session]) => ({ id, attempt, node, provider, session }),
       )
     : statement(
@@ -467,7 +551,7 @@ type Snapshot = Readonly<{
   active: Attempt;
   thread: string;
   identities: Identities;
-  runs: ReadonlySet<string> | string;
+  runs: ReadonlySet<string>;
   history?: History;
   context_boundary_run_ordinal: number;
   clear_floor_ms: number;
@@ -526,10 +610,10 @@ function contextBoundary(db: NodeSqlite.DatabaseSync, thread: string, check: Che
     db,
     `SELECT r.ordinal,${boundaryColumns} FROM ${projection}runs r WHERE r.thread_id=? AND ${fresh}
       AND coalesce(
-        (SELECT ${scheduled} FROM ${items} WHERE run_id=r.run_id AND ${prompt} ORDER BY ordinal LIMIT 1),
+        (SELECT ${scheduled} FROM ${items} WHERE run_id=+r.run_id AND ${prompt} ORDER BY ordinal, turn_item_id LIMIT 1),
         (SELECT ${scheduled} FROM ${items} WHERE thread_id=r.thread_id AND ${prompt}
           AND json_extract(payload_json,'$.messageId')=json_extract(r.payload_json,'$.userMessageId')
-          ORDER BY ordinal LIMIT 1),0)=0
+          ORDER BY ordinal, turn_item_id LIMIT 1),0)=0
       ORDER BY r.ordinal DESC`,
   ).iterate(thread)) {
     check();
@@ -584,16 +668,21 @@ function visibleRuns(db: NodeSqlite.DatabaseSync, thread: string, boundary: numb
   return runs;
 }
 
-const hasRegistrationIndexes = (db: NodeSqlite.DatabaseSync) =>
-  !!statement(
+const indexedSchema = new WeakMap<NodeSqlite.DatabaseSync, number>();
+function hasRegistrationIndexes(db: NodeSqlite.DatabaseSync) {
+  const schema = Number(statement(db, "PRAGMA main.schema_version").get()?.schema_version);
+  if (reading.has(db) && indexedSchema.get(db) === schema) return true;
+  const indexed = !!statement(
     db,
     `SELECT count(*) FROM sqlite_schema WHERE name IN (
-    'contextmd_owner_blocks','contextmd_owner_insert','contextmd_owner_update','contextmd_owner_delete',
-    'contextmd_attempt_native','contextmd_tool_anchor','contextmd_root_owner','contextmd_attempt_tuple','contextmd_turn_tuple','idx_orch_events_stream_sequence','contextmd_visible_runs','contextmd_turn_attempt',
+    'contextmd_attempt_native','contextmd_tool_anchor','contextmd_root_owner','idx_orch_events_stream_sequence','contextmd_turn_attempt',
     'contextmd_run_start','contextmd_start_id','contextmd_boundary','orchestration_v2_projection_run_attempts_native_idx',
     'contextmd_arrival','contextmd_message_range','contextmd_attempt_owner','contextmd_turn_owner'
-  ) HAVING count(*)=20`,
+  ) HAVING count(*)=13 AND EXISTS (${historySchema})`,
   ).get();
+  if (indexed && reading.has(db)) indexedSchema.set(db, schema);
+  return indexed;
+}
 
 // Without indexes a large read-only projection cannot prove uniqueness in budget.
 export function canRegisterTool(db: NodeSqlite.DatabaseSync) {
@@ -658,15 +747,7 @@ function capture(
     hook,
     identities: ids,
     owners,
-    runs:
-      runs ??
-      String(
-        statement(
-          db,
-          `SELECT json_group_array(run_id) ids FROM ${projection}runs
-      INDEXED BY contextmd_visible_runs WHERE thread_id=? AND ordinal>=?`,
-        ).get(thread, boundary)?.ids,
-      ),
+    runs: runs ?? new Set(),
     context_boundary_run_ordinal: boundary,
     clear_floor_ms: Number(floor?.clear_floor_ms ?? 0),
     captured_at: hook.arrival_ms,
@@ -753,14 +834,17 @@ function build(db: NodeSqlite.DatabaseSync, snapshot: Capture, check: Check): Re
     );
   };
   if (!invokingAttempt(latest, active.id) || !stable(active, active.turn)) return noCurrent;
-  const runs =
-    typeof snapshot.runs === "string"
-      ? new Set(JSON.parse(snapshot.runs) as string[])
-      : snapshot.runs;
+  let runs = snapshot.runs;
   let owners = snapshot.owners;
-  if (history?.messageOwners) {
+  if (history) {
+    const visible = new Set<string>();
+    for (const [id, ordinal] of history.rows<[string, number]>("run")) {
+      check();
+      if (ordinal >= snapshot.context_boundary_run_ordinal) visible.add(id);
+    }
+    runs = visible;
     const frozen = new Map<string, string>();
-    for (const [refs, ...key] of unpack<[string[], ...(string | null)[]]>(history.messageOwners)) {
+    for (const [refs, ...key] of history.rows<[string[], ...(string | null)[]]>("owner")) {
       check();
       const value = JSON.stringify(key);
       for (const ref of refs) frozen.set(ref, value);
