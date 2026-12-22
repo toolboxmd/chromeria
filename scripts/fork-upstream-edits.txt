@@ -140,6 +140,7 @@ packages/contracts/src/orchestrationV2.ts
 packages/contracts/src/orchestratorMcp.ts
 packages/contracts/src/rpc.ts
 packages/contracts/src/settings.ts
+scripts/build-cli-archive.ts
 scripts/build-desktop-artifact.test.ts
 scripts/build-desktop-artifact.ts
 scripts/lib/brand-assets.ts
