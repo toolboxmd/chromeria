@@ -186,6 +186,7 @@ export const PeerTaskLifecycleRequest = Schema.Struct({
   operation: Schema.Union([
     Schema.Struct({
       type: Schema.Literal("observe"),
+      hasOriginalResult: Schema.optional(Schema.Boolean),
       stopCommandId: Schema.optional(CommandId),
       afterStopExecution: Schema.optional(PeerTaskStopExecutionState),
       after: NonNegativeInt,
