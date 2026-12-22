@@ -587,6 +587,7 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
       continue;
     }
     names.set(root, directory.listed.value);
+    const exactOnly = registered.has(root) && !cueRoots.has(root);
     const count = jobs.filter((job) => job.root === root).length;
     for (const item of loaded.slice(loadedIndex, loadedIndex + count)) {
       if (item === null) continue;
@@ -595,7 +596,8 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
         continue;
       }
       const { file, result } = item;
-      if (result.id.startsWith("agentsmd-")) {
+      const pureExact = exactOnly && result.name === null && result.applies === null;
+      if (!pureExact && result.id.startsWith("agentsmd-")) {
         provenance.push({
           root,
           registered: cueRoots.has(root),

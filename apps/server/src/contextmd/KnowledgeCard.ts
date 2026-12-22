@@ -29,6 +29,8 @@ function merge(spans: Span[]) {
 function secretPass(text: string) {
   const hits: Span[] = [];
   for (const branch of branches) {
+    // matchAll clones these large Unicode regexes. Only pay that cost on a hit.
+    if (text.search(branch) === -1) continue;
     for (const m of text.matchAll(branch)) hits.push([m.index, m.index + m[1]!.length]);
   }
   return merge(hits);
@@ -170,33 +172,51 @@ export function cardFields(md: string, stem: string) {
     field && applies
       ? masked([{ text: applies, offset: field.offset + field.text.indexOf(applies) }], spans)
       : masked(lead, spans, 450) || masked(headings, spans) || card_title;
-  return { card_title, card_applies, body, bodyOffset, spans };
+  return { card_title, card_applies, body, bodyOffset, spans } as const;
 }
 
 const words = new RegExp(`[${WORD}]{3,}`, "gu");
 const terms = (s: string) => new Set(casefold(s).match(words));
 
-export function lexicalWindow(card: ReturnType<typeof cardFields>, query: string) {
-  const keywords = terms(query);
+type CardFields = ReturnType<typeof cardFields>;
+interface Window {
+  readonly text: string;
+  readonly start: number;
+  readonly end: number;
+  readonly terms: readonly string[];
+}
+const windowCache = new WeakMap<CardFields, readonly Window[]>();
+
+function windows(card: CardFields) {
+  const cached = windowCache.get(card);
+  if (cached) return cached;
   const points = Array.from(card.body);
-  let score = -1;
-  let start = card.bodyOffset;
-  let window = "";
+  const result: Window[] = [];
   for (let i = 0; i < points.length; i += 256) {
-    const text = points.slice(i, i + 320).join("");
+    const slice = points.slice(i, i + 320);
+    const text = slice.join("");
+    const start = card.bodyOffset + i;
+    result.push({ text, start, end: start + slice.length, terms: [...terms(flat(text))] });
+  }
+  windowCache.set(card, result);
+  return result;
+}
+
+export function lexicalWindow(card: CardFields, query: string) {
+  const keywords = terms(query);
+  let score = -1;
+  let best: Window | undefined;
+  for (const window of windows(card)) {
     let hits = 0;
-    for (const word of terms(flat(text))) if (keywords.has(word)) hits++;
+    for (const word of window.terms) if (keywords.has(word)) hits++;
     if (hits > score) {
       score = hits;
-      start = card.bodyOffset + i;
-      window = text;
+      best = window;
     }
   }
-  return {
-    matched: masked([{ text: window, offset: start }], card.spans),
-    start,
-    end: start + Array.from(window).length,
-  };
+  if (!best) return { matched: "", start: card.bodyOffset, end: card.bodyOffset };
+  const { text, start, end } = best;
+  return { matched: masked([{ text, offset: start }], card.spans), start, end };
 }
 
 export function prepareCard(
