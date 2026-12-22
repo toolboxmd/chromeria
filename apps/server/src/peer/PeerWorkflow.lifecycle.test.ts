@@ -1716,6 +1716,38 @@ it.live("returns only the settled run for nested remote work and its follow-up",
       expect(surviving.result?.text).toBe("waiting-for-reset");
       expect((yield* observe(surviving.cursor)).result).toBeUndefined();
 
+      yield* b.threads.dispatch({
+        type: "thread.unarchive",
+        threadId: recovering,
+        commandId: CommandId.make("unarchive-reset"),
+      });
+      const setResume = (autoResume: boolean, key: string) =>
+        b.threads.dispatch({
+          type: "thread.metadata.update",
+          threadId: recovering,
+          commandId: CommandId.make(key),
+          limitRecovery: { runId: sourceRunId, resetAt, autoResume },
+        });
+      yield* setResume(false, "disarm");
+      yield* RecoveryHistory.writeRecoveryOutcome({
+        sourceRunId,
+        threadId: recovering,
+        status: "decided",
+        outcome: "not_retryable",
+        reason: "opted_out",
+      }).pipe(
+        Effect.provide(b.database),
+        Effect.provideService(RecoverySignals.RecoveryWaitSignals, b.signals),
+      );
+      const beforeRearm = yield* directWork(b, childId, "before-rearm");
+      expect((yield* observe(surviving.cursor)).result?.runId).toBe(beforeRearm);
+      yield* setResume(true, "rearm");
+      const duringRearm = yield* directWork(b, childId, "during-rearm");
+      yield* setResume(false, "disarm-again");
+      const catchup = yield* observe(surviving.cursor);
+      expect(catchup.result?.runId).toBe(beforeRearm);
+      expect((yield* observe(catchup.cursor)).result?.runId).toBe(duringRearm);
+
       // Compaction keeps running events for usage history even after pruning terminal updates.
       const through = yield* b.threads.getThreadEventSequence(childId);
       yield* b.threads.dispatch({
