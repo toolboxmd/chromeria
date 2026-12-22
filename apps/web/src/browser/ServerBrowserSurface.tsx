@@ -524,8 +524,24 @@ export function ServerBrowserSurface(props: {
       if (timer !== null) return;
       timer = setTimeout(measure, sizeRef.current === null ? 0 : RESIZE_THROTTLE_MS);
     });
+    let dprQuery: MediaQueryList | null = null;
+    const handleDprChange = () => {
+      subscribeDpr();
+      if (capTimer !== null) clearTimeout(capTimer);
+      updateCap();
+    };
+    const subscribeDpr = () => {
+      dprQuery?.removeEventListener("change", handleDprChange);
+      dprQuery = null;
+      if (typeof window.matchMedia !== "function") return;
+      const ratio = window.devicePixelRatio || 1;
+      dprQuery = window.matchMedia(`(resolution: ${ratio}dppx)`);
+      dprQuery.addEventListener("change", handleDprChange);
+    };
+    subscribeDpr();
     return () => {
       stopObserving();
+      dprQuery?.removeEventListener("change", handleDprChange);
       if (timer !== null) clearTimeout(timer);
       if (capTimer !== null) clearTimeout(capTimer);
     };
