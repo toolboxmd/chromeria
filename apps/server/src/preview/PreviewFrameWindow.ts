@@ -40,9 +40,10 @@ export const makePreviewFrameWindow = (options?: { readonly maxBufferBytes?: num
     /** An idle link can be measured: send an empty message and report it before the frame. */
     idle: () => inFlight.length === 0,
     fast: () => fast,
-    canSend: (now: number, bufferedBytes = 0, nextFrameBytes = 0) => {
+    canSend: (now: number, bufferedBytes = 0, nextFrameBytes = 0, allowPipelining = true) => {
       forgetStale(now);
       if (inFlight.length === 0) return true;
+      if (!allowPipelining) return false;
       if (maxBufferBytes !== undefined && bufferedBytes + nextFrameBytes > maxBufferBytes) {
         return false;
       }

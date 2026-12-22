@@ -1506,49 +1506,63 @@ it.effect(
         });
 
         // 5 Mbps link with 150 KB full-res frames (~240 ms > 175 ms): 3 consecutive slow frames enter 0.5x/Q50.
+        expect(viewer.isDownscaled?.()).toBe(false);
         yield* emitAndAck(1, 150_000, 240, 40);
         yield* emitAndAck(2, 150_000, 240, 40);
         expect(screencastCalls()).toEqual([]);
         yield* emitAndAck(3, 150_000, 240, 40);
+        expect(viewer.isDownscaled?.()).toBe(true);
         expect(screencastCalls()).toEqual([
           { format: "jpeg", quality: 50, maxWidth: 640, maxHeight: 400 },
         ]);
 
+        // Resizing while downscaled scales the full-frame baseline instead of clearing it,
+        // so 0.5x frames on the same 5 Mbps link cannot trigger false recovery.
+        yield* viewer.setFrameCap(1280, 801);
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(1));
+        yield* Queue.clear(viewer.output);
+        const callsAfterResize = screencastCalls().length;
+        for (let i = 4; i <= 8; i += 1) {
+          yield* emitAndAck(i, 30_000, 48, 100);
+        }
+        expect(viewer.isDownscaled?.()).toBe(true);
+        expect(screencastCalls()).toHaveLength(callsAfterResize);
+
         // 15-25 Mbps anti-oscillation: small 0.5x frames (30 KB in 24 ms => predictedFullMs = 120 ms)
         // look fast on raw transferMs but predictedFullMs >= 100 ms keeps 0.5x without oscillating.
-        for (let i = 4; i <= 10; i += 1) {
+        for (let i = 9; i <= 12; i += 1) {
           yield* emitAndAck(i, 30_000, 24, 100);
         }
-        expect(screencastCalls()).toHaveLength(1);
+        expect(screencastCalls()).toHaveLength(callsAfterResize);
 
         // Link improves (< 100 ms predictedFullMs), but minimum 2 s dwell has not elapsed yet.
-        for (let i = 11; i <= 15; i += 1) {
+        for (let i = 13; i <= 17; i += 1) {
           yield* emitAndAck(i, 30_000, 12, 100);
         }
-        expect(screencastCalls()).toHaveLength(1);
+        expect(screencastCalls()).toHaveLength(callsAfterResize);
 
         // Once >= 2 s dwell has elapsed, 5 consecutive fast samples recover to 1.0x.
-        yield* emitAndAck(16, 30_000, 12, 160);
-        yield* emitAndAck(17, 30_000, 12, 160);
         yield* emitAndAck(18, 30_000, 12, 160);
         yield* emitAndAck(19, 30_000, 12, 160);
         yield* emitAndAck(20, 30_000, 12, 160);
         yield* emitAndAck(21, 30_000, 12, 160);
+        yield* emitAndAck(22, 30_000, 12, 160);
+        expect(viewer.isDownscaled?.()).toBe(false);
         expect(screencastCalls().at(-1)).toEqual({
           format: "jpeg",
           quality: 70,
           maxWidth: 1280,
-          maxHeight: 800,
+          maxHeight: 801,
         });
-        expect(
-          session.send.mock.calls.some(([method]) => method === "Page.captureScreenshot"),
-        ).toBe(false);
+        const capturesBeforeSettle = session.send.mock.calls.filter(
+          ([method]) => method === "Page.captureScreenshot",
+        ).length;
 
         // Page goes idle after recovery: settle captures a crisp still.
         yield* Effect.promise(() => vi.advanceTimersByTimeAsync(205));
         expect(
-          session.send.mock.calls.some(([method]) => method === "Page.captureScreenshot"),
-        ).toBe(true);
+          session.send.mock.calls.filter(([method]) => method === "Page.captureScreenshot").length,
+        ).toBeGreaterThan(capturesBeforeSettle);
       }),
     ).pipe(Effect.provide(layer)),
 );
@@ -1597,6 +1611,18 @@ it.effect(
         yield* Effect.promise(() => vi.advanceTimersByTimeAsync(205));
         const afterIdle = yield* emitFrame(3, 150_000);
         if (Option.isSome(afterIdle)) yield* Effect.forkScoped(afterIdle.value.ack);
+        viewer.reportDelivery?.({ bytes: 150_000, transferMs: 240 });
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(40));
+        expect(screencastCalls()).toEqual([]);
+
+        // Stale delivery (null) between slow frames resets the slow streak.
+        const slowBeforeStale = yield* emitFrame(30, 150_000);
+        if (Option.isSome(slowBeforeStale)) yield* Effect.forkScoped(slowBeforeStale.value.ack);
+        viewer.reportDelivery?.({ bytes: 150_000, transferMs: 240 });
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(40));
+        viewer.reportDelivery?.(null);
+        const slowAfterStale = yield* emitFrame(31, 150_000);
+        if (Option.isSome(slowAfterStale)) yield* Effect.forkScoped(slowAfterStale.value.ack);
         viewer.reportDelivery?.({ bytes: 150_000, transferMs: 240 });
         yield* Effect.promise(() => vi.advanceTimersByTimeAsync(40));
         expect(screencastCalls()).toEqual([]);

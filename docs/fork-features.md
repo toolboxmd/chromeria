@@ -5126,7 +5126,7 @@ sources and reasons.
   "id": "preview-stream-quality",
   "purpose": "Gate live server-browser motion downscaling on measured single-frame delivery throughput, raise web/desktop live JPEG quality to 82, guard pipelined writes near 8 MiB and desktop settle while frames are in flight, update frame caps on DPR changes, and reconcile concurrent desktop native screencasts.",
   "issues": ["https://github.com/toolboxmd/chromeria/issues/1489"],
-  "prs": ["https://github.com/toolboxmd/chromeria/compare/main...fix/preview-stream-quality-1489"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1491"],
   "newFiles": [],
   "upstreamFiles": [
     "apps/server/src/preview/PreviewFrameWindow.test.ts",

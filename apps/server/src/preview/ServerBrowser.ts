@@ -394,8 +394,10 @@ export interface ServerBrowserViewer {
   readonly setPaused: (paused: boolean) => Effect.Effect<void>;
   /** Changes the frame size cap without detaching, so control stays with this viewer. */
   readonly setFrameCap: (maxWidth: number, maxHeight: number) => Effect.Effect<void>;
-  /** Reports a clean single-frame delivery sample so the viewer can gate motion downscaling. */
-  readonly reportDelivery?: (sample: PreviewFrameDelivery) => void;
+  /** Reports a clean single-frame delivery sample, or null for an unprobed/stale frame. */
+  readonly reportDelivery?: (sample: PreviewFrameDelivery | null) => void;
+  /** Whether the viewer is currently downscaled and needs fresh single-frame probes to recover. */
+  readonly isDownscaled?: () => boolean;
 }
 
 export type ProfileReporter = (input: PreviewReportProfilesInput) => Effect.Effect<void>;
@@ -6058,9 +6060,17 @@ const make = Effect.gen(function* () {
           nextWidth = Math.max(1, Math.round(nextWidth));
           nextHeight = Math.max(1, Math.round(nextHeight));
           if (viewerClosed || (nextWidth === maxWidth && nextHeight === maxHeight)) return;
+          const previousArea = maxWidth * maxHeight;
           maxWidth = nextWidth;
           maxHeight = nextHeight;
-          fullFrameSamples.length = 0;
+          if (motion && fullFrameSamples.length > 0 && previousArea > 0) {
+            const areaRatio = (nextWidth * nextHeight) / previousArea;
+            for (let i = 0; i < fullFrameSamples.length; i += 1) {
+              fullFrameSamples[i] = Math.max(1, Math.round(fullFrameSamples[i]! * areaRatio));
+            }
+          } else {
+            fullFrameSamples.length = 0;
+          }
           if (streamPaused) return;
           const currentStreamGeneration = streamGeneration;
           const generationBeforeStart = liveFrameGeneration;
@@ -6214,17 +6224,20 @@ const make = Effect.gen(function* () {
       })();
       return Effect.promise(() => work);
     });
-    const reportDelivery: NonNullable<ServerBrowserViewer["reportDelivery"]> = ({
-      bytes,
-      transferMs,
-    }) => {
+    const reportDelivery: NonNullable<ServerBrowserViewer["reportDelivery"]> = (sample) => {
       if (viewerClosed || streamPaused) return;
+      if (sample === null) {
+        slowStreak = 0;
+        fastStreak = 0;
+        return;
+      }
+      const { bytes, transferMs } = sample;
       if (!Number.isFinite(bytes) || bytes <= 0 || !Number.isFinite(transferMs) || transferMs < 0) {
         return;
       }
-      const baselineBytes = medianFullFrameBytes() ?? bytes;
-      const predictedFullMs = (baselineBytes * transferMs) / bytes;
       if (!motion) {
+        const baselineBytes = medianFullFrameBytes() ?? bytes;
+        const predictedFullMs = (baselineBytes * transferMs) / bytes;
         if (predictedFullMs > SCREENCAST_DOWNSCALE_THRESHOLD_MS) {
           slowStreak += 1;
           if (slowStreak >= SCREENCAST_DOWNSCALE_STREAK) {
@@ -6240,6 +6253,9 @@ const make = Effect.gen(function* () {
         }
         return;
       }
+      const baselineBytes = medianFullFrameBytes();
+      if (baselineBytes === null) return;
+      const predictedFullMs = (baselineBytes * transferMs) / bytes;
       if (predictedFullMs < SCREENCAST_RECOVER_THRESHOLD_MS) {
         fastStreak += 1;
         if (
@@ -6262,6 +6278,7 @@ const make = Effect.gen(function* () {
       setPaused,
       setFrameCap,
       reportDelivery,
+      isDownscaled: () => motion,
       input: (raw: unknown) => prepareInput(raw).pipe(Effect.flatten),
       enqueueInput: (raw: unknown) =>
         prepareInput(raw).pipe(

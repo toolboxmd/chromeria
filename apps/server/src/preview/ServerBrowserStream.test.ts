@@ -600,7 +600,7 @@ it.effect("pauses, resumes and resizes frame streaming over the wire for read-on
     const deliveries = yield* Queue.unbounded<{
       readonly bytes: number;
       readonly transferMs: number;
-    }>();
+    } | null>();
     const ackedFrames = yield* Queue.unbounded<number>();
     const frame = (id: number): ServerBrowser.ServerBrowserViewerOutput => ({
       _tag: "frame",

@@ -166,4 +166,12 @@ it("holds additional pipelined writes when socket buffer approaches 8 MiB", () =
 
   // Once the socket buffer drains below the threshold, pipelining resumes.
   expect(window.canSend(140, maxBufferBytes - 300_000, 200_000)).toBe(true);
+
+  // When pipelining is paused (e.g. while downscaled and awaiting recovery probes),
+  // canSend holds to 1-in-flight even on a fast link so every frame gets a fresh probe.
+  expect(window.canSend(140, 0, 200_000, false)).toBe(false);
+  window.acked(110);
+  window.acked(115);
+  expect(window.idle()).toBe(true);
+  expect(window.canSend(150, 0, 200_000, false)).toBe(true);
 });

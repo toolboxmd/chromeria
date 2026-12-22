@@ -881,7 +881,12 @@ const makeHandler = Effect.fn("ServerBrowserStream.makeHandler")(
         // Clients older servers never told this keep reconnecting to change the cap.
         yield* write(FRAME_CAP_SUPPORTED);
         const canSendFrame = (frame: Frame, now: number) =>
-          window.canSend(now, transport.writableLength, frame.data.byteLength + 14);
+          window.canSend(
+            now,
+            transport.writableLength,
+            frame.data.byteLength + 14,
+            !viewer.isDownscaled?.(),
+          );
         // Frames are frequent and share the session span.
         const sendFrame = Effect.fnUntraced(function* (frame: Frame, now: number) {
           // Viewers ack every binary message and cannot decode an empty one, so it paints
@@ -968,8 +973,8 @@ const makeHandler = Effect.fn("ServerBrowserStream.makeHandler")(
           return yield* Effect.flatMap(Clock.currentTimeMillis, (now) => {
             const acked = window.acked(now);
             const ack = acked?.kind === "frame" ? held.shift() : null;
-            if (acked?.kind === "frame" && acked.delivery !== undefined) {
-              viewer.reportDelivery?.(acked.delivery);
+            if (acked?.kind === "frame") {
+              viewer.reportDelivery?.(acked.delivery ?? null);
             }
             const next =
               !streamPaused && pending !== null && canSendFrame(pending, now) ? pending : null;
