@@ -580,4 +580,36 @@ describe("persisted Chrome profile mapping", () => {
       }),
     ).rejects.toThrow("profile limit reached");
   });
+
+  it("skips metadata writes when re-attaching, observing, or acknowledging unchanged state", async () => {
+    const persist = vi.fn(async () => {});
+    const destination = store([cookie("unchanged")]);
+    const mirror = new CookieMirror({ persist });
+    await mirror.addPartition("partition", "env", profile, destination);
+    await mirror.mapChromeProfile({
+      root: "/synthetic/chrome",
+      directory: "Default",
+      name: "Default",
+      proposedId: "default",
+      profiles: [],
+    });
+    await source(mirror, [cookie("unchanged")]);
+    await prepare(mirror);
+    persist.mockClear();
+
+    await mirror.addPartition("partition", "env", profile, destination);
+    await mirror.observeDesktop("partition");
+    await mirror.mapChromeProfile({
+      root: "/synthetic/chrome",
+      directory: "Default",
+      name: "Default",
+      proposedId: "default",
+      profiles: [profile],
+    });
+    await source(mirror, [cookie("unchanged")]);
+    await mirror.prepareDelivery("env", profile.id, []);
+    await mirror.acknowledge("env", profile.id, [{ type: "set", cookie: cookie("unchanged") }]);
+
+    expect(persist).not.toHaveBeenCalled();
+  });
 });

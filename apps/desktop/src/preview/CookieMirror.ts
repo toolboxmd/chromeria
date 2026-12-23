@@ -182,12 +182,13 @@ export class CookieMirror {
       };
       const next = profiles.map((old) => (old.id === id ? profile : old));
       if (!profiles.some((old) => old.id === id)) next.push(profile);
-      if (!existing)
+      if (!existing) {
         this.mappings = [
           ...this.mappings,
           { root: input.root, directory: input.directory, profileId: id },
         ];
-      await this.save();
+        await this.save();
+      }
       return { profile, profiles: next };
     });
   }
@@ -247,9 +248,11 @@ export class CookieMirror {
       if (profile.id === "incognito") return;
       let partition = this.partitions.get(id);
       if (partition?.store === store) {
-        if (partition.profile.name !== profile.name) partition.changed = true;
-        partition.profile = profile;
-        await this.save();
+        if (partition.profile.name !== profile.name) {
+          partition.profile = profile;
+          partition.changed = true;
+          await this.save();
+        }
         return;
       }
       const cookies = await store.read();
@@ -294,13 +297,17 @@ export class CookieMirror {
       if (!partition?.store) return;
       await this.applyPending(partition);
       const cookies = await partition.store.read();
-      this.record(partition, diffMirrorCookies(partition.cookies, cookies));
-      await this.save();
+      const mutations = diffMirrorCookies(partition.cookies, cookies);
+      if (mutations.length > 0) {
+        this.record(partition, mutations);
+        await this.save();
+      }
     });
   }
   observeChrome(sourceId: string, profile: CookieMirrorProfile, snapshot: ChromeCookieSnapshot) {
     return this.serial(async () => {
       if (profile.id === "incognito") return [];
+      let metadataChanged = !this.chrome.has(sourceId);
       const source = this.chrome.get(sourceId) ?? {
         processIdentity: undefined,
         profileId: profile.id,
@@ -341,12 +348,22 @@ export class CookieMirror {
           }
           source.managed.delete(key);
           source.cookies.delete(key);
+          metadataChanged = true;
         }
       }
       source.processIdentity = snapshot.processIdentity;
       for (const cookie of cookies) {
         const key = cookieMirrorKey(cookie);
-        source.managed.set(key, identity(cookie));
+        const nextIdentity = identity(cookie);
+        const previousIdentity = source.managed.get(key);
+        if (
+          previousIdentity === undefined ||
+          previousIdentity.persistent !== nextIdentity.persistent ||
+          source.removed.has(key)
+        ) {
+          metadataChanged = true;
+        }
+        source.managed.set(key, nextIdentity);
         source.removed.delete(key);
         source.cookies.set(key, cookie);
       }
@@ -359,7 +376,7 @@ export class CookieMirror {
           if (partition.chromeManaged.has(cookieMirrorKey(key)))
             partition.pending.set(cookieMirrorKey(key), { type: "remove", key });
       }
-      await this.save();
+      if (metadataChanged) await this.save();
       const failures: string[] = [];
       for (const partition of this.partitions.values())
         if (partition.profile.id === profile.id) {
@@ -382,10 +399,16 @@ export class CookieMirror {
         (state) => state.environmentId === environmentId && state.profile.id === profileId,
       );
       if (!partition) return;
+      let mutated = false;
       for (const mutation of mutations)
-        if (mutation.type === "set")
-          partition.remoteManaged.set(keyOfMutation(mutation), identity(mutation.cookie).key);
-      await this.save();
+        if (mutation.type === "set") {
+          const key = keyOfMutation(mutation);
+          if (!partition.remoteManaged.has(key)) {
+            partition.remoteManaged.set(key, identity(mutation.cookie).key);
+            mutated = true;
+          }
+        }
+      if (mutated) await this.save();
     });
   }
   acknowledge(
@@ -398,13 +421,14 @@ export class CookieMirror {
         (state) => state.environmentId === environmentId && state.profile.id === profileId,
       );
       if (!partition) return;
+      let mutated = false;
       for (const mutation of mutations)
         if (mutation.type === "remove") {
           const key = keyOfMutation(mutation);
-          partition.remoteManaged.delete(key);
-          if (!partition.cookies.has(key)) partition.removed.delete(key);
+          if (partition.remoteManaged.delete(key)) mutated = true;
+          if (!partition.cookies.has(key) && partition.removed.delete(key)) mutated = true;
         }
-      await this.save();
+      if (mutated) await this.save();
     });
   }
   snapshot(environmentId: string) {

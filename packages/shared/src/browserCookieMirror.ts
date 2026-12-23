@@ -114,35 +114,49 @@ export function cdpCookieMirrorStore(
     },
     apply: async (mutations) => {
       try {
+        const setMethod = scope === "browser" ? "Storage.setCookies" : "Network.setCookies";
+        const pendingSets: Array<{
+          name: string;
+          value: string;
+          url: string;
+          domain?: string;
+          path: string;
+          secure: boolean;
+          httpOnly: boolean;
+          sameSite?: "None" | "Lax" | "Strict";
+          expires?: number;
+          partitionKey?: NonNullable<CookieMirrorKey["partitionKey"]>;
+        }> = [];
+        const flushSets = async () => {
+          if (pendingSets.length === 0) return;
+          const batch = pendingSets.splice(0, pendingSets.length);
+          await cdp.send(setMethod, { cookies: batch });
+        };
         for (const mutation of mutations) {
           if (mutation.type === "remove") {
+            await flushSets();
             await cdp.send("Network.deleteCookies", { ...mutation.key });
           } else {
             const cookie = mutation.cookie;
-            await cdp.send(scope === "browser" ? "Storage.setCookies" : "Network.setCookies", {
-              cookies: [
-                {
-                  name: cookie.name,
-                  value: cookie.value,
-                  url: cookieMirrorUrl(cookie, cookie.secure),
-                  ...(cookie.domain.startsWith(".") ? { domain: cookie.domain } : {}),
-                  path: cookie.path,
-                  secure: cookie.secure,
-                  httpOnly: cookie.httpOnly,
-                  ...(cookie.sameSite === "unspecified"
-                    ? {}
-                    : { sameSite: sameSiteToCdp[cookie.sameSite] }),
-                  ...(cookie.expires === undefined
-                    ? {}
-                    : { expires: expiryMillis(cookie.expires) / 1000 }),
-                  ...(cookie.partitionKey === undefined
-                    ? {}
-                    : { partitionKey: cookie.partitionKey }),
-                },
-              ],
+            pendingSets.push({
+              name: cookie.name,
+              value: cookie.value,
+              url: cookieMirrorUrl(cookie, cookie.secure),
+              ...(cookie.domain.startsWith(".") ? { domain: cookie.domain } : {}),
+              path: cookie.path,
+              secure: cookie.secure,
+              httpOnly: cookie.httpOnly,
+              ...(cookie.sameSite === "unspecified"
+                ? {}
+                : { sameSite: sameSiteToCdp[cookie.sameSite] }),
+              ...(cookie.expires === undefined
+                ? {}
+                : { expires: expiryMillis(cookie.expires) / 1000 }),
+              ...(cookie.partitionKey === undefined ? {} : { partitionKey: cookie.partitionKey }),
             });
           }
         }
+        await flushSets();
       } catch {
         throw new Error("Could not apply browser mirror cookies.");
       }
@@ -172,6 +186,18 @@ export const mirrorCookieSignature = (cookie: MirrorCookie) =>
     cookie.expires === undefined ? null : expiryMillis(cookie.expires),
   ]);
 
+function sameMirrorCookieValue(left: MirrorCookie, right: MirrorCookie): boolean {
+  return (
+    left.value === right.value &&
+    left.secure === right.secure &&
+    left.httpOnly === right.httpOnly &&
+    left.sameSite === right.sameSite &&
+    (left.expires === undefined
+      ? right.expires === undefined
+      : right.expires !== undefined && expiryMillis(left.expires) === expiryMillis(right.expires))
+  );
+}
+
 export function diffMirrorCookies(
   previous: ReadonlyMap<string, MirrorCookie>,
   current: ReadonlyArray<MirrorCookie>,
@@ -181,7 +207,7 @@ export function diffMirrorCookies(
   const mutations: CookieMirrorMutation[] = [];
   for (const [key, cookie] of next) {
     const old = previous.get(key);
-    if (old === undefined || mirrorCookieSignature(old) !== mirrorCookieSignature(cookie))
+    if (old === undefined || !sameMirrorCookieValue(old, cookie))
       mutations.push({ type: "set", cookie });
   }
   for (const [key, cookie] of previous) {
