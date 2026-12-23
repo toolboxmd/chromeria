@@ -21,6 +21,7 @@ import {
   sessionGrantsScope,
 } from "@t3tools/contracts/auth";
 import type { AuthSessionId, EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { COOKIE_MIRROR_CHILD_SUBJECT_PREFIX } from "@t3tools/contracts/browserCookieMirror";
 import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
 import type { ServerDirectEndpoint } from "@t3tools/contracts/server";
 import { createAdvertisedEndpoint } from "@t3tools/shared/advertisedEndpoint";
@@ -69,6 +70,8 @@ export interface AccessClientSession {
   readonly current: boolean;
   /** See `AuthClientSession`. */
   readonly proofKeyThumbprint?: string;
+  /** Fork: the client's person label; unset means the default person. */
+  readonly person?: string;
 }
 
 /** Newest first. */
@@ -130,7 +133,11 @@ export function environmentAccessLists(snapshot: AuthAccessSnapshot): Environmen
   return {
     pairingLinks: links.filter((link) => link.connectDeviceRequest === undefined),
     connectDeviceRequests: links.filter((link) => link.connectDeviceRequest !== undefined),
-    clientSessions: sortClientSessions(snapshot.clientSessions.map(toAccessClientSession)),
+    clientSessions: sortClientSessions(
+      snapshot.clientSessions
+        .filter((session) => !session.subject.startsWith(COOKIE_MIRROR_CHILD_SUBJECT_PREFIX))
+        .map(toAccessClientSession),
+    ),
     connectDevices: snapshot.connectDevices ?? null,
   };
 }
