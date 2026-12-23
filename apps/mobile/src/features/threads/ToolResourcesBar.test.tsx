@@ -8,7 +8,11 @@ vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   ScrollView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  Pressable: ({ children }: { children?: ReactNode }) => <button>{children}</button>,
+  Pressable: ({ children, onPress }: { children?: ReactNode; onPress?: () => void }) => (
+    <button type="button" onClick={onPress}>
+      {children}
+    </button>
+  ),
 }));
 vi.mock("react-native-safe-area-context", () => ({
   SafeAreaView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -301,6 +305,142 @@ it("keeps nothing from a render React abandons before committing", async () => {
   } finally {
     await act(async () => root.unmount());
     container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("gives distinct keys when a thread reopens the same device or repeats downloads and attachments", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  refreshList.mockClear();
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  const environmentId = EnvironmentId.make("env-keys");
+  const threadId = ThreadId.make("thread-keys");
+  const digest = "a".repeat(64);
+  const previewResource = {
+    type: "preview" as const,
+    environmentId,
+    threadId,
+    tabId: "tab_1_epoch-1",
+    serverEpoch: "epoch-1",
+  };
+  const [deviceFirst, deviceSecond, downloadFirst, downloadSecond, peerInline, peerAttachment] =
+    resourcesFromToolItem({
+      status: "completed",
+      output: {
+        resources: [
+          {
+            type: "device",
+            environmentId,
+            threadId,
+            hostId: "local",
+            deviceId: "sim-1",
+            toolSessionId: "00000000-0000-4000-8000-000000000001",
+            platform: "ios",
+          },
+          {
+            type: "device",
+            environmentId,
+            threadId,
+            hostId: "local",
+            deviceId: "sim-1",
+            toolSessionId: "00000000-0000-4000-8000-000000000002",
+            platform: "ios",
+          },
+          {
+            _tag: "native-browser-download",
+            resource: previewResource,
+            downloadId: "00000000-0000-4000-8000-000000000011",
+            name: "report.pdf",
+            mimeType: "application/octet-stream",
+            sizeBytes: 128,
+            digest,
+          },
+          {
+            _tag: "native-browser-download",
+            resource: previewResource,
+            downloadId: "00000000-0000-4000-8000-000000000012",
+            name: "report.pdf",
+            mimeType: "application/octet-stream",
+            sizeBytes: 128,
+            digest,
+          },
+          {
+            _tag: "peer-attachment",
+            threadId,
+            reference: {
+              environmentId,
+              attachmentId: "att-1",
+              owner: digest,
+              name: "log.txt",
+              digest,
+              mimeType: "text/plain",
+              sizeBytes: 64,
+            },
+            disposition: "inline",
+          },
+          {
+            _tag: "peer-attachment",
+            threadId,
+            reference: {
+              environmentId,
+              attachmentId: "att-1",
+              owner: digest,
+              name: "log.txt",
+              digest,
+              mimeType: "text/plain",
+              sizeBytes: 64,
+            },
+            disposition: "attachment",
+          },
+        ],
+      },
+    });
+  const onOpen = vi.fn();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    // First device_open, then device_close and a second device_open on the same simulator.
+    await act(async () =>
+      root.render(
+        <ToolResourcesBar
+          environmentId={environmentId}
+          threadId={threadId}
+          resources={[deviceFirst!]}
+          list={{ serverEpoch: "epoch-1", listSeq: 1 }}
+          onOpen={onOpen}
+        />,
+      ),
+    );
+    await act(async () =>
+      root.render(
+        <ToolResourcesBar
+          environmentId={environmentId}
+          threadId={threadId}
+          resources={[
+            deviceFirst!,
+            deviceSecond!,
+            downloadFirst!,
+            downloadSecond!,
+            peerInline!,
+            peerAttachment!,
+          ]}
+          list={{ serverEpoch: "epoch-1", listSeq: 1 }}
+          onOpen={onOpen}
+        />,
+      ),
+    );
+    expect(errorSpy).not.toHaveBeenCalled();
+    const buttons = Array.from(container.querySelectorAll("button"));
+    expect(buttons).toHaveLength(6);
+    buttons[0]!.click();
+    buttons[1]!.click();
+    expect(onOpen).toHaveBeenNthCalledWith(1, deviceFirst);
+    expect(onOpen).toHaveBeenNthCalledWith(2, deviceSecond);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    errorSpy.mockRestore();
     vi.unstubAllGlobals();
   }
 });
