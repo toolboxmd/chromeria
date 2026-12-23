@@ -99,18 +99,11 @@ export class CookieMirrorSocket {
       for (const { profile, mutations } of this.mirror.snapshot(this.environmentId)) {
         const epoch = this.epochs.get(profile.id) ?? 0;
         const profileSent = this.sent.get(profile.id);
-        const changed: Array<{
-          readonly mutation: (typeof mutations)[number];
-          readonly key: string;
-          readonly serialized: string;
-        }> = [];
-        for (const mutation of mutations) {
+        const changed = mutations.flatMap((mutation) => {
           const key = cookieMirrorKey(mutation.type === "set" ? mutation.cookie : mutation.key);
           const serialized = JSON.stringify(mutation);
-          if (profileSent?.get(key) !== serialized) {
-            changed.push({ mutation, key, serialized });
-          }
-        }
+          return profileSent?.get(key) !== serialized ? [{ mutation, key, serialized }] : [];
+        });
         if (changed.length === 0 && this.profiles.get(profile.id) === profile.name) continue;
         for (
           let offset = 0;

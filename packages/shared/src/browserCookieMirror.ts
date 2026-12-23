@@ -23,24 +23,24 @@ const CdpCookie = Schema.Struct({
 });
 const decodeCookies = Schema.decodeUnknownSync(Schema.Struct({ cookies: Schema.Array(CdpCookie) }));
 
+type CdpCookieParam = {
+  name: string;
+  value: string;
+  url: string;
+  domain?: string;
+  path: string;
+  secure: boolean;
+  httpOnly: boolean;
+  sameSite?: "None" | "Lax" | "Strict";
+  expires?: number;
+  partitionKey?: NonNullable<CookieMirrorKey["partitionKey"]>;
+};
+
 export interface CookieMirrorCdp {
   send(method: "Storage.getCookies" | "Network.getAllCookies"): Promise<unknown>;
   send(
     method: "Storage.setCookies" | "Network.setCookies",
-    params: {
-      cookies: Array<{
-        name: string;
-        value: string;
-        url: string;
-        domain?: string;
-        path: string;
-        secure: boolean;
-        httpOnly: boolean;
-        sameSite?: "None" | "Lax" | "Strict";
-        expires?: number;
-        partitionKey?: NonNullable<CookieMirrorKey["partitionKey"]>;
-      }>;
-    },
+    params: { cookies: Array<CdpCookieParam> },
   ): Promise<unknown>;
   send(method: "Network.deleteCookies", params: CookieMirrorKey): Promise<unknown>;
 }
@@ -115,22 +115,26 @@ export function cdpCookieMirrorStore(
     apply: async (mutations) => {
       try {
         const setMethod = scope === "browser" ? "Storage.setCookies" : "Network.setCookies";
-        const pendingSets: Array<{
-          name: string;
-          value: string;
-          url: string;
-          domain?: string;
-          path: string;
-          secure: boolean;
-          httpOnly: boolean;
-          sameSite?: "None" | "Lax" | "Strict";
-          expires?: number;
-          partitionKey?: NonNullable<CookieMirrorKey["partitionKey"]>;
-        }> = [];
+        const pendingSets: CdpCookieParam[] = [];
         const flushSets = async () => {
           if (pendingSets.length === 0) return;
           const batch = pendingSets.splice(0, pendingSets.length);
-          await cdp.send(setMethod, { cookies: batch });
+          try {
+            await cdp.send(setMethod, { cookies: batch });
+          } catch (error) {
+            if (batch.length <= 1) throw error;
+            // Chromium rejects the whole setCookies batch on one invalid cookie; retry individually
+            // so valid cookies still mirror before surfacing the redacted failure.
+            let firstError: unknown;
+            for (const item of batch) {
+              try {
+                await cdp.send(setMethod, { cookies: [item] });
+              } catch (itemError) {
+                firstError ??= itemError;
+              }
+            }
+            throw firstError ?? error;
+          }
         };
         for (const mutation of mutations) {
           if (mutation.type === "remove") {
