@@ -66,9 +66,11 @@ export class WsolaPlaybackEngine {
   private stretchedRead = 0;
   private stretchedLength = 0;
 
-  // WSOLA overlap state
+  // WSOLA overlap state and reusable scratch buffers (zero allocations in the audio loop)
   private overlapTail = new Float32Array(WSOLA_SYNTHESIS_HOP);
   private naturalContinuation = new Float32Array(WSOLA_SYNTHESIS_HOP);
+  private readonly outFrameScratch = new Float32Array(WSOLA_SYNTHESIS_HOP);
+  private readonly drainFrameScratch = new Float32Array(WSOLA_WINDOW_SIZE);
   private hasPreviousFrame = false;
   private draining = false;
 
@@ -269,7 +271,7 @@ export class WsolaPlaybackEngine {
 
       if (!this.hasPreviousFrame) {
         // Emit the first half-window directly and save overlap tail + natural continuation.
-        const firstHalf = new Float32Array(WSOLA_SYNTHESIS_HOP);
+        const firstHalf = this.outFrameScratch;
         for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i++) {
           firstHalf[i] = this.inputQueue[base + i]!;
           this.overlapTail[i] =
@@ -289,18 +291,38 @@ export class WsolaPlaybackEngine {
       let bestOffset = Math.min(WSOLA_SEARCH_TOLERANCE, maxSearch);
       let bestScore = Number.NEGATIVE_INFINITY;
 
-      // Stride by 2 samples for fast correlation in AudioWorklet while preserving phase accuracy.
-      for (let offset = 0; offset <= maxSearch; offset += 2) {
+      // Two-stage coarse-to-fine normalized cross-correlation in AudioWorklet:
+      // coarse step-8 / stride-4 finds the pitch peak, fine step-2 / stride-2 locks phase.
+      const inputQueue = this.inputQueue;
+      const natural = this.naturalContinuation;
+      for (let offset = 0; offset <= maxSearch; offset += 8) {
         let dot = 0;
         let candEnergy = 0;
-        for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i += 2) {
-          const ref = this.naturalContinuation[i]!;
-          const cand = this.inputQueue[base + offset + i]!;
-          dot += ref * cand;
+        const offsetBase = base + offset;
+        for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i += 4) {
+          const cand = inputQueue[offsetBase + i]!;
+          dot += natural[i]! * cand;
           candEnergy += cand * cand;
         }
-        const denom = Math.sqrt(candEnergy) + 1e-6;
-        const score = dot / denom;
+        const score = dot / (Math.sqrt(candEnergy) + 1e-6);
+        if (score > bestScore) {
+          bestScore = score;
+          bestOffset = offset;
+        }
+      }
+      const fineStart = Math.max(0, bestOffset - 6);
+      const fineEnd = Math.min(maxSearch, bestOffset + 6);
+      bestScore = Number.NEGATIVE_INFINITY;
+      for (let offset = fineStart; offset <= fineEnd; offset += 2) {
+        let dot = 0;
+        let candEnergy = 0;
+        const offsetBase = base + offset;
+        for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i += 2) {
+          const cand = inputQueue[offsetBase + i]!;
+          dot += natural[i]! * cand;
+          candEnergy += cand * cand;
+        }
+        const score = dot / (Math.sqrt(candEnergy) + 1e-6);
         if (score > bestScore) {
           bestScore = score;
           bestOffset = offset;
@@ -308,7 +330,7 @@ export class WsolaPlaybackEngine {
       }
 
       // Overlap-add first half with previous tail using Hann window.
-      const outFrame = new Float32Array(WSOLA_SYNTHESIS_HOP);
+      const outFrame = this.outFrameScratch;
       for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i++) {
         const fadedIn = this.inputQueue[base + bestOffset + i]! * HANN_WINDOW[i]!;
         outFrame[i] = Math.max(-1, Math.min(1, this.overlapTail[i]! + fadedIn));
@@ -332,12 +354,14 @@ export class WsolaPlaybackEngine {
       ) {
         const base = this.inputRead;
         const curUnread = this.inputLength - base;
-        const frameBuf = new Float32Array(WSOLA_WINDOW_SIZE);
-        frameBuf.set(this.inputQueue.subarray(base, base + Math.min(curUnread, WSOLA_WINDOW_SIZE)));
+        const frameBuf = this.drainFrameScratch;
+        const copyLen = Math.min(curUnread, WSOLA_WINDOW_SIZE);
+        frameBuf.set(this.inputQueue.subarray(base, base + copyLen));
+        if (copyLen < WSOLA_WINDOW_SIZE) frameBuf.fill(0, copyLen);
 
         if (!this.hasPreviousFrame) {
           const emitLen = Math.min(WSOLA_SYNTHESIS_HOP, curUnread);
-          const firstHalf = new Float32Array(emitLen);
+          const firstHalf = this.outFrameScratch.subarray(0, emitLen);
           for (let i = 0; i < emitLen; i++) {
             firstHalf[i] = frameBuf[i]!;
           }
@@ -352,7 +376,7 @@ export class WsolaPlaybackEngine {
           continue;
         }
 
-        const outFrame = new Float32Array(WSOLA_SYNTHESIS_HOP);
+        const outFrame = this.outFrameScratch;
         for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i++) {
           const fadedIn = frameBuf[i]! * HANN_WINDOW[i]!;
           outFrame[i] = Math.max(-1, Math.min(1, this.overlapTail[i]! + fadedIn));
@@ -366,7 +390,7 @@ export class WsolaPlaybackEngine {
 
       if (this.inputLength - this.inputRead === 0) {
         if (this.hasPreviousFrame) {
-          this.appendStretched(this.overlapTail.slice());
+          this.appendStretched(this.overlapTail);
           this.hasPreviousFrame = false;
           this.overlapTail.fill(0);
           this.naturalContinuation.fill(0);
