@@ -16,7 +16,8 @@ import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
 import { removeLocalStorageItem } from "../hooks/useLocalStorage";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Project, Thread } from "../types";
-import { CommandPalette } from "./CommandPalette";
+import { LazyCommandPalette as CommandPalette } from "./LazyCommandPalette";
+import { Sheet, SheetPopup } from "./ui/sheet";
 
 const entities = vi.hoisted(() => ({
   projects: [] as ReadonlyArray<Project>,
@@ -290,6 +291,20 @@ describe("CommandPalette open intents", () => {
 
     await expect.element(option).toHaveAttribute("data-highlighted");
     expect(entities.preloadThreadPullRequestsPanel).toHaveBeenCalled();
+  });
+
+  it("keeps app-shell Sheets nested without a backdrop", async () => {
+    setup();
+    await using _screen = await render(
+      <CommandPalette>
+        <Sheet open>
+          <SheetPopup showCloseButton={false}>Sheet body</SheetPopup>
+        </Sheet>
+      </CommandPalette>,
+    );
+
+    await expect.element(page.getByRole("dialog")).toBeVisible();
+    expect(document.querySelectorAll('[data-slot="sheet-backdrop"]')).toHaveLength(0);
   });
 });
 
