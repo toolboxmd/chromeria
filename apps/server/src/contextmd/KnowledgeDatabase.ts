@@ -1,7 +1,32 @@
+import * as NodeOS from "node:os";
 import type * as NodeSqlite from "node:sqlite";
 import { walkKey, type KnowledgeRecord, type WalkFile } from "./KnowledgeRecord.ts";
 import { passage_format, type Embedder } from "./Embedder.ts";
 import { initClearFloors } from "./KnowledgeQuery.ts";
+
+const IS_LITTLE_ENDIAN = NodeOS.endianness() === "LE";
+
+const statements = new WeakMap<NodeSqlite.DatabaseSync, Map<string, NodeSqlite.StatementSync>>();
+function statement(db: NodeSqlite.DatabaseSync, sql: string) {
+  let cache = statements.get(db);
+  if (!cache) {
+    cache = new Map();
+    statements.set(db, cache);
+  }
+  let stmt = cache.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    cache.set(sql, stmt);
+  }
+  return stmt;
+}
+
+function allFinite(values: Float32Array): boolean {
+  for (let i = 0; i < values.length; i++) {
+    if (!Number.isFinite(values[i]!)) return false;
+  }
+  return true;
+}
 
 export function initialize(db: NodeSqlite.DatabaseSync, serving?: NodeSqlite.DatabaseSync) {
   db.exec(`
@@ -53,7 +78,7 @@ export function transaction(db: NodeSqlite.DatabaseSync, write: () => void) {
 export function register(db: NodeSqlite.DatabaseSync, client: Embedder) {
   const { id, contract_sha, config: c } = client;
   if (!contract_sha) return false;
-  db.prepare("INSERT OR IGNORE INTO embedder VALUES(?,?,?,?,?,?,?,?,?,unixepoch())").run(
+  statement(db, "INSERT OR IGNORE INTO embedder VALUES(?,?,?,?,?,?,?,?,?,unixepoch())").run(
     id,
     c.model,
     c.dims,
@@ -65,20 +90,27 @@ export function register(db: NodeSqlite.DatabaseSync, client: Embedder) {
     contract_sha,
   );
   return (
-    db.prepare("SELECT contract_sha FROM embedder WHERE embedder_id=? AND dims=?").get(id, c.dims)
-      ?.contract_sha === contract_sha
+    statement(db, "SELECT contract_sha FROM embedder WHERE embedder_id=? AND dims=?").get(
+      id,
+      c.dims,
+    )?.contract_sha === contract_sha
   );
 }
 
 export function loadVector(db: NodeSqlite.DatabaseSync, id: string, key: string, dims: number) {
-  const vec = db
-    .prepare("SELECT vec FROM embedding WHERE embedder_id=? AND text_sha=?")
-    .get(id, key)?.vec;
+  const vec = statement(db, "SELECT vec FROM embedding WHERE embedder_id=? AND text_sha=?").get(
+    id,
+    key,
+  )?.vec;
   if (!(vec instanceof Uint8Array) || vec.length !== dims * 4) return null;
-  const view = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
   const out = new Float32Array(dims);
-  for (let i = 0; i < dims; i++) out[i] = view.readFloatLE(i * 4);
-  return out.every(Number.isFinite) ? out : null;
+  if (IS_LITTLE_ENDIAN) {
+    new Uint8Array(out.buffer).set(vec);
+  } else {
+    const view = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
+    for (let i = 0; i < dims; i++) out[i] = view.readFloatLE(i * 4);
+  }
+  return allFinite(out) ? out : null;
 }
 export function saveVector(
   db: NodeSqlite.DatabaseSync,
@@ -87,32 +119,39 @@ export function saveVector(
   dims: number,
   v: Float32Array,
 ) {
-  if (v.length !== dims || !v.every(Number.isFinite)) throw new RangeError("Invalid embedding");
-  const buf = Buffer.alloc(v.byteLength);
-  v.forEach((value, i) => buf.writeFloatLE(value, i * 4));
-  db.prepare("INSERT OR REPLACE INTO embedding VALUES(?,?,?)").run(id, key, buf);
+  if (v.length !== dims || !allFinite(v)) throw new RangeError("Invalid embedding");
+  let payload: Uint8Array;
+  if (IS_LITTLE_ENDIAN) {
+    payload = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  } else {
+    const buf = Buffer.alloc(v.byteLength);
+    for (let i = 0; i < dims; i++) buf.writeFloatLE(v[i]!, i * 4);
+    payload = buf;
+  }
+  statement(db, "INSERT OR REPLACE INTO embedding VALUES(?,?,?)").run(id, key, payload);
 }
 
 type Version = Pick<KnowledgeRecord, "source" | "rel_path" | "blob_sha">;
+const APPROVED_APPLIES_SQL =
+  "SELECT applies FROM approved_applies WHERE source=? AND rel_path=? AND blob_sha=?";
+const ASKS_EXPANSION_SQL = `SELECT asks_pl_json,asks_en_json,blob_sha=? AS exact
+ FROM asks JOIN json_each(?) AS allowed ON generator_id=allowed.value
+ WHERE status IN ('seed_v1_audited', 'promoted') AND source=? AND rel_path=?
+ ORDER BY exact DESC, CASE WHEN blob_sha<>? THEN created_at END DESC, allowed.key, blob_sha`;
+
 export function expansion(
   db: NodeSqlite.DatabaseSync | null,
   r: Version,
   allowed: readonly string[],
 ) {
   const params = [r.source, r.rel_path, r.blob_sha];
-  const approved = db
-    ?.prepare("SELECT applies FROM approved_applies WHERE source=? AND rel_path=? AND blob_sha=?")
-    .get(...params)?.applies;
+  const approved = db ? statement(db, APPROVED_APPLIES_SQL).get(...params)?.applies : undefined;
   const applies = typeof approved === "string" ? approved : null;
   // Filter inside SQLite, including for path fallback. Never deserialize unapproved rows.
-  const row = allowed.length
-    ? db
-        ?.prepare(`SELECT asks_pl_json,asks_en_json,blob_sha=? AS exact
- FROM asks JOIN json_each(?) AS allowed ON generator_id=allowed.value
- WHERE status IN ('seed_v1_audited', 'promoted') AND source=? AND rel_path=?
- ORDER BY exact DESC, CASE WHEN blob_sha<>? THEN created_at END DESC, allowed.key, blob_sha`)
-        .get(r.blob_sha, JSON.stringify(allowed), ...params)
-    : undefined;
+  const row =
+    db && allowed.length
+      ? statement(db, ASKS_EXPANSION_SQL).get(r.blob_sha, JSON.stringify(allowed), ...params)
+      : undefined;
   if (!row) return { asks_source: "none" as const, asks: [], applies };
   const decode = (json: string) => {
     const texts: unknown = JSON.parse(json);

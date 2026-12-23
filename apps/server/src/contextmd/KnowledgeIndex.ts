@@ -54,6 +54,8 @@ export class KnowledgeIndex {
   #sidecarPending = false;
   #files = new Map<string, WalkFile>();
   #blocks = new Map<string, Block>();
+  #byPath = new Map<string, Block["record"]>();
+  #hasReconciled = false;
   #ranking = new Ranking(this.#blocks);
   #changed = new Set<string>();
   #debounce: NodeJS.Timeout | undefined;
@@ -109,6 +111,35 @@ export class KnowledgeIndex {
   reconcile(changed?: ReadonlySet<string>) {
     const sidecarChanged = this.#refreshSidecar();
     const { files, records, lint } = walkKnowledge(this.#sources, this.#files, changed, this.#home);
+    if (
+      this.#hasReconciled &&
+      !sidecarChanged &&
+      files.size === this.#files.size &&
+      records.length === this.#blocks.size
+    ) {
+      let unchanged = true;
+      for (const [key, item] of files) {
+        if (this.#files.get(key) !== item) {
+          unchanged = false;
+          break;
+        }
+      }
+      if (unchanged) {
+        for (const record of records) {
+          if (this.#blocks.get(record.canonical_id)?.record !== record) {
+            unchanged = false;
+            break;
+          }
+        }
+      }
+      if (unchanged) {
+        this.lint = this.#models.has(this.#config.active_embedder)
+          ? lint
+          : [...lint, "embedder_contract"];
+        if (this.#poll) this.#schedule();
+        return;
+      }
+    }
     const blocks = new Map<string, Block>();
     const needed = new Map<string, string>();
     for (const record of records) {
@@ -168,6 +199,7 @@ export class KnowledgeIndex {
     }
     this.#publish(blocks);
     this.#files = files;
+    this.#hasReconciled = true;
     this.#sidecarPending = false;
     this.lint = this.#models.has(this.#config.active_embedder)
       ? lint
@@ -192,6 +224,12 @@ export class KnowledgeIndex {
       if (dense) blocks.set(key, { ...doc, dense });
     }
     this.#blocks = blocks;
+    const byPath = new Map<string, Block["record"]>();
+    for (const { record } of blocks.values()) {
+      if (!byPath.has(record.self)) byPath.set(record.self, record);
+      if (!byPath.has(record.file)) byPath.set(record.file, record);
+    }
+    this.#byPath = byPath;
     this.#ranking = new Ranking(blocks, this.#ranking);
   }
 
@@ -232,9 +270,7 @@ export class KnowledgeIndex {
   }
 
   resolveRead(path: string) {
-    for (const { record } of this.#blocks.values())
-      if (record.self === path || record.file === path) return record;
-    return null;
+    return this.#byPath.get(path) ?? null;
   }
 
   async shortlist(query: string, kind: keyof KnowledgeConfig["k"], project?: string) {

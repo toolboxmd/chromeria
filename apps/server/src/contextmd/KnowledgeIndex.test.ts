@@ -347,3 +347,28 @@ it.effect("gives a colliding project wire id Store precedence only in its own sc
       ]);
   }),
 );
+
+it("skips SQLite write transactions on idle reconcile and keeps resolveRead indexed across edits and deletes", () => {
+  using tmp = NodeFS.mkdtempDisposableSync(".idle-reconcile-");
+  const root = NodeFS.realpathSync(tmp.path);
+  const file = NodePath.join(root, "guide.md");
+  NodeFS.writeFileSync(file, "alpha");
+  using index = new KnowledgeIndex(config(root), root);
+  index.reconcile();
+  expect(index.resolveRead(file)?.file).toBe(file);
+  expect(index.resolveRead("guide.md")).toBeNull();
+
+  const execSpy = vi.spyOn(index.db, "exec");
+  index.reconcile();
+  expect(execSpy).not.toHaveBeenCalled();
+
+  NodeFS.writeFileSync(file, "alpha beta");
+  index.reconcile(new Set([file]));
+  expect(execSpy).toHaveBeenCalledWith("BEGIN IMMEDIATE");
+  expect(index.resolveRead(file)?.file).toBe(file);
+
+  NodeFS.rmSync(file);
+  index.reconcile(new Set([file]));
+  expect(index.resolveRead(file)).toBeNull();
+  execSpy.mockRestore();
+});

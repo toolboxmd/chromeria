@@ -1060,6 +1060,11 @@ const make = Effect.gen(function* () {
     Effect.orElseSucceed((): RunJoin => ({ type: "unjoined" })),
   );
 
+  let startupWake = yield* Deferred.make<void>();
+  const wakeStartupPruner = Effect.suspend(() => {
+    const current = startupWake;
+    return Deferred.succeed(current, undefined).pipe(Effect.asVoid);
+  });
   const pruneStartups = (now: number) =>
     Effect.sync(() => {
       for (const [delivery, entry] of startups) {
@@ -1069,7 +1074,27 @@ const make = Effect.gen(function* () {
       }
     });
   yield* ServerActivation.forkParked(
-    nowSeconds.pipe(Effect.flatMap(pruneStartups), Effect.repeat(Schedule.spaced("1 second"))),
+    Effect.forever(
+      Effect.gen(function* () {
+        if (startups.size === 0) {
+          const wait = yield* Deferred.make<void>();
+          startupWake = wait;
+          if (startups.size === 0) {
+            yield* Deferred.await(wait);
+          }
+          return;
+        }
+        const now = yield* nowSeconds;
+        yield* pruneStartups(now);
+        if (startups.size === 0) return;
+        let earliest = Number.POSITIVE_INFINITY;
+        for (const entry of startups.values()) {
+          if (entry.receivedAt < earliest) earliest = entry.receivedAt;
+        }
+        const remainingSeconds = Math.max(1, Math.ceil(earliest + STARTUP_TTL_SECONDS - now));
+        yield* Effect.sleep(Duration.seconds(remainingSeconds));
+      }),
+    ),
   );
 
   const threadDirectory = (threadId: string) =>
@@ -1090,18 +1115,33 @@ const make = Effect.gen(function* () {
     function* (harness: string, session: string, threadId: string) {
       const pending = state.pendingChecks(harness, session);
       if (pending.length === 0) return;
-      const results = yield* Effect.forEach(pending, (check) =>
-        sql<{ readonly type: string; readonly status: string; readonly payload_json: string }>`
-          SELECT type, status, payload_json FROM orchestration_v2_projection_turn_items
-          WHERE thread_id = ${threadId}
-            AND json_extract(payload_json, '$.nativeItemRef.nativeId') = ${check.toolUseId}
-          LIMIT 1`.pipe(
-          Effect.map((rows) => ({
-            claim: check.claim,
-            output: rows[0] === undefined ? null : shownOutput(rows[0]),
-          })),
-        ),
-      );
+      const toolUseIds = [...new Set(pending.map((check) => check.toolUseId))];
+      const rows = yield* sql<{
+        readonly native_id: string;
+        readonly type: string;
+        readonly status: string;
+        readonly payload_json: string;
+      }>`
+        SELECT json_extract(payload_json, '$.nativeItemRef.nativeId') AS native_id, type, status, payload_json
+        FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId}
+          AND type IN ('dynamic_tool','command_execution','file_change','file_search','web_search','subagent')
+          AND json_valid(payload_json)
+          AND json_extract(payload_json, '$.nativeItemRef.nativeId') IN ${sql.in(toolUseIds)}`;
+      const byNativeId = new Map<
+        string,
+        { readonly type: string; readonly status: string; readonly payload_json: string }
+      >();
+      for (const row of rows) {
+        if (!byNativeId.has(row.native_id)) byNativeId.set(row.native_id, row);
+      }
+      const results = pending.map((check) => {
+        const row = byNativeId.get(check.toolUseId);
+        return {
+          claim: check.claim,
+          output: row === undefined ? null : shownOutput(row),
+        };
+      });
       state.applyChecks(results, yield* nowSeconds);
     },
     Effect.catchCause((cause) => Effect.logWarning("ContextMD deny check failed", { cause })),
@@ -1493,6 +1533,7 @@ const make = Effect.gen(function* () {
                       write: Promise.withResolvers<CancelReason | null>(),
                     };
                     startups.set(delivery, startup);
+                    yield* wakeStartupPruner;
                   }
                   // Retain before rechecking so a concurrent registration cannot be missed.
                   // No exact identity means we cannot distinguish an outside hook from startup.
