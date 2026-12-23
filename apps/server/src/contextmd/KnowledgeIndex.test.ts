@@ -12,7 +12,14 @@ import { load } from "./Store.ts";
 import { Embedder } from "./Embedder.ts";
 import { contract } from "./Embedder.canaries.ts";
 import type { KnowledgeConfig } from "./KnowledgeConfig.ts";
-import { expansion, loadVector, loadVectors, saveVector } from "./KnowledgeDatabase.ts";
+import {
+  expansion,
+  initialize,
+  loadVector,
+  loadVectors,
+  saveVector,
+  transaction,
+} from "./KnowledgeDatabase.ts";
 import { KnowledgeIndex } from "./KnowledgeIndex.ts";
 import { rank, Ranking, postings, type RankedDocument } from "./KnowledgeRanking.ts";
 import { knowledgeRecord } from "./KnowledgeRecord.ts";
@@ -198,6 +205,42 @@ it("publishes only canary-verified vectors, reuses text, rejects store identity 
   using reopened = new KnowledgeIndex(cfg, root, undefined, create);
   reopened.reconcile();
   expect((await reopened.shortlist("alpha", "voice")).dense_reason).toBe("embedder_contract");
+});
+
+it("loads vectors across 500-key chunks without dropping boundary keys or leaking other embedders", () => {
+  using db = new NodeSqlite.DatabaseSync(":memory:");
+  initialize(db);
+  const insertEmbedder = db.prepare("INSERT INTO embedder VALUES(?,?,?,?,?,?,?,?,?,unixepoch())");
+  insertEmbedder.run("chunk-emb", "test-model", 2, "cls", "", "", 512, "v1", "sha-chunk");
+  insertEmbedder.run("other-emb", "test-model", 2, "cls", "", "", 512, "v1", "sha-other");
+
+  const total = 1005;
+  const corruptIndex = 750;
+  const keys: string[] = [];
+  transaction(db, () => {
+    for (let i = 0; i < total; i++) {
+      const key = `k-${String(i).padStart(4, "0")}`;
+      keys.push(key);
+      saveVector(db, "chunk-emb", key, 2, Float32Array.of(i, -i - 0.5));
+    }
+    saveVector(db, "other-emb", keys[500]!, 2, Float32Array.of(-999, -999));
+  });
+  db.prepare("UPDATE embedding SET vec=x'00' WHERE embedder_id=? AND text_sha=?").run(
+    "chunk-emb",
+    keys[corruptIndex]!,
+  );
+
+  const loaded = loadVectors(db, "chunk-emb", [...keys, "missing-key"], 2);
+  expect(loaded.size).toBe(total - 1);
+  expect(loaded.has(keys[corruptIndex]!)).toBe(false);
+  expect(loaded.has("missing-key")).toBe(false);
+  for (let i = 0; i < total; i++) {
+    if (i === corruptIndex) continue;
+    const vec = loaded.get(keys[i]!);
+    expect(vec).toBeInstanceOf(Float32Array);
+    expect(vec![0]).toBe(i);
+    expect(vec![1]).toBe(-i - 0.5);
+  }
 });
 
 it("reopens a replaced sidecar and drops stale approval without dropping the path fallback", async () => {
