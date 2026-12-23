@@ -38,7 +38,7 @@ import { CueClient, type CueReply } from "./Cue.ts";
 import { unpackCandidates } from "./PackedCandidates.ts";
 import { Stage1 } from "./Stage1.ts";
 import { reviewedDeckId } from "./Stage1.deck.ts";
-import { KnowledgeQuery } from "./KnowledgeQuery.ts";
+import { KnowledgeQuery, prepareKnowledgeQueryIndexes } from "./KnowledgeQuery.ts";
 import * as Shown from "./Shown.ts";
 import { ServingState } from "./ServingState.ts";
 
@@ -143,6 +143,16 @@ const decodeBody = Schema.decodeUnknownSync(
 );
 const decodePointerBody = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ pointer: Schema.String })),
+);
+const decodeDenyBody = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      hookSpecificOutput: Schema.Struct({
+        permissionDecision: Schema.Literal("deny"),
+        permissionDecisionReason: Schema.String,
+      }),
+    }),
+  ),
 );
 const decodeEvidence = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
@@ -252,6 +262,7 @@ const makeHarness = (
     const sql = Context.get(database, SqlClient.SqlClient);
     let transcriptReads = 0;
     const joins: Array<ReturnType<SqlStatement.Statement<unknown>["compile"]>> = [];
+    const denyChecks: Array<ReturnType<SqlStatement.Statement<unknown>["compile"]>> = [];
     const observedSql = new Proxy(sql, {
       apply(target, thisArg, args) {
         const statement: SqlStatement.Statement<unknown> = Reflect.apply(target, thisArg, args);
@@ -260,6 +271,15 @@ const makeHarness = (
           String(args[0]?.[0]).includes("$.nativeThreadId') =")
         )
           joins.push(statement.compile());
+        if (
+          Array.isArray(args[0]) &&
+          args[0].some((part) =>
+            String(part).includes("FROM orchestration_v2_projection_turn_items"),
+          )
+        ) {
+          const compiled = statement.compile();
+          if (compiled[0].includes("$.nativeItemRef.nativeId")) denyChecks.push(compiled);
+        }
         if (String(args[0]?.[0]).includes("SELECT ordinal, type, payload_json")) transcriptReads++;
         return String(args[0]?.[0]).includes("SELECT DISTINCT run_id, thread_id")
           ? statement.pipe(Effect.tap((rows) => onRunLookup(rows, String(args[1]))))
@@ -364,6 +384,7 @@ const makeHarness = (
       evidence,
       seed,
       joins,
+      denyChecks,
       transcriptReads: () => transcriptReads,
     };
   });
@@ -381,18 +402,24 @@ const decodeDeadline = Schema.decodeUnknownSync(
 
 const startupHarness = (
   overrideFs: (fs: FileSystem.FileSystem) => FileSystem.FileSystem = (fs) => fs,
+  activation: Effect.Effect<void> = Effect.never,
 ) =>
   Effect.gen(function* () {
     const missing = yield* Queue.unbounded<string>();
     const lookups = new Map<string, number>();
-    const h = yield* makeHarness(overrideFs, false, (rows, session) => {
-      const count = (lookups.get(session) ?? 0) + 1;
-      lookups.set(session, count);
-      // Retention has been installed before this second, still-unmatched SQL read.
-      return count === 2 && rows.length === 0
-        ? Queue.offer(missing, session).pipe(Effect.asVoid)
-        : Effect.void;
-    });
+    const h = yield* makeHarness(
+      overrideFs,
+      false,
+      (rows, session) => {
+        const count = (lookups.get(session) ?? 0) + 1;
+        lookups.set(session, count);
+        // Retention has been installed before this second, still-unmatched SQL read.
+        return count === 2 && rows.length === 0
+          ? Queue.offer(missing, session).pipe(Effect.asVoid)
+          : Effect.void;
+      },
+      activation,
+    );
     const start = NodePath.join(h.config.baseDir, "session-start.md");
     const index = NodePath.join(h.config.baseDir, "library-index.md");
     NodeFS.writeFileSync(start, "Public startup instructions.\n");
@@ -1586,6 +1613,218 @@ describe("ContextMD startup run registration", () => {
         assert.equal(next.reply.status, 204);
       }).pipe(Effect.scoped),
     ),
+  );
+
+  it.effect(
+    "parks the startup pruner while idle, wakes on insertion, prunes at TTL, and re-arms",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          const h = yield* startupHarness(undefined, Effect.void);
+          const sleepDeadlines = () =>
+            TestClock.testClockWith((clock) =>
+              Effect.sync(() => clock.stateUnsafe().sleeps.map(([at]) => at)),
+            );
+          yield* TestClock.adjust(0);
+          // Idle pruner blocks on Deferred instead of polling every 1 second.
+          assert.isTrue((yield* sleepDeadlines()).every((at) => at >= 30_000));
+
+          assert.equal((yield* h.request("claude", "SessionStart", "s1", "d1")).status, 204);
+          yield* TestClock.adjust(0);
+          assert.include(yield* sleepDeadlines(), 10_000);
+          assert.notInclude(yield* sleepDeadlines(), 1_000);
+
+          yield* TestClock.adjust("5 seconds");
+          assert.equal((yield* h.request("claude", "SessionStart", "s2", "d2")).status, 204);
+          yield* TestClock.adjust(0);
+          assert.include(yield* sleepDeadlines(), 10_000);
+
+          // At 10s, the background fiber prunes s1 and schedules s2's expiry at 15s.
+          yield* TestClock.adjust("5 seconds");
+          assert.include(yield* sleepDeadlines(), 15_000);
+          yield* h.persist("s1", "startup-run", "running", 1);
+          const joinsBeforeS1 = h.joins.length;
+          yield* h.service.nativeSessionRegistered({ nativeSessionId: "s1", runId: "startup-run" });
+          assert.equal(h.joins.length, joinsBeforeS1);
+          assert.deepEqual(h.joined("d1"), { status: "unjoined", run_id: null });
+
+          // At 15s, s2 is pruned and the pruner returns to idle (next sleeps are >= 30s).
+          yield* TestClock.adjust("5 seconds");
+          assert.isTrue((yield* sleepDeadlines()).every((at) => at >= 30_000));
+          yield* h.persist("s2", "startup-run", "running", 2);
+          const joinsBeforeS2 = h.joins.length;
+          yield* h.service.nativeSessionRegistered({ nativeSessionId: "s2", runId: "startup-run" });
+          assert.equal(h.joins.length, joinsBeforeS2);
+          assert.deepEqual(h.joined("d2"), { status: "unjoined", run_id: null });
+
+          // Inserting after returning to idle re-arms the pruner and still allows recovery before TTL.
+          assert.equal((yield* h.request("claude", "SessionStart", "s3", "d3")).status, 204);
+          yield* TestClock.adjust(0);
+          assert.include(yield* sleepDeadlines(), 25_000);
+          yield* h.persist("s3", "startup-run", "running", 3);
+          yield* h.service.nativeSessionRegistered({ nativeSessionId: "s3", runId: "startup-run" });
+          const followUp = yield* h.moment(
+            "claude",
+            "s3",
+            { hook_event_name: "PreToolUse" },
+            false,
+          );
+          assert.equal(followUp.reply.status, 200);
+          assert.deepEqual(h.joined("d3"), { status: "ok", run_id: "startup-run" });
+        }).pipe(Effect.scoped),
+      ),
+  );
+
+  it.effect(
+    "batches pending deny checks through contextmd_tool_anchor and adjudicates each claim",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          const h = yield* makeHarness(undefined, true);
+          {
+            using rawDb = new NodeSqlite.DatabaseSync(h.config.dbPath);
+            prepareKnowledgeQueryIndexes(rawDb);
+          }
+          const keys = NodePath.join(h.config.baseDir, "keys");
+          NodeFS.writeFileSync(
+            NodePath.join(keys, "deny-shown-1.md"),
+            "---\nid: deny-shown-1\ncommand: echo deny-shown\nmust-know-before: true\n---\nShown deny rule one.\n",
+          );
+          NodeFS.writeFileSync(
+            NodePath.join(keys, "deny-shown-2.md"),
+            "---\nid: deny-shown-2\ncommand: echo deny-shown\nmust-know-before: true\n---\nShown deny rule two.\n",
+          );
+          NodeFS.writeFileSync(
+            NodePath.join(keys, "deny-hidden.md"),
+            "---\nid: deny-hidden\ncommand: echo deny-hidden\nmust-know-before: true\n---\nHidden deny rule.\n",
+          );
+          NodeFS.writeFileSync(
+            NodePath.join(keys, "deny-pending.md"),
+            "---\nid: deny-pending\ncommand: echo deny-pending\nmust-know-before: true\n---\nPending deny rule.\n",
+          );
+          const session = "deny-session";
+          const threadId = `thread-${session}`;
+          const triggerDeny = (toolUseId: string, command: string) =>
+            Effect.gen(function* () {
+              const { delivery, reply } = yield* h.moment("claude", session, {
+                hook_event_name: "PreToolUse",
+                tool_use_id: toolUseId,
+                tool_input: { command },
+              });
+              assert.equal(reply.status, 200);
+              if (reply.status !== 200) throw new Error("expected deny reply");
+              assert.equal((yield* h.service.settle(delivery)).status, 204);
+              return decodeDenyBody(reply.body).hookSpecificOutput.permissionDecisionReason;
+            });
+          const shownReason = yield* triggerDeny("tool-shown", "echo deny-shown");
+          const hiddenReason = yield* triggerDeny("tool-hidden", "echo deny-hidden");
+          yield* triggerDeny("tool-pending", "echo deny-pending");
+
+          const insertItem = (
+            id: string,
+            itemThread: string,
+            ordinal: number,
+            status: string,
+            payload: string,
+          ) =>
+            h.sql`INSERT INTO orchestration_v2_projection_turn_items
+              (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json)
+              VALUES (${id}, ${itemThread}, ${ordinal}, 'command_execution', ${status}, 'now', ${payload})`;
+          yield* insertItem(
+            "item-shown",
+            threadId,
+            1,
+            "completed",
+            JSON.stringify({ nativeItemRef: { nativeId: "tool-shown" }, output: shownReason }),
+          );
+          yield* insertItem(
+            "item-hidden",
+            threadId,
+            2,
+            "completed",
+            JSON.stringify({
+              nativeItemRef: { nativeId: "tool-hidden" },
+              output: "Blocked by another hook.",
+            }),
+          );
+          // Same nativeId in another thread must not satisfy this thread's deny check.
+          yield* insertItem(
+            "item-other-thread",
+            "thread-other",
+            1,
+            "completed",
+            JSON.stringify({ nativeItemRef: { nativeId: "tool-hidden" }, output: hiddenReason }),
+          );
+          yield* insertItem(
+            "item-pending",
+            threadId,
+            3,
+            "running",
+            JSON.stringify({ nativeItemRef: { nativeId: "tool-pending" }, output: "" }),
+          );
+          // Malformed JSON in the same thread must not break the indexed query.
+          yield* insertItem("item-invalid-json", threadId, 4, "completed", "{not-json");
+
+          h.denyChecks.length = 0;
+          yield* h.moment(
+            "claude",
+            session,
+            {
+              hook_event_name: "PostToolUse",
+              tool_use_id: "tool-after",
+              tool_input: { command: "echo unrelated" },
+            },
+            false,
+          );
+
+          assert.equal(h.denyChecks.length, 1);
+          const [query, params] = h.denyChecks[0]!;
+          // 4 claims across 3 unique toolUseIds -> 1 threadId + 3 deduplicated toolUseIds.
+          assert.equal(params.length, 4);
+          const plan = yield* h.sql.unsafe<{ readonly detail: string }>(
+            `EXPLAIN QUERY PLAN ${query}`,
+            params,
+          );
+          assert.match(
+            plan.map((row) => row.detail).join("\n"),
+            /SEARCH orchestration_v2_projection_turn_items USING INDEX contextmd_tool_anchor/,
+          );
+          const verdicts = h.db
+            .prepare(
+              `SELECT c.entry, c.tool_use_id, c.checked, k.outcome
+               FROM claims c JOIN candidates k ON k.id = c.candidate_id
+               WHERE c.session = ? AND c.kind = 'deny'
+               ORDER BY c.entry`,
+            )
+            .all(session);
+          assert.deepEqual(verdicts, [
+            {
+              entry: "deny-hidden",
+              tool_use_id: "tool-hidden",
+              checked: "hidden",
+              outcome: "hidden",
+            },
+            {
+              entry: "deny-pending",
+              tool_use_id: "tool-pending",
+              checked: null,
+              outcome: "awaiting_evidence",
+            },
+            {
+              entry: "deny-shown-1",
+              tool_use_id: "tool-shown",
+              checked: "shown",
+              outcome: "injected",
+            },
+            {
+              entry: "deny-shown-2",
+              tool_use_id: "tool-shown",
+              checked: "shown",
+              outcome: "injected",
+            },
+          ]);
+        }).pipe(Effect.scoped),
+      ),
   );
 });
 

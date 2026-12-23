@@ -347,3 +347,45 @@ it.effect("gives a colliding project wire id Store precedence only in its own sc
       ]);
   }),
 );
+
+it("skips SQLite write transactions on idle reconcile and keeps resolveRead indexed across edits and deletes", () => {
+  using tmp = NodeFS.mkdtempDisposableSync(".idle-reconcile-");
+  const root = NodeFS.realpathSync(tmp.path);
+  const cfg = config(root);
+  const file = NodePath.join(root, "guide.md");
+  NodeFS.writeFileSync(file, "alpha");
+  using index = new KnowledgeIndex(cfg, root);
+  index.reconcile();
+  const initial = index.resolveRead(file);
+  expect(initial?.file).toBe(file);
+  expect(index.resolveRead("guide.md")).toBeNull();
+
+  using execSpy = vi.spyOn(index.db, "exec");
+  index.reconcile();
+  expect(execSpy).not.toHaveBeenCalled();
+
+  {
+    using db = new NodeSqlite.DatabaseSync(cfg.sidecar);
+    sidecar(db);
+    db.prepare("INSERT INTO approved_applies VALUES('runbook','guide.md',?,'reviewed text')").run(
+      initial!.blob_sha,
+    );
+  }
+  index.reconcile();
+  expect(execSpy).toHaveBeenCalledWith("BEGIN IMMEDIATE");
+  expect(index.resolveRead(file)).toMatchObject({ reviewed: true, card_applies: "reviewed text" });
+
+  execSpy.mockClear();
+  index.reconcile();
+  expect(execSpy).not.toHaveBeenCalled();
+  expect(index.resolveRead(file)).toMatchObject({ reviewed: true, card_applies: "reviewed text" });
+
+  NodeFS.writeFileSync(file, "alpha beta");
+  index.reconcile(new Set([file]));
+  expect(execSpy).toHaveBeenCalledWith("BEGIN IMMEDIATE");
+  expect(index.resolveRead(file)).toMatchObject({ file, reviewed: false });
+
+  NodeFS.rmSync(file);
+  index.reconcile(new Set([file]));
+  expect(index.resolveRead(file)).toBeNull();
+});
