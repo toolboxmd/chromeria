@@ -14,7 +14,7 @@ export function scheduleDictationFocus(report: () => void) {
   return () => clearTimeout(timer);
 }
 
-export const PROMACHOS_DICTATION_NOTICE_DURATION_MS = 2_500;
+const PROMACHOS_DICTATION_NOTICE_DURATION_MS = 2_500;
 
 export type PromachosDictationTarget = {
   readonly ownerKey: string;
@@ -48,7 +48,7 @@ export type PromachosDictationPresentation = {
   readonly errorKind: PromachosDictationErrorKind;
 };
 
-export function isVoiceInputActivePhase(phase: VoiceInputPhase): boolean {
+function isVoiceInputActivePhase(phase: VoiceInputPhase): boolean {
   return (
     phase === "preparing" ||
     phase === "recording" ||
@@ -227,7 +227,7 @@ export type PromachosDictationLiveState = {
   readonly currentDraftText: string;
 };
 
-export function isPromachosDictationStillSendable(
+function isPromachosDictationStillSendable(
   target: PromachosDictationTarget,
   expectedText: string,
   expectedEpoch: number,

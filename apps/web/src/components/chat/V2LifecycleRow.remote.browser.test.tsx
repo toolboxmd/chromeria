@@ -87,7 +87,6 @@ vi.mock("../ui/dialog", () => ({
   DialogTitle: ({ children }: { children: ReactNode }) => children,
 }));
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
-import { BackgroundSubagentOpenButton } from "./BackgroundSubagentOpenButton";
 import { NotificationSubagentOpenButton, SubagentNotificationLink } from "./V2LifecycleRow";
 import { TimelineRowCtx } from "./timelineRowContext";
 
@@ -240,7 +239,7 @@ it("opens a remote notification read-only until the client connects there", asyn
   expect(readOnlyViews()).toHaveLength(1);
 });
 
-const entries = ["transcript", "notification", "background"] as const;
+const entries = ["transcript", "notification"] as const;
 it.each(
   [
     { connected: false, cached: false },
@@ -291,19 +290,8 @@ it.each(
               fallback={<span>fallback</span>}
             />,
           )
-        ) : entry === "notification" ? (
-          <NotificationSubagentOpenButton {...common} />
         ) : (
-          <BackgroundSubagentOpenButton
-            parentRef={parentRef}
-            item={{
-              taskId: NodeId.make("remote-agent"),
-              label: "Remote work",
-              childThreadId: ThreadId.make("remote-child"),
-              childEnvironmentId: EnvironmentId.make("cavallo"),
-            }}
-            onOpenThread={onOpenThread}
-          />
+          <NotificationSubagentOpenButton {...common} />
         ),
       );
     });
@@ -388,19 +376,8 @@ it.each(
               fallback={<span>fallback</span>}
             />,
           )
-        ) : entry === "notification" ? (
-          <NotificationSubagentOpenButton {...common} />
         ) : (
-          <BackgroundSubagentOpenButton
-            parentRef={parentRef}
-            item={{
-              taskId: NodeId.make("remote-agent"),
-              label: "Remote work",
-              childThreadId: ThreadId.make("remote-child"),
-              childEnvironmentId: EnvironmentId.make("cavallo"),
-            }}
-            onOpenThread={onOpenThread}
-          />
+          <NotificationSubagentOpenButton {...common} />
         ),
       );
     });

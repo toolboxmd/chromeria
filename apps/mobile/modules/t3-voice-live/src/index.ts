@@ -73,7 +73,3 @@ export function getT3VoiceLiveModule(): T3VoiceLiveNativeModule | null {
     typeof loader === "function" ? loader<T3VoiceLiveNativeModule>("T3VoiceLive") : null;
   return cachedModule;
 }
-
-export function isT3VoiceLiveAvailable(): boolean {
-  return getT3VoiceLiveModule() !== null;
-}
