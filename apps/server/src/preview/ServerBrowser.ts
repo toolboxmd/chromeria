@@ -2134,6 +2134,8 @@ const make = Effect.gen(function* () {
         });
       });
       // Playwright reports what a page throws and never catches here, not as a console message.
+      // It needs Runtime.enable, which the patched Playwright skips by default, so this fires
+      // only under CHROMERIA_PLAYWRIGHT_KEEP_RUNTIME=1.
       page.on("pageerror", (error) => {
         pushBounded(tab.consoleEntries, {
           level: "error",

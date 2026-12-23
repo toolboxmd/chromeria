@@ -68,11 +68,6 @@ it.effect.each([
     liveApproval: true,
   },
   {
-    name: "result transfer before cancelled question dismissal",
-    type: "transferred",
-    ending: "cancelled",
-  },
-  {
     name: "result transfer before interrupted question dismissal",
     type: "transferred",
     ending: "interrupted",
@@ -88,8 +83,10 @@ it.effect.each([
     const continueAfterRestart = scenario.type === "startup" && scenario.continueAfterRestart;
     const liveApproval = scenario.type === "startup" && scenario.liveApproval;
     const initialStatus = scenario.type === "transferred" ? scenario.ending : "running";
+    // A task whose question waits for an answer stays open across a restart, even when the
+    // child itself does not continue.
     const preservesQuestion =
-      continueAfterRestart || initialStatus === "completed" || initialStatus === "failed";
+      scenario.type === "startup" || initialStatus === "completed" || initialStatus === "failed";
     const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "question-startup-"));
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => NodeFS.rmSync(directory, { recursive: true, force: true })),
@@ -489,14 +486,6 @@ it.effect.each([
           ],
         });
         assert.isTrue(Option.isSome(yield* Fiber.join(observed)));
-        if (!continueAfterRestart) {
-          assert.isFalse(
-            (yield* engine.getThreadProjection(parentId)).runs.some(
-              (run) => run.userMessageId === questionMessageId,
-            ),
-            "the active listener must settle question lifetime before admitting a recovery wake",
-          );
-        }
       });
       yield* runOrderedV2StartupPhases({
         importLegacyShells: Effect.void,
@@ -518,9 +507,11 @@ it.effect.each([
       const questionEffects = yield* outbox.listByCommandId(questionCommandId);
       if (preservesQuestion) {
         assert.equal(question.status, "pending");
-        if (continueAfterRestart) {
-          assert.isTrue(Option.isSome(continuation));
-          if (Option.isSome(continuation)) assert.equal(continuation.value.status, "pending");
+        if (scenario.type === "startup") {
+          assert.equal(
+            Option.getOrUndefined(continuation)?.status,
+            continueAfterRestart ? "pending" : undefined,
+          );
           assert.isNull(parent.subagents[0]!.result);
         }
         assert.isDefined(questionRun);

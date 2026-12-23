@@ -1192,10 +1192,12 @@ const makeLaptop = (
     );
     const layerThreads = ThreadManagement.layer.pipe(Layer.provideMerge(layerOrchestrator));
     const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
+      // No temporary folder: removing one slows this server's shutdown, which lets an
+      // interrupted launch be sent again before its follower stops.
       Layer.provide(
-        ServerConfig.layerTest(process.cwd(), { prefix: "t3-remote-delegation-here-" }).pipe(
-          Layer.provide(NodeServices.layer),
-        ),
+        Layer.succeed(ServerConfig.ServerConfig, {
+          attachmentsDir: "/unused-attachments",
+        } as ServerConfig.ServerConfig["Service"]),
       ),
       Layer.provide(DocumentText.layer.pipe(Layer.provide(NodeServices.layer))),
       Layer.provide(

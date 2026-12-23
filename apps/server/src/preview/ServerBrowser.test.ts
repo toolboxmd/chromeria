@@ -3541,6 +3541,9 @@ it.live("a select that page handlers leave empty or unopenable offers no menu", 
 it.live("a snapshot's console entries include what the page threw and never caught", () =>
   Effect.scoped(
     Effect.gen(function* () {
+      // Chromium reports uncaught errors only after Runtime.enable, which the fork skips by default.
+      vi.stubEnv("CHROMERIA_PLAYWRIGHT_KEEP_RUNTIME", "1");
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
       const chromiumBrowser = yield* Effect.acquireRelease(
         Effect.promise(() => chromium.launch({ headless: true })),
         (launched) => Effect.promise(() => launched.close()),
