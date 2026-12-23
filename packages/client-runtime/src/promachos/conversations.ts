@@ -128,9 +128,23 @@ export function promachosConversations<
     | "delegatedFrom"
   >,
 >(threads: ReadonlyArray<T>, homeRefs: ReadonlyArray<ScopedProjectRef>): T[] {
-  return threads
-    .filter((thread) => isInPromachosHome(thread, homeRefs) && isThreadVisibleInNavigation(thread))
-    .sort((left, right) => lastActivityMs(right) - lastActivityMs(left));
+  if (homeRefs.length === 0 || threads.length === 0) return [];
+  const homeSet =
+    homeRefs.length > 2
+      ? new Set(homeRefs.map((ref) => `${ref.environmentId}\0${ref.projectId}`))
+      : null;
+  const keyed: Array<{ readonly thread: T; readonly activityMs: number }> = [];
+  for (const thread of threads) {
+    const inHome =
+      homeSet !== null
+        ? homeSet.has(`${thread.environmentId}\0${thread.projectId}`)
+        : isInPromachosHome(thread, homeRefs);
+    if (inHome && isThreadVisibleInNavigation(thread)) {
+      keyed.push({ thread, activityMs: lastActivityMs(thread) });
+    }
+  }
+  keyed.sort((left, right) => right.activityMs - left.activityMs);
+  return keyed.map((entry) => entry.thread);
 }
 
 /**
@@ -169,7 +183,9 @@ export function promachosOlderSettledScopes(
 ): OlderSettledScope[] {
   const scopes = new Map<EnvironmentId, ScopedProjectRef["projectId"][]>();
   for (const ref of homeRefs) {
-    scopes.set(ref.environmentId, [...(scopes.get(ref.environmentId) ?? []), ref.projectId]);
+    const existing = scopes.get(ref.environmentId);
+    if (existing) existing.push(ref.projectId);
+    else scopes.set(ref.environmentId, [ref.projectId]);
   }
   return [...scopes].map(([environmentId, projectIds]) => ({ environmentId, projectIds }));
 }
@@ -178,9 +194,10 @@ function lastActivityMs(thread: {
   readonly latestUserMessageAt: string | null;
   readonly updatedAt: string;
 }): number {
-  for (const candidate of [thread.latestUserMessageAt, thread.updatedAt]) {
-    const parsed = candidate === null ? Number.NaN : Date.parse(candidate);
+  if (thread.latestUserMessageAt !== null) {
+    const parsed = Date.parse(thread.latestUserMessageAt);
     if (!Number.isNaN(parsed)) return parsed;
   }
-  return 0;
+  const updated = Date.parse(thread.updatedAt);
+  return Number.isNaN(updated) ? 0 : updated;
 }

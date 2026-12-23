@@ -51,6 +51,17 @@ export function formatVoiceReceiptTitle(
   return trimmed.length > 0 ? trimmed : fallbackTitle;
 }
 
+const speedFormatCache = new Map<string, Intl.NumberFormat>();
+
+export function formatVoiceSpeed(speed: number, locale: string): string {
+  let formatter = speedFormatCache.get(locale);
+  if (formatter === undefined) {
+    formatter = new Intl.NumberFormat(locale);
+    speedFormatCache.set(locale, formatter);
+  }
+  return formatter.format(speed);
+}
+
 export function formatVoiceReceiptLabel(
   receipt: { readonly title?: string | null; readonly durationSeconds: number },
   fallbackTitle: string,
