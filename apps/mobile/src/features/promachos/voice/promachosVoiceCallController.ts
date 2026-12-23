@@ -178,10 +178,19 @@ function toUint8Array(data: unknown): Uint8Array | null {
   return null;
 }
 
+export interface PromachosVoiceMeterLevels {
+  readonly inputLevel: number;
+  readonly outputLevel: number;
+}
+
+const ZERO_LEVELS: PromachosVoiceMeterLevels = { inputLevel: 0, outputLevel: 0 };
+
 export class PromachosVoiceCallController {
   private readonly deps: PromachosVoiceControllerDeps;
   private readonly listeners = new Set<() => void>();
+  private readonly levelListeners = new Set<() => void>();
   private snapshot: PromachosVoiceCallSnapshot = createInitialSnapshot();
+  private levels: PromachosVoiceMeterLevels = ZERO_LEVELS;
 
   private sessionSeq = 0;
   private socket: PromachosVoiceSocketLike | null = null;
@@ -211,6 +220,28 @@ export class PromachosVoiceCallController {
   };
 
   readonly getSnapshot = (): PromachosVoiceCallSnapshot => this.snapshot;
+
+  readonly subscribeLevels = (listener: () => void): (() => void) => {
+    this.levelListeners.add(listener);
+    return () => {
+      this.levelListeners.delete(listener);
+    };
+  };
+
+  readonly getLevels = (): PromachosVoiceMeterLevels => this.levels;
+
+  private setLevels(next: PromachosVoiceMeterLevels): void {
+    if (
+      this.levels.inputLevel === next.inputLevel &&
+      this.levels.outputLevel === next.outputLevel
+    ) {
+      return;
+    }
+    this.levels = next;
+    for (const listener of this.levelListeners) {
+      listener();
+    }
+  }
 
   private emit(): void {
     for (const listener of this.listeners) {
@@ -314,6 +345,7 @@ export class PromachosVoiceCallController {
       this.snapshot.language;
     const initialSpeed = clampPromachosVoiceSpeed(request.defaults?.speed ?? this.snapshot.speed);
 
+    this.setLevels(ZERO_LEVELS);
     this.setSnapshot({
       sessionSeq: seq,
       phase: "connecting",
@@ -606,6 +638,9 @@ export class PromachosVoiceCallController {
 
   toggleMute(): void {
     const nextMuted = !this.snapshot.muted;
+    if (nextMuted) {
+      this.setLevels({ inputLevel: 0, outputLevel: this.levels.outputLevel });
+    }
     this.setSnapshot({
       muted: nextMuted,
       ...(nextMuted ? { inputLevel: 0 } : {}),
@@ -753,7 +788,7 @@ export class PromachosVoiceCallController {
       }),
       nativeModule.addListener("onMeter", (event) => {
         if (seq !== this.sessionSeq) return;
-        this.setSnapshot({
+        this.setLevels({
           inputLevel: this.snapshot.muted ? 0 : event.inputLevel,
           outputLevel: event.outputLevel,
         });
@@ -862,7 +897,7 @@ export class PromachosVoiceCallController {
 
       case "playback_flush": {
         nativeModule.flushPlayback();
-        this.setSnapshot({ outputLevel: 0 });
+        this.setLevels({ inputLevel: this.levels.inputLevel, outputLevel: 0 });
         break;
       }
 
@@ -1110,6 +1145,7 @@ export class PromachosVoiceCallController {
           ? this.snapshot.errorBanner
           : null;
 
+    this.setLevels(ZERO_LEVELS);
     this.setSnapshot({
       sessionSeq: nextSeq,
       phase: "idle",

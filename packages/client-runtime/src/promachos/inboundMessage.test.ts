@@ -2,7 +2,7 @@ import { InboundMailEnvelope, InboundMessage } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { expect, it } from "vite-plus/test";
 
-import { inboundMessageDisplay } from "./items.ts";
+import { formatInboundReceivedAt, inboundMessageDisplay } from "./items.ts";
 
 const decodeEnvelope = Schema.decodeUnknownSync(InboundMailEnvelope);
 const decodeMessage = Schema.decodeUnknownSync(InboundMessage);
@@ -70,4 +70,24 @@ it("formats a received mail card with and without a subject", () => {
     summary: "Mail · Received · Ada",
     attachmentCount: 1,
   });
+});
+
+it("updates cached inbound mail timestamps after a mid-session timezone change", () => {
+  const originalTz = process.env.TZ;
+  using _restoreTz = {
+    [Symbol.dispose]: () => {
+      if (originalTz === undefined) delete process.env.TZ;
+      else process.env.TZ = originalTz;
+    },
+  };
+  const iso = "2026-07-15T12:00:00.000Z";
+  process.env.TZ = "UTC";
+  const inUtc = formatInboundReceivedAt(iso, "en-US");
+  process.env.TZ = "America/New_York";
+  const inNewYork = formatInboundReceivedAt(iso, "en-US");
+  expect(inUtc).toContain("12:00");
+  expect(inNewYork).toContain("8:00");
+  expect(inNewYork).not.toBe(inUtc);
+  expect(formatInboundReceivedAt(null, "en-US")).toBeNull();
+  expect(formatInboundReceivedAt("not-a-date", "en-US")).toBe("not-a-date");
 });

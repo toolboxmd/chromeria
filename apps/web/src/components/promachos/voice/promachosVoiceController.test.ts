@@ -1015,4 +1015,39 @@ describe("PromachosVoiceController", () => {
     expect(fakeAudio.flushPlayback).not.toHaveBeenCalled();
     controller.hangup();
   });
+
+  it("isolates meter level updates from main call snapshot subscribers", async () => {
+    const fakeSock = createFakeSocket();
+    const fakeAudio = createFakeAudio();
+    let onLevels:
+      | ((levels: { readonly mic: number; readonly assistant: number }) => void)
+      | undefined;
+
+    const controller = new PromachosVoiceController({
+      startRpc: vi.fn().mockResolvedValue(STARTED_RESULT),
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-levels",
+      createSocket: () => fakeSock.socket,
+      startAudio: async (opts) => {
+        onLevels = opts.callbacks.onLevels;
+        return fakeAudio.session;
+      },
+    });
+
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    const snapshotListener = vi.fn();
+    const levelListener = vi.fn();
+    const unsub = controller.subscribe(snapshotListener);
+    const unsubLevels = controller.subscribeLevels(levelListener);
+    try {
+      onLevels?.({ mic: 0.4, assistant: 0.2 });
+      onLevels?.({ mic: 0.8, assistant: 0.6 });
+      expect(snapshotListener).not.toHaveBeenCalled();
+      expect(levelListener).toHaveBeenCalledTimes(2);
+      expect(controller.getLevels()).toEqual({ micLevel: 0.8, assistantLevel: 0.6 });
+    } finally {
+      unsubLevels();
+      unsub();
+      controller.hangup();
+    }
+  });
 });

@@ -45,16 +45,19 @@ const ROUND_ICON_BUTTON_CLASS =
   "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
 function LiveWaveform({
-  micLevel,
-  assistantLevel,
+  controller,
   muted,
   size = "sm",
 }: {
-  readonly micLevel: number;
-  readonly assistantLevel: number;
+  readonly controller: PromachosVoiceController;
   readonly muted: boolean;
   readonly size?: "sm" | "lg";
 }) {
+  const { micLevel, assistantLevel } = useSyncExternalStore(
+    controller.subscribeLevels,
+    controller.getLevels,
+    controller.getLevels,
+  );
   const level = Math.max(muted ? 0 : micLevel, assistantLevel);
   const maxHeight = size === "lg" ? 36 : 18;
   const minHeight = size === "lg" ? 6 : 4;
@@ -239,17 +242,17 @@ export function PromachosVoiceCallOverlay({
         currentEnvironmentId != null &&
         call.environmentId !== currentEnvironmentId));
   const statusText = phaseLabel(call.phase, gt);
-  const languageCodes = PROMACHOS_VOICE_LANGUAGE_OPTIONS.filter((code) => code !== "auto");
-  const sortedLanguages = languageCodes.toSorted((left, right) =>
-    compareLanguageLabels(left, right, locale),
-  );
-  const currentLanguage = call.language || "auto";
-  const currentLanguageLabel =
-    currentLanguage === "auto"
-      ? gt({ context: "automatic language detection" })`Auto`
-      : languageLabel(currentLanguage, locale);
 
   if (call.expanded) {
+    const languageCodes = PROMACHOS_VOICE_LANGUAGE_OPTIONS.filter((code) => code !== "auto");
+    const sortedLanguages = languageCodes.toSorted((left, right) =>
+      compareLanguageLabels(left, right, locale),
+    );
+    const currentLanguage = call.language || "auto";
+    const currentLanguageLabel =
+      currentLanguage === "auto"
+        ? gt({ context: "automatic language detection" })`Auto`
+        : languageLabel(currentLanguage, locale);
     return (
       <div
         role="dialog"
@@ -304,12 +307,7 @@ export function PromachosVoiceCallOverlay({
               startedAt={call.startedAt}
               className="text-sm text-muted-foreground"
             />
-            <LiveWaveform
-              micLevel={call.micLevel}
-              assistantLevel={call.assistantLevel}
-              muted={call.muted}
-              size="lg"
-            />
+            <LiveWaveform controller={controller} muted={call.muted} size="lg" />
             {call.notice ? (
               <p
                 role="status"
@@ -490,12 +488,7 @@ export function PromachosVoiceCallOverlay({
           )}
           <div className="flex min-w-0 flex-1 flex-col">
             <div className="flex items-center gap-2">
-              <LiveWaveform
-                micLevel={call.micLevel}
-                assistantLevel={call.assistantLevel}
-                muted={call.muted}
-                size="sm"
-              />
+              <LiveWaveform controller={controller} muted={call.muted} size="sm" />
               <span className="truncate text-xs font-medium text-foreground">{statusText}</span>
               <CallDurationTimer
                 startedAt={call.startedAt}

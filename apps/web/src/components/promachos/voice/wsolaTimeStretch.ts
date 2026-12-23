@@ -22,14 +22,23 @@ function createHannWindow(size: number): Float32Array {
 }
 
 const HANN_WINDOW = createHannWindow(WSOLA_WINDOW_SIZE);
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+const INV_INT16_SCALE = 1 / 32768;
 
 /** Convert little-endian signed PCM16 bytes to normalized Float32 samples in [-1, 1]. */
 export function pcm16ToFloat32(bytes: Uint8Array): Float32Array {
-  const sampleCount = Math.floor(bytes.byteLength / 2);
+  const sampleCount = bytes.byteLength >> 1;
   const samples = new Float32Array(sampleCount);
+  if (IS_LITTLE_ENDIAN && (bytes.byteOffset & 1) === 0) {
+    const view = new Int16Array(bytes.buffer, bytes.byteOffset, sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      samples[i] = view[i]! * INV_INT16_SCALE;
+    }
+    return samples;
+  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
   for (let i = 0; i < sampleCount; i++) {
-    samples[i] = view.getInt16(i * 2, true) / 32768;
+    samples[i] = view.getInt16(i * 2, true) * INV_INT16_SCALE;
   }
   return samples;
 }
@@ -296,15 +305,20 @@ export class WsolaPlaybackEngine {
       const inputQueue = this.inputQueue;
       const natural = this.naturalContinuation;
       for (let offset = 0; offset <= maxSearch; offset += 8) {
-        let dot = 0;
-        let candEnergy = 0;
+        let dot0 = 0;
+        let dot1 = 0;
+        let energy0 = 0;
+        let energy1 = 0;
         const offsetBase = base + offset;
-        for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i += 4) {
-          const cand = inputQueue[offsetBase + i]!;
-          dot += natural[i]! * cand;
-          candEnergy += cand * cand;
+        for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i += 8) {
+          const c0 = inputQueue[offsetBase + i]!;
+          const c1 = inputQueue[offsetBase + i + 4]!;
+          dot0 += natural[i]! * c0;
+          dot1 += natural[i + 4]! * c1;
+          energy0 += c0 * c0;
+          energy1 += c1 * c1;
         }
-        const score = dot / (Math.sqrt(candEnergy) + 1e-6);
+        const score = (dot0 + dot1) / (Math.sqrt(energy0 + energy1) + 1e-6);
         if (score > bestScore) {
           bestScore = score;
           bestOffset = offset;
@@ -314,15 +328,20 @@ export class WsolaPlaybackEngine {
       const fineEnd = Math.min(maxSearch, bestOffset + 6);
       bestScore = Number.NEGATIVE_INFINITY;
       for (let offset = fineStart; offset <= fineEnd; offset += 2) {
-        let dot = 0;
-        let candEnergy = 0;
+        let dot0 = 0;
+        let dot1 = 0;
+        let energy0 = 0;
+        let energy1 = 0;
         const offsetBase = base + offset;
-        for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i += 2) {
-          const cand = inputQueue[offsetBase + i]!;
-          dot += natural[i]! * cand;
-          candEnergy += cand * cand;
+        for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i += 4) {
+          const c0 = inputQueue[offsetBase + i]!;
+          const c1 = inputQueue[offsetBase + i + 2]!;
+          dot0 += natural[i]! * c0;
+          dot1 += natural[i + 2]! * c1;
+          energy0 += c0 * c0;
+          energy1 += c1 * c1;
         }
-        const score = dot / (Math.sqrt(candEnergy) + 1e-6);
+        const score = (dot0 + dot1) / (Math.sqrt(energy0 + energy1) + 1e-6);
         if (score > bestScore) {
           bestScore = score;
           bestOffset = offset;

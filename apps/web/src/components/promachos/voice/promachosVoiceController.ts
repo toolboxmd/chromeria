@@ -180,11 +180,20 @@ export interface StartPromachosVoiceCallOptions {
   readonly resolve?: M | undefined;
 }
 
+export interface PromachosVoiceMeterLevels {
+  readonly micLevel: number;
+  readonly assistantLevel: number;
+}
+
+const ZERO_LEVELS: PromachosVoiceMeterLevels = { micLevel: 0, assistantLevel: 0 };
+
 export class PromachosVoiceController {
   /** The active call's messages, in the language on screen when it started. */
   private messages: M = mSource;
   private snapshot: PromachosVoiceCallSnapshot = IDLE_SNAPSHOT;
+  private levels: PromachosVoiceMeterLevels = ZERO_LEVELS;
   private readonly listeners = new Set<() => void>();
+  private readonly levelListeners = new Set<() => void>();
   private readonly deps: PromachosVoiceControllerDeps;
 
   private socket: PromachosVoiceSocketLike | null = null;
@@ -229,6 +238,28 @@ export class PromachosVoiceController {
   };
 
   getSnapshot = (): PromachosVoiceCallSnapshot => this.snapshot;
+
+  subscribeLevels = (listener: () => void): (() => void) => {
+    this.levelListeners.add(listener);
+    return () => {
+      this.levelListeners.delete(listener);
+    };
+  };
+
+  getLevels = (): PromachosVoiceMeterLevels => this.levels;
+
+  private setLevels(next: PromachosVoiceMeterLevels): void {
+    if (
+      this.levels.micLevel === next.micLevel &&
+      this.levels.assistantLevel === next.assistantLevel
+    ) {
+      return;
+    }
+    this.levels = next;
+    for (const listener of this.levelListeners) {
+      listener();
+    }
+  }
 
   private emit(patch: Partial<PromachosVoiceCallSnapshot>): void {
     this.snapshot = { ...this.snapshot, ...patch };
@@ -354,6 +385,7 @@ export class PromachosVoiceController {
       this.nextCallOverrides.language ?? options.language ?? DEFAULT_PROMACHOS_VOICE_LANGUAGE;
     const initialModel = options.model ?? DEFAULT_PROMACHOS_VOICE_MODEL;
 
+    this.setLevels(ZERO_LEVELS);
     this.emit({
       sessionSeq: seq,
       phase: "starting",
@@ -393,10 +425,10 @@ export class PromachosVoiceController {
           onLevels: ({ mic, assistant }) => {
             if (seq !== this.sessionSeq) return;
             if (
-              Math.abs(mic - this.snapshot.micLevel) > 0.015 ||
-              Math.abs(assistant - this.snapshot.assistantLevel) > 0.015
+              Math.abs(mic - this.levels.micLevel) > 0.015 ||
+              Math.abs(assistant - this.levels.assistantLevel) > 0.015
             ) {
-              this.emit({ micLevel: mic, assistantLevel: assistant });
+              this.setLevels({ micLevel: mic, assistantLevel: assistant });
             }
           },
           onError: (message) => {
@@ -583,7 +615,7 @@ export class PromachosVoiceController {
       case "playback_flush":
         // Immediately drop queued playback audio (zero trailing bleed) without stopping agent runs.
         this.audio?.flushPlayback();
-        this.emit({ assistantLevel: 0 });
+        this.setLevels({ micLevel: this.levels.micLevel, assistantLevel: 0 });
         break;
       case "settings_applied": {
         this.activeServerVoice = frame.voice;
@@ -682,6 +714,7 @@ export class PromachosVoiceController {
   }
 
   private resetToIdle(error: PromachosVoiceCallErrorState | null): void {
+    this.setLevels(ZERO_LEVELS);
     this.snapshot = {
       ...IDLE_SNAPSHOT,
       sessionSeq: this.sessionSeq,
@@ -697,6 +730,9 @@ export class PromachosVoiceController {
     const nextMuted = !this.snapshot.muted;
     this.audio?.setMuted(nextMuted);
     this.sendClientFrame({ type: "mute", muted: nextMuted });
+    if (nextMuted) {
+      this.setLevels({ micLevel: 0, assistantLevel: this.levels.assistantLevel });
+    }
     this.emit({ muted: nextMuted, ...(nextMuted ? { micLevel: 0 } : {}) });
   }
 
