@@ -570,7 +570,7 @@ describe("HtmlRender", () => {
         const htmlRender = yield* HtmlRender.HtmlRender;
         const preview = yield* htmlRender.preview({
           localImages: true,
-          html: `<script>
+          html: `<link rel="icon" href="data:,"><script>
             console.log("%c Loaded", "color: green; font-weight: bold");
             console.error("Invalid DOM property '%s'. Did you mean '%s'?%s", "class", "className", " at ul");
             console.log("%d of %i rows, %f%%", 3, 7.9, 42.5, "extra");

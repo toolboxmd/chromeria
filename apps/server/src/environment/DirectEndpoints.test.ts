@@ -18,7 +18,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import type * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import * as ManagedEndpointRuntime from "../cloud/ManagedEndpointRuntime.ts";
 import * as ServerConfig from "../config.ts";
@@ -424,6 +424,13 @@ describe("DirectEndpoints Tailscale Serve", () => {
 describe("DirectEndpoints over T3 Connect", () => {
   effectIt.effect("opens a loopback server to private networks only while T3 Connect is on", () =>
     Effect.gen(function* () {
+      // The runner may have a real cloud metadata service. Model a workstation without one.
+      using metadata = vi
+        .spyOn(NodeNet.Socket.prototype, "connect")
+        .mockImplementationOnce(function (this: NodeNet.Socket) {
+          queueMicrotask(() => this.destroy());
+          return this;
+        });
       const tunnelWanted = yield* Queue.unbounded<boolean>();
       const listened = yield* Queue.unbounded<ReadonlyArray<string>>();
       const service = yield* DirectEndpoints.make.pipe(
@@ -465,6 +472,7 @@ describe("DirectEndpoints over T3 Connect", () => {
       // The listeners open with the link, before any device asks for an address.
       yield* Queue.offer(tunnelWanted, true);
       expect(yield* Queue.take(listened)).toEqual(["192.168.1.10", "100.101.102.103"]);
+      expect(metadata).toHaveBeenCalledOnce();
       expect(yield* service.resolve()).toEqual([
         { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" },
       ]);
