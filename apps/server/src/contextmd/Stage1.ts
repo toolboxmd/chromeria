@@ -141,6 +141,9 @@ function packed(
   const indices = new Map(
     ranked.dictionary.map(({ record }, index) => [record.canonical_id, index]),
   );
+  const shadowDense = ranked.shadow
+    ? new Map(ranked.shadow.map((s) => [s.id, s.dense] as const))
+    : null;
   return packCandidates(
     {
       pins: pins.map(flags),
@@ -151,7 +154,7 @@ function packed(
         dense_doc: h.dense_doc,
         dense_ask: h.dense_ask,
         fused: h.score,
-        shadow_dense: ranked.shadow?.find((s) => s.id === h.id)?.dense ?? null,
+        shadow_dense: shadowDense?.get(h.id) ?? null,
         locator: h.end === h.start ? 0 : 1 + (h.start - h.record.card.bodyOffset) / 256,
         tokens: meta?.[h.record.wire_id]?.wrapped_tokens ?? 0,
       })),

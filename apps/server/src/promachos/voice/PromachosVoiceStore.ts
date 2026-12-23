@@ -151,10 +151,8 @@ export const ensurePromachosVoiceSchema = Effect.gen(function* () {
   `;
 });
 
-const textEncoder = new TextEncoder();
-
 function byteLength(text: string): number {
-  return textEncoder.encode(text).byteLength;
+  return Buffer.byteLength(text, "utf8");
 }
 
 function truncateUtf8ToBytes(text: string, maxBytes: number): string {

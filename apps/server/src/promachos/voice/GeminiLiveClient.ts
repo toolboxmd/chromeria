@@ -256,9 +256,12 @@ export function parseGeminiLiveServerMessage(raw: unknown): ReadonlyArray<Gemini
           typeof inlineData.mimeType === "string" &&
           inlineData.mimeType.toLowerCase().startsWith("audio/pcm")
         ) {
-          const bytes = Uint8Array.from(Buffer.from(inlineData.data, "base64"));
-          if (bytes.byteLength > 0) {
-            out.push({ type: "audio", pcm24k: bytes });
+          const buf = Buffer.from(inlineData.data, "base64");
+          if (buf.byteLength > 0) {
+            out.push({
+              type: "audio",
+              pcm24k: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+            });
           }
         }
       }
@@ -452,7 +455,9 @@ export const connectGeminiLive = Effect.fn("GeminiLiveClient.connect")(
           realtimeInput: {
             audio: {
               mimeType: "audio/pcm;rate=16000",
-              data: Buffer.from(pcm16k).toString("base64"),
+              data: Buffer.from(pcm16k.buffer, pcm16k.byteOffset, pcm16k.byteLength).toString(
+                "base64",
+              ),
             },
           },
         }),

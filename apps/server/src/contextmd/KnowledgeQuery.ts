@@ -103,7 +103,7 @@ export function readSnapshot<T>(db: NodeSqlite.DatabaseSync, fn: () => T) {
   }
 }
 
-const tools =
+export const tools =
   "type IN ('dynamic_tool','command_execution','file_change','file_search','web_search','subagent')";
 const changes = "event_type IN ('run-attempt.created','run-attempt.updated')";
 const identityColumns =
@@ -122,7 +122,7 @@ const positionPayload = `CASE WHEN json_valid(payload_json) THEN json_object(
 
 // Only static statements are cached. Every execution reads the current transaction.
 const statements = new WeakMap<NodeSqlite.DatabaseSync, Map<string, NodeSqlite.StatementSync>>();
-function statement(db: NodeSqlite.DatabaseSync, sql: string) {
+export function statement(db: NodeSqlite.DatabaseSync, sql: string) {
   let cache = statements.get(db);
   if (!cache) {
     cache = new Map();
@@ -139,7 +139,7 @@ function statement(db: NodeSqlite.DatabaseSync, sql: string) {
 const fresh = "json_valid(payload_json) AND json_extract(payload_json,'$.freshContext') = 1";
 
 const messageTypes = "type IN ('user_message','assistant_message')";
-const toolId = "json_extract(payload_json,'$.nativeItemRef.nativeId')";
+export const toolId = "json_extract(payload_json,'$.nativeItemRef.nativeId')";
 // Preserve the difference between an explicitly untimed anchor and malformed timestamps.
 const itemTime = `CASE WHEN json_valid(payload_json) THEN
   CASE WHEN json_type(payload_json,'$.startedAt')='null' AND json_type(payload_json,'$.completedAt')='null'
