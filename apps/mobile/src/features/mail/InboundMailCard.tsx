@@ -12,6 +12,20 @@ import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { feedRowClassName, PromachosChatContext } from "../promachos/PromachosBubbles";
 import { AttachmentTile, HeaderRow, MailMark, StatusPill } from "./MailCardParts";
 
+const dateFormatCache = new Map<string, Intl.DateTimeFormat>();
+
+function formatReceivedAt(ms: number, locale: string): string {
+  let formatter = dateFormatCache.get(locale);
+  if (formatter === undefined) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    });
+    dateFormatCache.set(locale, formatter);
+  }
+  return formatter.format(ms);
+}
+
 /** A received mail recorded on the thread: collapsed to one line by default, expandable to read in full. */
 export function InboundMailCard(props: {
   readonly environmentId: EnvironmentId;
@@ -33,10 +47,7 @@ export function InboundMailCard(props: {
       ? null
       : Number.isNaN(parsedMs)
         ? envelope.receivedAt
-        : new Intl.DateTimeFormat(locale, {
-            dateStyle: "medium",
-            timeStyle: "short",
-          }).format(parsedMs);
+        : formatReceivedAt(parsedMs, locale);
 
   const rowClass = feedRowClassName(
     promachos,

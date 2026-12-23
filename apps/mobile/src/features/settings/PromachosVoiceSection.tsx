@@ -36,6 +36,7 @@ import {
   PROMACHOS_VOICE_CHOICES,
   PROMACHOS_VOICE_LANGUAGE_OPTIONS,
   PROMACHOS_VOICE_SPEED_OPTIONS,
+  formatVoiceSpeed,
   hasConfiguredGeminiVoiceKey,
   languageDisplayName,
 } from "../promachos/voice/promachosVoiceOptions";
@@ -45,7 +46,7 @@ type ActiveSheet = "environment" | "key" | "model" | "voice" | "speed" | "langua
 export function PromachosVoiceSection() {
   const gt = useGT();
   const messages = useMessages();
-  const speedFormat = new Intl.NumberFormat(useFormattingLocale());
+  const formattingLocale = useFormattingLocale();
   const { environments } = useEnvironments();
   const { start: promachosHome } = usePromachosHome();
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, {
@@ -198,7 +199,7 @@ export function PromachosVoiceSection() {
         />
         <ListActionRow
           label={gt`Playback speed`}
-          detail={gt`${{ speed: speedFormat.format(voiceSettings.speed) }}×`}
+          detail={gt`${{ speed: formatVoiceSpeed(voiceSettings.speed, formattingLocale) }}×`}
           disabled={!canManage}
           onPress={() => setSheet("speed")}
         />
@@ -374,7 +375,7 @@ export function PromachosVoiceSection() {
                 {PROMACHOS_VOICE_SPEED_OPTIONS.map((speed, index) => (
                   <ListChoiceRow
                     key={speed}
-                    label={gt`${{ speed: speedFormat.format(speed) }}×`}
+                    label={gt`${{ speed: formatVoiceSpeed(speed, formattingLocale) }}×`}
                     selected={voiceSettings.speed === speed}
                     separated={index > 0}
                     disabled={saving}

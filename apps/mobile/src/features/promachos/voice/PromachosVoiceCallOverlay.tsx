@@ -25,6 +25,7 @@ import {
   PROMACHOS_VOICE_LANGUAGE_OPTIONS,
   PROMACHOS_VOICE_SPEED_OPTIONS,
   formatVoiceCallDuration,
+  formatVoiceSpeed,
   languageDisplayName,
 } from "./promachosVoiceOptions";
 
@@ -106,11 +107,104 @@ function useElapsedSeconds(startedAtMs: number | null, active: boolean): number 
   return Math.max(0, Math.floor((Math.max(now, startedAtMs) - startedAtMs) / 1_000));
 }
 
+function VoiceCallDurationText(props: {
+  readonly startedAtMs: number | null;
+  readonly active: boolean;
+  readonly className: string;
+}) {
+  const elapsedSeconds = useElapsedSeconds(props.startedAtMs, props.active);
+  return <Text className={props.className}>{formatVoiceCallDuration(elapsedSeconds)}</Text>;
+}
+
+function VoiceCallIslandExpandArea(props: {
+  readonly startedAtMs: number | null;
+  readonly active: boolean;
+  readonly phaseLabel: string;
+  readonly level: number;
+  readonly speaking: boolean;
+  readonly onExpand: () => void;
+}) {
+  const gt = useGT();
+  const elapsedSeconds = useElapsedSeconds(props.startedAtMs, props.active);
+  const durationLabel = formatVoiceCallDuration(elapsedSeconds);
+  const accessibilityValue = {
+    text: gt`${{ phase: props.phaseLabel }}, ${{ duration: durationLabel }}`,
+  };
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={gt`Expand voice call`}
+      accessibilityValue={accessibilityValue}
+      onPress={props.onExpand}
+      className="min-w-0 flex-1 flex-row items-center gap-3 active:opacity-80"
+    >
+      <View
+        className={cn(
+          "size-[44px] shrink-0 items-center justify-center rounded-full",
+          props.speaking ? "bg-primary/15" : "bg-subtle",
+        )}
+      >
+        <SymbolView
+          name="waveform"
+          size={20}
+          tintColorClassName={props.speaking ? "accent-primary" : "accent-icon"}
+          type="monochrome"
+        />
+      </View>
+      <View className="min-w-0 flex-1 items-center justify-center">
+        <LiveCallWaveform level={props.level} speaking={props.speaking} />
+      </View>
+    </Pressable>
+  );
+}
+
+function VoiceCallIslandStatusBar(props: {
+  readonly startedAtMs: number | null;
+  readonly active: boolean;
+  readonly phaseLabel: string;
+  readonly onExpand: () => void;
+}) {
+  const gt = useGT();
+  const elapsedSeconds = useElapsedSeconds(props.startedAtMs, props.active);
+  const durationLabel = formatVoiceCallDuration(elapsedSeconds);
+  const accessibilityValue = {
+    text: gt`${{ phase: props.phaseLabel }}, ${{ duration: durationLabel }}`,
+  };
+  return (
+    <Pressable
+      testID="voice-call-island-status"
+      accessibilityRole="button"
+      accessibilityLabel={gt`Expand voice call`}
+      accessibilityValue={accessibilityValue}
+      onPress={props.onExpand}
+      className="mt-2 items-center gap-1.5 pt-0.5 active:opacity-80"
+    >
+      <View className="min-w-0 max-w-full flex-row items-center justify-center gap-1.5 px-2">
+        <Text
+          className="shrink text-xs font-t3-bold text-foreground"
+          numberOfLines={1}
+        >{gt`Promachos`}</Text>
+        <Text className="text-xs text-foreground-tertiary" accessibilityElementsHidden>
+          ·
+        </Text>
+        <Text className="shrink text-xs text-foreground-muted" numberOfLines={1}>
+          {props.phaseLabel}
+        </Text>
+        <Text className="text-xs text-foreground-tertiary" accessibilityElementsHidden>
+          ·
+        </Text>
+        <Text className="shrink-0 font-mono text-xs text-foreground-tertiary">{durationLabel}</Text>
+      </View>
+      <View className="h-1 w-10 rounded-full bg-foreground/25" />
+    </Pressable>
+  );
+}
+
 export function PromachosVoiceCallOverlay() {
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const barInset = useBarInset();
-  const speedFormat = new Intl.NumberFormat(useFormattingLocale());
+  const formattingLocale = useFormattingLocale();
   const { snapshot, isActive, controller } = usePromachosVoiceCall();
   const canPersistSettings = useEnvironmentScope(snapshot.environmentId, AuthSettingsWriteScope);
   const updateServerSettings = useAtomCommand(serverEnvironment.updateSettings, {
@@ -129,7 +223,6 @@ export function PromachosVoiceCallOverlay() {
   const openPicker = (kind: "voice" | "speed" | "language") =>
     setPickerState({ sessionSeq: snapshot.sessionSeq, kind });
   const closePicker = () => setPickerState(null);
-  const elapsedSeconds = useElapsedSeconds(snapshot.startedAtMs, isActive);
 
   const applyVoiceSettingPatch = (
     patch: Pick<PromachosVoiceSettingsPatch, "voice" | "speed" | "language">,
@@ -269,9 +362,11 @@ export function PromachosVoiceCallOverlay() {
                   />
                 </View>
                 <Text className="text-2xl font-t3-bold text-foreground">{gt`Promachos`}</Text>
-                <Text className="font-mono text-base text-foreground-secondary">
-                  {formatVoiceCallDuration(elapsedSeconds)}
-                </Text>
+                <VoiceCallDurationText
+                  startedAtMs={snapshot.startedAtMs}
+                  active={isActive}
+                  className="font-mono text-base text-foreground-secondary"
+                />
                 <View className="h-7 items-center justify-center">
                   <LiveCallWaveform level={level} speaking={snapshot.phase === "speaking"} />
                 </View>
@@ -294,7 +389,7 @@ export function PromachosVoiceCallOverlay() {
                   />
                   <ListActionRow
                     label={gt`Playback speed`}
-                    detail={gt`${{ speed: speedFormat.format(snapshot.speed) }}×`}
+                    detail={gt`${{ speed: formatVoiceSpeed(snapshot.speed, formattingLocale) }}×`}
                     onPress={() => openPicker("speed")}
                   />
                   <ListActionRow
@@ -410,7 +505,7 @@ export function PromachosVoiceCallOverlay() {
                       {PROMACHOS_VOICE_SPEED_OPTIONS.map((speed, index) => (
                         <ListChoiceRow
                           key={speed}
-                          label={gt`${{ speed: speedFormat.format(speed) }}×`}
+                          label={gt`${{ speed: formatVoiceSpeed(speed, formattingLocale) }}×`}
                           selected={snapshot.speed === speed}
                           separated={index > 0}
                           onPress={() => applyVoiceSettingPatch({ speed })}
@@ -440,10 +535,6 @@ export function PromachosVoiceCallOverlay() {
   }
 
   // Floating voice-call-island mounted over root navigation (keeps underlying chat scrollable & typeable).
-  const durationLabel = formatVoiceCallDuration(elapsedSeconds);
-  const islandStatusAccessibilityValue = {
-    text: gt`${{ phase: phaseLabel }}, ${{ duration: durationLabel }}`,
-  };
   return (
     <View
       pointerEvents="box-none"
@@ -459,32 +550,14 @@ export function PromachosVoiceCallOverlay() {
         >
           {/* Row 1: 44px avatar + dedicated centered live waveform + 44px action buttons */}
           <View className="flex-row items-center gap-2.5">
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={gt`Expand voice call`}
-              accessibilityValue={islandStatusAccessibilityValue}
-              onPress={expandToFullscreen}
-              className="min-w-0 flex-1 flex-row items-center gap-3 active:opacity-80"
-            >
-              <View
-                className={cn(
-                  "size-[44px] shrink-0 items-center justify-center rounded-full",
-                  snapshot.phase === "speaking" ? "bg-primary/15" : "bg-subtle",
-                )}
-              >
-                <SymbolView
-                  name="waveform"
-                  size={20}
-                  tintColorClassName={
-                    snapshot.phase === "speaking" ? "accent-primary" : "accent-icon"
-                  }
-                  type="monochrome"
-                />
-              </View>
-              <View className="min-w-0 flex-1 items-center justify-center">
-                <LiveCallWaveform level={level} speaking={snapshot.phase === "speaking"} />
-              </View>
-            </Pressable>
+            <VoiceCallIslandExpandArea
+              startedAtMs={snapshot.startedAtMs}
+              active={isActive}
+              phaseLabel={phaseLabel}
+              level={level}
+              speaking={snapshot.phase === "speaking"}
+              onExpand={expandToFullscreen}
+            />
 
             {/* Settings (opens full-screen call view) */}
             <Pressable
@@ -538,34 +611,12 @@ export function PromachosVoiceCallOverlay() {
           </View>
 
           {/* Row 2: full-width status/timer + drag/tap handle (prevents crowding on 375pt widths) */}
-          <Pressable
-            testID="voice-call-island-status"
-            accessibilityRole="button"
-            accessibilityLabel={gt`Expand voice call`}
-            accessibilityValue={islandStatusAccessibilityValue}
-            onPress={expandToFullscreen}
-            className="mt-2 items-center gap-1.5 pt-0.5 active:opacity-80"
-          >
-            <View className="min-w-0 max-w-full flex-row items-center justify-center gap-1.5 px-2">
-              <Text
-                className="shrink text-xs font-t3-bold text-foreground"
-                numberOfLines={1}
-              >{gt`Promachos`}</Text>
-              <Text className="text-xs text-foreground-tertiary" accessibilityElementsHidden>
-                ·
-              </Text>
-              <Text className="shrink text-xs text-foreground-muted" numberOfLines={1}>
-                {phaseLabel}
-              </Text>
-              <Text className="text-xs text-foreground-tertiary" accessibilityElementsHidden>
-                ·
-              </Text>
-              <Text className="shrink-0 font-mono text-xs text-foreground-tertiary">
-                {durationLabel}
-              </Text>
-            </View>
-            <View className="h-1 w-10 rounded-full bg-foreground/25" />
-          </Pressable>
+          <VoiceCallIslandStatusBar
+            startedAtMs={snapshot.startedAtMs}
+            active={isActive}
+            phaseLabel={phaseLabel}
+            onExpand={expandToFullscreen}
+          />
         </GlassSurface>
       </GestureDetector>
 
