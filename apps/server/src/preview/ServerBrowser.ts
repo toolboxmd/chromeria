@@ -24,6 +24,9 @@ import {
   findBrowserProfile,
   INCOGNITO_BROWSER_PROFILE_ID,
   isBuiltInBrowserProfileId,
+  isDelegatedAppThread,
+  isProviderNativeSubagentThread,
+  type OrchestrationV2AppThread,
   resolveBrowserProfiles,
   type PreviewReportProfilesInput,
   type PreviewReportStatusInput,
@@ -561,6 +564,9 @@ interface PendingDialog {
 interface ServerTab {
   authorize: () => Promise<void>;
   threadId: ThreadId;
+  parentThreadId: ThreadId | null;
+  rootThreadId: ThreadId;
+  delegateSettledAt: number | null;
   readonly tabId: string;
   readonly page: Page;
   readonly cdp: CDPSession;
@@ -734,6 +740,22 @@ const AGENT_TAB_IDLE_MS = 30 * 60 * 1000;
 const IDLE_SWEEP_INTERVAL = "1 minute";
 /** Longer than almost every pause between two steps of an agent. */
 const UNWATCHED_PAINT_MS = 2 * 60 * 1000;
+
+const isResumableDelegate = (
+  thread: Pick<OrchestrationV2AppThread, "lineage" | "delegatedFrom" | "creationSource">,
+) => isDelegatedAppThread(thread) && !isProviderNativeSubagentThread(thread);
+
+const isThreadEnded = (
+  shell: Pick<
+    OrchestrationV2AppThread,
+    "settledOverride" | "settledAt" | "archivedAt" | "deletedAt"
+  > | null,
+) =>
+  shell === null ||
+  shell.settledOverride === "settled" ||
+  shell.settledAt !== null ||
+  shell.archivedAt !== null ||
+  shell.deletedAt !== null;
 
 const DOWNLOAD_LIMIT = 20;
 const ABORTED_NAVIGATION_DOWNLOAD_WAIT_MS = 5_000;
@@ -941,6 +963,7 @@ const make = Effect.gen(function* () {
       readonly threadId?: string;
       promise?: Promise<ServerTab>;
       settled?: boolean;
+      delegateSettledAt?: number | null;
     }
   >();
   // Retain the original invocation across a failed launch or a desktop reconnect.
@@ -970,16 +993,28 @@ const make = Effect.gen(function* () {
     return filled;
   };
   const siteHolds = new SiteHolds();
+  const isVisible = (tab: ServerTab) => tab.viewers.size > 0 || desktopChannel.isShown(tab);
+  const reclaimingTabs = new Set<ServerTab>();
   // A tab holding its site waits for the person, so no automatic cleanup closes it.
-  const mayCloseSettledTab = (tab: ServerTab) =>
-    tab.desktop === null &&
+  const isReclaimableAgentTab = (tab: ServerTab) =>
     tab.control.agentId !== null &&
     tab.control.controller === null &&
-    tab.viewers.size === 0 &&
+    !reclaimingTabs.has(tab) &&
+    tab.working === 0 &&
+    !isVisible(tab) &&
     tab.watches.size === 0 &&
     siteHolds.heldBy(tab.tabId).length === 0 &&
     // A check still being read may be about to hold this tab for the person.
     !siteHolds.verdictPendingOn(tab.tabId);
+  const readThreadLineage = async (threadId: ThreadId) => {
+    const shell = await runPromise(
+      orchestrator.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null)),
+    );
+    return {
+      parentThreadId: shell?.lineage.parentThreadId ?? null,
+      rootThreadId: shell?.lineage.rootThreadId ?? threadId,
+    };
+  };
   const closedSessions = new Set<string>();
   let hostConnectionId: string | null = null;
   let viewerResizeOrder = 0;
@@ -1729,6 +1764,8 @@ const make = Effect.gen(function* () {
         (run, agent) => whilePainting(tab, run, agent),
       );
       let pendingFileChooserOffer = Promise.resolve();
+      const threadId = ThreadId.make(snapshot.threadId);
+      const lineage = await readThreadLineage(threadId);
       const tab: ServerTab = (createdTab = {
         setPainting,
         painting: true,
@@ -1736,7 +1773,10 @@ const make = Effect.gen(function* () {
         working: 0,
         caughtUp: Promise.resolve(),
         authorize,
-        threadId: ThreadId.make(snapshot.threadId),
+        threadId,
+        parentThreadId: lineage.parentThreadId,
+        rootThreadId: lineage.rootThreadId,
+        delegateSettledAt: null,
         tabId: snapshot.tabId,
         page,
         cdp,
@@ -2131,7 +2171,11 @@ const make = Effect.gen(function* () {
         throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
       }
       tabs.set(key, tab);
-      if (pendingTabs.get(key)?.settled && mayCloseSettledTab(tab)) {
+      const pending = pendingTabs.get(key);
+      if (pending?.delegateSettledAt !== undefined && pending.delegateSettledAt !== null) {
+        tab.delegateSettledAt = pending.delegateSettledAt;
+      }
+      if (pending?.settled && tab.desktop === null && isReclaimableAgentTab(tab)) {
         dropTab(tab, true);
         throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
       }
@@ -2836,21 +2880,22 @@ const make = Effect.gen(function* () {
       });
   };
 
-  const isVisible = (tab: ServerTab) => tab.viewers.size > 0 || desktopChannel.isShown(tab);
-
-  const reclaimingTabs = new Set<ServerTab>();
   const idleAgentTabs = () => {
     const cutoff = Date.now() - AGENT_TAB_IDLE_MS;
-    return [...tabs.values()].filter(
-      (tab) =>
-        tab.control.agentId !== null &&
-        !reclaimingTabs.has(tab) &&
-        !isVisible(tab) &&
-        tab.watches.size === 0 &&
-        siteHolds.heldBy(tab.tabId).length === 0 &&
-        !siteHolds.verdictPendingOn(tab.tabId) &&
-        tab.usedAt < cutoff,
-    );
+    return [...tabs.values()].filter((tab) => isReclaimableAgentTab(tab) && tab.usedAt < cutoff);
+  };
+
+  // Tier 1: idle >= AGENT_TAB_IDLE_MS (oldest usedAt). Tier 2: settled delegate tabs (oldest usedAt).
+  const evictableAgentTab = () => {
+    const idle = idleAgentTabs().sort((left, right) => left.usedAt - right.usedAt)[0];
+    if (idle) return idle;
+    return [...tabs.values()]
+      .filter((tab) => isReclaimableAgentTab(tab) && tab.delegateSettledAt !== null)
+      .sort(
+        (left, right) =>
+          left.usedAt - right.usedAt ||
+          (left.delegateSettledAt ?? 0) - (right.delegateSettledAt ?? 0),
+      )[0];
   };
 
   // The desktop app renders every server tab, so idle desktop agent tabs would otherwise
@@ -2858,16 +2903,14 @@ const make = Effect.gen(function* () {
   // only when an agent needs one and has room for it.
   const freeIdleAgentSlot = async (agentSessionId: string) => {
     if (!serverAtTabLimit() || agentAtTabLimit(agentSessionId)) return;
-    const longestIdle = idleAgentTabs().sort((left, right) => left.usedAt - right.usedAt)[0];
-    if (longestIdle) {
-      reclaimingTabs.add(longestIdle);
+    const victim = evictableAgentTab();
+    if (victim) {
+      reclaimingTabs.add(victim);
       try {
-        await runPromise(
-          manager.close({ threadId: longestIdle.threadId, tabId: longestIdle.tabId }),
-        );
-        dropTab(longestIdle, false);
+        await runPromise(manager.close({ threadId: victim.threadId, tabId: victim.tabId }));
+        dropTab(victim, false);
       } finally {
-        reclaimingTabs.delete(longestIdle);
+        reclaimingTabs.delete(victim);
       }
     }
   };
@@ -2887,7 +2930,7 @@ const make = Effect.gen(function* () {
               options.reclaimIdleSlot &&
               serverAtTabLimit() &&
               !agentAtTabLimit(input.automationOwner) &&
-              idleAgentTabs().length > 0
+              evictableAgentTab() !== undefined
             ) {
               await freeIdleAgentSlot(input.automationOwner);
             }
@@ -2963,7 +3006,10 @@ const make = Effect.gen(function* () {
     agent: boolean,
   ): Promise<A> => {
     tab.working += 1;
-    if (agent) tab.usedAt = Date.now();
+    if (agent) {
+      tab.usedAt = Date.now();
+      tab.delegateSettledAt = null;
+    }
     syncPainting(tab);
     try {
       // `run` then checks that the request has time left and the tab still the same owner.
@@ -3875,6 +3921,7 @@ const make = Effect.gen(function* () {
     if (from === threadId || !(await runPromise(localThreadTitle(from)))) return;
     const threadTitle = await runPromise(localThreadTitle(threadId));
     if (!threadTitle) return;
+    const nextLineage = await readThreadLineage(threadId);
     if (tab.control.controller !== null)
       throw new BrowserControlInterrupted({
         message: "A human controls this tab.",
@@ -3918,6 +3965,9 @@ const make = Effect.gen(function* () {
             for (const [, hold] of siteHolds.heldBy(tabId)) hold.threadId = threadId;
             tabs.delete(oldKey);
             tab.threadId = threadId;
+            tab.parentThreadId = nextLineage.parentThreadId;
+            tab.rootThreadId = nextLineage.rootThreadId;
+            tab.delegateSettledAt = null;
             tab.authorize = resourceAuthorization;
             tab.openerTabId = undefined;
             tabs.set(key, tab);
@@ -3971,8 +4021,10 @@ const make = Effect.gen(function* () {
       if (
         tab.threadId === request.threadId &&
         (tab.control.agentId === request.agentSessionId || tab.tabId === request.tabId)
-      )
+      ) {
         tab.usedAt = now;
+        tab.delegateSettledAt = null;
+      }
     }
   };
 
@@ -6297,19 +6349,63 @@ const make = Effect.gen(function* () {
     Stream.runForEach(mirrorManagerEvent),
     Effect.forkScoped,
   );
+  const markDelegateSettled = (threadId: ThreadId) => {
+    const settledAt = Date.now();
+    for (const pending of pendingTabs.values()) {
+      if (pending.threadId === threadId) pending.delegateSettledAt = settledAt;
+    }
+    for (const tab of tabs.values()) {
+      if (tab.threadId === threadId && tab.working === 0 && tab.delegateSettledAt === null) {
+        tab.delegateSettledAt = settledAt;
+      }
+    }
+  };
   yield* orchestrator.streamDomainEvents.pipe(
     Stream.runForEach((event) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         if (event.type === "thread.deleted" || event.type === "thread.archived") {
           watches.terminateThread(event.threadId, "thread_deleted");
           return;
         }
+        if (event.type === "thread.unsettled") {
+          for (const pending of pendingTabs.values()) {
+            if (pending.threadId === event.threadId) {
+              pending.settled = false;
+              pending.delegateSettledAt = null;
+            }
+          }
+          for (const tab of tabs.values()) {
+            if (tab.threadId === event.threadId) tab.delegateSettledAt = null;
+          }
+          return;
+        }
         if (event.type !== "thread.settled") return;
+        if (isResumableDelegate(event.payload)) {
+          const parentThreadId = event.payload.lineage.parentThreadId;
+          const parentEnded =
+            parentThreadId !== null &&
+            isThreadEnded(
+              yield* orchestrator
+                .getThreadShell(parentThreadId)
+                .pipe(Effect.orElseSucceed(() => null)),
+            );
+          if (!parentEnded) {
+            markDelegateSettled(event.threadId);
+            return;
+          }
+        }
         for (const pending of pendingTabs.values()) {
           if (pending.threadId === event.threadId) pending.settled = true;
         }
         for (const tab of tabs.values()) {
-          if (tab.threadId === event.threadId && mayCloseSettledTab(tab)) dropTab(tab, true);
+          if (tab.desktop !== null || !isReclaimableAgentTab(tab)) continue;
+          if (
+            tab.threadId === event.threadId ||
+            (tab.delegateSettledAt !== null &&
+              (tab.parentThreadId === event.threadId || tab.rootThreadId === event.threadId))
+          ) {
+            dropTab(tab, true);
+          }
         }
       }),
     ),
