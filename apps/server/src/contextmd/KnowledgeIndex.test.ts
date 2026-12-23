@@ -12,7 +12,7 @@ import { load } from "./Store.ts";
 import { Embedder } from "./Embedder.ts";
 import { contract } from "./Embedder.canaries.ts";
 import type { KnowledgeConfig } from "./KnowledgeConfig.ts";
-import { expansion, loadVector, saveVector } from "./KnowledgeDatabase.ts";
+import { expansion, loadVector, loadVectors, saveVector } from "./KnowledgeDatabase.ts";
 import { KnowledgeIndex } from "./KnowledgeIndex.ts";
 import { rank, Ranking, postings, type RankedDocument } from "./KnowledgeRanking.ts";
 import { knowledgeRecord } from "./KnowledgeRecord.ts";
@@ -180,10 +180,20 @@ it("publishes only canary-verified vectors, reuses text, rejects store identity 
   expect(result.candidates.map((c) => c.dense)).toEqual([expect.closeTo(1), expect.closeTo(1)]);
   const db = index.db;
   expect(db.prepare("SELECT count(*) n FROM embedding").get()?.n).toBe(2);
+  const allKeys = db
+    .prepare("SELECT text_sha FROM embedding ORDER BY text_sha")
+    .all()
+    .map((r) => String(r.text_sha));
+  expect(loadVectors(db, id, [], 1024).size).toBe(0);
+  expect(loadVectors(db, id, [allKeys[0]!], 1024).get(allKeys[0]!)).toHaveLength(1024);
+  const batched = loadVectors(db, id, [...allKeys, "missing"], 1024);
+  expect([...batched.keys()].toSorted()).toEqual(allKeys);
   expect(() => saveVector(db, id, "bad", 1792, new Float32Array(1024))).toThrow();
   db.exec("UPDATE embedding SET vec=x'00' WHERE text_sha=(SELECT min(text_sha) FROM embedding)");
   const key = String(db.prepare("SELECT min(text_sha) k FROM embedding").get()?.k);
   expect(loadVector(db, id, key, 1024)).toBeNull();
+  expect(loadVectors(db, id, allKeys, 1024).has(key)).toBe(false);
+  expect(loadVectors(db, id, allKeys, 1024).size).toBe(1);
   db.exec("UPDATE embedder SET contract_sha='changed'");
   using reopened = new KnowledgeIndex(cfg, root, undefined, create);
   reopened.reconcile();

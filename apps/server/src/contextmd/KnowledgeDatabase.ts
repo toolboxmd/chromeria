@@ -82,20 +82,58 @@ export function register(db: NodeSqlite.DatabaseSync, client: Embedder) {
   );
 }
 
-export function loadVector(db: NodeSqlite.DatabaseSync, id: string, key: string, dims: number) {
-  const vec = statement(db, "SELECT vec FROM embedding WHERE embedder_id=? AND text_sha=?").get(
-    id,
-    key,
-  )?.vec;
+const LOAD_VECTOR_SQL = "SELECT vec FROM embedding WHERE embedder_id=? AND text_sha=?";
+const LOAD_VECTORS_SQL =
+  "SELECT text_sha, vec FROM embedding WHERE embedder_id=? AND text_sha IN (SELECT value FROM json_each(?))";
+const LOAD_VECTORS_CHUNK_SIZE = 500;
+
+function decodeVector(vec: unknown, dims: number): Float32Array | null {
   if (!(vec instanceof Uint8Array) || vec.length !== dims * 4) return null;
-  const out = new Float32Array(dims);
+  let out: Float32Array;
   if (IS_LITTLE_ENDIAN) {
-    new Uint8Array(out.buffer).set(vec);
+    if (vec.byteOffset % 4 === 0 && vec.buffer.byteLength === vec.byteLength) {
+      out = new Float32Array(vec.buffer, vec.byteOffset, dims);
+    } else {
+      out = new Float32Array(dims);
+      new Uint8Array(out.buffer).set(vec);
+    }
   } else {
+    out = new Float32Array(dims);
     const view = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
     for (let i = 0; i < dims; i++) out[i] = view.readFloatLE(i * 4);
   }
   return allFinite(out) ? out : null;
+}
+
+export function loadVector(db: NodeSqlite.DatabaseSync, id: string, key: string, dims: number) {
+  return decodeVector(statement(db, LOAD_VECTOR_SQL).get(id, key)?.vec, dims);
+}
+
+export function loadVectors(
+  db: NodeSqlite.DatabaseSync,
+  id: string,
+  keys: readonly string[],
+  dims: number,
+): Map<string, Float32Array> {
+  const out = new Map<string, Float32Array>();
+  if (keys.length === 0) return out;
+  if (keys.length === 1) {
+    const vec = loadVector(db, id, keys[0]!, dims);
+    if (vec) out.set(keys[0]!, vec);
+    return out;
+  }
+  const stmt = statement(db, LOAD_VECTORS_SQL);
+  for (let start = 0; start < keys.length; start += LOAD_VECTORS_CHUNK_SIZE) {
+    const slice =
+      start === 0 && keys.length <= LOAD_VECTORS_CHUNK_SIZE
+        ? keys
+        : keys.slice(start, start + LOAD_VECTORS_CHUNK_SIZE);
+    for (const row of stmt.iterate(id, JSON.stringify(slice))) {
+      const vec = decodeVector(row.vec, dims);
+      if (vec) out.set(String(row.text_sha), vec);
+    }
+  }
+  return out;
 }
 export function saveVector(
   db: NodeSqlite.DatabaseSync,
@@ -160,25 +198,30 @@ export function persist(
 ) {
   const live = new Map(records.map((r) => [r.canonical_id, r]));
   transaction(db, () => {
-    const tombstone = db.prepare(
+    const tombstone = statement(
+      db,
       "UPDATE record SET deleted_at=? WHERE source=? AND rel_path=? AND blob_sha=?",
     );
-    const remove = db.prepare("DELETE FROM stamp WHERE source=? AND rel_path=?");
+    const remove = statement(db, "DELETE FROM stamp WHERE source=? AND rel_path=?");
     const existing = new Map<string, string>();
-    for (const row of db
-      .prepare("SELECT canonical_id,source,rel_path,blob_sha FROM record WHERE deleted_at IS NULL")
-      .all()) {
+    for (const row of statement(
+      db,
+      "SELECT canonical_id,source,rel_path,blob_sha FROM record WHERE deleted_at IS NULL",
+    ).all()) {
       const id = String(row.canonical_id);
       existing.set(id, String(row.blob_sha));
       if (live.get(id)?.blob_sha === row.blob_sha) continue;
       tombstone.run(now, row.source!, row.rel_path!, row.blob_sha!);
       remove.run(row.source!, row.rel_path!);
     }
-    const save = db.prepare(`INSERT INTO record VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)
+    const save = statement(
+      db,
+      `INSERT INTO record VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)
  ON CONFLICT(source,rel_path,blob_sha) DO UPDATE SET last_seen=excluded.last_seen, deleted_at=NULL,
- reviewed=excluded.reviewed, card_applies=excluded.card_applies,target=excluded.target`);
-    const passage = db.prepare("INSERT OR REPLACE INTO passage VALUES(?,?,?,?,?,?,?,?)");
-    const stamp = db.prepare("INSERT OR REPLACE INTO stamp VALUES(?,?,?,?,?,?)");
+ reviewed=excluded.reviewed, card_applies=excluded.card_applies,target=excluded.target`,
+    );
+    const passage = statement(db, "INSERT OR REPLACE INTO passage VALUES(?,?,?,?,?,?,?,?)");
+    const stamp = statement(db, "INSERT OR REPLACE INTO stamp VALUES(?,?,?,?,?,?)");
     for (const r of records) {
       const key = walkKey(r.source, r.file);
       const item = files.get(key)!;
