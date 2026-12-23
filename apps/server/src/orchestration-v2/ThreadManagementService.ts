@@ -73,6 +73,7 @@ import * as Fiber from "effect/Fiber";
 import * as FiberMap from "effect/FiberMap";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -204,7 +205,9 @@ export type ThreadManagementTerminalRunStatus = Extract<
 export interface ThreadManagementSendInput {
   readonly outboundMessage?: OutboundMessageAttribution;
   readonly purposeIntent?: import("@t3tools/contracts/executionPurpose").PurposeIntent | undefined;
-  readonly purposeSource?: import("@t3tools/contracts/executionPurpose").ExecutionPurpose | undefined;
+  readonly purposeSource?:
+    | import("@t3tools/contracts/executionPurpose").ExecutionPurpose
+    | undefined;
   readonly projectId: ProjectId;
   readonly commandId: CommandId;
   readonly threadId: ThreadId;
@@ -722,6 +725,7 @@ export interface ThreadManagementServiceShape {
   >["readRunRecovery"];
   readonly readRestartCutView: Orchestrator.OrchestratorV2["Service"]["readRestartCutView"];
   readonly delegatedTaskResultPending: Orchestrator.OrchestratorV2["Service"]["delegatedTaskResultPending"];
+  readonly recoveredQuestionPending: Orchestrator.OrchestratorV2["Service"]["recoveredQuestionPending"];
   readonly streamStoredEventsFrom: Orchestrator.OrchestratorV2["Service"]["streamStoredEventsFrom"];
   readonly streamDomainEvents: Orchestrator.OrchestratorV2["Service"]["streamDomainEvents"];
   readonly streamDomainEventsFrom: Orchestrator.OrchestratorV2["Service"]["streamDomainEventsFrom"];
@@ -789,6 +793,7 @@ const AFTER_RUN_WAIT_MS = 24 * 60 * 60 * 1_000;
 const FORCE_STOP_REASON = "Force stopped by user";
 const FORCE_STOP_RELEASE_WAIT = "10 seconds";
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
+const isRuntimeRequestId = Schema.is(RuntimeRequestId);
 const isProjectionThreadNotFound = Schema.is(ProjectionStoreThreadNotFoundError);
 
 function descendantNotice(
@@ -1582,6 +1587,8 @@ const make = Effect.gen(function* () {
     const afterSequence = yield* orchestrator
       .getThreadEventSequence(input.threadId)
       .pipe(Effect.mapError(loadError));
+    // Stop on a run whose recovered question holds the wait emits no event that re-reads it.
+    const runInterrupts = yield* Queue.sliding<OrchestrationV2Run>(1);
     const delegatedWorkResult = Effect.gen(function* () {
       const all = yield* getProjectThreadRecords(
         input,
@@ -1763,17 +1770,28 @@ const make = Effect.gen(function* () {
         return { resultRun: undefined, runs: records.runs };
       // A kept run from the result on whose restart continuation is pending still holds the work.
       const resultRun = progress.resultRun;
+      if (
+        yield* orchestrator
+          .recoveredQuestionPending(input.threadId, resultRun, all.runtimeRequests)
+          .pipe(Effect.mapError(loadError))
+      ) {
+        Queue.offerUnsafe(runInterrupts, resultRun);
+        return { resultRun: undefined, runs: records.runs };
+      }
       const pending = (yield* Effect.forEach(
         all.runs.filter(
           (run) =>
             (dropped.has(run.id)
               ? carriesKeptWork(run)
-              : run.id === resultRun.id || runRanAfter(run, resultRun)) &&
+              : run.id !== resultRun.id && runRanAfter(run, resultRun)) &&
             isTerminalRunStatus(run.status),
         ),
         (run) => orchestrator.restartContinuationPending(run).pipe(Effect.mapError(loadError)),
       )).includes(true);
-      return { resultRun: pending ? undefined : resultRun, runs: records.runs };
+      return {
+        resultRun: pending ? undefined : yield* reportingRun(resultRun),
+        runs: records.runs,
+      };
     });
     const owesOutput = (run: OrchestrationV2Run) =>
       input.untilOutput === true &&
@@ -1947,7 +1965,11 @@ const make = Effect.gen(function* () {
               "thread.provider-switched",
               ...(input.untilOutput === true ? (["run.output-submitted"] as const) : []),
               ...(input.untilDelegatedWorkSettled === true
-                ? (["subagent.updated", "provider-thread.updated"] as const)
+                ? ([
+                    "subagent.updated",
+                    "provider-thread.updated",
+                    "runtime-request.updated",
+                  ] as const)
                 : []),
             ] as const
           ).map((eventType) =>
@@ -1959,6 +1981,11 @@ const make = Effect.gen(function* () {
           ),
           { concurrency: "unbounded" },
         ).pipe(Stream.mapError(loadError)),
+        rechecks: Stream.fromQueue(runInterrupts).pipe(
+          Stream.switchMap((run) =>
+            Stream.fromEffect(orchestrator.awaitRunInterrupt(input.threadId, run.id)),
+          ),
+        ),
         missing: (runId) =>
           new ThreadManagementRunNotFoundError({ threadId: input.threadId, runId }),
         loadError,
@@ -2017,7 +2044,7 @@ const make = Effect.gen(function* () {
     if (
       input.allowSettlement !== undefined &&
       !(yield* input.allowSettlement.pipe(
-        Effect.timeoutOption(Duration.millis(SETTLE_AFTER_RUN_WAIT_MS)),
+        Effect.timeoutOption(Duration.millis(AFTER_RUN_WAIT_MS)),
         Effect.map(Option.getOrElse(() => false)),
       ))
     )
@@ -2164,8 +2191,13 @@ const make = Effect.gen(function* () {
         threadId: shell.id,
         runId: shell.activeRunId,
         ...(input.allowSettlement === undefined ? {} : { allowSettlement: input.allowSettlement }),
-      }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(layerScope));
-      return { settlesWhenTurnEnds: true } as const;
+      }).pipe(
+        Effect.ignoreCause({ log: true }),
+        FiberMap.run(pendingCloses, `${input.action}:${shell.id}`),
+      );
+      return input.action === "archive"
+        ? ({ archivesWhenTurnEnds: true } as const)
+        : ({ settlesWhenTurnEnds: true } as const);
     }
     const result = yield* dispatch({
       type: `thread.${input.action}`,
@@ -2926,6 +2958,7 @@ const make = Effect.gen(function* () {
     readRunRecovery: recoveryHooks.readRunRecovery,
     readRestartCutView: orchestrator.readRestartCutView,
     delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,
+    recoveredQuestionPending: orchestrator.recoveredQuestionPending,
     streamStoredEventsFrom: orchestrator.streamStoredEventsFrom,
     streamDomainEvents: orchestrator.streamDomainEvents,
     streamDomainEventsFrom: orchestrator.streamDomainEventsFrom,

@@ -1,21 +1,19 @@
-import { purposeFromCauses } from "./ExecutionPurpose.ts";
 import {
   CommandId,
   type MessageId,
-  type NodeId,
   type ThreadId,
+  type NodeId,
 } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Run,
-  OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
+  OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
-
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -24,6 +22,7 @@ import type * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { delegatedCompletionText, isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
 import { forkParked } from "../serverActivation.ts";
+import { purposeFromCauses } from "./ExecutionPurpose.ts";
 
 const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
 
@@ -243,10 +242,6 @@ export const layer = Layer.effectDiscard(
 
     const dispatchContinuation = Effect.fn("ProviderContinuationService.dispatchContinuation")(
       function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
-        // The interrupted turn is already cancelled, so a result sent now would start in its place.
-        if (request.delegatedCompletion !== undefined) {
-          yield* outbox.awaitRestartContinuations(request.threadId);
-        }
         const projection = yield* readContinuation(request);
         if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null) {
           yield* Effect.logInfo("orchestration-v2.provider-continuation.thread-archived", {
@@ -370,8 +365,13 @@ export const layer = Layer.effectDiscard(
     );
 
     yield* requests.take.pipe(
-      Effect.flatMap(({ request, release }) =>
-        withCurrentDelegatedOffer(request, dispatchContinuation(request)).pipe(
+      Effect.flatMap(({ request, release, settle }) =>
+        // The restart needs the same thread lock that dispatchIfCurrent holds for delivery.
+        (request.delegatedCompletion === undefined
+          ? Effect.void
+          : outbox.awaitRestartContinuations(request.threadId)
+        ).pipe(
+          Effect.andThen(withCurrentDelegatedOffer(request, dispatchContinuation(request))),
           Effect.tap((current) =>
             Option.isNone(current) && request.delegatedCompletion !== undefined
               ? clearRetryAttempt(delegatedCompletionRetryKey(request, request.delegatedCompletion))

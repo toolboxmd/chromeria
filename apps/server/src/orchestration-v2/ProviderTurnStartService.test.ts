@@ -1466,8 +1466,17 @@ function makeLocalCommandHarness(input: {
   const createWorktree = vi.fn<GitWorkflow.GitWorkflowService["Service"]["createWorktree"]>(() =>
     Effect.succeed({} as never),
   );
-  const getThreadRecords = vi.fn<ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"]>((id) =>
-    Effect.as(failReadIfRunning, id === parentThreadId ? parentRecords : projection),
+  const getThreadRecords = vi.fn<ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"]>(
+    (id, _fields, filter) =>
+      Effect.as(
+        failReadIfRunning,
+        id !== parentThreadId
+          ? projection
+          : filter?.forkSource === undefined
+            ? parentRecords
+            : // The store leaves rolled-back turns out of a fork source.
+              { ...parentRecords, providerTurns: [parentTurns[0]!.turn] },
+      ),
   );
   const prepareProviderHandoff = vi.fn<
     ContextHandoffService.ContextHandoffServiceV2["Service"]["prepareProviderHandoff"]
@@ -1651,6 +1660,7 @@ function makeLocalCommandHarness(input: {
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getForkSourceRunIds: () => Effect.succeed(parentRecords.runs.map((run) => run.id)),
           getHandoffItems: () => Effect.as(failReadIfRunning, parentRecords.turnItems),
+          getBoundedHandoffItems: () => Effect.as(failReadIfRunning, parentRecords.turnItems),
           getThreadRecords,
           getTurnStartContext,
           getTurnItem: () => Effect.succeed(null),
@@ -1658,6 +1668,7 @@ function makeLocalCommandHarness(input: {
           getInheritedBackgroundTurnItems,
           getThread,
           getRun,
+          getProviderSwitchHistory: () => Effect.succeed([]),
           getTurnStartHistory: () =>
             input.sideChat !== undefined || input.previousTurn !== undefined
               ? Effect.succeed([])

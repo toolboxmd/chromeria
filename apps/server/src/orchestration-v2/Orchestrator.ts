@@ -421,7 +421,12 @@ export class OrchestratorThreadAlreadyExistsError extends Schema.TaggedError<Orc
 
 export class OrchestratorCommandRejectedError extends Schema.TaggedError<OrchestratorCommandRejectedError>()(
   "OrchestratorCommandRejectedError",
-  { commandId: CommandId, commandType: Schema.String, cause: Schema.optional(Schema.Defect()) },
+  {
+    commandId: CommandId,
+    commandType: Schema.String,
+    persistRejection: Schema.optional(Schema.Literal(true)),
+    cause: Schema.optional(Schema.Defect()),
+  },
 ) {
   override get message(): string {
     return `Orchestration command ${this.commandType} (${this.commandId}) was rejected before commit.`;
@@ -7686,9 +7691,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                         ...(existing.endedWatch?.awaitingApproval !== undefined && {
                           awaitingApproval: existing.endedWatch.awaitingApproval,
                         }),
-                        ...(existing.endedWatch?.approvalAnnounced !== undefined && {
-                          approvalAnnounced: existing.endedWatch.approvalAnnounced,
-                        }),
                         // CI pending with no failure yet at the start may fail before the first
                         // read. A caller's fresh read beats the link's last sync; a finished-checks
                         // answer kept from the last watch may be an older head's.
@@ -8492,6 +8494,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .get(sourceProjection.thread.providerInstanceId)
         .pipe(mapDispatchError(command));
       const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
+      // The fork source read holds only the forked run, so a later active run needs its own read.
+      const { runs: activeSourceRuns } = yield* projectionStore
+        .getThreadRecords(command.sourceThreadId, ["runs"], {
+          runStatuses: ["preparing", "starting", "running", "waiting"],
+        })
+        .pipe(mapDispatchError(command));
       const execution = yield* commandPolicy
         .decideForkExecution({
           commandId: command.commandId,
@@ -8504,7 +8512,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             sourceRun !== null &&
             providerTurnForRun(sourceProjection, sourceRun)?.nativeTurnRef != null,
           sourceRunStatus: sourceRun?.status ?? "completed",
-          sourceBusy: sourceProjection.runs.some(isActiveRun),
+          sourceBusy: activeSourceRuns.some(isActiveRun),
           fromSpecificTurn: true,
         })
         .pipe(mapDispatchError(command));
@@ -8784,6 +8792,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (providerPromptExceedsInputLimit(message)) {
         const length = expandAssistantCitationsForProvider(message.text).length;
         return yield* new OrchestratorCommandRejectedError({
+          persistRejection: true,
           commandId: command.commandId,
           commandType: command.type,
           cause: `Message exceeds ${PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US")} characters after expanding quotes (it has ${length.toLocaleString("en-US")}). Shorten it and try again.`,
@@ -9946,7 +9955,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
-    options?: { readonly preserveQueueHold: boolean },
+    options?: {
+      readonly preserveQueueHold: boolean;
+      readonly askingProviderThreadId?: ProviderThreadId | undefined;
+    },
     restartCutDecline?: Ref.Ref<
       Parameters<EventSinkV2["Service"]["commitCommand"]>[0]["restartCutDecline"]
     >,
@@ -10604,6 +10616,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             command,
             command.purposeIntent,
           );
+    if (dispatchMode.type === "steer_active" && askingProviderThreadId !== undefined) {
+      const targetRunId = dispatchMode.targetRunId;
+      // A turn on another session cannot take the answer, so it waits for its own turn.
+      if (
+        projection.runs.find((run) => run.id === targetRunId)?.providerThreadId !==
+        askingProviderThreadId
+      ) {
+        dispatchMode = { type: "queue_after_active" };
+      }
+    }
     if (
       !isTargetOperation &&
       activePurposeTarget !== undefined &&
@@ -13802,7 +13824,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const recordSubagentFollowup = Effect.fnUntraced(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
-    answeredRunId?: RunId,
   ) {
     if (!mayStartSubagentFollowup(command)) return;
     const pending = yield* Ref.get(events);
@@ -16763,9 +16784,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           preserveQueueHold: true,
           askingProviderThreadId: approvalTurnItem?.providerThreadId ?? undefined,
         });
-        return yield* recordSubagentFollowup(answer, events, requestNode?.runId ?? undefined).pipe(
-          mapDispatchError(answer),
-        );
+        return yield* recordSubagentFollowup(answer, events).pipe(mapDispatchError(answer));
       }
       if (providerSessionId === null) return;
       if (runtimeRequest.kind === "user_input" && resolvedNodeStatus === "completed") {
@@ -20657,9 +20676,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   };
   // Fork: a restart cut is declined only on restart continuations, whatever steer is unread.
   const childAwaitsRestartContinuation = (
-    runs: ReadonlyArray<OrchestrationV2Run>,
+    { thread, runs }: Pick<DelegatedChildControls, "thread" | "runs">,
     resultRun: OrchestrationV2Run,
-  ) => childAwaitsFollowUp({ turnItems: [], runs }, runs, resultRun);
+  ) => childAwaitsFollowUp({ thread, turnItems: [], runs }, runs, resultRun);
 
   /**
    * A Run group member holds its wake until every member is terminal; the
@@ -21297,11 +21316,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // A follow-up ends with the work it awaits, as the original task does.
       // Fork: the original run carries its task too, and a cancelled task does not wait for the
       // work its cancel is stopping.
-      if (
-        options.task.cancelledRunId !== childRun.id &&
-        (yield* settlementAwaitsWork(taskRuns, childControls))
-      )
-        return;
+      if (options.task.cancelledRunId !== childRun.id) {
+        // A later request can answer while an earlier command runs. A grandchild's
+        // unanswered result still belongs to the whole task.
+        const workRuns =
+          options.task.result === null
+            ? taskRuns
+            : restartContinuationRuns(childControls.runs, childRun);
+        if (yield* settlementAwaitsWork(workRuns, childControls)) return;
+        if (
+          workRuns !== taskRuns &&
+          childControls.subagents.length > 0 &&
+          (yield* settlementAwaitsWork(taskRuns, { ...childControls, providerThreads: [] }))
+        )
+          return;
+      }
       // A run queued behind the report can end the task without saying anything.
       const reportFrom = { ...childRun, status: outcome };
       let reportControls = childControls;
@@ -21416,6 +21445,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : taskRuns,
           childRun,
           options.settledContinuationOf,
+          undefined,
+          cancelled,
         )
       ) {
         return;
@@ -21748,6 +21779,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         childControls.runs,
         resultRun,
         settledContinuationOf,
+        undefined,
+        taskCancelled,
       )
     )
       return;
@@ -21977,12 +22010,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (cancelled ? cancelAwaitsWork : progress.state !== "result_available")
         )
           continue;
-        const latestFirst = taskRuns.toSorted((a, b) => b.ordinal - a.ordinal);
         // A follow-up whose only runs are held still syncs its idle state from the latest one.
         const resultRun = isOriginalTask
           ? progress.resultRun
-          : (latestFirst.find((run) => !(run.status === "queued" && run.queueHeld === true)) ??
-            latestFirst[0]);
+          : delegatedTaskResultRun(taskRuns, cancelled ? [] : childControls.messages);
         if (resultRun === undefined) continue;
         yield* finalizeAppOwnedSubagentTask(childControls, { ...options, task, resultRun });
         continue;
@@ -22008,7 +22039,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               resultRun.completedAt !== null &&
               DateTime.Equivalence(turn.completedAt, resultRun.completedAt),
           ) &&
-          !(yield* childAwaitsRestartContinuation(childControls.runs, resultRun))
+          !(yield* childAwaitsRestartContinuation(childControls, resultRun))
         ) {
           yield* recordRestartCutDecline(
             childThreadId,
@@ -22497,7 +22528,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // A restart continuation still owed resumes here, and it declines in a settled thread.
         // Explicit Stop of that run gives the continuation up. A provider-exit note shares the
         // effect id without a restart cut and settles as before.
-        const tail = latest === null ? undefined : restartChainTail(runs, latest);
+        const tail = latest === null ? undefined : restartChainTail(restartChain, latest);
         if (
           tail !== undefined &&
           tail.restartCut?.continuation === "scheduled" &&
@@ -23721,7 +23752,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // would block the retry.
           if (
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
-            cause._tag === "OrchestratorCommandRejectedError" ||
+            (cause._tag === "OrchestratorCommandRejectedError" && !cause.persistRejection) ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
             cause._tag === "OrchestratorSteerBlockedByQuestionError"
           ) {
@@ -25132,6 +25163,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           )
           .pipe(mapDispatchError(command));
         const followUpRun = latestFollowUpRun(child, input.taskId);
+        const progress = followUpRun === undefined ? progressAfterTurn(child) : undefined;
+        const awaitingRun = followUpRun ?? progress?.resultRun;
         const unsettled =
           (awaitingRun !== undefined &&
             (followUpRun !== undefined ||
@@ -25149,7 +25182,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               progress !== undefined &&
               progress.state !== "result_available"
             : delegatedTaskTerminalStatus(runOutcome(followUpRun)) === null ||
-              delegatedTaskAwaitsWork(delegatedTaskRuns(child, input.taskId), child);
+              delegatedTaskAwaitsWork(delegatedTaskRuns(child, input.taskId), child));
         // Fork: a follow-up keeps its task's first status, so its unsettled run marks it active.
         const task = subagents.find(
           (candidate) =>

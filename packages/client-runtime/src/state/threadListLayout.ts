@@ -19,15 +19,12 @@ import {
   isListedThreadLineage,
   isProviderNativeSubagentThread,
 } from "@t3tools/contracts/orchestrationV2";
-import type { SidebarThreadSortOrder, SnoozePresetSetting } from "@t3tools/contracts/settings";
+import type { SnoozePresetSetting, SidebarThreadSortOrder } from "@t3tools/contracts/settings";
 import { foldSearchQuery } from "@t3tools/shared/paletteSearch";
 import * as Schema from "effect/Schema";
 import { mSource, msg, type M } from "gt-i18n";
-
 import { formatCompactRelativeElapsed, relativeTimeElapsedMs } from "../relativeTime.ts";
 import { resolveThreadProviderStack, type EnvironmentThreadShell } from "./models.ts";
-import { sortActiveThreadsByOrderKey } from "./threadSort.ts";
-import { sortInboxThreadsByReturn } from "./threadInbox.ts";
 import { createInboxReturnTracker } from "./threadInbox.ts";
 import { canMarkThreadUnread } from "./threadSelection.ts";
 import { threadLimitRecoveryOwnsSnooze } from "./threadExecution.ts";
@@ -62,7 +59,11 @@ import {
   threadWokeAt,
   type SnoozePreset,
 } from "./threadSettled.ts";
-import { resolveSettledThreadTimestamp, resolveThreadActivityTimestamp } from "./threadSort.ts";
+import {
+  resolveSettledThreadTimestamp,
+  resolveThreadActivityTimestamp,
+  sortActiveThreadsByOrderKey,
+} from "./threadSort.ts";
 import {
   hasUnseenCompletion,
   resolveThreadListRowStatus,
@@ -427,6 +428,43 @@ export function threadListMinute(now: string) {
   return `${now.slice(0, 16)}:00.000Z`;
 }
 
+function parseTimestampMs(isoDate: string): number {
+  const parsed = Date.parse(isoDate);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function sortThreadListV2ActiveRows(
+  threads: readonly EnvironmentThreadShell[],
+  threadSortOrder: SidebarThreadSortOrder | undefined,
+  workingShelfEnabled: boolean,
+  inboxReturnAt?: (thread: EnvironmentThreadShell) => number | undefined,
+  context?: readonly EnvironmentThreadShell[],
+): EnvironmentThreadShell[] {
+  if (!workingShelfEnabled || threadSortOrder === "created_at") {
+    return sortActiveThreadsByOrderKey(threads, threadSortOrder, context);
+  }
+  // The automatic inbox order counts returns from Working and ignores saved drag positions.
+  const inboxRow = (thread: EnvironmentThreadShell) => {
+    const returnedAt = Math.max(
+      parseTimestampMs(thread.createdAt),
+      parseTimestampMs(thread.latestRun?.requestedAt ?? ""),
+      parseTimestampMs(thread.latestRun?.completedAt ?? ""),
+      inboxReturnAt?.(thread) ?? 0,
+    );
+    const unsettledAt =
+      returnedAt > parseTimestampMs(thread.unsettledAt ?? "")
+        ? new Date(returnedAt).toISOString()
+        : thread.unsettledAt;
+    return { ...thread, unsettledAt, activeOrderKey: null, thread };
+  };
+  return sortActiveThreadsByOrderKey(
+    threads.map(inboxRow),
+    "updated_at",
+    // Group members in other sections still hold their group's place.
+    context?.filter((thread) => thread.group).map(inboxRow),
+  ).map(({ thread }) => thread);
+}
+
 // Shared by getThreadListOrderedSection and the layout so a shell update sorts each section once.
 let sortSectionsReusingLast:
   | ReturnType<typeof createMemoizedSectionThreadSorters<EnvironmentThreadShell>>
@@ -471,11 +509,15 @@ export function getThreadListOrderedSection(input: {
   const ordered =
     input.section === "pinned"
       ? sortSectionsReusingLast.pinned(threads)
-      : input.threadSortOrder === "created_at"
-        ? sortActiveThreadsByOrderKey(threads, input.threadSortOrder, visible)
-        : input.workingShelfEnabled
-          ? sortInboxThreadsByReturn(threads, input.inboxReturnAt, visible)
-          : sortSectionsReusingLast.active(threads, visible);
+      : input.threadSortOrder === undefined && !input.workingShelfEnabled
+        ? sortSectionsReusingLast.active(threads, visible)
+        : sortThreadListV2ActiveRows(
+            threads,
+            input.threadSortOrder,
+            input.workingShelfEnabled === true,
+            input.inboxReturnAt,
+            visible,
+          );
   const pending =
     input.pendingOrder?.section === input.section
       ? reconcilePendingThreadOrder(input.pendingOrder, ordered)
@@ -1378,7 +1420,20 @@ export function buildThreadListItems(input: {
     isWorking: input.isWorking,
     inboxReturnAt: input.inboxReturnAt,
     sortSettled: sortSettledThreadsReusingLast,
-    sortSections: sortSectionsReusingLast,
+    sortSections:
+      input.threadSortOrder === undefined
+        ? sortSectionsReusingLast
+        : {
+            pinned: sortSectionsReusingLast.pinned,
+            active: (threads, context) =>
+              sortThreadListV2ActiveRows(
+                threads,
+                input.threadSortOrder,
+                workingShelfEnabled,
+                input.inboxReturnAt,
+                context,
+              ),
+          },
   });
 
   if (foldSearchQuery(input.searchQuery).length > 0) {
@@ -1386,7 +1441,7 @@ export function buildThreadListItems(input: {
     // the web sidebar use. Each row keeps its shelf's look.
     const { projectTitleByKey, environmentLabelById } = input;
     const { results, contentMatches } = searchThreadList(
-      filterSearchableThreads(partition.searchableThreads),
+      filterSearchableThreads(partition.searchableThreads, { keepDelegated: true }),
       input.searchQuery,
       input.messageMatches,
       Date.parse(now),

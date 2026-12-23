@@ -55,7 +55,7 @@ export function assertGrokBackgroundBashKilledOutput(
     {
       summary: 'Command "Wait for the second step" finished (exit 0)',
       outcome: "completed",
-      source: { kind: "command" },
+      source: { kind: "command", commandCount: 1 },
     },
   ]);
   const wakeMessage = projection.messages.find((message) => message.id === wakeRun?.userMessageId);

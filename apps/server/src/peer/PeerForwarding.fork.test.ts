@@ -138,6 +138,8 @@ const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
       Ref.update(seen, (current) => ({ ...current, reads: [...current.reads, options] })).pipe(
         Effect.as({ items: [], totalItems: 0, hasMore: false, hasEarlier: false }),
       ),
+    listActiveThreadPage: () =>
+      linked.pipe(Effect.map(({ id }) => ({ threads: [{ id }], total: 1 }))),
     listProjectThreads: () => linked.pipe(Effect.map((shell) => [shell] as never)),
     getShellSnapshot: () => linked.pipe(Effect.map((shell) => ({ threads: [shell] }) as never)),
     sendToThread: (input) =>

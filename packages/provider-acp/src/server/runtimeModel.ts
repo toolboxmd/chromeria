@@ -1750,7 +1750,7 @@ export const waitForSessionLoadReplayIdle = Effect.fn(
   }
 });
 
-function syntheticLoadSessionResponseFromInitialize(
+export function syntheticLoadSessionResponseFromInitialize(
   initializeResult: EffectAcpSchema.InitializeResponse,
 ): EffectAcpSchema.LoadSessionResponse {
   const meta = initializeResult._meta;

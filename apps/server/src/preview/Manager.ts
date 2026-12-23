@@ -638,7 +638,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
           updatedAt: yield* currentIsoTimestamp,
         };
         return {
-          next: { ...session, snapshot },
+          next: snapshot,
           emit: {
             type: "navigated" as const,
             threadId: session.threadId,

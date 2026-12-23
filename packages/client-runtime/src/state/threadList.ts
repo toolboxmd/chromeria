@@ -1,7 +1,12 @@
 import { ProjectId, type EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { SidebarThreadSortOrder } from "@t3tools/contracts/settings";
-import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/shared/paletteSearch";
-
+import {
+  foldSearchQuery,
+  isMessageWordMatch,
+  rankSearchItems,
+  scoreThreadSearch,
+  type ThreadSearchSubject,
+} from "@t3tools/shared/paletteSearch";
 import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
 import { threadKey as threadEntityKey } from "./entities.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
@@ -300,12 +305,12 @@ export function partitionThreadList<T extends PartitionableThread>(
   const activeThreads = input.sortActiveBySend
     ? sortWorkingThreadsBySend(active)
     : adjacentGroupMembers(
-        workingShelfEnabled && input.threadSortOrder !== "created_at"
-          ? sortInboxThreadsByReturn(active, input.inboxReturnAt, visibleThreads)
-          : input.threadSortOrder === "created_at"
-            ? sortActiveThreadsByOrderKey(active, input.threadSortOrder, visibleThreads)
+        input.sortSections && input.threadSortOrder !== undefined
+          ? input.sortSections.active(active, visibleThreads)
+          : workingShelfEnabled
+            ? sortInboxThreadsByReturn(active, input.inboxReturnAt, visibleThreads)
             : (input.sortSections?.active(active, visibleThreads) ??
-              sortActiveThreadsByOrderKey(active, undefined, visibleThreads)),
+              sortActiveThreadsByOrderKey(active, input.threadSortOrder, visibleThreads)),
         true,
       );
   const workingThreads = adjacentGroupMembers(sortWorkingThreadsBySend(working), true);

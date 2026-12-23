@@ -1222,6 +1222,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/testkit/fixtures/grok_background_bash_unpolled/output.ts"
   ],
   "upstreamFiles": [
+    "packages/provider-acp/src/server/runtimeModel.test.ts",
     "packages/provider-acp/src/testing.ts",
     "packages/provider-acp/src/server/runtimeModel.ts",
     "packages/provider-acp/src/server/posixProcessTree.ts",

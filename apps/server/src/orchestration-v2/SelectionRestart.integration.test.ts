@@ -824,10 +824,10 @@ it.live.each(["pooled", "exclusive"] as const)(
         "an intentional workspace handoff must not project an interrupt result or a failure",
       );
       if (mode === "exclusive") {
-        // regression: #39410 the handoff's tool call stayed running after its session closed.
+        // regression: #39410 the successful handoff completes its own tool before detaching.
         assert.equal(
           projection.turnItems.find((item) => item.id === handoffToolId)?.status,
-          "interrupted",
+          "completed",
         );
       }
       assert.deepEqual(
