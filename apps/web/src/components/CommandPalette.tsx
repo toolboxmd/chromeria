@@ -360,56 +360,64 @@ function isRunningCustomFrontend(): boolean {
   return runningCustomFrontend;
 }
 
-export function CommandPalette({ children }: { children: ReactNode }) {
-  useCommandPaletteMount();
+export function CommandPaletteOverlay() {
   const state = useCommandPaletteStore();
   const setOpen = (open: boolean) => dispatchCommandPalette({ _tag: "SetOpen", open });
   const openChildSearch = (mode: "files" | "content", context: CommandPaletteReturnContext) =>
     dispatchCommandPalette({ _tag: "OpenChildSearch", mode, context });
-  const composerHandleRef = useRef<ChatComposerHandle | null>(null);
   const submenuEscapeRef = useRef<(() => boolean) | null>(null);
+
+  return (
+    <CommandDialog
+      open={state.open}
+      onOpenChange={(open, eventDetails) => {
+        // Held Escape emits repeat keydowns; only a fresh press should step back or close.
+        if (!open && eventDetails.reason === "escape-key" && eventDetails.event.repeat) {
+          eventDetails.cancel();
+          return;
+        }
+        if (!open && eventDetails.reason === "escape-key" && state.mode !== "command") {
+          eventDetails.cancel();
+          dispatchCommandPalette({ _tag: "BackToCommand" });
+          return;
+        }
+        if (
+          !open &&
+          eventDetails.reason === "escape-key" &&
+          state.mode === "command" &&
+          submenuEscapeRef.current?.()
+        ) {
+          eventDetails.cancel();
+          return;
+        }
+        setOpen(open);
+      }}
+    >
+      <CommandPaletteDialog
+        mode={state.mode}
+        session={state.session}
+        openIntent={state.openIntent}
+        setOpen={setOpen}
+        openChildSearch={openChildSearch}
+        initialContext={state.restoredSearch}
+        submenuEscapeRef={submenuEscapeRef}
+      />
+    </CommandDialog>
+  );
+}
+
+export function CommandPalette({ children }: { children: ReactNode }) {
+  useCommandPaletteMount();
+  const open = useCommandPaletteStore((state) => state.open);
+  const composerHandleRef = useRef<ChatComposerHandle | null>(null);
 
   return (
     <ComposerHandleContext value={composerHandleRef}>
       <ThreadContextDragGhost />
-      <CommandDialog
-        open={state.open}
-        onOpenChange={(open, eventDetails) => {
-          // Held Escape emits repeat keydowns; only a fresh press should step back or close.
-          if (!open && eventDetails.reason === "escape-key" && eventDetails.event.repeat) {
-            eventDetails.cancel();
-            return;
-          }
-          if (!open && eventDetails.reason === "escape-key" && state.mode !== "command") {
-            eventDetails.cancel();
-            dispatchCommandPalette({ _tag: "BackToCommand" });
-            return;
-          }
-          if (
-            !open &&
-            eventDetails.reason === "escape-key" &&
-            state.mode === "command" &&
-            submenuEscapeRef.current?.()
-          ) {
-            eventDetails.cancel();
-            return;
-          }
-          setOpen(open);
-        }}
-      >
-        <div className="contents" inert={state.open}>
-          {children}
-        </div>
-        <CommandPaletteDialog
-          mode={state.mode}
-          session={state.session}
-          openIntent={state.openIntent}
-          setOpen={setOpen}
-          openChildSearch={openChildSearch}
-          initialContext={state.restoredSearch}
-          submenuEscapeRef={submenuEscapeRef}
-        />
-      </CommandDialog>
+      <div className="contents" inert={open}>
+        {children}
+      </div>
+      <CommandPaletteOverlay />
     </ComposerHandleContext>
   );
 }

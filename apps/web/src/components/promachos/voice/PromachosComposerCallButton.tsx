@@ -24,6 +24,7 @@ import {
   usePromachosVoiceCall,
   type PromachosVoiceController,
 } from "./promachosVoiceController";
+import { activatePromachosVoiceOverlay } from "./promachosVoiceOverlayGate";
 
 export interface PromachosComposerCallButtonProps {
   readonly environmentId: EnvironmentId;
@@ -95,6 +96,7 @@ export function PromachosComposerCallButton({
     if (isDisabled) return;
 
     if (isActiveCall) {
+      activatePromachosVoiceOverlay();
       if (isThisThreadCall) {
         controller.setExpanded(true);
       } else if (callState.threadId !== null) {
@@ -103,6 +105,8 @@ export function PromachosComposerCallButton({
       }
       return;
     }
+
+    activatePromachosVoiceOverlay();
 
     const preferredDevice = voiceMicrophones.find((entry) => entry.kind === "device");
     const deviceId =

@@ -316,7 +316,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "https://github.com/toolboxmd/chromeria/issues/987",
     "https://github.com/toolboxmd/chromeria/issues/1041",
     "https://github.com/toolboxmd/chromeria/issues/1099",
-    "https://github.com/toolboxmd/chromeria/issues/1103"
+    "https://github.com/toolboxmd/chromeria/issues/1103",
+    "https://github.com/toolboxmd/chromeria/issues/1508"
   ],
   "prs": [
     "https://github.com/toolboxmd/t3code/pull/9",
@@ -335,7 +336,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "https://github.com/toolboxmd/chromeria/compare/main...fix/963-desktop-cli-shim-flake",
     "https://github.com/toolboxmd/chromeria/pull/988",
     "https://github.com/toolboxmd/chromeria/compare/main...fix/1099-knip-test-duration",
-    "https://github.com/toolboxmd/chromeria/compare/main...fix/1103-ci-test-duration"
+    "https://github.com/toolboxmd/chromeria/compare/main...fix/1103-ci-test-duration",
+    "https://github.com/toolboxmd/chromeria/compare/main...sweep/pass2-web-eager-bundle"
   ],
   "newFiles": [
     ".github/workflows/fork.yml",
@@ -357,10 +359,13 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/forkWsRpc.ts",
     "apps/server/src/orchestration-v2/V1ImportBoundary.test.ts",
     "apps/server/src/device/DeviceInventory.test.ts",
-    "scripts/fork-consolidate.mjs"
+    "scripts/fork-consolidate.mjs",
+    "apps/web/src/components/LazyCommandPalette.tsx",
+    "apps/web/src/components/pullRequest/pullRequestDetailSnapshot.ts"
   ],
   "upstreamFiles": [
     "oxlint-plugin-t3code/legacy-mock-soup-allowlist.json",
+    "apps/web/src/components/pullRequest/pullRequestDetail.logic.ts",
     "docs/user/browser.md",
     "apps/web/package.json",
     "apps/web/src/components/files/AttachmentFilePreview.browser.test.tsx",

@@ -1171,3 +1171,6 @@ packages/provider-core/src/server/notification.ts
 packages/provider-acp/src/server/runtimeModel.test.ts
 apps/server/src/entrypoint.test.ts
 apps/server/src/environment/DirectEndpoints.test.ts
+
+# Web eager bundle splitting (#1508)
+apps/web/src/components/pullRequest/pullRequestDetail.logic.ts
