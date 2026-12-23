@@ -307,10 +307,11 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
         Story.reconcile("startup"),
         Story.turnStarts(child, /build/),
         Story.projection(parent, (p) => {
-          assert.deepEqual(
-            p.subagents.map((task) => task.result),
-            ["READY", null, "NOTED"],
-          );
+          // Chromeria stores the first result and each later reply on the same task.
+          assert.lengthOf(p.subagents, 1);
+          assert.equal(p.subagents[0]?.result, "READY");
+          assert.equal(p.subagents[0]?.followUpResult, "NOTED");
+          assert.isFalse(p.messages.some((message) => message.text.includes("INTERIM")));
         }),
         Story.emit(Provider.assistantMessage(child, "FINAL")),
         Story.emit(Provider.turnCompleted(child)),

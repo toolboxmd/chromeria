@@ -1650,6 +1650,7 @@ function makeLocalCommandHarness(input: {
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getForkSourceRunIds: () => Effect.succeed(parentRecords.runs.map((run) => run.id)),
           getHandoffItems: () => Effect.as(failReadIfRunning, parentRecords.turnItems),
+          getBoundedHandoffItems: () => Effect.as(failReadIfRunning, parentRecords.turnItems),
           getThreadRecords,
           getTurnStartContext,
           getTurnItem: () => Effect.succeed(null),
@@ -1657,6 +1658,7 @@ function makeLocalCommandHarness(input: {
           getInheritedBackgroundTurnItems,
           getThread,
           getRun,
+          getProviderSwitchHistory: () => Effect.succeed([]),
           getTurnStartHistory: () =>
             input.sideChat !== undefined || input.previousTurn !== undefined
               ? Effect.succeed([])

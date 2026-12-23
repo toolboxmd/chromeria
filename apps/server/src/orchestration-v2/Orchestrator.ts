@@ -406,7 +406,12 @@ export class OrchestratorThreadAlreadyExistsError extends Schema.TaggedError<Orc
 
 export class OrchestratorCommandRejectedError extends Schema.TaggedError<OrchestratorCommandRejectedError>()(
   "OrchestratorCommandRejectedError",
-  { commandId: CommandId, commandType: Schema.String, cause: Schema.optional(Schema.Defect()) },
+  {
+    commandId: CommandId,
+    commandType: Schema.String,
+    persistRejection: Schema.optional(Schema.Literal(true)),
+    cause: Schema.optional(Schema.Defect()),
+  },
 ) {
   override get message(): string {
     return `Orchestration command ${this.commandType} (${this.commandId}) was rejected before commit.`;
@@ -8698,6 +8703,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (providerPromptExceedsInputLimit(message)) {
         const length = expandAssistantCitationsForProvider(message.text).length;
         return yield* new OrchestratorCommandRejectedError({
+          persistRejection: true,
           commandId: command.commandId,
           commandType: command.type,
           cause: `Message exceeds ${PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US")} characters after expanding quotes (it has ${length.toLocaleString("en-US")}). Shorten it and try again.`,
@@ -21060,11 +21066,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // A follow-up ends with the work it awaits, as the original task does.
       // Fork: the original run carries its task too, and a cancelled task does not wait for the
       // work its cancel is stopping.
-      if (
-        options.task.cancelledRunId !== childRun.id &&
-        (yield* settlementAwaitsWork(taskRuns, childControls))
-      )
-        return;
+      if (options.task.cancelledRunId !== childRun.id) {
+        // A later request can answer while an earlier command runs. A grandchild's
+        // unanswered result still belongs to the whole task.
+        const workRuns =
+          options.task.result === null
+            ? taskRuns
+            : restartContinuationRuns(childControls.runs, childRun);
+        if (yield* settlementAwaitsWork(workRuns, childControls)) return;
+        if (
+          workRuns !== taskRuns &&
+          childControls.subagents.length > 0 &&
+          (yield* settlementAwaitsWork(taskRuns, { ...childControls, providerThreads: [] }))
+        )
+          return;
+      }
       // A run queued behind the report can end the task without saying anything.
       const reportFrom = { ...childRun, status: outcome };
       let reportControls = childControls;
@@ -23472,7 +23488,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // would block the retry.
           if (
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
-            cause._tag === "OrchestratorCommandRejectedError" ||
+            (cause._tag === "OrchestratorCommandRejectedError" && !cause.persistRejection) ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
             cause._tag === "OrchestratorSteerBlockedByQuestionError"
           ) {

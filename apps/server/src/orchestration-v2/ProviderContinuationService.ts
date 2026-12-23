@@ -225,10 +225,6 @@ export const layer = Layer.effectDiscard(
 
     const dispatchContinuation = Effect.fn("ProviderContinuationService.dispatchContinuation")(
       function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
-        // The interrupted turn is already cancelled, so a result sent now would start in its place.
-        if (request.delegatedCompletion !== undefined) {
-          yield* outbox.awaitRestartContinuations(request.threadId);
-        }
         const projection = yield* readContinuation(request);
         if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null) {
           yield* Effect.logInfo("orchestration-v2.provider-continuation.thread-archived", {
@@ -353,7 +349,12 @@ export const layer = Layer.effectDiscard(
 
     yield* requests.take.pipe(
       Effect.flatMap(({ request, release }) =>
-        withCurrentDelegatedOffer(request, dispatchContinuation(request)).pipe(
+        // The restart needs the same thread lock that dispatchIfCurrent holds for delivery.
+        (request.delegatedCompletion === undefined
+          ? Effect.void
+          : outbox.awaitRestartContinuations(request.threadId)
+        ).pipe(
+          Effect.andThen(withCurrentDelegatedOffer(request, dispatchContinuation(request))),
           Effect.tap((current) =>
             Option.isNone(current) && request.delegatedCompletion !== undefined
               ? clearRetryAttempt(delegatedCompletionRetryKey(request, request.delegatedCompletion))

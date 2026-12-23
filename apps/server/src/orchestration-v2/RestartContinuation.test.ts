@@ -383,9 +383,9 @@ it.effect.each(["running", "waiting"])(
         {
           runId,
           restartCancelledBackgroundWork: [
-            { kind: "subagent", label: "Sleeper (id agent-1)", id: "item:native" },
+            { runId, kind: "subagent", label: "Sleeper (id agent-1)", id: "item:native" },
             ...(status === "waiting"
-              ? [{ kind: "shell" as const, label: "ls", id: "item:shell" }]
+              ? [{ runId, kind: "shell" as const, label: "ls", id: "item:shell" }]
               : []),
           ],
         },
@@ -660,7 +660,9 @@ it.effect.each([
         );
         const note = events.find((event) => event.type === "run.background-work-cancelled");
         assert.equal(note?.runId, runId);
-        assert.deepEqual(note?.payload.restartCancelledBackgroundWork, [background.work]);
+        assert.deepEqual(note?.payload.restartCancelledBackgroundWork, [
+          { ...background.work, runId },
+        ]);
         if (status === "completed")
           assert.isFalse(
             events.some((event) => event.type === "run.updated" && event.runId === runId),

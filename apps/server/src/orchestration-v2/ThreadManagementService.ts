@@ -1682,7 +1682,7 @@ const make = Effect.gen(function* () {
           (run) =>
             (dropped.has(run.id)
               ? carriesKeptWork(run)
-              : run.id === resultRun.id || runRanAfter(run, resultRun)) &&
+              : run.id !== resultRun.id && runRanAfter(run, resultRun)) &&
             isTerminalRunStatus(run.status),
         ),
         (run) => orchestrator.restartContinuationPending(run).pipe(Effect.mapError(loadError)),

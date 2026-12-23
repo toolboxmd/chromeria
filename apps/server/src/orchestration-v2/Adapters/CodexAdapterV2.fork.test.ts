@@ -4431,7 +4431,7 @@ describe("CodexAdapter post-settle continuation", () => {
           assert.equal(request?.providerThreadId, harness.providerThread.id);
           assert.equal(request?.driver, CodexAdapterSupport.CODEX_DRIVER_KIND);
           assert.deepEqual(request?.notification, {
-            source: { kind: "command" },
+            source: { kind: "command", commandCount: 1 },
             outcome: "completed",
             summary: `Command "${BG_COMMAND}" finished (exit 0)`,
             detail: BG_COMMAND,

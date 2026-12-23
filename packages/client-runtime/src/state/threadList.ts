@@ -297,12 +297,12 @@ export function partitionThreadList<T extends PartitionableThread>(
   const activeThreads = input.sortActiveBySend
     ? sortWorkingThreadsBySend(active)
     : adjacentGroupMembers(
-        workingShelfEnabled && input.threadSortOrder !== "created_at"
-          ? sortInboxThreadsByReturn(active, input.inboxReturnAt, visibleThreads)
-          : input.threadSortOrder === "created_at"
-            ? sortActiveThreadsByOrderKey(active, input.threadSortOrder, visibleThreads)
+        input.sortSections && input.threadSortOrder !== undefined
+          ? input.sortSections.active(active, visibleThreads)
+          : workingShelfEnabled
+            ? sortInboxThreadsByReturn(active, input.inboxReturnAt, visibleThreads)
             : (input.sortSections?.active(active, visibleThreads) ??
-              sortActiveThreadsByOrderKey(active, undefined, visibleThreads)),
+              sortActiveThreadsByOrderKey(active, input.threadSortOrder, visibleThreads)),
         true,
       );
   const workingThreads = adjacentGroupMembers(sortWorkingThreadsBySend(working), true);
