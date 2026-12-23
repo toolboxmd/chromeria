@@ -1326,7 +1326,12 @@ function isEmptyMessage(entry: RawThreadFeedEntry): boolean {
   return (
     entry.type === "message" &&
     entry.message.text.trim().length === 0 &&
-    entry.message.attachments.length === 0
+    entry.message.attachments.length === 0 &&
+    // Fork: a quiet reply the server marked noReply shows a "No reply" note.
+    !(
+      entry.message.projectedItem?.item.type === "assistant_message" &&
+      entry.message.projectedItem.item.noReply === true
+    )
   );
 }
 
@@ -2370,7 +2375,6 @@ function liveAnswerPreview(feed: ReadonlyArray<ThreadFeedEntry>): {
       // Fork: a no-reply marker is never a thought line.
       const presented = presentAssistantReply(entry.message.text, {
         streaming: entry.message.streaming,
-        runHasUser: false,
       });
       const line = presented.kind === "text" ? formatLiveThoughtPreview(presented.text) : "";
       if (line === "") {

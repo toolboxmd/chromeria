@@ -1,6 +1,5 @@
 import {
   MessageId,
-  PlanId,
   ProviderThreadId,
   RunId,
   RunAttemptId,
@@ -26,7 +25,6 @@ import {
   PROMACHOS_STATUS_ROW_ID,
   PROMACHOS_TIME_ROW_PREFIX,
   PROMACHOS_TYPING_ROW_ID,
-  derivePromachosTimelineRunFacts,
   promachosTimelineDisclosures,
   promachosTimelineRows,
 } from "./promachosTimeline";
@@ -1037,341 +1035,70 @@ describe("Promachos V2 timeline", () => {
     ).toBe(true);
   });
 
-  it("hides exact marker and streaming prefixes on wake runs, but keeps user, failed send_to_user, attachment, and cold-page markers", () => {
+  it("keeps a reply marked noReply and hides quiet replies and streaming marker prefixes", () => {
     const threadId = ThreadId.make("thread-no-reply");
     const t = (sec: number) => DateTime.makeUnsafe(at(sec));
-    const itemBase = (runId: RunId, ordinal: number, sec: number) => ({
+    const reply = (
+      id: string,
+      sec: number,
+      text: string,
+      options: { readonly noReply?: true; readonly streaming?: true } = {},
+    ): OrchestrationV2TurnItem => ({
       threadId,
-      runId,
+      runId: RunId.make(`run-${id}`),
       nodeId: null,
       providerThreadId: null,
       providerTurnId: null,
       nativeItemRef: null,
       parentItemId: null,
-      ordinal,
-      status: "completed" as const,
+      ordinal: sec,
+      status: options.streaming ? "running" : "completed",
       title: null,
       startedAt: t(sec),
-      completedAt: t(sec),
+      completedAt: options.streaming ? null : t(sec),
       updatedAt: t(sec),
+      id: TurnItemId.make(id),
+      type: "assistant_message",
+      messageId: MessageId.make(id),
+      text,
+      ...(options.noReply ? { noReply: true as const } : {}),
+      streaming: options.streaming === true,
     });
-
-    const wakeRun = RunId.make("run-wake");
-    const userRun = RunId.make("run-user");
-    const failedSendRun = RunId.make("run-failed-send");
-    const attachRun = RunId.make("run-attach");
-    const streamRun = RunId.make("run-stream");
-
-    const buildRows = (
-      items: ReadonlyArray<OrchestrationV2TurnItem>,
-      options?: {
-        readonly hasMoreHistory?: boolean;
-        readonly historyGaps?: ReadonlyArray<{
-          readonly seamItemId: string;
-          readonly ordinal: number;
-        }>;
-      },
-    ) => {
-      const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
-        visibleTurnItems: items.map((item, position) => ({
-          item,
-          position,
-          visibility: "local" as const,
-          sourceThreadId: threadId,
-          sourceItemId: item.id,
-        })),
-        optimisticMessages: [],
-      });
-      const input = {
-        ...base,
-        timelineEntries,
-        latestRun: null,
-      };
-      const disclosures = promachosTimelineDisclosures(input);
-      const projected = deriveMessagesTimelineRows({
+    const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        reply("quiet", 1, ""),
+        reply("legacy", 2, NO_REPLY_MARKER),
+        reply("owed", 3, "", { noReply: true }),
+        reply("real", 4, "Deploy green."),
+        reply("streaming", 5, "[[no-", { streaming: true }),
+      ].map((item, position) => ({
+        item,
+        position,
+        visibility: "local" as const,
+        sourceThreadId: threadId,
+        sourceItemId: item.id,
+      })),
+      optimisticMessages: [],
+    });
+    const input = { ...base, timelineEntries, latestRun: null };
+    const disclosures = promachosTimelineDisclosures(input);
+    const rows = promachosTimelineRows(
+      deriveMessagesTimelineRows({
         ...input,
         expandedRunIds: disclosures.runs,
         expandedAttemptIds: disclosures.attempts,
         expandedWorkGroupIds: disclosures.workGroups,
-      });
-      const runFacts = derivePromachosTimelineRunFacts(timelineEntries, {
-        hasMoreHistory: options?.hasMoreHistory,
-        historyGaps: options?.historyGaps,
-      });
-      return promachosTimelineRows(projected, {
-        runFacts,
-        hasMoreHistory: options?.hasMoreHistory,
-        historyGaps: options?.historyGaps,
-      });
-    };
-
-    // 1. Wake run with exact marker is hidden completely (no bubble, no time header).
-    const wakeHidden = buildRows([
-      {
-        ...itemBase(wakeRun, 1, 1),
-        id: TurnItemId.make("wake-reply"),
-        type: "assistant_message",
-        messageId: MessageId.make("wake-reply"),
-        text: `  ${NO_REPLY_MARKER}\n`,
-        streaming: false,
-      },
-    ]);
-    expect(wakeHidden).toEqual([]);
-
-    // 2. Streaming prefix of marker suppresses typing indicator; diverging text shows it.
-    for (const prefix of ["", "  ", "[", "[[no-", NO_REPLY_MARKER]) {
-      const streamingPrefix = buildRows([
-        {
-          ...itemBase(streamRun, 1, 1),
-          status: "running",
-          id: TurnItemId.make("stream-reply"),
-          type: "assistant_message",
-          messageId: MessageId.make("stream-reply"),
-          text: prefix,
-          streaming: true,
-        },
-      ]);
-      expect(streamingPrefix.map((row) => row.id)).not.toContain(PROMACHOS_TYPING_ROW_ID);
-    }
-    const streamingDiverged = buildRows([
-      {
-        ...itemBase(streamRun, 1, 1),
-        status: "running",
-        id: TurnItemId.make("stream-diverged"),
-        type: "assistant_message",
-        messageId: MessageId.make("stream-diverged"),
-        text: "[Update] Build green",
-        streaming: true,
-      },
-    ]);
-    expect(streamingDiverged.map((row) => row.id)).toContain(PROMACHOS_TYPING_ROW_ID);
-
-    // 3. User-started run, failed send_to_user (even collapsed), attachments, and cold-page unknown runHasUser are kept.
-    const keptRows = buildRows(
-      [
-        {
-          ...itemBase(RunId.make("run-cold-split"), 1, 1),
-          id: TurnItemId.make("cold-reply"),
-          type: "assistant_message",
-          messageId: MessageId.make("cold-reply"),
-          text: NO_REPLY_MARKER,
-          streaming: false,
-        },
-        {
-          ...itemBase(userRun, 2, 2),
-          id: TurnItemId.make("user-prompt"),
-          type: "user_message",
-          createdBy: "user",
-          creationSource: "web",
-          messageId: MessageId.make("user-prompt"),
-          inputIntent: "turn_start",
-          text: "Status?",
-          attachments: [],
-        },
-        {
-          ...itemBase(userRun, 3, 3),
-          id: TurnItemId.make("user-reply"),
-          type: "assistant_message",
-          messageId: MessageId.make("user-reply"),
-          text: NO_REPLY_MARKER,
-          streaming: false,
-        },
-        {
-          ...itemBase(RunId.make("run-user-delegated"), 3, 3),
-          id: TurnItemId.make("user-delegated-prompt"),
-          type: "user_message",
-          createdBy: "user",
-          creationSource: "web",
-          messageId: MessageId.make("user-delegated-prompt"),
-          inputIntent: "turn_start",
-          text: "Check the page in the background",
-          attachments: [],
-        },
-        {
-          ...itemBase(RunId.make("run-user-delegated"), 4, 4),
-          id: TurnItemId.make("user-delegated-tool"),
-          type: "dynamic_tool",
-          toolName: "mcp__t3-code__delegate_task",
-          input: { task: "Check page" },
-        },
-        {
-          ...itemBase(RunId.make("run-user-delegated"), 5, 5),
-          id: TurnItemId.make("user-delegated-reply"),
-          type: "assistant_message",
-          messageId: MessageId.make("user-delegated-reply"),
-          text: NO_REPLY_MARKER,
-          streaming: false,
-        },
-        {
-          ...itemBase(RunId.make("run-user-plan"), 6, 6),
-          id: TurnItemId.make("user-plan-prompt"),
-          type: "user_message",
-          createdBy: "user",
-          creationSource: "web",
-          messageId: MessageId.make("user-plan-prompt"),
-          inputIntent: "turn_start",
-          text: "Propose a plan",
-          attachments: [],
-        },
-        {
-          ...itemBase(RunId.make("run-user-plan"), 7, 7),
-          id: TurnItemId.make("user-plan-item"),
-          type: "proposed_plan",
-          planId: PlanId.make("plan-1"),
-          markdown: "# Plan\n1. Ship it",
-          streaming: false,
-        },
-        {
-          ...itemBase(RunId.make("run-user-plan"), 8, 8),
-          id: TurnItemId.make("user-plan-reply"),
-          type: "assistant_message",
-          messageId: MessageId.make("user-plan-reply"),
-          text: NO_REPLY_MARKER,
-          streaming: false,
-        },
-        {
-          ...itemBase(RunId.make("run-user-deferred"), 9, 9),
-          id: TurnItemId.make("user-deferred-prompt"),
-          type: "user_message",
-          createdBy: "user",
-          creationSource: "web",
-          messageId: MessageId.make("user-deferred-prompt"),
-          inputIntent: "turn_start",
-          text: "Do 200 steps",
-          attachments: [],
-        },
-        {
-          ...itemBase(RunId.make("run-user-deferred"), 10, 10),
-          id: TurnItemId.make("user-deferred-cmd"),
-          type: "command_execution",
-          input: "pnpm test",
-          deferredWork: {
-            itemCount: 160,
-            lastOrdinal: 170,
-            cursor: "cursor-1",
-          },
-        },
-        {
-          ...itemBase(RunId.make("run-user-deferred"), 171, 11),
-          id: TurnItemId.make("user-deferred-reply"),
-          type: "assistant_message",
-          messageId: MessageId.make("user-deferred-reply"),
-          text: NO_REPLY_MARKER,
-          streaming: false,
-        },
-        {
-          ...itemBase(failedSendRun, 4, 4),
-          status: "failed",
-          id: TurnItemId.make("failed-send"),
-          type: "dynamic_tool",
-          toolName: "mcp__t3-code__send_to_user",
-          input: { message: "Important update" },
-        },
-        {
-          ...itemBase(failedSendRun, 5, 5),
-          id: TurnItemId.make("failed-send-reply"),
-          type: "assistant_message",
-          messageId: MessageId.make("failed-send-reply"),
-          text: NO_REPLY_MARKER,
-          streaming: false,
-        },
-        {
-          ...itemBase(attachRun, 6, 6),
-          id: TurnItemId.make("attach-reply"),
-          type: "assistant_message",
-          messageId: MessageId.make("attach-reply"),
-          text: NO_REPLY_MARKER,
-          attachments: [
-            {
-              type: "image",
-              id: "att-1",
-              name: "chart.png",
-              mimeType: "image/png",
-              sizeBytes: 128,
-            },
-          ],
-          streaming: false,
-        },
-      ],
-      { hasMoreHistory: true },
+      }),
     );
-
-    const keptAssistantIds = keptRows
-      .filter(
-        (row): row is Extract<MessagesTimelineRow, { kind: "message" }> =>
-          row.kind === "message" && row.message.role === "assistant",
-      )
-      .map((row) => row.message.id);
-    expect(keptAssistantIds).toEqual([
-      MessageId.make("cold-reply"),
-      MessageId.make("user-reply"),
-      MessageId.make("user-deferred-reply"),
-      MessageId.make("failed-send-reply"),
-      MessageId.make("attach-reply"),
-    ]);
-
-    // 4. Mid-run history gap (automated turn_start on older side, marker at newer seam) and a
-    // run ending before a gap are both kept as unknown instead of hiding a possible user steer.
-    const midGapRun = RunId.make("run-mid-gap");
-    const tailGapRun = RunId.make("run-tail-gap");
-    const gapRows = buildRows(
-      [
-        {
-          ...itemBase(midGapRun, 1, 1),
-          id: TurnItemId.make("mid-gap-start"),
-          type: "user_message",
-          createdBy: "system",
-          creationSource: "server",
-          messageId: MessageId.make("mid-gap-start"),
-          inputIntent: "turn_start",
-          text: "Scheduled wake",
-          attachments: [],
-        },
-        {
-          ...itemBase(midGapRun, 10, 10),
-          id: TurnItemId.make("mid-gap-marker"),
-          type: "assistant_message",
-          messageId: MessageId.make("mid-gap-marker"),
-          text: NO_REPLY_MARKER,
-          streaming: false,
-        },
-        {
-          ...itemBase(tailGapRun, 11, 11),
-          id: TurnItemId.make("tail-gap-start"),
-          type: "user_message",
-          createdBy: "system",
-          creationSource: "server",
-          messageId: MessageId.make("tail-gap-start"),
-          inputIntent: "turn_start",
-          text: "Second wake",
-          attachments: [],
-        },
-        {
-          ...itemBase(tailGapRun, 12, 12),
-          id: TurnItemId.make("tail-gap-marker"),
-          type: "assistant_message",
-          messageId: MessageId.make("tail-gap-marker"),
-          text: NO_REPLY_MARKER,
-          streaming: false,
-        },
-      ],
-      {
-        historyGaps: [
-          { seamItemId: "mid-gap-marker", ordinal: 10 },
-          { seamItemId: "after-tail-gap", ordinal: 20 },
-        ],
-      },
-    );
-    const gapAssistantIds = gapRows
-      .filter(
-        (row): row is Extract<MessagesTimelineRow, { kind: "message" }> =>
-          row.kind === "message" && row.message.role === "assistant",
-      )
-      .map((row) => row.message.id);
-    expect(gapAssistantIds).toEqual([
-      MessageId.make("mid-gap-marker"),
-      MessageId.make("tail-gap-marker"),
-    ]);
+    expect(
+      rows.flatMap((row) =>
+        row.kind === "message"
+          ? [row.message.id]
+          : row.id === PROMACHOS_TYPING_ROW_ID
+            ? ["typing"]
+            : [],
+      ),
+    ).toEqual([MessageId.make("owed"), MessageId.make("real")]);
   });
 
   it("hides completed blank assistant rows without attachments while keeping non-empty and attachment-only rows", () => {

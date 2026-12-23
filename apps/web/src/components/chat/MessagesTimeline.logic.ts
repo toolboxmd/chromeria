@@ -1815,7 +1815,6 @@ export function liveAnswerPreview(entries: ReadonlyArray<TimelineEntry>): string
         ? (() => {
             const presented = presentAssistantReply(entry.message.text, {
               streaming: entry.message.streaming,
-              runHasUser: false,
             });
             return presented.kind === "text" ? presented.text : "";
           })()

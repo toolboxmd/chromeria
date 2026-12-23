@@ -2271,9 +2271,6 @@ describe("buildThreadFeed", () => {
       "user",
       "thinking:",
     ]);
-    expect(
-      rows([user, say("[[no-reply]]\nDeploy green\n[[no-reply]]", 2, false)], "zen", running),
-    ).toEqual(["user", "thinking:Deploy green"]);
     expect(rows(turn, "zen", { ...running, turnEnded: true })).toEqual(["user", "final"]);
     const nextRun = { ...running, runId: RunId.make("run-2") };
     const followUp = { ...say("follow-up", 6, true), runId: nextRun.runId };

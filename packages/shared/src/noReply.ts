@@ -36,41 +36,24 @@ function sliceMatchesMarker(text: string, start: number, end: number): boolean {
 // indented code) classify code blocks identically to the renderer.
 const markdownCodeParser = unified().use(remarkParse).use(remarkGfm);
 
-export interface PresentAssistantReplyOptions {
-  readonly streaming?: boolean | undefined;
-  /**
-   * Whether the run contains a user-created message.
-   * Exact markers and streaming prefixes hide when `runHasUser === false` or
-   * `runHasActionItem === true`, unless `runHasFailedSendToUser` or `hasAttachments` is set.
-   * Unknown history preserves streaming prefixes and shows `noReplyNote` for exact markers.
-   */
-  readonly runHasUser?: boolean | undefined;
-  /**
-   * Whether the run contains a non-trivial action item (e.g. tool call, subagent, delegated task)
-   * other than a failed `send_to_user`.
-   */
-  readonly runHasActionItem?: boolean | undefined;
-  readonly runHasFailedSendToUser?: boolean | undefined;
-  readonly hasAttachments?: boolean | undefined;
-  readonly textOmitted?: boolean | undefined;
-}
-
-/** Whether an exact `[[no-reply]]` marker or streaming prefix may hide for this run. */
-export function canHideNoReplyMarker(
-  options: Pick<
-    PresentAssistantReplyOptions,
-    "runHasUser" | "runHasActionItem" | "runHasFailedSendToUser" | "hasAttachments"
-  >,
-): boolean {
+/** Whether a run's exact `[[no-reply]]` marker may stay hidden instead of showing a "No reply" note. */
+export function canHideNoReplyMarker(options: {
+  readonly runHasUser: boolean;
+  readonly runHasActionItem: boolean;
+  readonly runHasFailedSendToUser: boolean;
+  readonly hasAttachments: boolean;
+}): boolean {
   return (
-    (options.runHasUser === false || options.runHasActionItem === true) &&
+    (!options.runHasUser || options.runHasActionItem) &&
     !options.runHasFailedSendToUser &&
     !options.hasAttachments
   );
 }
 
-export interface PresentCodeViewAssistantReplyOptions {
+export interface PresentAssistantReplyOptions {
   readonly streaming?: boolean | undefined;
+  /** The server marked this quiet reply as one the user is owed a "No reply" note for. */
+  readonly noReply?: boolean | undefined;
   readonly hasAttachments?: boolean | undefined;
   readonly textOmitted?: boolean | undefined;
 }
@@ -92,12 +75,16 @@ export function isExactNoReplyMarker(text: string): boolean {
   return sliceMatchesMarker(text, start, end);
 }
 
-export function completedReplyNeedsRunFacts(text: string): boolean {
-  return isExactNoReplyMarker(text);
+/**
+ * True once a streaming reply's text has started as the marker and could still finish as it.
+ * Blank text is a reply not yet written, so it keeps the typing indicator.
+ */
+export function isStreamingNoReplyMarkerStart(text: string): boolean {
+  return skipAsciiWsForward(text, 0, text.length) < text.length && isStreamingNoReplyPrefix(text);
 }
 
 /** True while streaming text could still finish as an exact `NO_REPLY_MARKER` (incl. trailing whitespace). */
-export function isStreamingNoReplyPrefix(text: string): boolean {
+function isStreamingNoReplyPrefix(text: string): boolean {
   const start = skipAsciiWsForward(text, 0, text.length);
   const remaining = text.length - start;
   if (remaining === 0) return true;
@@ -176,63 +163,15 @@ function isLineInsideMarkdownCodeBlock(
 }
 
 /**
- * Classifies an assistant reply for Code view, copy, and in-thread find:
- * hides streaming marker prefixes until they diverge or complete, hides completed
- * whitespace-only replies without attachments or omitted text, renders exact markers
- * as `noReplyNote`, and leaves all other text unmodified.
+ * The text a completed assistant reply is stored with: an exact marker becomes empty, and a
+ * standalone marker on the first or last line is stripped unless it sits in a code block.
+ * Mid-text markers, inline markers, and two marker lines with nothing between stay as written.
  */
-export function presentCodeViewAssistantReply(
-  text: string,
-  options: PresentCodeViewAssistantReplyOptions = {},
-): AssistantReplyPresentation {
-  if (options.streaming) {
-    if (isStreamingNoReplyPrefix(text)) {
-      return { kind: "hidden" };
-    }
-    return { kind: "text", text };
-  }
+export function stripNoReplyMarker(text: string): string {
+  if (!text.includes(NO_REPLY_MARKER)) return text;
   const start = skipAsciiWsForward(text, 0, text.length);
   const end = skipAsciiWsBackward(text, start, text.length);
-  if (sliceMatchesMarker(text, start, end)) {
-    return { kind: "noReplyNote" };
-  }
-  if (!options.textOmitted && start === end && !options.hasAttachments) {
-    return { kind: "hidden" };
-  }
-  return { kind: "text", text };
-}
-
-/**
- * Classifies and cleans an assistant reply against `NO_REPLY_MARKER`.
- * Completed blank replies without attachments or omitted text always hide; exact markers
- * and streaming prefixes hide when allowed (`runHasUser === false` or `runHasActionItem === true`,
- * no failed `send_to_user`, no attachments); standalone first/last lines strip; mid-text and code stay.
- */
-export function presentAssistantReply(
-  text: string,
-  options: PresentAssistantReplyOptions = {},
-): AssistantReplyPresentation {
-  const canHide = canHideNoReplyMarker(options);
-  const start = skipAsciiWsForward(text, 0, text.length);
-  const end = skipAsciiWsBackward(text, start, text.length);
-
-  if (sliceMatchesMarker(text, start, end)) {
-    return canHide ? { kind: "hidden" } : { kind: "noReplyNote" };
-  }
-
-  if (!options.streaming) {
-    if (!options.textOmitted && start === end && !options.hasAttachments) {
-      return { kind: "hidden" };
-    }
-    if (start === end) {
-      return { kind: "text", text };
-    }
-  } else if (
-    start === end ||
-    (text.length - start <= NO_REPLY_MARKER.length && NO_REPLY_MARKER.startsWith(text.slice(start)))
-  ) {
-    return canHide ? { kind: "hidden" } : { kind: "text", text };
-  }
+  if (sliceMatchesMarker(text, start, end)) return "";
 
   // O(1) check of first and last non-blank lines before allocating line spans or parsing Markdown.
   let firstLineEnd = -1;
@@ -244,7 +183,7 @@ export function presentAssistantReply(
     }
   }
   if (firstLineEnd === -1) {
-    return { kind: "text", text };
+    return text;
   }
   const firstTrimEnd = skipAsciiWsBackward(text, start, firstLineEnd);
   const firstMatches = sliceMatchesMarker(text, start, firstTrimEnd);
@@ -261,7 +200,7 @@ export function presentAssistantReply(
   const lastMatches = sliceMatchesMarker(text, lastTrimStart, end);
 
   if (!firstMatches && !lastMatches) {
-    return { kind: "text", text };
+    return text;
   }
 
   const lines = splitLineSpans(text);
@@ -275,7 +214,7 @@ export function presentAssistantReply(
     }
   }
   if (firstNonBlank === -1 || firstNonBlank === lastNonBlank) {
-    return { kind: "text", text };
+    return text;
   }
 
   // Only invoke remark-parse on multi-line messages with a boundary marker candidate.
@@ -287,7 +226,7 @@ export function presentAssistantReply(
   const stripLast = lastMatches && !isLineInsideMarkdownCodeBlock(codeLineRanges, lastNonBlank);
 
   if (!stripFirst && !stripLast) {
-    return { kind: "text", text };
+    return text;
   }
 
   let keepStart = 0;
@@ -315,13 +254,39 @@ export function presentAssistantReply(
 
   // Two marker lines stay text.
   if (keepStart > keepEnd) {
-    return { kind: "text", text };
+    return text;
   }
 
-  return {
-    kind: "text",
-    text: text.slice(lines[keepStart]!.start, lines[keepEnd]!.end),
-  };
+  return text.slice(lines[keepStart]!.start, lines[keepEnd]!.end);
+}
+
+/** A completed assistant message or turn item with its marker stripped; the same value when unchanged. */
+export function stripCompletedNoReplyMarker<
+  T extends { readonly text: string; readonly streaming: boolean },
+>(value: T): T {
+  if (value.streaming) return value;
+  const text = stripNoReplyMarker(value.text);
+  return text === value.text ? value : { ...value, text };
+}
+
+/**
+ * How a client shows an assistant reply the server already normalized: a `noReply` reply shows a
+ * muted note, a streaming marker prefix and a completed blank reply hide, and other text shows.
+ * An exact marker from a server that predates normalization hides like a blank reply.
+ */
+export function presentAssistantReply(
+  text: string,
+  options: PresentAssistantReplyOptions = {},
+): AssistantReplyPresentation {
+  if (options.noReply === true) return { kind: "noReplyNote" };
+  if (options.streaming) {
+    return isStreamingNoReplyPrefix(text) ? { kind: "hidden" } : { kind: "text", text };
+  }
+  if (options.textOmitted || options.hasAttachments) return { kind: "text", text };
+  const start = skipAsciiWsForward(text, 0, text.length);
+  const end = skipAsciiWsBackward(text, start, text.length);
+  if (start === end || sliceMatchesMarker(text, start, end)) return { kind: "hidden" };
+  return { kind: "text", text };
 }
 
 /** True when a projected dynamic tool item is a failed or cancelled `send_to_user` call. */
@@ -343,7 +308,7 @@ export function isFailedSendToUserToolItem(item: {
 const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 
 /** Turn item types that do not count as an agent action for quiet-turn or empty-response checks. */
-export const NON_ACTION_TURN_ITEM_TYPES: ReadonlySet<string> = new Set([
+const NON_ACTION_TURN_ITEM_TYPES: ReadonlySet<string> = new Set([
   "user_message",
   "assistant_message",
   "reasoning",
@@ -374,180 +339,4 @@ export function isRunActionTurnItem(item: {
   if (item.type === "command_execution" && item.input === WORKSPACE_PREPARATION_INPUT) return false;
   if (item.type === "dynamic_tool" && isFailedSendToUserToolItem(item)) return false;
   return true;
-}
-
-export interface AssistantReplyRunFacts {
-  readonly runHasUser: boolean | undefined;
-  readonly runHasActionItem: boolean | undefined;
-  readonly runHasFailedSendToUser: boolean;
-}
-
-export interface AssistantReplyHistoryGap {
-  readonly seamItemId: string;
-  readonly ordinal: number;
-}
-
-export interface AssistantReplyRunFactEntry {
-  readonly runId: string | null;
-  readonly itemId?: string | undefined;
-  readonly ordinal?: number | undefined;
-  readonly isUserCreatedMessage?: boolean | undefined;
-  readonly isTurnStart?: boolean | undefined;
-  readonly isActionItem?: boolean | undefined;
-  readonly isFailedSendToUser?: boolean | undefined;
-  readonly isDeferredFold?: boolean | undefined;
-}
-
-/**
- * Derives per-run facts needed by `presentAssistantReply` from ordered timeline/feed entries.
- * Any run clipped by `hasMoreHistory`, containing or directly adjacent to a history gap, or
- * carrying a deferred fold stays `runHasUser: undefined` (unless a user message is visible in it)
- * and `runHasActionItem: undefined` so a hidden failed `send_to_user` cannot be bypassed.
- */
-export function deriveAssistantReplyRunFacts(
-  entries: ReadonlyArray<AssistantReplyRunFactEntry>,
-  options?: {
-    readonly hasMoreHistory?: boolean | undefined;
-    readonly historyGaps?: ReadonlyArray<AssistantReplyHistoryGap> | undefined;
-  },
-): ReadonlyMap<string, AssistantReplyRunFacts> {
-  const seenRuns = new Set<string>();
-  const runsWithUser = new Set<string>();
-  const runsWithActionItem = new Set<string>();
-  const runsWithFailedSendToUser = new Set<string>();
-  const incompleteRuns = new Set<string>();
-  const firstEntryOfRun = new Map<string, AssistantReplyRunFactEntry>();
-  const firstIndexOfRun = new Map<string, number>();
-  const lastIndexOfRun = new Map<string, number>();
-  const hasGaps = options?.historyGaps !== undefined && options.historyGaps.length > 0;
-  const indexByItemId = hasGaps ? new Map<string, number>() : null;
-  const ordinalEntries: Array<{ readonly index: number; readonly ordinal: number }> = [];
-  let ordinalsMonotonic = true;
-  let lastSeenOrdinal = -Infinity;
-
-  let earliestRunId: string | null = null;
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index]!;
-    if (hasGaps) {
-      if (entry.itemId !== undefined && !indexByItemId!.has(entry.itemId)) {
-        indexByItemId!.set(entry.itemId, index);
-      }
-      if (entry.ordinal !== undefined) {
-        if (entry.ordinal < lastSeenOrdinal) ordinalsMonotonic = false;
-        lastSeenOrdinal = entry.ordinal;
-        ordinalEntries.push({ index, ordinal: entry.ordinal });
-      }
-    }
-    const runId = entry.runId;
-    if (runId === null) continue;
-    if (earliestRunId === null) earliestRunId = runId;
-    seenRuns.add(runId);
-    if (!firstEntryOfRun.has(runId)) {
-      firstEntryOfRun.set(runId, entry);
-      firstIndexOfRun.set(runId, index);
-    }
-    lastIndexOfRun.set(runId, index);
-    if (entry.isUserCreatedMessage) runsWithUser.add(runId);
-    if (entry.isActionItem) runsWithActionItem.add(runId);
-    if (entry.isFailedSendToUser) runsWithFailedSendToUser.add(runId);
-    if (entry.isDeferredFold) incompleteRuns.add(runId);
-  }
-
-  if (options?.hasMoreHistory === true && earliestRunId !== null) {
-    if (firstEntryOfRun.get(earliestRunId)?.isTurnStart !== true) {
-      incompleteRuns.add(earliestRunId);
-    }
-  }
-
-  if (hasGaps) {
-    const n = entries.length;
-    const lastRunBefore = new Array<string | null>(n + 1);
-    let currentPrev: string | null = null;
-    for (let i = 0; i < n; i += 1) {
-      lastRunBefore[i] = currentPrev;
-      const runId = entries[i]!.runId;
-      if (runId !== null) currentPrev = runId;
-    }
-    lastRunBefore[n] = currentPrev;
-
-    const firstRunFrom = new Array<string | null>(n + 1);
-    let currentNext: string | null = null;
-    firstRunFrom[n] = null;
-    for (let i = n - 1; i >= 0; i -= 1) {
-      const runId = entries[i]!.runId;
-      if (runId !== null) currentNext = runId;
-      firstRunFrom[i] = currentNext;
-    }
-
-    const gapIndices: number[] = [];
-    for (const gap of options.historyGaps!) {
-      let gapIndex = indexByItemId?.get(gap.seamItemId) ?? -1;
-      if (gapIndex === -1 && ordinalEntries.length > 0) {
-        if (ordinalsMonotonic) {
-          let lo = 0;
-          let hi = ordinalEntries.length;
-          while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            if (ordinalEntries[mid]!.ordinal < gap.ordinal) lo = mid + 1;
-            else hi = mid;
-          }
-          if (lo < ordinalEntries.length) {
-            gapIndex = ordinalEntries[lo]!.index;
-          }
-        } else {
-          for (const candidate of ordinalEntries) {
-            if (candidate.ordinal >= gap.ordinal) {
-              gapIndex = candidate.index;
-              break;
-            }
-          }
-        }
-      }
-      if (gapIndex === -1) gapIndex = n;
-      gapIndices.push(gapIndex);
-
-      const prevRun = lastRunBefore[gapIndex] ?? null;
-      if (prevRun !== null) incompleteRuns.add(prevRun);
-
-      const nextRun = firstRunFrom[gapIndex] ?? null;
-      if (
-        nextRun !== null &&
-        (firstIndexOfRun.get(nextRun) ?? n) >= gapIndex &&
-        firstEntryOfRun.get(nextRun)?.isTurnStart !== true
-      ) {
-        incompleteRuns.add(nextRun);
-      }
-    }
-
-    gapIndices.sort((left, right) => left - right);
-    for (const runId of seenRuns) {
-      if (incompleteRuns.has(runId)) continue;
-      const firstIdx = firstIndexOfRun.get(runId)!;
-      const lastIdx = lastIndexOfRun.get(runId)!;
-      if (firstIdx === lastIdx) continue;
-      // Binary search for any gap index in (firstIdx, lastIdx]: a run spanning a gap is incomplete.
-      let lo = 0;
-      let hi = gapIndices.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (gapIndices[mid]! <= firstIdx) lo = mid + 1;
-        else hi = mid;
-      }
-      if (lo < gapIndices.length && gapIndices[lo]! <= lastIdx) {
-        incompleteRuns.add(runId);
-      }
-    }
-  }
-
-  const facts = new Map<string, AssistantReplyRunFacts>();
-  for (const runId of seenRuns) {
-    const isIncomplete = incompleteRuns.has(runId);
-    const runHasUser = runsWithUser.has(runId) ? true : isIncomplete ? undefined : false;
-    facts.set(runId, {
-      runHasUser,
-      runHasActionItem: isIncomplete ? undefined : runsWithActionItem.has(runId),
-      runHasFailedSendToUser: runsWithFailedSendToUser.has(runId),
-    });
-  }
-  return facts;
 }

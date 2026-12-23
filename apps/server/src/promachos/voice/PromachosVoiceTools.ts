@@ -18,7 +18,7 @@ import {
 import type { ProviderUserInputAnswers, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { isStreamingNoReplyPrefix, presentAssistantReply } from "@t3tools/shared/noReply";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -46,7 +46,6 @@ import {
   boundVoiceMcpResponse,
   voiceMcpToolExclusionReason,
 } from "./PromachosVoiceMcpBridge.ts";
-import { deriveVoiceTurnItemRunFacts } from "./PromachosVoiceNarration.ts";
 
 export const MAX_VOICE_READ_FILE_BYTES = 8 * 1024;
 export const MAX_VOICE_RUN_COMMAND_OUTPUT_BYTES = 6 * 1024;
@@ -1203,19 +1202,14 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
           runs: records.runs,
           turnItems: records.turnItems,
         }).turnItems;
-        const runFacts = deriveVoiceTurnItemRunFacts(records.turnItems);
         let latestAssistantMessage: string | null = null;
         for (let index = visibleSinceBoundary.length - 1; index >= 0; index -= 1) {
           const item = visibleSinceBoundary[index]!;
           if (item.type !== "assistant_message") continue;
-          if (item.streaming && isStreamingNoReplyPrefix(item.text)) continue;
-          const facts = item.runId === null ? undefined : runFacts.get(item.runId);
           const hasAttachments = (item.attachments?.length ?? 0) > 0;
           const presented = presentAssistantReply(item.text, {
             streaming: item.streaming,
-            runHasUser: facts?.runHasUser,
-            runHasActionItem: facts?.runHasActionItem,
-            runHasFailedSendToUser: facts?.runHasFailedSendToUser ?? false,
+            noReply: item.noReply,
             hasAttachments,
           });
           if (presented.kind === "hidden") continue;

@@ -12,7 +12,6 @@ import { turnItemsSinceContextBoundary } from "../../orchestration-v2/contextBou
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../../serverSettings.ts";
-import { deriveVoiceTurnItemRunFacts } from "./PromachosVoiceNarration.ts";
 
 const MAX_PERSONA_CHARS = 16_000;
 const MAX_PREFERENCES_CHARS = 4_500;
@@ -52,22 +51,16 @@ function clampChars(text: string, maxChars: number): string {
 
 function selectRecentVisibleMessages(
   items: ReadonlyArray<OrchestrationV2TurnItem>,
-  allTurnItems: ReadonlyArray<OrchestrationV2TurnItem> = items,
 ): ReadonlyArray<{ readonly speaker: "User" | "Promachos"; readonly text: string }> {
-  const runFacts = deriveVoiceTurnItemRunFacts(allTurnItems);
   const messages: Array<{ readonly speaker: "User" | "Promachos"; readonly text: string }> = [];
   for (const item of items) {
     if (item.type === "user_message") {
       const text = item.text.trim();
       if (text.length > 0) messages.push({ speaker: "User", text });
     } else if (item.type === "assistant_message" && item.status === "completed") {
-      const facts = item.runId === null ? undefined : runFacts.get(item.runId);
       const hasAttachments = (item.attachments?.length ?? 0) > 0;
       const presented = presentAssistantReply(item.text, {
-        streaming: false,
-        runHasUser: facts?.runHasUser,
-        runHasActionItem: facts?.runHasActionItem,
-        runHasFailedSendToUser: facts?.runHasFailedSendToUser ?? false,
+        noReply: item.noReply,
         hasAttachments,
       });
       if (presented.kind === "hidden") continue;
@@ -210,7 +203,7 @@ export const buildPromachosVoiceSystemInstruction = Effect.fn(
       runs: records.runs,
       turnItems: records.turnItems,
     });
-    const recentMessages = selectRecentVisibleMessages(bounded.turnItems, records.turnItems);
+    const recentMessages = selectRecentVisibleMessages(bounded.turnItems);
     if (recentMessages.length > 0) {
       sections.push(
         [

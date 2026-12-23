@@ -503,6 +503,7 @@ packages/client-runtime/src/state/threadExecution.test.ts
 packages/client-runtime/src/state/threadExecution.ts
 packages/client-runtime/src/state/threadRelationships.test.ts
 packages/client-runtime/src/state/threadRelationships.ts
+packages/client-runtime/src/state/subagentRuntime.test.ts
 packages/client-runtime/src/state/subagentRuntime.ts
 apps/mobile/src/features/threads/thread-work-log.tsx
 apps/mobile/src/features/threads/ThreadBackgroundWorkSheet.tsx
@@ -668,6 +669,7 @@ packages/shared/src/agentAwareness.ts
 
 # Remote pending request shell and dismissal regression proof (#369).
 apps/server/src/orchestration-v2/WireProjection.test.ts
+apps/server/src/orchestration-v2/WireProjection.ts
 packages/client-runtime/src/t3ToolSummary.test.ts
 
 # Typed native device commands and supported-runtime inspection (peer-links).
@@ -1097,8 +1099,6 @@ packages/shared/src/serverSettings.test.ts
 
 # Promachos no-reply marker readers (#1259)
 apps/mobile-nitro/src/features/thread/Timeline.tsx
-apps/server/src/orchestration-v2/ThreadSearch.test.ts
-apps/server/src/orchestration-v2/ThreadSearch.ts
 packages/shared/src/threadFindText.test.ts
 packages/shared/src/threadFindText.ts
 

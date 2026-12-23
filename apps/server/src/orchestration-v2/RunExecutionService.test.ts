@@ -4926,6 +4926,7 @@ it.effect(
           readonly scheduledTaskId?: string;
           readonly forkPrismContinuationSourceRunId?: RunId;
           readonly hasPersistedRunActionItem?: () => Effect.Effect<boolean, never>;
+          readonly hasPersistedRunUserMessage?: () => Effect.Effect<boolean, never>;
           readonly events: (
             ids: BackgroundScenarioIds,
           ) => ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>;
@@ -4942,6 +4943,7 @@ it.effect(
             >
           >([]);
           const finalizedRuns = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([]);
+          const noReplyUpdates = yield* Ref.make<ReadonlyArray<string>>([]);
           const layerTest = RunExecutionService.layer.pipe(
             Layer.provide(
               Layer.mock(DelegateLaunches.DelegateLaunches)({
@@ -4989,16 +4991,26 @@ it.effect(
                 layerIdAllocator,
                 ThreadCommandExecutor.layer,
                 Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-                  ingestNormalized: (ingestInput) =>
-                    ingestInput.event.type === "turn.terminal"
-                      ? Ref.update(ingestedTerminals, (items) => [
-                          ...items,
-                          ingestInput.event as Extract<
-                            ProviderAdapter.ProviderAdapterEvent,
-                            { readonly type: "turn.terminal" }
-                          >,
-                        ]).pipe(Effect.as([]))
-                      : Effect.succeed([]),
+                  ingestNormalized: (ingestInput) => {
+                    const event = ingestInput.event;
+                    if (event.type === "turn.terminal")
+                      return Ref.update(ingestedTerminals, (items) => [...items, event]).pipe(
+                        Effect.as([]),
+                      );
+                    const noReply =
+                      event.type === "message.updated" && event.message.noReply === true
+                        ? `message:${event.message.id}:${JSON.stringify(event.message.text)}`
+                        : event.type === "turn_item.updated" &&
+                            event.turnItem.type === "assistant_message" &&
+                            event.turnItem.noReply === true
+                          ? `item:${event.turnItem.id}:${JSON.stringify(event.turnItem.text)}`
+                          : undefined;
+                    return noReply === undefined
+                      ? Effect.succeed([])
+                      : Ref.update(noReplyUpdates, (items) => [...items, noReply]).pipe(
+                          Effect.as([]),
+                        );
+                  },
                 }),
                 ServerSettings.layerTest(),
               ),
@@ -5097,6 +5109,9 @@ it.effect(
               ...(opts.hasPersistedRunActionItem === undefined
                 ? {}
                 : { hasPersistedRunActionItem: opts.hasPersistedRunActionItem }),
+              ...(opts.hasPersistedRunUserMessage === undefined
+                ? {}
+                : { hasPersistedRunUserMessage: opts.hasPersistedRunUserMessage }),
               message: {
                 messageId,
                 text: "Do the thing",
@@ -5130,6 +5145,7 @@ it.effect(
             finishCalls: yield* Ref.get(finishCalls),
             terminal: (yield* Ref.get(ingestedTerminals)).at(-1),
             finalRun: (yield* Ref.get(finalizedRuns)).at(-1),
+            noReplyUpdates: yield* Ref.get(noReplyUpdates),
           };
         });
 
@@ -5503,6 +5519,138 @@ it.effect(
         const res = yield* runCase(`empty-resp-${name}`, opts);
         assert.strictEqual(res.finalRun?.status, "completed", `${name}: expected completed`);
         assert.deepStrictEqual(res.finishCalls, [true], name);
+      }
+
+      // 5. Fork: only a quiet reply the run may not hide is marked `noReply`, once, at its end.
+      const markerMessage = (ids: BackgroundScenarioIds, id = "msg-quiet") =>
+        streamedMessageEvent({
+          id,
+          threadId: ids.threadId,
+          runId: ids.runId,
+          role: "assistant",
+          text: " [[no-reply]]\n",
+          streaming: false,
+        });
+      const markerItem = (ids: BackgroundScenarioIds, id = "msg-quiet") => ({
+        type: "turn_item.updated" as const,
+        driver,
+        turnItem: {
+          ...baseItem(ids, `item-${id}`, 3),
+          type: "assistant_message" as const,
+          status: "completed" as const,
+          messageId: MessageId.make(id),
+          text: "[[no-reply]]",
+          streaming: false,
+        },
+      });
+      for (const [name, opts, expected] of [
+        [
+          "user-turn-without-action",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            events: (ids: BackgroundScenarioIds) => [markerMessage(ids), markerItem(ids)],
+          },
+          ['message:msg-quiet:""', 'item:item-msg-quiet:""'],
+        ],
+        [
+          "user-turn-failed-send-to-user-after-tool",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            events: (ids: BackgroundScenarioIds) => [
+              {
+                type: "turn_item.updated" as const,
+                driver,
+                turnItem: {
+                  ...baseItem(ids, "cmd-quiet", 1),
+                  type: "command_execution" as const,
+                  status: "completed" as const,
+                  input: "ls",
+                },
+              },
+              {
+                type: "turn_item.updated" as const,
+                driver,
+                turnItem: {
+                  ...baseItem(ids, "send-quiet", 2),
+                  type: "dynamic_tool" as const,
+                  status: "failed" as const,
+                  toolName: "mcp__t3-code__send_to_user",
+                  input: {},
+                },
+              },
+              markerMessage(ids),
+            ],
+          },
+          ['message:msg-quiet:""'],
+        ],
+        [
+          "user-turn-with-action",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            events: (ids: BackgroundScenarioIds) => [
+              {
+                type: "turn_item.updated" as const,
+                driver,
+                turnItem: {
+                  ...baseItem(ids, "cmd-quiet", 1),
+                  type: "command_execution" as const,
+                  status: "completed" as const,
+                  input: "ls",
+                },
+              },
+              markerMessage(ids),
+              markerItem(ids),
+            ],
+          },
+          [],
+        ],
+        [
+          "silent-wake",
+          {
+            createdBy: "system" as const,
+            creationSource: "server" as const,
+            events: (ids: BackgroundScenarioIds) => [markerMessage(ids), markerItem(ids)],
+          },
+          [],
+        ],
+        [
+          // A person steered into the wake, so its quiet reply owes the note.
+          "steered-wake",
+          {
+            createdBy: "system" as const,
+            creationSource: "server" as const,
+            hasPersistedRunUserMessage: () => Effect.succeed(true),
+            hasPersistedRunActionItem: () => Effect.succeed(false),
+            events: (ids: BackgroundScenarioIds) => [markerMessage(ids)],
+          },
+          ['message:msg-quiet:""'],
+        ],
+        [
+          "user-turn-later-reply",
+          {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            events: (ids: BackgroundScenarioIds) => [
+              markerMessage(ids),
+              streamedMessageEvent({
+                id: "msg-real",
+                threadId: ids.threadId,
+                runId: ids.runId,
+                role: "assistant",
+                text: "Done.",
+                streaming: false,
+              }),
+            ],
+          },
+          [],
+        ],
+      ] as const) {
+        const res = yield* runCase(`no-reply-${name}`, opts);
+        assert.strictEqual(res.finalRun?.status, "completed", `${name}: expected completed`);
+        assert.deepStrictEqual(res.noReplyUpdates, expected, name);
       }
     }),
 );

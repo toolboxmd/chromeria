@@ -163,7 +163,7 @@ import {
   splitCodexArtifactTemplateMarkdown,
 } from "@t3tools/shared/codexMarkdownDirectives";
 import { CHAT_LIST_ANCHOR_OFFSET, resolveChatListAnchoredEndSpace } from "@t3tools/shared/chatList";
-import { presentAssistantReply, presentCodeViewAssistantReply } from "@t3tools/shared/noReply";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import { imageMimeType } from "@t3tools/shared/image";
 import { videoMimeType } from "@t3tools/shared/video";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
@@ -2429,17 +2429,14 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
   const textOmitted =
     message.projectedItem?.item.type === "assistant_message" &&
     message.projectedItem.item.textOmitted === true;
-  const assistantPresented = props.promachos
-    ? presentAssistantReply(shownMarkdown, {
-        streaming: message.streaming,
-        hasAttachments: attachments.length > 0,
-        textOmitted,
-      })
-    : presentCodeViewAssistantReply(shownMarkdown, {
-        streaming: message.streaming,
-        hasAttachments: attachments.length > 0,
-        textOmitted,
-      });
+  const assistantPresented = presentAssistantReply(shownMarkdown, {
+    streaming: message.streaming,
+    noReply:
+      message.projectedItem?.item.type === "assistant_message" &&
+      message.projectedItem.item.noReply === true,
+    hasAttachments: attachments.length > 0,
+    textOmitted,
+  });
   if (assistantPresented.kind === "hidden") {
     return null;
   }
@@ -3956,13 +3953,7 @@ function useThreadFeedPresentation(
     ),
     messages,
   );
-  const presentation = promachos
-    ? promachosFeedRows(rows, {
-        sourceFeed: props.feed,
-        hasMoreHistory: props.historyControls?.hasMoreHistory,
-        historyGaps: props.historyControls?.gaps,
-      })
-    : rows;
+  const presentation = promachos ? promachosFeedRows(rows) : rows;
   const failedRunIds = failedFeedRunIds(props.feed, props.latestRun, feedCache);
   return { presentation, failedRunIds };
 }

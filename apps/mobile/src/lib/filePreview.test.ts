@@ -696,7 +696,7 @@ describe("ThreadFeed previews", () => {
     }
   });
 
-  it("hides wake no-reply markers in Promachos mode, shows muted No reply notes in Code mode and user runs, and strips boundary markers", async () => {
+  it("hides quiet replies stored blank and streaming marker prefixes in both modes", async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const threadId = ThreadId.make("thread-phone-no-reply-render");
     const timestamp = "2026-12-10T12:00:00.000Z";
@@ -729,7 +729,7 @@ describe("ThreadFeed previews", () => {
         message: {
           id: MessageId.make("a1"),
           role: "assistant",
-          text: "[[no-reply]]\nDeploy finished.\n[[no-reply]]",
+          text: "Deploy finished.",
           attachments: [],
           createdAt: timestamp,
           updatedAt: timestamp,
@@ -746,7 +746,7 @@ describe("ThreadFeed previews", () => {
         message: {
           id: MessageId.make("a2-wake"),
           role: "assistant",
-          text: "  [[no-reply]]  ",
+          text: "",
           attachments: [],
           createdAt: timestamp,
           updatedAt: timestamp,
@@ -781,7 +781,7 @@ describe("ThreadFeed previews", () => {
         message: {
           id: MessageId.make("a3-user"),
           role: "assistant",
-          text: "[[no-reply]]",
+          text: "",
           attachments: [],
           createdAt: timestamp,
           updatedAt: timestamp,
@@ -849,19 +849,12 @@ describe("ThreadFeed previews", () => {
       }
     };
 
-    const promachosText = await renderMode(true);
-    expect(promachosText).toContain("Deploy finished.");
-    expect(promachosText).not.toContain("[[no-reply]]");
-    expect(promachosText).not.toContain("[[no-re");
-    // Only a3-user shows "No reply" in Promachos mode (a2-wake is hidden).
-    expect(promachosText.match(/No reply/g)).toHaveLength(1);
-
-    const codeText = await renderMode(false);
-    expect(codeText).toContain("Deploy finished.");
-    // Code mode keeps boundary markers unmodified while hiding streaming prefixes and rendering exact markers as No reply.
-    expect(codeText).toContain("[[no-reply]]");
-    expect(codeText).not.toContain("[[no-re\n");
-    expect(codeText).not.toContain("[[no-reNo reply");
-    expect(codeText.match(/No reply/g)).toHaveLength(2);
+    for (const promachos of [true, false]) {
+      const text = await renderMode(promachos);
+      expect(text).toContain("Deploy finished.");
+      expect(text).toContain("Anything else?");
+      expect(text).not.toContain("[[no-re");
+      expect(text).not.toContain("No reply");
+    }
   });
 });

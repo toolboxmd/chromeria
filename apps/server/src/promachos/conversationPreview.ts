@@ -8,18 +8,9 @@ import type {
 import { isKeepWarmPingMessage } from "@t3tools/contracts/threadIdleMode";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import { isAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContextReferences";
-import {
-  completedReplyNeedsRunFacts,
-  isFailedSendToUserToolItem,
-  isRunActionTurnItem,
-  NON_ACTION_TURN_ITEM_TYPES,
-  presentAssistantReply,
-  type PresentAssistantReplyOptions,
-} from "@t3tools/shared/noReply";
+import { presentAssistantReply, type PresentAssistantReplyOptions } from "@t3tools/shared/noReply";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
-import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 
@@ -42,7 +33,7 @@ type PreviewCandidateClassification =
 
 function classifyPreviewMessage(
   message: Pick<OrchestrationV2ConversationMessage, "role" | "text">,
-  options?: Omit<PresentAssistantReplyOptions, "streaming">,
+  options: Omit<PresentAssistantReplyOptions, "streaming">,
 ): PreviewCandidateClassification {
   if (message.role !== "assistant") {
     return { kind: "text", text: message.text };
@@ -86,134 +77,6 @@ function buildPreviewSummary(
     : { id: candidate.id, role: candidate.role, text, updatedAt: candidate.updatedAt };
 }
 
-export interface SqlReplyRunFacts {
-  readonly runsWithUser: ReadonlySet<string>;
-  readonly runsWithActionItem: ReadonlySet<string>;
-  readonly runsWithFailedSendToUser: ReadonlySet<string>;
-  readonly attachedAssistantMessageIds: ReadonlySet<string>;
-}
-
-const decodeJsonPayload = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
-
-const EMPTY_REPLY_RUN_FACTS: SqlReplyRunFacts = {
-  runsWithUser: new Set(),
-  runsWithActionItem: new Set(),
-  runsWithFailedSendToUser: new Set(),
-  attachedAssistantMessageIds: new Set(),
-};
-
-const SKIPPED_NON_ACTION_TYPES = [...NON_ACTION_TURN_ITEM_TYPES].filter(
-  (type) => type !== "user_message" && type !== "assistant_message",
-);
-
-/**
- * Loads run facts needed by `presentAssistantReply` for exact markers,
- * evaluating `isFailedSendToUserToolItem` and `isRunActionTurnItem` in JS so SQL never duplicates tool/output parsing.
- */
-export const loadReplyRunFactsFromSql = Effect.fn("ConversationPreview.loadReplyRunFactsFromSql")(
-  function* (
-    sql: SqlClient.SqlClient,
-    runIds: ReadonlyArray<string>,
-    assistantMessageIds: ReadonlyArray<string>,
-  ) {
-    const uniqueRunIds = [...new Set(runIds)];
-    const uniqueMessageIds = [...new Set(assistantMessageIds)];
-    if (uniqueRunIds.length === 0) return EMPTY_REPLY_RUN_FACTS;
-
-    const [userMessageRuns, turnItemRows] = yield* Effect.all([
-      sql<{ readonly run_id: string }>`
-        SELECT DISTINCT run_id
-        FROM orchestration_v2_projection_messages
-        WHERE run_id IN ${sql.in(uniqueRunIds)}
-          AND role = 'user'
-          AND json_valid(payload_json)
-          AND COALESCE(json_extract(payload_json, '$.createdBy'), 'user') = 'user'
-          AND json_extract(payload_json, '$.scheduledTaskId') IS NULL
-          AND json_extract(payload_json, '$.senderThreadId') IS NULL
-          AND json_extract(payload_json, '$.idleCompaction') IS NULL
-      `,
-      sql<{
-        readonly run_id: string | null;
-        readonly type: string;
-        readonly status: string;
-        readonly payload_json: string;
-      }>`
-        SELECT run_id, type, status, payload_json
-        FROM orchestration_v2_projection_turn_items
-        WHERE run_id IN ${sql.in(uniqueRunIds)}
-          AND type NOT IN ${sql.in(SKIPPED_NON_ACTION_TYPES)}
-          AND json_valid(payload_json)
-      `,
-    ]);
-
-    const runsWithUser = new Set(userMessageRuns.map((row) => row.run_id));
-    const runsWithActionItem = new Set<string>();
-    const runsWithFailedSendToUser = new Set<string>();
-    const attachedAssistantMessageIds = new Set<string>();
-    const messageIdSet = new Set(uniqueMessageIds);
-
-    for (const row of turnItemRows) {
-      if (row.run_id === null) continue;
-      if (
-        row.type !== "user_message" &&
-        row.type !== "dynamic_tool" &&
-        row.type !== "command_execution" &&
-        row.type !== "assistant_message"
-      ) {
-        runsWithActionItem.add(row.run_id);
-        continue;
-      }
-      const decoded = decodeJsonPayload(row.payload_json);
-      if (Option.isNone(decoded) || !Predicate.isObject(decoded.value)) continue;
-      const payload = decoded.value;
-      if (row.type === "user_message") {
-        if (
-          (payload.createdBy === undefined || payload.createdBy === "user") &&
-          payload.scheduledTaskId === undefined &&
-          payload.senderThreadId === undefined &&
-          payload.idleCompaction === undefined
-        ) {
-          runsWithUser.add(row.run_id);
-        }
-      } else if (row.type === "command_execution") {
-        if (isRunActionTurnItem({ type: "command_execution", input: payload.input })) {
-          runsWithActionItem.add(row.run_id);
-        }
-      } else if (row.type === "dynamic_tool") {
-        if (
-          isFailedSendToUserToolItem({
-            type: "dynamic_tool",
-            toolName: typeof payload.toolName === "string" ? payload.toolName : null,
-            status: row.status,
-            output: payload.output,
-          })
-        ) {
-          runsWithFailedSendToUser.add(row.run_id);
-        } else {
-          runsWithActionItem.add(row.run_id);
-        }
-      } else if (row.type === "assistant_message") {
-        const messageId = typeof payload.messageId === "string" ? payload.messageId : null;
-        if (
-          messageId !== null &&
-          messageIdSet.has(messageId) &&
-          Array.isArray(payload.attachments) &&
-          payload.attachments.length > 0
-        ) {
-          attachedAssistantMessageIds.add(messageId);
-        }
-      }
-    }
-
-    return {
-      runsWithUser,
-      runsWithActionItem,
-      runsWithFailedSendToUser,
-      attachedAssistantMessageIds,
-    } satisfies SqlReplyRunFacts;
-  },
-);
-
 // A rolled-back run left the conversation; a queued or unstarted cancelled one never reached it,
 // and a keep-warm ping's reply is not conversation.
 function leftConversation(
@@ -236,36 +99,10 @@ export function conversationPreviewFromProjection(
   if (projection.thread.lineage.relationshipToParent === "subagent") return null;
   const { messages, runs, turnItems } = projection;
   const leftRunIds = new Set(runs.filter(leftConversation).map((run) => run.id));
-  const runsWithUser = new Set<string>();
-  const runsWithActionItem = new Set<string>();
-  const runsWithFailedSendToUser = new Set<string>();
   const attachedAssistantMessageIds = new Set<string>();
-  for (const message of messages) {
-    if (
-      message.runId !== null &&
-      message.role === "user" &&
-      message.createdBy === "user" &&
-      message.scheduledTaskId === undefined &&
-      message.senderThreadId === undefined &&
-      message.idleCompaction === undefined
-    ) {
-      runsWithUser.add(message.runId);
-    }
-  }
-  if (turnItems !== undefined) {
-    for (const item of turnItems) {
-      if (item.runId !== null && item.type === "user_message" && item.createdBy === "user") {
-        runsWithUser.add(item.runId);
-      }
-      if (item.runId !== null && isRunActionTurnItem(item)) {
-        runsWithActionItem.add(item.runId);
-      }
-      if (item.runId !== null && isFailedSendToUserToolItem(item)) {
-        runsWithFailedSendToUser.add(item.runId);
-      }
-      if (item.type === "assistant_message" && (item.attachments?.length ?? 0) > 0) {
-        attachedAssistantMessageIds.add(item.messageId);
-      }
+  for (const item of turnItems ?? []) {
+    if (item.type === "assistant_message" && (item.attachments?.length ?? 0) > 0) {
+      attachedAssistantMessageIds.add(item.messageId);
     }
   }
 
@@ -281,12 +118,7 @@ export function conversationPreviewFromProjection(
     if (isAttachmentOnlyBootstrapPrompt(message.text)) continue;
     if (message.runId !== null && leftRunIds.has(message.runId)) continue;
     const classified = classifyPreviewMessage(message, {
-      runHasUser: message.runId === null ? undefined : runsWithUser.has(message.runId),
-      runHasActionItem:
-        message.runId === null || turnItems === undefined
-          ? undefined
-          : runsWithActionItem.has(message.runId),
-      runHasFailedSendToUser: message.runId !== null && runsWithFailedSendToUser.has(message.runId),
+      noReply: message.noReply,
       hasAttachments:
         (message.attachments?.length ?? 0) > 0 || attachedAssistantMessageIds.has(message.id),
     });
@@ -311,6 +143,7 @@ type SqlPreviewCandidateRow = {
   readonly run_id: string | null;
   readonly role: OrchestrationV2ConversationMessage["role"];
   readonly text: string | null;
+  readonly no_reply: number | null;
   readonly has_attachments: number;
   readonly created_at: string;
   readonly updated_at: string;
@@ -335,6 +168,7 @@ export function buildPreviewCandidatePageSql(
       message.run_id,
       message.role,
       json_extract(message.payload_json, '$.text') AS text,
+      json_extract(message.payload_json, '$.noReply') AS no_reply,
       CASE
         WHEN coalesce(json_array_length(json_extract(message.payload_json, '$.attachments')), 0) > 0
         THEN 1 ELSE 0
@@ -422,22 +256,6 @@ export const loadLatestConversationPreviewsFromSql = Effect.fn(
       rows: byThread.get(threadId) ?? [],
     }));
 
-    const candidateRunIds: string[] = [];
-    const candidateMessageIds: string[] = [];
-    for (const batch of batches) {
-      for (const row of batch.rows) {
-        if (row.role === "assistant" && completedReplyNeedsRunFacts(row.text ?? "")) {
-          if (row.run_id !== null) candidateRunIds.push(row.run_id);
-          candidateMessageIds.push(row.message_id);
-        }
-      }
-    }
-
-    const runFacts =
-      candidateRunIds.length > 0
-        ? yield* loadReplyRunFactsFromSql(sql, candidateRunIds, candidateMessageIds)
-        : EMPTY_REPLY_RUN_FACTS;
-
     const nextPending: Array<PendingCursor> = [];
     const hasMorePageBudget = page + 1 < MAX_PREVIEW_CANDIDATE_PAGES;
     for (const batch of batches) {
@@ -446,15 +264,7 @@ export const loadLatestConversationPreviewsFromSql = Effect.fn(
         const text = row.text ?? "";
         const classified = classifyPreviewMessage(
           { role: row.role, text },
-          {
-            runHasUser: row.run_id === null ? undefined : runFacts.runsWithUser.has(row.run_id),
-            runHasActionItem:
-              row.run_id === null ? undefined : runFacts.runsWithActionItem.has(row.run_id),
-            runHasFailedSendToUser:
-              row.run_id !== null && runFacts.runsWithFailedSendToUser.has(row.run_id),
-            hasAttachments:
-              row.has_attachments === 1 || runFacts.attachedAssistantMessageIds.has(row.message_id),
-          },
+          { noReply: row.no_reply === 1, hasAttachments: row.has_attachments === 1 },
         );
         if (classified.kind === "hidden") continue;
         resolved.set(

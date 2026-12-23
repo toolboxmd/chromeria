@@ -61,7 +61,7 @@ import {
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { blankCodexQuestionFences } from "@t3tools/shared/codexQuestionBlocks";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
-import { presentCodeViewAssistantReply } from "@t3tools/shared/noReply";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import { proposedPlanTitle, stripDisplayedPlanMarkdown } from "@t3tools/shared/proposedPlanText";
 import { hostedThreadLink } from "@t3tools/shared/threadLinks";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -952,7 +952,7 @@ const AssistantMessage = memo(function AssistantMessage(props: {
   const textOmitted =
     message.projectedItem?.item.type === "assistant_message" &&
     message.projectedItem.item.textOmitted === true;
-  const presented = presentCodeViewAssistantReply(shownText, {
+  const presented = presentAssistantReply(shownText, {
     streaming: message.streaming,
     hasAttachments: attachments.length > 0,
     textOmitted,

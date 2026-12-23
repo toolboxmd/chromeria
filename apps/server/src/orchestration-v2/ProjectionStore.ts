@@ -102,7 +102,7 @@ import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/hand
 import { makeThreadFind, findProjectedThreadItems } from "./ThreadFind.ts";
 import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
-import { isRunActionTurnItem, NON_ACTION_TURN_ITEM_TYPES } from "@t3tools/shared/noReply";
+import { stripCompletedNoReplyMarker } from "@t3tools/shared/noReply";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
 import {
   latestRootProviderFailure,
@@ -685,6 +685,18 @@ const PROMPT_NARROWING_BLOCKING_FILTERS = [
   "firstUserMessageItemForMessageId",
 ] as const satisfies ReadonlyArray<keyof ProjectionRecordFilter>;
 
+function stripReplayedNoReplyMarker(event: OrchestrationV2DomainEvent): OrchestrationV2DomainEvent {
+  if (event.type === "message.updated" && event.payload.role === "assistant") {
+    const payload = stripCompletedNoReplyMarker(event.payload);
+    return payload === event.payload ? event : { ...event, payload };
+  }
+  if (event.type === "turn-item.updated" && event.payload.type === "assistant_message") {
+    const payload = stripCompletedNoReplyMarker(event.payload);
+    return payload === event.payload ? event : { ...event, payload };
+  }
+  return event;
+}
+
 export interface ProjectionRecordFilter {
   readonly providerThreadIds?: ReadonlyArray<ProviderThreadId>;
   /** Only provider threads visible to this thread with pending background tasks. */
@@ -771,7 +783,6 @@ export interface ProjectionRecordFilter {
   readonly nodeIds?: ReadonlyArray<NodeId>;
   readonly nodeRunId?: RunId;
   readonly turnItemRequestIds?: ReadonlyArray<RuntimeRequestId>;
-  readonly replyFactCandidatesOnly?: true;
   readonly turnItemTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
   readonly turnItemStatuses?: ReadonlyArray<OrchestrationV2TurnItem["status"]>;
   /** Keep app-owned tasks, live nodes, attempts of queued or preparing runs and workspace preparation commands. */
@@ -3961,7 +3972,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     ) => Effect.Effect<void, ProjectionStoreV2Error> =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(
-        function* (event, pending, ordinal, encoded) {
+        function* (sourceEvent, pending, ordinal, sourceEncoded) {
+          // Fork: events stored before ingestion stripped `[[no-reply]]` replay without it.
+          const event = stripReplayedNoReplyMarker(sourceEvent);
+          const encoded = event === sourceEvent ? sourceEncoded : undefined;
           const writes = pending ?? [];
           for (const [key, cached] of timelineIndexes) {
             if (cached.index.threadIds.includes(event.threadId)) timelineIndexes.delete(key);
@@ -5864,11 +5878,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         }
         ${filter?.turnItemId === undefined ? sql`` : sql`AND turn_item_id = ${filter.turnItemId}`}
         ${filter?.turnItemRequestIds === undefined ? sql`` : sql`AND json_extract(payload_json, '$.requestId') IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemRequestIds)}))`}
-        ${
-          filter?.replyFactCandidatesOnly
-            ? sql`AND (type = 'user_message' OR type NOT IN ${sql.in([...NON_ACTION_TURN_ITEM_TYPES])})`
-            : sql``
-        }
         ${filter?.turnItemTypes === undefined ? sql`` : sql`AND type IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemTypes)}))`}
         ${filter?.turnItemStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemStatuses)}))`}
         ${filter?.turnItemRunId === undefined ? sql`` : sql`AND run_id = ${filter.turnItemRunId}`}
@@ -17645,10 +17654,6 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
                   filter.turnItemRunIds.includes(row.runId)) &&
                 (filter?.turnItemNodeIds === undefined ||
                   (row.nodeId !== null && filter.turnItemNodeIds.includes(row.nodeId))) &&
-                (!filter?.replyFactCandidatesOnly ||
-                  row.type === "user_message" ||
-                  row.type === "dynamic_tool" ||
-                  isRunActionTurnItem(row)) &&
                 (filter?.turnItemTypes === undefined || filter.turnItemTypes.includes(row.type)) &&
                 (filter?.turnItemStatuses === undefined ||
                   filter.turnItemStatuses.includes(row.status)) &&

@@ -898,6 +898,14 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
           assert.equal(task.remoteChild?.originalResult?.runId, "remote-original");
           assert.equal(task.remoteChild?.originalResult?.eventId, "remote-terminal-1");
           assert.equal(task.remoteChild?.latestResult?.text, `Result ${n}`);
+          // The parent's row shows each run's own result, a follow-up's included.
+          const row = (yield* orchestrator.getThreadProjection(parent.threadId)).turnItems.find(
+            (item) => item.type === "subagent",
+          );
+          assert.deepEqual(row?.type === "subagent" ? [row.status, row.result] : undefined, [
+            n === 3 ? "failed" : "completed",
+            `Result ${n}`,
+          ]);
           assert.equal(
             task.completionSource?.runId,
             n === 1 ? "remote-original" : `remote-followup-${n}`,

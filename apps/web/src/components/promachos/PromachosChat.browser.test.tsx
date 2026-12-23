@@ -967,7 +967,7 @@ it("renders PromachosNoticeLine as plain text in read-only timelines and routes 
   expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
 
-it("hides wake no-reply markers in Promachos mode, shows muted No reply notes in Code mode and guarded runs, and strips boundary markers", async () => {
+it("hides quiet replies and shows the No reply note the server marked, alike in Promachos and Code mode", async () => {
   const threadId = ThreadId.make("thread-no-reply-render");
   const at = DateTime.makeUnsafe("2026-12-10T12:00:00.000Z");
   const run1 = RunId.make("run-1-stripped");
@@ -1008,7 +1008,7 @@ it("hides wake no-reply markers in Promachos mode, shows muted No reply notes in
         id: TurnItemId.make("a1"),
         type: "assistant_message" as const,
         messageId: MessageId.make("a1"),
-        text: "[[no-reply]]\nNightly deploy succeeded.\n[[no-reply]]",
+        text: "Nightly deploy succeeded.",
         streaming: false,
       },
       {
@@ -1016,7 +1016,7 @@ it("hides wake no-reply markers in Promachos mode, shows muted No reply notes in
         id: TurnItemId.make("a2-wake"),
         type: "assistant_message" as const,
         messageId: MessageId.make("a2-wake"),
-        text: "  [[no-reply]]  ",
+        text: "",
         streaming: false,
       },
       {
@@ -1035,7 +1035,8 @@ it("hides wake no-reply markers in Promachos mode, shows muted No reply notes in
         id: TurnItemId.make("a3-user"),
         type: "assistant_message" as const,
         messageId: MessageId.make("a3-user"),
-        text: "[[no-reply]]",
+        text: "",
+        noReply: true as const,
         streaming: false,
       },
       {
@@ -1051,7 +1052,8 @@ it("hides wake no-reply markers in Promachos mode, shows muted No reply notes in
         id: TurnItemId.make("a4-failed-send"),
         type: "assistant_message" as const,
         messageId: MessageId.make("a4-failed-send"),
-        text: "[[no-reply]]",
+        text: "",
+        noReply: true as const,
         streaming: false,
       },
     ].map((item, position) => ({
@@ -1096,7 +1098,8 @@ it("hides wake no-reply markers in Promachos mode, shows muted No reply notes in
     onIsAtEndChange: () => {},
   };
 
-  // Promachos mode: wake marker (a2-wake) is hidden; user marker (a3-user) and failed send_to_user (a4-failed-send) show muted "No reply"; stripped reply shows only clean text.
+  // Promachos mode: the quiet wake (a2-wake) is hidden; the replies the server marked noReply
+  // (a3-user, a4-failed-send) show muted "No reply".
   const promachosContainer = document.createElement("div");
   promachosContainer.style.cssText =
     "height: 700px; width: 900px; display: flex; flex-direction: column;";
@@ -1113,8 +1116,7 @@ it("hides wake no-reply markers in Promachos mode, shows muted No reply notes in
   expect(promachosScreen.container.querySelector('[data-message-id="a2-wake"]')).toBeNull();
   expect(promachosScreen.container.querySelectorAll('[data-no-reply-note="true"]')).toHaveLength(2);
 
-  // Code mode: all three exact-marker rows render as muted "No reply" notes, a streaming prefix
-  // renders nothing (no raw "[[no-re" flicker), and boundary markers stay unmodified in Code view.
+  // Code mode shows the same rows, and a streaming prefix renders nothing (no raw "[[no-re" flicker).
   const streamingPrefixEntries = deriveTimelineEntriesFromVisibleTurnItems({
     visibleTurnItems: [
       {
@@ -1148,15 +1150,12 @@ it("hides wake no-reply markers in Promachos mode, shows muted No reply notes in
     { container: codeContainer },
   );
   await expect.element(codeScreen.getByText(/Nightly deploy succeeded\./)).toBeVisible();
-  expect(codeScreen.container.querySelector('[data-message-id="a1"]')?.textContent).toContain(
-    "[[no-reply]]",
-  );
   expect(codeScreen.container.textContent).not.toContain("[[no-re\n");
   expect(
     codeScreen.container.querySelector('[data-message-id="a5-stream"]')?.textContent ?? "",
   ).not.toContain("[[no-re");
-  expect(
-    codeScreen.container.querySelector('[data-message-id="a2-wake"] [data-no-reply-note="true"]'),
-  ).not.toBeNull();
-  expect(codeScreen.container.querySelectorAll('[data-no-reply-note="true"]')).toHaveLength(3);
+  expect(codeScreen.container.querySelector('[data-message-id="a2-wake"]')?.textContent ?? "").toBe(
+    "",
+  );
+  expect(codeScreen.container.querySelectorAll('[data-no-reply-note="true"]')).toHaveLength(2);
 });

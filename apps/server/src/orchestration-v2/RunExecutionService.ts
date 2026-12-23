@@ -5,7 +5,13 @@ import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
 import { makeTurnInstallationWait } from "./turnInstallationWait.ts";
 import { TurnInstallationWait } from "../provider/ProviderInstallationGate.ts";
 import * as StreamClock from "../prism/streamClock.ts";
-import { isFailedSendToUserToolItem, trimAsciiWhitespace } from "@t3tools/shared/noReply";
+import {
+  canHideNoReplyMarker,
+  isExactNoReplyMarker,
+  isFailedSendToUserToolItem,
+  stripNoReplyMarker,
+  trimAsciiWhitespace,
+} from "@t3tools/shared/noReply";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -28,6 +34,7 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2CheckpointScope,
   type OrchestrationV2ContextHandoff,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderFailure,
@@ -188,6 +195,17 @@ function runOwesAnswer(
     isDelegatedAppThread(appThread) &&
     message.createdBy === "agent" &&
     (message.creationSource === "mcp" || message.senderThreadId !== undefined)
+  );
+}
+
+// Fork: a person asked for this run, so a quiet reply to a turn that did nothing owes a note.
+function runStartedByUser(message: ProviderAdapter.ProviderAdapterTurnMessage): boolean {
+  return (
+    message.createdBy === "user" &&
+    message.scheduledTaskId === undefined &&
+    message.senderThreadId === undefined &&
+    message.notification === undefined &&
+    !String(message.messageId).startsWith("keep-warm:")
   );
 }
 
@@ -843,6 +861,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
   ) => Effect.Effect<WorktreeHandoffTool | undefined>;
   /** True when the run already persisted a server-side action item (e.g. delegated subagent). */
   readonly hasPersistedRunActionItem?: () => Effect.Effect<boolean, never>;
+  /** Fork: whether a person's message is stored in this run, such as a steer into a wake. */
+  readonly hasPersistedRunUserMessage?: () => Effect.Effect<boolean, never>;
   /** Restores inline context handoffs if the provider drops this turn's prompt before persisting it. */
   readonly loadDroppedInlineHandoffs?: () => Effect.Effect<
     ReadonlyArray<OrchestrationV2ContextHandoff>,
@@ -1643,6 +1663,15 @@ export const layer: Layer.Layer<
         const rootAssistantReplies = new Map<
           MessageId,
           { readonly text: string; readonly hasAttachments: boolean }
+        >();
+        // Fork: completed exact `[[no-reply]]` replies, in arrival order, which the ingestor
+        // stores blank. A run that may not hide one marks the last as `noReply` at its end.
+        const rootNoReplyMarkers = new Map<
+          MessageId,
+          {
+            message?: OrchestrationV2ConversationMessage;
+            turnItem?: Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }>;
+          }
         >();
         const rootOtherActionItemIds = new Set<string>();
         const rootFailedSendToUserItemIds = new Set<TurnItemId>();
@@ -2507,6 +2536,61 @@ export const layer: Layer.Layer<
           }
           yield* scheduleIdleFlush;
         });
+        // Fork: a quiet run hides its blank `[[no-reply]]` reply unless a person asked for it and
+        // the run did nothing, a send_to_user failed, or the reply carries attachments.
+        // Untraced: it runs once per root terminal, inside that event's ingestion.
+        const markOwedNoReply = Effect.fnUntraced(function* (
+          driver: ProviderAdapter.ProviderAdapterEvent["driver"],
+        ) {
+          const marker = [...rootNoReplyMarkers.values()].at(-1);
+          if (marker === undefined) return;
+          const hasSubstantiveReply = [...rootAssistantReplies].some(
+            ([id, reply]) =>
+              !rootNoReplyMarkers.has(id) &&
+              (reply.hasAttachments || trimAsciiWhitespace(stripNoReplyMarker(reply.text)) !== ""),
+          );
+          if (hasSubstantiveReply) return;
+          let runHasActionItem =
+            rootOtherActionItemIds.size > 0 || rootSucceededSendToUserItemIds.size > 0;
+          let runHasUser = runStartedByUser(input.message);
+          // Stored facts only matter while the run did nothing seen here.
+          if (!runHasActionItem) {
+            if (!runHasUser && input.hasPersistedRunUserMessage !== undefined) {
+              runHasUser = yield* input.hasPersistedRunUserMessage();
+            }
+            if (runHasUser && input.hasPersistedRunActionItem !== undefined) {
+              runHasActionItem = yield* input.hasPersistedRunActionItem();
+            }
+          }
+          const hasAttachments =
+            (marker.message?.attachments.length ?? 0) > 0 ||
+            (marker.turnItem?.attachments?.length ?? 0) > 0;
+          if (
+            canHideNoReplyMarker({
+              runHasUser,
+              runHasActionItem,
+              runHasFailedSendToUser: rootFailedSendToUserItemIds.size > 0,
+              hasAttachments,
+            })
+          )
+            return;
+          if (marker.message !== undefined) {
+            const update: ProviderAdapter.ProviderAdapterEvent = {
+              type: "message.updated",
+              driver,
+              message: { ...marker.message, text: "", noReply: true },
+            };
+            yield* ingestDelivered(update, update);
+          }
+          if (marker.turnItem !== undefined) {
+            const update: ProviderAdapter.ProviderAdapterEvent = {
+              type: "turn_item.updated",
+              driver,
+              turnItem: { ...marker.turnItem, text: "", noReply: true },
+            };
+            yield* ingestDelivered(update, update);
+          }
+        });
         const ingestEvent = Effect.fnUntraced(function* ({
           event: rawEvent,
           accepted,
@@ -2526,6 +2610,12 @@ export const layer: Layer.Layer<
               text: event.message.text,
               hasAttachments: event.message.attachments.length > 0,
             });
+            const marker = rootNoReplyMarkers.get(event.message.id);
+            if (!event.message.streaming && isExactNoReplyMarker(event.message.text)) {
+              rootNoReplyMarkers.set(event.message.id, { ...marker, message: event.message });
+            } else if (marker !== undefined) {
+              rootNoReplyMarkers.delete(event.message.id);
+            }
           } else if (
             event.type === "turn_item.updated" &&
             event.turnItem.threadId === input.run.threadId &&
@@ -2540,6 +2630,15 @@ export const layer: Layer.Layer<
                     ? event.turnItem.attachments.length > 0
                     : (previous?.hasAttachments ?? false),
               });
+              const marker = rootNoReplyMarkers.get(event.turnItem.messageId);
+              if (!event.turnItem.streaming && isExactNoReplyMarker(event.turnItem.text)) {
+                rootNoReplyMarkers.set(event.turnItem.messageId, {
+                  ...marker,
+                  turnItem: event.turnItem,
+                });
+              } else if (marker !== undefined) {
+                rootNoReplyMarkers.delete(event.turnItem.messageId);
+              }
             } else if (event.turnItem.type === "dynamic_tool") {
               if (resolveT3McpToolId(event.turnItem.toolName) === "send_to_user") {
                 if (isFailedSendToUserToolItem(event.turnItem)) {
@@ -2617,6 +2716,7 @@ export const layer: Layer.Layer<
                 };
               }
             }
+            if (event.status === "completed") yield* markOwedNoReply(event.driver);
             yield* Ref.set(terminalEvent, event);
             const pending = usage.finish();
             if (pending) yield* flushUsage(pending);

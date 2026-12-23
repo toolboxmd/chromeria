@@ -13,6 +13,7 @@ import {
   deriveWorkflowGroups,
   projectedSubagentsToRuntime,
   subagentIconDriver,
+  subagentLatestResult,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import { deriveProviderSubagentStatus } from "@t3tools/client-runtime/state/thread-execution";
@@ -1206,7 +1207,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
             elapsed={<AgentElapsed agent={agent} />}
             status={parked ? "waiting" : agent.status}
             presentationStatus={threadRelationshipLiveStatus(node?.thread, agent.remoteChild)}
-            result={agent.result}
+            result={subagentLatestResult(agent)}
             progress={agent.progress}
             parentThread={currentThread ?? undefined}
             childThread={childThread ?? undefined}
@@ -1225,7 +1226,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
             elapsed={<AgentElapsed agent={agent} />}
             status={parked ? "waiting" : agent.status}
             presentationStatus={threadRelationshipLiveStatus(node?.thread, agent.remoteChild)}
-            result={agent.result}
+            result={subagentLatestResult(agent)}
             progress={agent.progress}
             parentThread={currentThread ?? undefined}
             childThread={childThread ?? undefined}

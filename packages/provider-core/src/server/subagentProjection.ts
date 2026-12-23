@@ -1,4 +1,5 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
+import { isExactNoReplyMarker } from "@t3tools/shared/noReply";
 import type {
   EventId,
   MessageId,
@@ -362,6 +363,9 @@ export function subagentResultForRun(
   return result;
 }
 
+// Fork: a quiet `[[no-reply]]` reply, blank once normalized, is not a report.
+const isReportText = (text: string) => text.trim().length > 0 && !isExactNoReplyMarker(text);
+
 function resultOfRun(
   projection: Pick<
     OrchestrationV2ThreadProjection,
@@ -383,14 +387,12 @@ function resultOfRun(
         ): candidate is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
           candidate.runId === run.id &&
           candidate.type === "assistant_message" &&
-          candidate.text.trim().length > 0,
+          isReportText(candidate.text),
       )
       .toSorted((left, right) => right.ordinal - left.ordinal)[0] ?? null;
   const messages = projection.messages.filter(
     (candidate) =>
-      candidate.runId === run.id &&
-      candidate.role === "assistant" &&
-      candidate.text.trim().length > 0,
+      candidate.runId === run.id && candidate.role === "assistant" && isReportText(candidate.text),
   );
   // Prefer turn item order; providers can finalize messages with identical timestamps.
   const message =
@@ -447,7 +449,7 @@ function resultOfRun(
           (candidate) =>
             candidate.runId === sourceId &&
             candidate.role === "assistant" &&
-            candidate.text.trim().length > 0,
+            isReportText(candidate.text),
         )
         .toSorted(
           (a, b) => DateTime.toEpochMillis(b.updatedAt) - DateTime.toEpochMillis(a.updatedAt),
@@ -455,9 +457,7 @@ function resultOfRun(
       const sourceItem = projection.turnItems
         .filter(
           (item): item is Extract<OrchestrationV2TurnItem, { type: "assistant_message" }> =>
-            item.runId === sourceId &&
-            item.type === "assistant_message" &&
-            item.text.trim().length > 0,
+            item.runId === sourceId && item.type === "assistant_message" && isReportText(item.text),
         )
         .toSorted((a, b) => b.ordinal - a.ordinal)[0];
       partial = sourceMessage?.text ?? sourceItem?.text;

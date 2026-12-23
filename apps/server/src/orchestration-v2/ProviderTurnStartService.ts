@@ -586,6 +586,26 @@ export const layer: Layer.Layer<
               ),
               Effect.orElseSucceed(() => false),
             ),
+        // Fork: a steer into a wake is a person's message the quiet-reply note counts.
+        hasPersistedRunUserMessage: () =>
+          projectionStore
+            .getThreadRecords(input.threadId, ["turnItems"], {
+              turnItemRunId: input.runId,
+              turnItemTypes: ["user_message"],
+            })
+            .pipe(
+              Effect.map(({ turnItems }) =>
+                turnItems.some(
+                  (item) =>
+                    item.type === "user_message" &&
+                    item.createdBy === "user" &&
+                    item.scheduledTaskId === undefined &&
+                    item.senderThreadId === undefined &&
+                    item.idleCompaction === undefined,
+                ),
+              ),
+              Effect.orElseSucceed(() => false),
+            ),
         readLatestProviderTurnOrdinal: (turn: {
           readonly threadId: ThreadId;
           readonly providerThreadId: OrchestrationV2ProviderThread["id"];
@@ -4109,6 +4129,7 @@ export const layer: Layer.Layer<
         recoverLostNativeSession,
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         hasPersistedRunActionItem: runControls.hasPersistedRunActionItem,
+        hasPersistedRunUserMessage: runControls.hasPersistedRunUserMessage,
         relatedThreadIds: routableSubagents.flatMap((subagent) =>
           subagent.childThreadId === null ? [] : [subagent.childThreadId],
         ),

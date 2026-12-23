@@ -14753,8 +14753,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: {
           ...item,
           remoteChild,
-          status: updatedTask.status,
-          result: updatedTask.result,
+          // Fork: the parent's row shows the latest result, a follow-up's included.
+          status: completedStatus,
+          result: updatedTask.followUpResult ?? updatedTask.result,
           completedAt: now,
           updatedAt: now,
         } as OrchestrationV2TurnItem,
@@ -21672,7 +21673,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 },
               },
             ]),
-        ...(parentTurnItem === undefined || followUp
+        // Fork: the parent's row shows the latest result; a stopped follow-up reports none.
+        ...(parentTurnItem === undefined || explicitlyStopped
           ? []
           : [
               {
