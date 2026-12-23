@@ -11,7 +11,7 @@ import type {
   T3VoiceLiveEventMap,
   T3VoiceLiveNativeModule,
 } from "../../../../modules/t3-voice-live/src";
-import { uint8ArrayToBase64 } from "./pcmBase64";
+import { base64ToUint8Array, uint8ArrayToBase64 } from "./pcmBase64";
 import {
   PromachosVoiceCallController,
   type PromachosVoiceAudioSessionHandle,
@@ -933,5 +933,34 @@ describe("PromachosVoiceCallController", () => {
     expect(controller.getSnapshot().phase).toBe("connecting");
     expect(controller.getSnapshot().errorBanner).toBeNull();
     expect(sockets).toHaveLength(1);
+  });
+
+  it("decodes malformed padded base64 whose length is not a multiple of 4 without corrupting bytes", () => {
+    expect([...base64ToUint8Array("Kc=")]).toEqual([41]);
+    expect([...base64ToUint8Array("AB=")]).toEqual([0]);
+    expect([...base64ToUint8Array("YWJj=")]).toEqual([97, 98, 99]);
+    expect([...base64ToUint8Array("A=")]).toEqual([]);
+    expect([...base64ToUint8Array("==")]).toEqual([]);
+  });
+
+  it("isolates 20 Hz meter ticks from main call snapshot subscribers", async () => {
+    const { controller, native } = createHarness();
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+
+    const snapshotListener = vi.fn();
+    const levelListener = vi.fn();
+    const unsubSnapshot = controller.subscribe(snapshotListener);
+    const unsubLevels = controller.subscribeLevels(levelListener);
+    try {
+      native.emit("onMeter", { inputLevel: 0.42, outputLevel: 0.15 });
+      native.emit("onMeter", { inputLevel: 0.65, outputLevel: 0.25 });
+      expect(snapshotListener).not.toHaveBeenCalled();
+      expect(levelListener).toHaveBeenCalledTimes(2);
+      expect(controller.getLevels()).toEqual({ inputLevel: 0.65, outputLevel: 0.25 });
+    } finally {
+      unsubLevels();
+      unsubSnapshot();
+      await controller.endCall();
+    }
   });
 });

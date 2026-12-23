@@ -248,6 +248,10 @@ vi.mock("../../../state/use-atom-command", () => ({
 
 vi.mock("./promachosVoiceClient", () => ({
   fetchPromachosVoiceCallTranscript: (...args: unknown[]) => mocks.fetchTranscript(...args),
+  usePromachosVoiceLevels: () => ({
+    inputLevel: mocks.snapshot.inputLevel,
+    outputLevel: mocks.snapshot.outputLevel,
+  }),
   usePromachosVoiceCall: () => ({
     snapshot: mocks.snapshot,
     isActive: mocks.snapshot.phase !== "idle",
@@ -443,6 +447,13 @@ describe("PromachosVoiceCallOverlay", () => {
     await renderOverlay();
     const errorWrapper = container.firstElementChild as HTMLElement | null;
     expect(errorWrapper?.style.paddingTop).toBe("116px");
+  });
+
+  it("uses a single shared 1 Hz interval while the voice call island is mounted", async () => {
+    using setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    mocks.snapshot = { ...mocks.snapshot, viewMode: "island", startedAtMs: 1_000 };
+    await renderOverlay();
+    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
   });
 
   it("isolates the in-modal picker from screen readers and restores underlying controls on close", async () => {
