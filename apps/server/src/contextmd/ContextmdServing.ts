@@ -2,6 +2,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Random from "effect/Random";
 import * as Exit from "effect/Exit";
 import { checkReads, readOwner, type HookSnapshot } from "./HookCapture.ts";
+import { toolId, tools } from "./KnowledgeQuery.ts";
 
 import { resolvePolicy } from "./Policy.ts";
 import { Stage1 } from "./Stage1.ts";
@@ -1122,12 +1123,12 @@ const make = Effect.gen(function* () {
         readonly status: string;
         readonly payload_json: string;
       }>`
-        SELECT json_extract(payload_json, '$.nativeItemRef.nativeId') AS native_id, type, status, payload_json
+        SELECT ${sql.literal(toolId)} AS native_id, type, status, payload_json
         FROM orchestration_v2_projection_turn_items
         WHERE thread_id = ${threadId}
-          AND type IN ('dynamic_tool','command_execution','file_change','file_search','web_search','subagent')
+          AND ${sql.literal(tools)}
           AND json_valid(payload_json)
-          AND json_extract(payload_json, '$.nativeItemRef.nativeId') IN ${sql.in(toolUseIds)}`;
+          AND ${sql.literal(toolId)} IN ${sql.in(toolUseIds)}`;
       const byNativeId = new Map<
         string,
         { readonly type: string; readonly status: string; readonly payload_json: string }

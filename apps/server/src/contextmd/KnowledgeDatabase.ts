@@ -2,24 +2,9 @@ import * as NodeOS from "node:os";
 import type * as NodeSqlite from "node:sqlite";
 import { walkKey, type KnowledgeRecord, type WalkFile } from "./KnowledgeRecord.ts";
 import { passage_format, type Embedder } from "./Embedder.ts";
-import { initClearFloors } from "./KnowledgeQuery.ts";
+import { initClearFloors, statement } from "./KnowledgeQuery.ts";
 
 const IS_LITTLE_ENDIAN = NodeOS.endianness() === "LE";
-
-const statements = new WeakMap<NodeSqlite.DatabaseSync, Map<string, NodeSqlite.StatementSync>>();
-function statement(db: NodeSqlite.DatabaseSync, sql: string) {
-  let cache = statements.get(db);
-  if (!cache) {
-    cache = new Map();
-    statements.set(db, cache);
-  }
-  let stmt = cache.get(sql);
-  if (!stmt) {
-    stmt = db.prepare(sql);
-    cache.set(sql, stmt);
-  }
-  return stmt;
-}
 
 function allFinite(values: Float32Array): boolean {
   for (let i = 0; i < values.length; i++) {
