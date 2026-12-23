@@ -7,6 +7,7 @@ import { sha256 } from "./Embedder.canaries.ts";
 import { lexicalWindow, redact } from "./KnowledgeCard.ts";
 import type { KnowledgeConfig } from "./KnowledgeConfig.ts";
 import * as Database from "./KnowledgeDatabase.ts";
+import { statement } from "./KnowledgeQuery.ts";
 import {
   centroid,
   postings,
@@ -125,14 +126,6 @@ export class KnowledgeIndex {
         }
       }
       if (unchanged) {
-        for (const record of records) {
-          if (!this.#blocks.has(record.canonical_id)) {
-            unchanged = false;
-            break;
-          }
-        }
-      }
-      if (unchanged) {
         this.lint = this.#models.has(this.#config.active_embedder)
           ? lint
           : [...lint, "embedder_contract"];
@@ -185,16 +178,21 @@ export class KnowledgeIndex {
       [...blocks.values()].map((b) => b.record),
       files,
       sidecarChanged ? new Map() : this.#files,
-      Number(this.db.prepare("SELECT unixepoch('subsec') AS now").get()!.now),
+      Number(statement(this.db, "SELECT unixepoch('subsec') AS now").get()!.now),
     );
     for (const [id, model] of this.#models) {
       model.pending.clear();
       for (const key of model.vectors.keys()) if (!needed.has(key)) model.vectors.delete(key);
-      for (const [key, text] of needed) {
-        if (model.vectors.has(key) || model.skipped.has(key)) continue;
-        const v = Database.loadVector(this.db, id, key, model.client.config.dims);
+      const missing: string[] = [];
+      for (const key of needed.keys()) {
+        if (!model.vectors.has(key) && !model.skipped.has(key)) missing.push(key);
+      }
+      if (missing.length === 0) continue;
+      const loaded = Database.loadVectors(this.db, id, missing, model.client.config.dims);
+      for (const key of missing) {
+        const v = loaded.get(key);
         if (v) model.vectors.set(key, v);
-        else model.pending.set(key, text);
+        else model.pending.set(key, needed.get(key)!);
       }
     }
     this.#publish(blocks);

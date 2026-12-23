@@ -280,7 +280,6 @@
   "apps/server/src/promachos/noReplyVoice.test.ts",
   "apps/server/src/promachos/voice/PromachosVoiceContinuity.test.ts",
   "apps/server/src/promachos/voice/PromachosVoiceDirect.test.ts",
-  "apps/server/src/provider/providerAutoUpdate.test.ts",
   "apps/server/src/scheduledTaskChecks/ScheduledTaskChecks.integration.test.ts",
   "apps/server/src/scheduledTasks/ScheduledTaskService.bare.test.ts",
   "apps/server/src/scheduledTasks/ScheduledTaskService.fork.test.ts",

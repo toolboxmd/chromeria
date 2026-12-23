@@ -5,6 +5,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import * as DateTime from "effect/DateTime";
 import { transaction } from "./KnowledgeDatabase.ts";
+import { statement } from "./KnowledgeQuery.ts";
 import type { ReadOwner } from "./ServingState.ts";
 
 // Carry ids are local to the source database. Archives can contain multiple hosts.
@@ -152,6 +153,7 @@ export class ObsSink {
   #throttled = false;
   #pressure = false;
   readonly #daily = new Map<number, { eligible: number; sampled_out: number }>();
+  readonly #momentInserts = new Map<string, NodeSqlite.StatementSync>();
   readonly #directory: string | null;
   nightly: Promise<void> | undefined;
 
@@ -196,7 +198,21 @@ export class ObsSink {
     this.#observe(() => transaction(this.db, fn));
   }
   #run(sql: string, ...args: Input[]) {
-    return Number(this.db.prepare(sql).run(...args).changes);
+    return Number(statement(this.db, sql).run(...args).changes);
+  }
+  #insertMomentStatement(keys: readonly string[]) {
+    const cacheKey = keys.join(",");
+    let stmt = this.#momentInserts.get(cacheKey);
+    if (!stmt) {
+      stmt = this.db.prepare(
+        `INSERT INTO obs_moment (${cacheKey}) VALUES (${keys.map(() => "?").join(",")})`,
+      );
+      if (this.#momentInserts.size >= 32) {
+        this.#momentInserts.delete(this.#momentInserts.keys().next().value!);
+      }
+      this.#momentInserts.set(cacheKey, stmt);
+    }
+    return stmt;
   }
   preToolSample(configured: number) {
     return this.#pressure ? Math.min(configured, 0.5) : configured;
@@ -229,10 +245,7 @@ export class ObsSink {
       const keys = Object.keys(row);
       if (!keys.every((key) => /^[a-z][a-z0-9_]*$/.test(key)))
         throw new Error("Invalid observation field");
-      this.#run(
-        `INSERT INTO obs_moment (${keys.join(",")}) VALUES (${keys.map(() => "?").join(",")})`,
-        ...Object.values(row),
-      );
+      this.#insertMomentStatement(keys).run(...Object.values(row));
     });
   }
   attach(obsId: string, momentId: number, epoch?: number) {
@@ -246,12 +259,13 @@ export class ObsSink {
     );
   }
   #canonical(obsId: string, entry: string) {
-    const row = this.db
-      .prepare(`SELECT doc.value->>'canonical_id' AS id
+    const row = statement(
+      this.db,
+      `SELECT doc.value->>'canonical_id' AS id
  FROM obs_moment JOIN obs_snapshot USING(snapshot_fingerprint),
  json_each(CAST(docs_blob AS TEXT),'$.docs') doc
- WHERE obs_id=? AND doc.value->>'wire_id'=?`)
-      .get(obsId, entry);
+ WHERE obs_id=? AND doc.value->>'wire_id'=?`,
+    ).get(obsId, entry);
     return String(row?.id ?? entry);
   }
 
@@ -359,10 +373,11 @@ export class ObsSink {
     now: number,
   ) {
     this.#write(() => {
-      const row = this.db
-        .prepare(`UPDATE obs_carry SET state=?,updated_at=?
- WHERE carry_id=? AND origin_candidate_id=? AND state='waiting' RETURNING obs_id,canonical_id`)
-        .get(state, now, carryId, originCandidateId);
+      const row = statement(
+        this.db,
+        `UPDATE obs_carry SET state=?,updated_at=?
+ WHERE carry_id=? AND origin_candidate_id=? AND state='waiting' RETURNING obs_id,canonical_id`,
+      ).get(state, now, carryId, originCandidateId);
       if (row)
         this.#run(
           `UPDATE obs_delivery SET
@@ -379,9 +394,10 @@ export class ObsSink {
 
   settle(momentId: number, entry: string, state: "settled" | "released" | "expired", now: number) {
     this.#write(() => {
-      for (const row of this.db
-        .prepare("SELECT obs_id FROM obs_moment WHERE moment_id=? AND mode='serve'")
-        .all(momentId)) {
+      for (const row of statement(
+        this.db,
+        "SELECT obs_id FROM obs_moment WHERE moment_id=? AND mode='serve'",
+      ).all(momentId)) {
         const obsId = String(row.obs_id);
         this.#run(
           `UPDATE obs_delivery SET settlement_state=?,updated_at=? WHERE obs_id=? AND canonical_id=?
@@ -392,11 +408,10 @@ export class ObsSink {
           this.#canonical(obsId, entry),
         );
       }
-      for (const row of this.db
-        .prepare(
-          `SELECT obs_id,canonical_id,carry_id,origin_candidate_id FROM obs_carry WHERE print_moment_id=? AND state='reserved'`,
-        )
-        .all(momentId)) {
+      for (const row of statement(
+        this.db,
+        `SELECT obs_id,canonical_id,carry_id,origin_candidate_id FROM obs_carry WHERE print_moment_id=? AND state='reserved'`,
+      ).all(momentId)) {
         const obsId = String(row.obs_id);
         if (this.#canonical(obsId, entry) !== row.canonical_id) continue;
         if (state !== "settled") {
@@ -449,10 +464,11 @@ export class ObsSink {
         this.#publish(captured, "immediate");
         return;
       }
-      const prev = this.db
-        .prepare(`SELECT epoch FROM obs_read_pending WHERE harness=? AND session_id=?
- AND path=? AND read_at=? AND pending_tool_use_id=?`)
-        .get(read.harness, read.session, read.path, read.readAt, read.toolUseId);
+      const prev = statement(
+        this.db,
+        `SELECT epoch FROM obs_read_pending WHERE harness=? AND session_id=?
+ AND path=? AND read_at=? AND pending_tool_use_id=?`,
+      ).get(read.harness, read.session, read.path, read.readAt, read.toolUseId);
       if (prev && prev.epoch !== read.epoch) this.count("read_epoch_collision");
       this.#run(
         `INSERT INTO obs_read_pending VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -503,11 +519,10 @@ export class ObsSink {
       );
       if (expired) this.count("read_expired", expired);
       if (ok === null) return;
-      const rows = this.db
-        .prepare(
-          `DELETE FROM obs_read_pending WHERE ${where} AND run_id=? AND attempt_id=? AND provider_turn_id=? RETURNING *`,
-        )
-        .all(...key, owner.runId, owner.attemptId, owner.providerTurnId);
+      const rows = statement(
+        this.db,
+        `DELETE FROM obs_read_pending WHERE ${where} AND run_id=? AND attempt_id=? AND provider_turn_id=? RETURNING *`,
+      ).all(...key, owner.runId, owner.attemptId, owner.providerTurnId);
       if (!ok) {
         this.count("read_rejected", rows.length);
         return;
@@ -540,23 +555,24 @@ export class ObsSink {
 
   #publish(r: Proof, by: "immediate" | "exit_code") {
     if (
-      this.db
-        .prepare(`SELECT 1 FROM obs_moment WHERE moment_id=?
- AND (epoch IS NOT ? OR harness IS NOT ? OR session_id IS NOT ?)`)
-        .get(r.read_moment_id, r.epoch, r.harness, r.session_id)
+      statement(
+        this.db,
+        `SELECT 1 FROM obs_moment WHERE moment_id=?
+ AND (epoch IS NOT ? OR harness IS NOT ? OR session_id IS NOT ?)`,
+      ).get(r.read_moment_id, r.epoch, r.harness, r.session_id)
     ) {
       this.count("read_inconsistent");
       return;
     }
     const key = [r.harness, r.session_id, r.path, r.read_at];
-    const prev = this.db
-      .prepare(
-        "SELECT epoch FROM obs_read WHERE harness=? AND session_id=? AND path=? AND read_at=?",
-      )
-      .get(...key);
+    const prev = statement(
+      this.db,
+      "SELECT epoch FROM obs_read WHERE harness=? AND session_id=? AND path=? AND read_at=?",
+    ).get(...key);
     if (prev && prev.epoch !== r.epoch) this.count("read_epoch_collision");
-    const attributed = this.db
-      .prepare(`SELECT m.obs_id,coalesce(c.settled_at,d.updated_at) AS settled
+    const attributed = statement(
+      this.db,
+      `SELECT m.obs_id,coalesce(c.settled_at,d.updated_at) AS settled
  FROM obs_delivery d JOIN obs_moment m USING(obs_id) JOIN obs_snapshot s USING(snapshot_fingerprint)
  LEFT JOIN obs_carry c ON d.via_carry=1 AND c.obs_id=d.obs_id AND c.canonical_id=d.canonical_id AND c.state='printed'
  WHERE d.canonical_id=? AND d.settlement_state='settled' AND m.host=coalesce(?,m.host)
@@ -565,8 +581,8 @@ export class ObsSink {
  AND coalesce(c.settled_at,d.updated_at)<?
  AND EXISTS(SELECT 1 FROM json_each(CAST(s.docs_blob AS TEXT),'$.docs') doc
  WHERE doc.value->>'canonical_id'=d.canonical_id AND doc.value->>'blob_sha'=?)
- ORDER BY settled DESC,m.obs_id LIMIT 1`)
-      .get(r.canonical_id, this.#host, r.harness, r.session_id, r.epoch, r.read_at, r.blob_sha);
+ ORDER BY settled DESC,m.obs_id LIMIT 1`,
+    ).get(r.canonical_id, this.#host, r.harness, r.session_id, r.epoch, r.read_at, r.blob_sha);
 
     // Compare complete evidence tuples, never splice fields from two reads sharing a PK.
     this.#run(
@@ -587,7 +603,7 @@ export class ObsSink {
   }
 
   liveBytes() {
-    const pages = (name: string) => Number(this.db.prepare("PRAGMA " + name).get()?.[name]);
+    const pages = (name: string) => Number(statement(this.db, "PRAGMA " + name).get()?.[name]);
     return (pages("page_count") - pages("freelist_count")) * pages("page_size");
   }
   prune(now: number) {
@@ -613,7 +629,7 @@ export class ObsSink {
         orphans();
       });
       let bytes = this.liveBytes();
-      const oldest = this.db.prepare("SELECT min(received_at) AS t FROM obs_moment").get()?.t;
+      const oldest = statement(this.db, "SELECT min(received_at) AS t FROM obs_moment").get()?.t;
       projectedBytes = Math.ceil(
         (bytes * this.#days * 86400) / Math.max(86400, now - Number(oldest ?? now)),
       );
@@ -638,16 +654,18 @@ export class ObsSink {
       this.db.exec("PRAGMA incremental_vacuum(256)");
       liveBytes = this.liveBytes();
       backlog =
-        this.db
-          .prepare(`SELECT 1 WHERE EXISTS (SELECT 1 FROM obs_moment WHERE received_at<?)
-      OR EXISTS (SELECT 1 FROM obs_read WHERE read_at<?)`)
-          .get(cutoff, cutoff) !== undefined;
+        statement(
+          this.db,
+          `SELECT 1 WHERE EXISTS (SELECT 1 FROM obs_moment WHERE received_at<?)
+      OR EXISTS (SELECT 1 FROM obs_read WHERE read_at<?)`,
+        ).get(cutoff, cutoff) !== undefined;
       if (backlog || this.nightly || !this.#host || !this.#directory) return;
       const day = Math.floor(now / 86400);
-      const previous = this.db
-        .prepare(`SELECT value FROM obs_meta
- WHERE key IN ('last_exported_day','first_day') ORDER BY key DESC LIMIT 1`)
-        .get();
+      const previous = statement(
+        this.db,
+        `SELECT value FROM obs_meta
+ WHERE key IN ('last_exported_day','first_day') ORDER BY key DESC LIMIT 1`,
+      ).get();
       const baseline = previous
         ? Number(previous.value)
         : Math.floor(Number(oldest ?? now) / 86400);
@@ -655,7 +673,7 @@ export class ObsSink {
       if (day <= baseline) return;
 
       const date = String(
-        this.db.prepare("SELECT strftime('%Y%m%d',?,'unixepoch') as day").get(now)?.day,
+        statement(this.db, "SELECT strftime('%Y%m%d',?,'unixepoch') as day").get(now)?.day,
       );
       this.nightly = this.export(NodePath.join(this.#directory, "obs-export"), this.#host, date)
         .then(() => {
