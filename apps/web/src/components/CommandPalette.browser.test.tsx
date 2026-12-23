@@ -4,7 +4,6 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { IssueLinkedThread } from "@t3tools/contracts/issueLinks";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
-
 import { render } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
 import { useCommandPaletteStore } from "../commandPaletteStore";
@@ -12,7 +11,8 @@ import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
 import { removeLocalStorageItem } from "../hooks/useLocalStorage";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Project, Thread } from "../types";
-import { CommandPalette } from "./CommandPalette";
+import { LazyCommandPalette as CommandPalette } from "./LazyCommandPalette";
+import { Sheet, SheetPopup } from "./ui/sheet";
 import { filterCommandPaletteGroups } from "./CommandPalette.logic";
 
 const entities = vi.hoisted(() => ({
@@ -327,6 +327,20 @@ describe("CommandPalette open intents", () => {
 
     await userEvent.keyboard("{Enter}");
     await vi.waitFor(() => expect(screen.router?.state.location.pathname).toBe("/local/alpha-17"));
+  });
+
+  it("keeps app-shell Sheets nested without a backdrop", async () => {
+    setup();
+    await using _screen = await render(
+      <CommandPalette>
+        <Sheet open>
+          <SheetPopup showCloseButton={false}>Sheet body</SheetPopup>
+        </Sheet>
+      </CommandPalette>,
+    );
+
+    await expect.element(page.getByRole("dialog")).toBeVisible();
+    expect(document.querySelectorAll('[data-slot="sheet-backdrop"]')).toHaveLength(0);
   });
 });
 

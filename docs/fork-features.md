@@ -157,7 +157,7 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "packages/client-runtime/package.json",
     "packages/client-runtime/src/operations/commands.ts",
     "packages/contracts/src/clientRpcPermissions.ts",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/orchestratorMcp.ts",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/rpc.ts",
@@ -316,7 +316,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "https://github.com/toolboxmd/chromeria/issues/987",
     "https://github.com/toolboxmd/chromeria/issues/1041",
     "https://github.com/toolboxmd/chromeria/issues/1099",
-    "https://github.com/toolboxmd/chromeria/issues/1103"
+    "https://github.com/toolboxmd/chromeria/issues/1103",
+    "https://github.com/toolboxmd/chromeria/issues/1508"
   ],
   "prs": [
     "https://github.com/toolboxmd/t3code/pull/9",
@@ -335,7 +336,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "https://github.com/toolboxmd/chromeria/compare/main...fix/963-desktop-cli-shim-flake",
     "https://github.com/toolboxmd/chromeria/pull/988",
     "https://github.com/toolboxmd/chromeria/compare/main...fix/1099-knip-test-duration",
-    "https://github.com/toolboxmd/chromeria/compare/main...fix/1103-ci-test-duration"
+    "https://github.com/toolboxmd/chromeria/compare/main...fix/1103-ci-test-duration",
+    "https://github.com/toolboxmd/chromeria/compare/main...sweep/pass2-web-eager-bundle"
   ],
   "newFiles": [
     ".github/workflows/fork.yml",
@@ -357,10 +359,13 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/forkWsRpc.ts",
     "apps/server/src/orchestration-v2/V1ImportBoundary.test.ts",
     "apps/server/src/device/DeviceInventory.test.ts",
-    "scripts/fork-consolidate.mjs"
+    "scripts/fork-consolidate.mjs",
+    "apps/web/src/components/LazyCommandPalette.tsx",
+    "apps/web/src/components/pullRequest/pullRequestDetailSnapshot.ts"
   ],
   "upstreamFiles": [
     "oxlint-plugin-t3code/legacy-mock-soup-allowlist.json",
+    "apps/web/src/components/pullRequest/pullRequestDetail.logic.ts",
     "docs/user/browser.md",
     "apps/web/package.json",
     "apps/web/src/components/files/AttachmentFilePreview.browser.test.tsx",
@@ -722,7 +727,7 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/web/src/state/pullRequests.ts",
     "docs/user/source-control.md",
     "packages/contracts/src/clientRpcPermissions.ts",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/rpc.ts",
     "packages/source-control-github/package.json",
     "apps/server/src/sourceControl/builtInDrivers.ts",
@@ -817,7 +822,7 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/server.ts",
     "apps/server/src/ws.ts",
     "apps/web/src/components/CommandPalette.tsx",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/rpc.ts"
   ],
   "keywords": [
@@ -965,7 +970,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/contracts/src/people.ts"
   ],
   "upstreamFiles": [
-    "apps/web/src/components/settings/AuthorizedClientsSettings.browser.test.tsx",
+    "packages/client-runtime/src/environmentAccess.ts",
     "apps/server/src/auth/EnvironmentAuth.test.ts",
     "apps/server/src/auth/EnvironmentAuth.ts",
     "apps/server/src/auth/SessionStore.test.ts",
@@ -992,7 +997,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/client-runtime/src/state/auth.ts"
   ],
   "sharedFiles": [
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "apps/server/src/ws.ts",
     "apps/server/src/orchestration-v2/V1ImportBoundary.test.ts",
     "apps/server/src/mcp/OrchestratorMcpService.ts",
@@ -1339,7 +1344,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/provider-grok/tsconfig.json"
   ],
   "upstreamFiles": [
-    "apps/web/src/components/settings/ProviderSettingsForm.tsx",
+    "packages/client-runtime/src/providerSettingsForm.ts",
+    "packages/client-runtime/src/providerInstanceSettings.ts",
     "apps/mobile/scripts/sync-context-chip-icons.mjs",
     "apps/mobile/src/lib/contextChipIcons.generated.ts",
     "apps/server/src/orchestration-v2/ProviderAdapterRegistry.ts",
@@ -1455,7 +1461,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
   "sharedFiles": [
     "apps/server/src/mcp/toolkits/project/handlers.test.ts",
     "apps/server/src/mcp/toolkits/project/handlers.ts",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "apps/server/src/mcp/OrchestratorMcpService.activity.test.ts",
     "apps/server/src/mcp/OrchestratorMcpService.test.ts",
     "apps/server/src/mcp/OrchestratorMcpService.ts",
@@ -1774,7 +1780,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/chat/MessagesTimeline.tsx",
     "apps/web/src/components/promachos/promachosTimeline.ts",
     "packages/client-runtime/package.json",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/settings.ts"
   ],
@@ -2013,7 +2019,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/chat/MessagesTimeline.tsx",
     "apps/web/src/components/sidebar/SidebarChrome.tsx",
     "packages/contracts/src/clientRpcPermissions.ts",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/rpc.ts",
     "packages/contracts/src/settings.ts",
@@ -2137,7 +2143,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/settings/settingsSearch.ts",
     "apps/web/src/components/sidebar/SidebarChrome.tsx",
     "apps/web/src/routeTree.gen.ts",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/orchestratorMcp.ts"
   ],
   "keywords": [
@@ -2406,7 +2412,7 @@ sources and reasons.
     "apps/web/src/rightPanelStore.ts",
     "docs/user/source-control.md",
     "packages/contracts/src/environment.ts",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/issues.test.ts",
     "packages/contracts/src/rpc.ts"
   ],
@@ -2819,7 +2825,7 @@ sources and reasons.
     "apps/server/src/ws.ts",
     "packages/contracts/src/auth.ts",
     "packages/contracts/src/environment.ts",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestratorMcp.ts",
     "packages/contracts/src/rpc.ts",
@@ -2999,7 +3005,7 @@ sources and reasons.
     "apps/server/src/ws.ts",
     "docs/map.md",
     "docs/user/outside-agents.md",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestratorMcp.ts",
     "packages/provider-core/package.json",
@@ -3189,7 +3195,7 @@ sources and reasons.
     "apps/server/src/spectrum/mcpToolkit.ts",
     "apps/server/src/ws.ts",
     "docs/map.md",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestratorMcp.ts",
     "packages/contracts/src/scheduledTask.ts",
@@ -3461,7 +3467,7 @@ sources and reasons.
     "docs/map.md",
     "docs/user/remote-access.md",
     "packages/contracts/src/settings.ts",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/orchestratorMcp.ts",
     "packages/provider-core/src/server/orchestrationInstructions.ts",
     "pnpm-lock.yaml"
@@ -3711,7 +3717,7 @@ sources and reasons.
     "packages/client-runtime/src/operations/commands.test.ts",
     "packages/client-runtime/src/operations/commands.ts",
     "packages/contracts/src/environment.ts",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestratorMcp.ts",
     "packages/contracts/src/scheduledTask.ts",
@@ -3848,7 +3854,7 @@ sources and reasons.
     "docs/map.md",
     "packages/contracts/src/auth.ts",
     "packages/contracts/src/clientRpcPermissions.ts",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/ipc.ts",
     "packages/contracts/src/rpc.ts",
     "packages/contracts/src/settings.ts",
@@ -3965,7 +3971,7 @@ sources and reasons.
     "apps/server/src/server.ts",
     "docs/map.md",
     "docs/user/browser-import.md",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/previewAutomation.ts",
     "packages/contracts/src/settings.ts",
     "packages/shared/src/t3McpToolPresentation.ts",
@@ -4044,7 +4050,7 @@ sources and reasons.
     "apps/server/src/ws.ts",
     "apps/web/src/components/chat/SecretRequestCard.tsx",
     "packages/client-runtime/src/secretRequest.ts",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestratorMcp.ts",
     "packages/contracts/src/rpc.ts",
@@ -4891,7 +4897,7 @@ sources and reasons.
     "packages/client-runtime/src/promachos/items.ts",
     "packages/client-runtime/src/work-log/threadFeed.ts",
     "packages/contracts/src/clientRpcPermissions.ts",
-    "packages/contracts/src/index.ts",
+    "packages/contracts/package.json",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/rpc.ts",
     "packages/contracts/src/settings.ts"

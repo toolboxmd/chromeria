@@ -135,7 +135,7 @@ packages/client-runtime/src/state/threadDetail.ts
 packages/client-runtime/src/state/runtime.ts
 packages/contracts/src/clientRpcPermissions.ts
 packages/contracts/src/environment.ts
-packages/contracts/src/index.ts
+packages/contracts/package.json
 packages/contracts/src/orchestrationV2.ts
 packages/contracts/src/orchestratorMcp.ts
 packages/contracts/src/rpc.ts
@@ -1037,7 +1037,8 @@ apps/mobile-nitro/src/features/thread/AgentRequestCards.tsx
 packages/client-runtime/src/state/threadSubagents.ts
 packages/client-runtime/src/state/threadSearch.test.ts
 apps/server/src/mcp/McpGateway.test.ts
-apps/web/src/components/settings/ProviderSettingsForm.tsx
+packages/client-runtime/src/providerInstanceSettings.ts
+packages/client-runtime/src/providerSettingsForm.ts
 apps/mobile/src/features/threads/useThreadListSearchMatches.ts
 apps/web/src/components/CommandPalette.logic.ts
 apps/web/src/components/CommandPalette.logic.test.ts
@@ -1114,7 +1115,7 @@ apps/server/replays/OpenCode.replay.test.ts
 apps/server/testkit/story/ProviderEvents.ts
 apps/server/testkit/story/Runner.ts
 oxlint-plugin-t3code/legacy-mock-soup-allowlist.json
-apps/web/src/components/settings/AuthorizedClientsSettings.browser.test.tsx
+packages/client-runtime/src/environmentAccess.ts
 apps/server/src/orchestration-v2/runExecutionRouting.test.ts
 apps/server/stories/DelegatedTasks.story.ts
 apps/server/stories/QueueAndHolds.story.ts
@@ -1171,3 +1172,6 @@ packages/provider-core/src/server/notification.ts
 packages/provider-acp/src/server/runtimeModel.test.ts
 apps/server/src/entrypoint.test.ts
 apps/server/src/environment/DirectEndpoints.test.ts
+
+# Web eager bundle splitting (#1508)
+apps/web/src/components/pullRequest/pullRequestDetail.logic.ts
