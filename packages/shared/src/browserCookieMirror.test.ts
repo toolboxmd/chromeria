@@ -88,6 +88,37 @@ describe("CDP mirror boundary", () => {
     ]);
   });
 
+  it("batches consecutive set mutations into one CDP call while preserving order around removes", async () => {
+    const send = vi.fn(async () => ({}));
+    const store = cdpCookieMirrorStore({ send });
+    const second = { ...cookie, name: "second" };
+    const third = { ...cookie, name: "third" };
+    await store.apply([
+      { type: "set", cookie },
+      { type: "set", cookie: second },
+      { type: "remove", key: { name: "gone", domain: "example.test", path: "/" } },
+      { type: "set", cookie: third },
+    ]);
+    expect(send.mock.calls).toEqual([
+      [
+        "Storage.setCookies",
+        {
+          cookies: [
+            expect.objectContaining({ name: "synthetic-login" }),
+            expect.objectContaining({ name: "second" }),
+          ],
+        },
+      ],
+      ["Network.deleteCookies", { name: "gone", domain: "example.test", path: "/" }],
+      [
+        "Storage.setCookies",
+        {
+          cookies: [expect.objectContaining({ name: "third" })],
+        },
+      ],
+    ]);
+  });
+
   it("redacts failed reads and writes even when the browser error contains a cookie payload", async () => {
     const sentinel = "synthetic-cookie-do-not-log";
     const send = vi.fn(async () => {
