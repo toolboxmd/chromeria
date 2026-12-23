@@ -126,7 +126,7 @@ export class KnowledgeIndex {
       }
       if (unchanged) {
         for (const record of records) {
-          if (this.#blocks.get(record.canonical_id)?.record !== record) {
+          if (!this.#blocks.has(record.canonical_id)) {
             unchanged = false;
             break;
           }
