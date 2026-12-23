@@ -1170,3 +1170,5 @@ packages/provider-acp/src/testing.ts
 apps/web/src/components/sidebar/SidebarSearchResults.tsx
 packages/provider-core/src/server/notification.ts
 packages/provider-acp/src/server/runtimeModel.test.ts
+apps/server/src/entrypoint.test.ts
+apps/server/src/environment/DirectEndpoints.test.ts

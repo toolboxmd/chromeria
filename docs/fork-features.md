@@ -618,6 +618,7 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/ws.fork.test.ts"
   ],
   "upstreamFiles": [
+    "apps/server/src/entrypoint.test.ts",
     "apps/server/src/git/GitManager.ts",
     "apps/server/src/orchestration-v2/ProjectionMaintenance.ts",
     "apps/server/src/cli/doctor.ts",
@@ -3320,6 +3321,7 @@ sources and reasons.
     "apps/web/src/components/cloud/CloudEnvironmentConnectList.routes.browser.test.tsx"
   ],
   "upstreamFiles": [
+    "apps/server/src/environment/DirectEndpoints.test.ts",
     "apps/mobile/src/features/cloud/managedRelayState.ts",
     "apps/mobile/src/features/connection/environmentSections.test.ts",
     "apps/mobile/src/features/connection/environmentSections.ts",
