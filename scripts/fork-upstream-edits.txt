@@ -300,7 +300,6 @@ apps/server/testkit/fixtures/index.ts
 packages/provider-grok/src/server/xaiAcpExtension.test.ts
 packages/provider-grok/src/server/xaiAcpExtension.ts
 apps/server/testkit/fixtures/shared.ts
-apps/server/testkit/fixtures/message_steering/claude_output.ts
 apps/server/src/orchestration-v2/Adapters/GrokAdapterV2.test.ts
 packages/provider-grok/src/server/adapter.test.ts
 packages/provider-grok/src/server/adapter.ts
