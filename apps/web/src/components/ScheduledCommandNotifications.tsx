@@ -1,16 +1,8 @@
-import {
-  type CommandHealth,
-  commandTasksTurnedFailing,
-} from "@t3tools/client-runtime/scheduled-task-fork";
 import type { EnvironmentId, ScheduledTask } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
 import { getMessages, msg } from "gt-react";
 import { CircleAlertIcon } from "lucide-react";
-import { useEffect, useRef } from "react";
 
-import { getClientSettings, useClientSettings } from "../hooks/useSettings";
-import { useEnvironmentQuery } from "../state/query";
-import { serverEnvironment } from "../state/server";
+import { getClientSettings } from "../hooks/useSettings";
 import {
   hasDesktopNotifications,
   hasNotificationSound,
@@ -19,45 +11,10 @@ import {
 import { toastManager } from "./ui/toast";
 
 /**
- * Fork (toolboxmd/chromeria#174, from v1): alerts once when a scheduled
- * shell command in this environment starts failing, through the same
- * preferences, sound, toast, desktop notification and badge as thread alerts.
- * Shares presentation with the imperative thread notification coordinator.
+ * Fork (toolboxmd/chromeria#174, from v1): presents alerts when scheduled shell commands in an
+ * environment start failing, through the same preferences, sound, toast, desktop notification
+ * and badge as thread alerts.
  */
-export function ScheduledCommandNotifications({
-  environmentId,
-  onNotification,
-}: {
-  environmentId: EnvironmentId;
-  onNotification: (environmentId: EnvironmentId, notification: Notification) => void;
-}) {
-  const { data } = useEnvironmentQuery(
-    serverEnvironment.scheduledTasksLive({ environmentId, input: {} }),
-  );
-  const mode = useClientSettings((settings) => settings.notificationMode);
-  const inAppNotificationsEnabled = useClientSettings(
-    (settings) => settings.inAppNotificationsEnabled,
-  );
-  const navigate = useNavigate();
-  // Kept across reconnects, so a failure that began while offline alerts once, not again.
-  const health = useRef<CommandHealth | null>(null);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- presents imperative toasts and desktop notifications when command health changes
-  useEffect(() => {
-    if (data === null) return;
-    const { health: next, failing } = commandTasksTurnedFailing(health.current, data.tasks);
-    health.current = next;
-    void presentScheduledCommandFailures(environmentId, failing, {
-      notificationMode: mode,
-      inAppNotificationsEnabled,
-      open: () => void navigate({ to: "/scheduled-tasks", search: { environmentId } }),
-      onNotification,
-    });
-  }, [data, environmentId, inAppNotificationsEnabled, mode, navigate, onNotification]);
-
-  return null;
-}
-
 export async function presentScheduledCommandFailures(
   environmentId: EnvironmentId,
   failing: ReadonlyArray<Pick<ScheduledTask, "id" | "title">>,

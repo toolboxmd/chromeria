@@ -1,6 +1,5 @@
-import { act, render } from "../../test/render";
 import type { ClientSettings } from "@t3tools/contracts/settings";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts";
 
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -9,32 +8,19 @@ const state = vi.hoisted(() => ({
   inApp: true,
   focused: true,
   visible: "visible",
-  data: null as { tasks: ReadonlyArray<unknown> } | null,
   add: vi.fn(
     (_toast: { title: string; description: string; actionProps: { onClick: () => void } }) =>
       "toast-1",
   ),
   close: vi.fn(),
-  navigate: vi.fn(),
+  open: vi.fn(),
   sound: vi.fn(),
   notification: vi.fn(function (_title: string, options: NotificationOptions) {
     return Object.assign(new EventTarget(), { tag: options.tag, close: vi.fn() });
   }),
 }));
 
-// The live task list, as the environment's scheduled task subscription delivers it.
-vi.mock("../state/query", () => ({ useEnvironmentQuery: () => ({ data: state.data }) }));
-vi.mock("../state/server", () => ({ serverEnvironment: { scheduledTasksLive: vi.fn() } }));
-vi.mock(import("@tanstack/react-router"), async (original) => ({
-  ...(await original()),
-  useNavigate: () => state.navigate,
-}));
 vi.mock("../hooks/useSettings", () => ({
-  useClientSettings: (
-    select: (
-      settings: Pick<ClientSettings, "notificationMode" | "inAppNotificationsEnabled">,
-    ) => unknown,
-  ) => select({ notificationMode: state.mode, inAppNotificationsEnabled: state.inApp }),
   getClientSettings: () => ({ notificationMode: state.mode }),
 }));
 vi.mock("../threadNotifications", async (importOriginal) => ({
@@ -43,20 +29,14 @@ vi.mock("../threadNotifications", async (importOriginal) => ({
 }));
 vi.mock("./ui/toast", () => ({ toastManager: { add: state.add, close: state.close } }));
 
-import { ScheduledCommandNotifications } from "./ScheduledCommandNotifications";
+import { presentScheduledCommandFailures } from "./ScheduledCommandNotifications";
 
 const environmentId = EnvironmentId.make("env-1");
 const onNotification = vi.fn();
-
-/** A command task as the live list carries it: no output, only its health. */
-const commandTask = (failureStreak: number, lastSuccessfulRunId: string | null) => ({
-  id: "task-backup",
-  title: "Nightly backup",
-  command: { command: "make backup", run: null, failureStreak, lastSuccessfulRunId },
-});
+const failingTask = { id: ScheduledTaskId.make("task-backup"), title: "Nightly backup" };
 
 describe("scheduled command notifications", () => {
-  it("alert once in the app when a command turns from passing to failing, and open scheduled tasks", async () => {
+  it("alerts in the app with sound and opens scheduled tasks when focused", async () => {
     using _cleanup = {
       [Symbol.dispose]: () => {
         vi.restoreAllMocks();
@@ -66,11 +46,10 @@ describe("scheduled command notifications", () => {
 
     vi.clearAllMocks();
     Object.assign(state, {
-      mode: "off",
+      mode: "sound",
       inApp: true,
       focused: true,
       visible: "visible",
-      data: null,
     });
     vi.spyOn(window, "focus").mockImplementation(() => {});
     vi.spyOn(document, "visibilityState", "get").mockImplementation(
@@ -79,27 +58,20 @@ describe("scheduled command notifications", () => {
     vi.spyOn(document, "hasFocus").mockImplementation(() => state.focused);
     vi.stubGlobal("Notification", Object.assign(state.notification, { permission: "granted" }));
 
-    // This fixture mocks router hooks and does not render links.
-    await using screen = await render(null, { router: false });
-    async function receive(...tasks: ReadonlyArray<ReturnType<typeof commandTask>>) {
-      state.data = { tasks };
-      await act(() => {
-        const element = (
-          <ScheduledCommandNotifications
-            environmentId={environmentId}
-            onNotification={onNotification}
-          />
-        );
-        screen.rerender(element);
-      });
-    }
-
-    state.mode = "sound";
-    await receive(commandTask(0, "run:1"));
+    await presentScheduledCommandFailures(environmentId, [], {
+      notificationMode: state.mode,
+      inAppNotificationsEnabled: state.inApp,
+      open: state.open,
+      onNotification,
+    });
     expect(state.add).not.toHaveBeenCalled();
-    await receive(commandTask(1, "run:1"));
-    // The same failing state again, as the next live emission brings it, stays quiet.
-    await receive(commandTask(1, "run:1"));
+
+    await presentScheduledCommandFailures(environmentId, [failingTask], {
+      notificationMode: state.mode,
+      inAppNotificationsEnabled: state.inApp,
+      open: state.open,
+      onNotification,
+    });
     expect(state.add).toHaveBeenCalledTimes(1);
     expect(state.sound).toHaveBeenCalledTimes(1);
     expect(state.notification).not.toHaveBeenCalled();
@@ -108,13 +80,10 @@ describe("scheduled command notifications", () => {
     expect(toast?.description).toBe("Nightly backup");
     toast?.actionProps.onClick();
     expect(state.close).toHaveBeenCalledWith("toast-1");
-    expect(state.navigate).toHaveBeenCalledWith({
-      to: "/scheduled-tasks",
-      search: { environmentId },
-    });
+    expect(state.open).toHaveBeenCalledTimes(1);
   });
 
-  it("show a desktop notification in the background and hand it to the badge count", async () => {
+  it("shows a desktop notification in the background and hands it to the badge count", async () => {
     using _cleanup = {
       [Symbol.dispose]: () => {
         vi.restoreAllMocks();
@@ -124,11 +93,10 @@ describe("scheduled command notifications", () => {
 
     vi.clearAllMocks();
     Object.assign(state, {
-      mode: "off",
+      mode: "notifications",
       inApp: true,
-      focused: true,
-      visible: "visible",
-      data: null,
+      focused: false,
+      visible: "hidden",
     });
     vi.spyOn(window, "focus").mockImplementation(() => {});
     vi.spyOn(document, "visibilityState", "get").mockImplementation(
@@ -137,26 +105,12 @@ describe("scheduled command notifications", () => {
     vi.spyOn(document, "hasFocus").mockImplementation(() => state.focused);
     vi.stubGlobal("Notification", Object.assign(state.notification, { permission: "granted" }));
 
-    // This fixture mocks router hooks and does not render links.
-    await using screen = await render(null, { router: false });
-    async function receive(...tasks: ReadonlyArray<ReturnType<typeof commandTask>>) {
-      state.data = { tasks };
-      await act(() => {
-        const element = (
-          <ScheduledCommandNotifications
-            environmentId={environmentId}
-            onNotification={onNotification}
-          />
-        );
-        screen.rerender(element);
-      });
-    }
-
-    state.mode = "notifications";
-    state.focused = false;
-    state.visible = "hidden";
-    await receive(commandTask(0, "run:1"));
-    await receive(commandTask(1, "run:1"));
+    await presentScheduledCommandFailures(environmentId, [failingTask], {
+      notificationMode: state.mode,
+      inAppNotificationsEnabled: state.inApp,
+      open: state.open,
+      onNotification,
+    });
     expect(state.add).not.toHaveBeenCalled();
     expect(state.notification).toHaveBeenCalledTimes(1);
     expect(state.notification).toHaveBeenCalledWith("Scheduled command failed", {
@@ -170,9 +124,6 @@ describe("scheduled command notifications", () => {
     expect(notification.tag).toBe("env-1:scheduled:task-backup");
     notification.dispatchEvent(new Event("click"));
     expect(notification.close).toHaveBeenCalled();
-    expect(state.navigate).toHaveBeenCalledWith({
-      to: "/scheduled-tasks",
-      search: { environmentId },
-    });
+    expect(state.open).toHaveBeenCalledTimes(1);
   });
 });

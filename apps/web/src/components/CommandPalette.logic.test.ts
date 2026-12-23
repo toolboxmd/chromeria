@@ -269,7 +269,7 @@ describe("buildThreadActionItems", () => {
     ]);
   });
 
-  // Fork: an orphan remote delegate stays searchable (LegacySidebar.test.ts); departed copies do not.
+  // Fork: an orphan remote delegate stays searchable; departed copies do not.
   it("keeps orphan remote delegates but excludes departed handoff copies", () => {
     const items = buildThreadActionItems({
       threads: [
