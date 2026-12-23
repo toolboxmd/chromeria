@@ -155,7 +155,10 @@ export const readChromeCookieSnapshot = Effect.fnUntraced(function* (
       });
       if (
         row.encrypted_value.length > 0 &&
-        new TextDecoder().decode(row.encrypted_value.subarray(0, 3)) !== "v10"
+        (row.encrypted_value.length < 3 ||
+          row.encrypted_value[0] !== 0x76 ||
+          row.encrypted_value[1] !== 0x31 ||
+          row.encrypted_value[2] !== 0x30)
       ) {
         complete = false;
         continue;

@@ -18,7 +18,7 @@ export class CookieMirrorSocket {
   private sequence = 0;
   private drainTask: Promise<void> = Promise.resolve();
   private readonly epochs = new Map<string, number>();
-  private readonly sent = new Map<string, string>();
+  private readonly sent = new Map<string, Map<string, string>>();
   private readonly profiles = new Map<string, string>();
   private pending:
     | { readonly sequence: number; readonly resolve: () => void; readonly reject: () => void }
@@ -44,8 +44,7 @@ export class CookieMirrorSocket {
       } else if (reply.value.type === "resync") {
         const profileId = reply.value.profileId;
         this.epochs.set(profileId, (this.epochs.get(profileId) ?? 0) + 1);
-        for (const key of this.sent.keys())
-          if (key.startsWith(`[${JSON.stringify(profileId)},`)) this.sent.delete(key);
+        this.sent.delete(profileId);
         this.profiles.delete(profileId);
         this.flush();
       } else if (reply.value.sequence === this.pending?.sequence) {
@@ -99,13 +98,19 @@ export class CookieMirrorSocket {
       this.dirty = false;
       for (const { profile, mutations } of this.mirror.snapshot(this.environmentId)) {
         const epoch = this.epochs.get(profile.id) ?? 0;
-        const changed = mutations.filter((mutation) => {
-          const key = JSON.stringify([
-            profile.id,
-            cookieMirrorKey(mutation.type === "set" ? mutation.cookie : mutation.key),
-          ]);
-          return this.sent.get(key) !== JSON.stringify(mutation);
-        });
+        const profileSent = this.sent.get(profile.id);
+        const changed: Array<{
+          readonly mutation: (typeof mutations)[number];
+          readonly key: string;
+          readonly serialized: string;
+        }> = [];
+        for (const mutation of mutations) {
+          const key = cookieMirrorKey(mutation.type === "set" ? mutation.cookie : mutation.key);
+          const serialized = JSON.stringify(mutation);
+          if (profileSent?.get(key) !== serialized) {
+            changed.push({ mutation, key, serialized });
+          }
+        }
         if (changed.length === 0 && this.profiles.get(profile.id) === profile.name) continue;
         for (
           let offset = 0;
@@ -113,7 +118,8 @@ export class CookieMirrorSocket {
           offset += COOKIE_MIRROR_MAX_MUTATIONS
         ) {
           if (!this.ready) throw new Error("Browser mirror disconnected.");
-          const batch = changed.slice(offset, offset + COOKIE_MIRROR_MAX_MUTATIONS);
+          const entries = changed.slice(offset, offset + COOKIE_MIRROR_MAX_MUTATIONS);
+          const batch = entries.map((entry) => entry.mutation);
           await this.mirror.prepareDelivery(this.environmentId, profile.id, batch);
           const sequence = this.sequence++;
           const acknowledged = new Promise<void>((resolve, reject) => {
@@ -135,13 +141,12 @@ export class CookieMirrorSocket {
           await acknowledged;
           await this.mirror.acknowledge(this.environmentId, profile.id, batch);
           if ((this.epochs.get(profile.id) ?? 0) !== epoch) break;
-          for (const mutation of batch) {
-            const key = JSON.stringify([
-              profile.id,
-              cookieMirrorKey(mutation.type === "set" ? mutation.cookie : mutation.key),
-            ]);
-            this.sent.set(key, JSON.stringify(mutation));
+          let sentForProfile = this.sent.get(profile.id);
+          if (sentForProfile === undefined) {
+            sentForProfile = new Map();
+            this.sent.set(profile.id, sentForProfile);
           }
+          for (const entry of entries) sentForProfile.set(entry.key, entry.serialized);
         }
         if ((this.epochs.get(profile.id) ?? 0) === epoch)
           this.profiles.set(profile.id, profile.name);

@@ -10,9 +10,12 @@ import {
   type ChromeCookieKeyCommand,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Digest from "effect/crypto/Digest";
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
@@ -20,7 +23,6 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -120,10 +122,15 @@ const make = Effect.gen(function* () {
   });
   let profiles: ReadonlyArray<CookieMirrorProfile> = [];
   const limitations = new Map<string, CookieMirrorSiteLimitation>();
+  const googleLimitationsByDatabase = new Map<string, ReadonlySet<string>>();
   const boundSites = new Map<
     string,
     { readonly fingerprint: string; readonly sites: ReadonlyArray<string> }
   >();
+  let wake = Deferred.makeUnsafe<void>();
+  const signalWake = () => {
+    Deferred.doneUnsafe(wake, Exit.void);
+  };
   const readKey = makeChromeCookieKeyCache();
   let keyConfiguration: ChromeCookieKeyCommand | null | undefined;
   const sourceFiles = new Map<
@@ -147,6 +154,7 @@ const make = Effect.gen(function* () {
   let nextFullRead = 0;
   const focus = () => {
     nextChromeRead = 0;
+    signalWake();
   };
   app.on("browser-window-focus", focus);
   yield* Effect.addFinalizer(() =>
@@ -236,6 +244,7 @@ const make = Effect.gen(function* () {
             });
             const changed = () => {
               dirty.add(partition);
+              signalWake();
             };
             session.cookies.on("changed", changed);
             const added = yield* Effect.tryPromise({
@@ -256,12 +265,15 @@ const make = Effect.gen(function* () {
               },
             });
           }
+        const nextLimitations = new Map<string, CookieMirrorSiteLimitation>();
+        const activeDatabases = new Set<string>();
         if (chrome && root && sourceProfiles.length > 0) {
           for (const source of sourceProfiles) {
             const profile = mapped.get(source.directory);
             const database = yield* resolveCookieDatabase(chrome, sourceContext, source.directory);
             if (!profile || !database || !activeProfiles.some((active) => active.id === profile.id))
               continue;
+            activeDatabases.add(database);
             const deviceBound: string[] = [];
             for (const directory of ["Network", ""]) {
               const bindingDatabase = sourceContext.path.join(
@@ -284,20 +296,24 @@ const make = Effect.gen(function* () {
               deviceBound.push(...(boundSites.get(bindingDatabase)?.sites ?? []));
             }
             for (const host of deviceBound)
-              limitations.set(host, { host, reason: "device-bound, not mirrored" });
+              nextLimitations.set(host, { host, reason: "device-bound, not mirrored" });
             const stamp = yield* fingerprint(database);
             const previous = sourceFiles.get(database);
             if (
               previous &&
               (previous.fingerprint === stamp || now - previous.capturedAt < CHROME_POLL_MS)
-            )
+            ) {
+              for (const host of googleLimitationsByDatabase.get(database) ?? [])
+                nextLimitations.set(host, { host, reason: "device-bound, not mirrored" });
               continue;
+            }
             const began = yield* Clock.currentTimeMillis;
             const observed = yield* Effect.gen(function* () {
               const keys = yield* readKey(command);
               const processBefore = yield* readChromeProcessIdentity(root);
               const snapshot = yield* readChromeCookieSnapshot(database, keys).pipe(Effect.scoped);
               const processAfter = yield* readChromeProcessIdentity(root);
+              const googleHosts = new Set<string>();
               const portable = snapshot.cookies.filter((cookie) => {
                 const host = cookie.domain.replace(/^\./, "");
                 const googleCredential =
@@ -305,13 +321,16 @@ const make = Effect.gen(function* () {
                   /^(?:__Secure-[13]P)?(?:SID|PSID|APISID|PAPISID|LSID|HSID|SSID)$/.test(
                     cookie.name,
                   );
-                if (googleCredential)
-                  limitations.set(host, { host, reason: "device-bound, not mirrored" });
+                if (googleCredential) {
+                  googleHosts.add(host);
+                  nextLimitations.set(host, { host, reason: "device-bound, not mirrored" });
+                }
                 return (
                   !googleCredential &&
                   !deviceBound.some((site) => host === site || host.endsWith(`.${site}`))
                 );
               });
+              googleLimitationsByDatabase.set(database, googleHosts);
               const sourceId = yield* encodeSource([root, source.directory]);
               const failures = yield* Effect.promise(() =>
                 mirror.observeChrome(sourceId, profile, {
@@ -337,10 +356,18 @@ const make = Effect.gen(function* () {
               else problems.delete("incomplete-chrome-snapshot");
               if (failures.length > 0) yield* warn("desktop-apply");
             }).pipe(Effect.provide(sourceServices), Effect.result);
-            if (observed._tag === "Failure") yield* warn("chrome-source-or-key");
-            else problems.delete("chrome-source-or-key");
+            if (observed._tag === "Failure") {
+              for (const host of googleLimitationsByDatabase.get(database) ?? [])
+                nextLimitations.set(host, { host, reason: "device-bound, not mirrored" });
+              yield* warn("chrome-source-or-key");
+            } else problems.delete("chrome-source-or-key");
           }
         }
+        for (const database of googleLimitationsByDatabase.keys()) {
+          if (!activeDatabases.has(database)) googleLimitationsByDatabase.delete(database);
+        }
+        limitations.clear();
+        for (const [host, limitation] of nextLimitations) limitations.set(host, limitation);
       }
       if (force === true || now >= nextFullRead) {
         nextFullRead = now + DESKTOP_FULL_SCAN_MS;
@@ -365,10 +392,24 @@ const make = Effect.gen(function* () {
   const tick = lock
     .withPermits(1)(synchronize())
     .pipe(Effect.catchCause(() => warn("desktop-observation")));
-  yield* Effect.promise(() => app.whenReady()).pipe(
-    Effect.andThen(tick.pipe(Effect.repeat(Schedule.spaced("250 millis")))),
-    Effect.forkScoped,
-  );
+  const loop = Effect.gen(function* () {
+    while (true) {
+      const currentWake = Deferred.makeUnsafe<void>();
+      wake = currentWake;
+      yield* tick;
+      const now = yield* Clock.currentTimeMillis;
+      const waitMs =
+        dirty.size > 0 ? 250 : Math.max(1, Math.min(nextChromeRead, nextFullRead) - now);
+      const signaled = yield* Deferred.await(currentWake).pipe(
+        Effect.as(true),
+        Effect.timeoutOption(Duration.millis(waitMs)),
+      );
+      if (Option.isSome(signaled) && dirty.size > 0 && nextChromeRead > now) {
+        yield* Effect.sleep("250 millis");
+      }
+    }
+  });
+  yield* Effect.promise(() => app.whenReady()).pipe(Effect.andThen(loop), Effect.forkScoped);
 
   return DesktopCookieMirror.of({
     connection: Effect.fn("DesktopCookieMirror.connection")(
