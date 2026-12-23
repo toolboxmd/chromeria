@@ -459,7 +459,6 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/orchestration-v2/ClaudeAutomaticDelivery.integration.test.ts",
     "apps/server/src/orchestration-v2/CommandPolicy.test.ts",
     "apps/server/src/orchestration-v2/CommandPolicy.ts",
-    "apps/server/testkit/fixtures/message_steering/claude_output.ts",
     "apps/server/testkit/fixtures/shared.ts"
   ],
   "sharedFiles": [
