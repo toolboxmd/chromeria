@@ -80,14 +80,27 @@ it("updates cached inbound mail timestamps after a mid-session timezone change",
       else process.env.TZ = originalTz;
     },
   };
-  const iso = "2026-07-15T12:00:00.000Z";
+  const winterIso = "2026-01-15T12:00:00.000Z";
+  const summerIso = "2026-07-15T12:00:00.000Z";
   process.env.TZ = "UTC";
-  const inUtc = formatInboundReceivedAt(iso, "en-US");
+  const inUtc = formatInboundReceivedAt(summerIso, "en-US");
   process.env.TZ = "America/New_York";
-  const inNewYork = formatInboundReceivedAt(iso, "en-US");
+  const inNewYork = formatInboundReceivedAt(summerIso, "en-US");
   expect(inUtc).toContain("12:00");
   expect(inNewYork).toContain("8:00");
   expect(inNewYork).not.toBe(inUtc);
+
+  // DST-overlapping offsets across zones must not reuse a formatter bound to the prior IANA zone.
+  process.env.TZ = "Europe/Warsaw";
+  expect(formatInboundReceivedAt(winterIso, "en-US")).toContain("1:00 PM");
+  process.env.TZ = "Europe/London";
+  expect(formatInboundReceivedAt(summerIso, "en-US")).toContain("1:00 PM");
+
+  process.env.TZ = "Europe/Warsaw";
+  expect(formatInboundReceivedAt(summerIso, "en-US")).toContain("2:00 PM");
+  process.env.TZ = "Africa/Johannesburg";
+  expect(formatInboundReceivedAt(winterIso, "en-US")).toContain("2:00 PM");
+
   expect(formatInboundReceivedAt(null, "en-US")).toBeNull();
   expect(formatInboundReceivedAt("not-a-date", "en-US")).toBe("not-a-date");
 });

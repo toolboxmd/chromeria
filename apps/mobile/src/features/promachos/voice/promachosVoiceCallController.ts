@@ -55,8 +55,6 @@ export interface PromachosVoiceCallSnapshot {
   readonly deferredSettingsNotice: string | null;
   readonly muted: boolean;
   readonly aecEnabled: boolean | null;
-  readonly inputLevel: number;
-  readonly outputLevel: number;
   readonly startedAtMs: number | null;
   readonly errorBanner: PromachosVoiceErrorBanner | null;
 }
@@ -135,8 +133,6 @@ function createInitialSnapshot(): PromachosVoiceCallSnapshot {
     deferredSettingsNotice: null,
     muted: false,
     aecEnabled: null,
-    inputLevel: 0,
-    outputLevel: 0,
     startedAtMs: null,
     errorBanner: null,
   };
@@ -361,8 +357,6 @@ export class PromachosVoiceCallController {
       activeServerLanguage: null,
       muted: false,
       aecEnabled: null,
-      inputLevel: 0,
-      outputLevel: 0,
       startedAtMs: null,
       errorBanner: null,
     });
@@ -641,10 +635,7 @@ export class PromachosVoiceCallController {
     if (nextMuted) {
       this.setLevels({ inputLevel: 0, outputLevel: this.levels.outputLevel });
     }
-    this.setSnapshot({
-      muted: nextMuted,
-      ...(nextMuted ? { inputLevel: 0 } : {}),
-    });
+    this.setSnapshot({ muted: nextMuted });
     this.deps.getNativeModule()?.setMuted(nextMuted);
     this.sendControlFrame({ type: "mute", muted: nextMuted });
   }
@@ -1159,8 +1150,6 @@ export class PromachosVoiceCallController {
           ? this.snapshot.deferredSettingsNotice
           : null,
       muted: false,
-      inputLevel: 0,
-      outputLevel: 0,
       startedAtMs: null,
       errorBanner: nextErrorBanner,
     });
