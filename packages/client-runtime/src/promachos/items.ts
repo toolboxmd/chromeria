@@ -334,20 +334,21 @@ export function formatInboundReceivedAt(receivedAt: string | null, locale: strin
   if (receivedAt === null) return null;
   const parsedMs = Date.parse(receivedAt);
   if (Number.isNaN(parsedMs)) return receivedAt;
-  // Key by local offset at the timestamp so mid-session timezone switches never serve a stale formatter.
-  // oxlint-disable-next-line effecttsgo/global-date -- device local timezone offset outside any Effect
-  const offset = new Date(parsedMs).getTimezoneOffset();
-  const key = `${locale}\0${offset}`;
-  let formatter = inboundDateFormatCache.get(key);
+  // Format local wall-clock time through a UTC formatter keyed by locale alone so mid-session
+  // timezone switches never hit a formatter bound to a previous IANA zone.
+  let formatter = inboundDateFormatCache.get(locale);
   if (formatter === undefined) {
     if (inboundDateFormatCache.size >= 32) inboundDateFormatCache.clear();
     formatter = new Intl.DateTimeFormat(locale, {
       dateStyle: "medium",
       timeStyle: "short",
+      timeZone: "UTC",
     });
-    inboundDateFormatCache.set(key, formatter);
+    inboundDateFormatCache.set(locale, formatter);
   }
-  return formatter.format(parsedMs);
+  // oxlint-disable-next-line effecttsgo/global-date -- device local timezone offset outside any Effect
+  const wallClockUtcMs = parsedMs - new Date(parsedMs).getTimezoneOffset() * 60_000;
+  return formatter.format(wallClockUtcMs);
 }
 
 export function inboundMessageDisplay(

@@ -26,8 +26,6 @@ const { mocks } = vi.hoisted(() => ({
       deferredSettingsNotice: null,
       muted: false,
       aecEnabled: true,
-      inputLevel: 0.2,
-      outputLevel: 0,
       startedAtMs: 1_000,
       errorBanner: null,
     } as PromachosVoiceCallSnapshot,
@@ -249,8 +247,8 @@ vi.mock("../../../state/use-atom-command", () => ({
 vi.mock("./promachosVoiceClient", () => ({
   fetchPromachosVoiceCallTranscript: (...args: unknown[]) => mocks.fetchTranscript(...args),
   usePromachosVoiceLevels: () => ({
-    inputLevel: mocks.snapshot.inputLevel,
-    outputLevel: mocks.snapshot.outputLevel,
+    inputLevel: 0.2,
+    outputLevel: 0,
   }),
   usePromachosVoiceCall: () => ({
     snapshot: mocks.snapshot,
@@ -289,8 +287,6 @@ describe("PromachosVoiceCallOverlay", () => {
       deferredSettingsNotice: null,
       muted: false,
       aecEnabled: true,
-      inputLevel: 0.2,
-      outputLevel: 0,
       startedAtMs: 1_000,
       errorBanner: null,
     };

@@ -50,7 +50,7 @@ export function base64ToUint8Array(base64: string): Uint8Array {
       remaining >= 3 ? (BASE64_LOOKUP[cleaned.charCodeAt(fullGroupsEnd + 2) & 127] ?? 0) : 0;
     const triple = (a << 18) | (b << 12) | (c << 6);
     bytes[outIndex++] = (triple >> 16) & 0xff;
-    if (remaining >= 3 && outIndex < outputLength) {
+    if (remaining >= 3) {
       bytes[outIndex++] = (triple >> 8) & 0xff;
     }
   }

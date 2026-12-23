@@ -60,8 +60,6 @@ export interface PromachosVoiceCallSnapshot {
   readonly startedAt: string | null;
   readonly muted: boolean;
   readonly expanded: boolean;
-  readonly micLevel: number;
-  readonly assistantLevel: number;
   readonly notice: PromachosVoiceCallNotice | null;
   readonly error: PromachosVoiceCallErrorState | null;
 }
@@ -125,8 +123,6 @@ const IDLE_SNAPSHOT: PromachosVoiceCallSnapshot = {
   startedAt: null,
   muted: false,
   expanded: false,
-  micLevel: 0,
-  assistantLevel: 0,
   notice: null,
   error: null,
 };
@@ -400,8 +396,6 @@ export class PromachosVoiceController {
       startedAt: null,
       muted: false,
       expanded: false,
-      micLevel: 0,
-      assistantLevel: 0,
       notice: null,
       error: null,
     });
@@ -733,7 +727,7 @@ export class PromachosVoiceController {
     if (nextMuted) {
       this.setLevels({ micLevel: 0, assistantLevel: this.levels.assistantLevel });
     }
-    this.emit({ muted: nextMuted, ...(nextMuted ? { micLevel: 0 } : {}) });
+    this.emit({ muted: nextMuted });
   }
 
   updateSettings(patch: {
