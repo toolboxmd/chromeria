@@ -848,6 +848,7 @@ const textCaptchaAt = (top: number) =>
 it.effect.each([
   "checkbox-direct",
   "checkbox-then-grid",
+  "covered-checkbox-falls-back-to-solver",
   "open-grid-first-pass",
   "failed-step-feedback",
   "failed-act-then-unseen",
@@ -927,6 +928,14 @@ it.effect.each([
                     },
               );
             }
+            if (scenario === "covered-checkbox-falls-back-to-solver") {
+              return Effect.succeed({
+                present: true,
+                kind: "click",
+                locator: "#dismiss-cookie-banner",
+                steps: [{ locator: "aria-ref=t3-abc-1-f1e5" }],
+              });
+            }
             if (scenario === "checkbox-then-grid" || scenario === "open-grid-first-pass") {
               return Effect.succeed({
                 present: true,
@@ -992,6 +1001,7 @@ it.effect.each([
       let swapped = false;
       let spinningReads = 0;
       let scrolledToCaptcha = false;
+      let bannerDismissed = false;
       const operations: Array<string> = [];
       const reads: number[] = [];
       let statusCalls = 0;
@@ -1061,6 +1071,24 @@ it.effect.each([
                 });
                 return;
               }
+              if (scenario === "covered-checkbox-falls-back-to-solver") {
+                if (clickInput.locator === "#dismiss-cookie-banner") {
+                  bannerDismissed = true;
+                } else if (!bannerDismissed) {
+                  yield* broker.respond({
+                    clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+                    connectionId: event.connectionId,
+                    requestId: request.requestId,
+                    ok: false,
+                    error: {
+                      _tag: "PreviewAutomationTimeoutError",
+                      message: "Playwright last saw: element intercepts pointer events.",
+                      detail: { reason: "Playwright last saw: element intercepts pointer events." },
+                    },
+                  });
+                  return;
+                }
+              }
               if (
                 (scenario === "failed-step-feedback" || scenario === "failed-act-then-unseen") &&
                 clickInput.locator === "#stale"
@@ -1086,43 +1114,47 @@ it.effect.each([
                 ? landedClicks === 0
                   ? UNCHECKED_RECAPTCHA
                   : CHECKED_RECAPTCHA
-                : scenario === "checkbox-then-grid"
-                  ? landedClicks === 0
+                : scenario === "covered-checkbox-falls-back-to-solver"
+                  ? landedClicks < 2
                     ? UNCHECKED_RECAPTCHA
-                    : landedClicks === 1
-                      ? (spinningReads += request.operation === "snapshot" ? 1 : 0) <= 3
-                        ? SPINNING_RECAPTCHA
-                        : OPEN_RECAPTCHA_GRID
-                      : landedClicks < 4
+                    : CHECKED_RECAPTCHA
+                  : scenario === "checkbox-then-grid"
+                    ? landedClicks === 0
+                      ? UNCHECKED_RECAPTCHA
+                      : landedClicks === 1
+                        ? (spinningReads += request.operation === "snapshot" ? 1 : 0) <= 3
+                          ? SPINNING_RECAPTCHA
+                          : OPEN_RECAPTCHA_GRID
+                        : landedClicks < 4
+                          ? OPEN_RECAPTCHA_GRID
+                          : CHECKED_RECAPTCHA
+                    : scenario === "open-grid-first-pass"
+                      ? landedClicks < 3
                         ? OPEN_RECAPTCHA_GRID
                         : CHECKED_RECAPTCHA
-                  : scenario === "open-grid-first-pass"
-                    ? landedClicks < 3
-                      ? OPEN_RECAPTCHA_GRID
-                      : CHECKED_RECAPTCHA
-                    : scenario === "stale-ref-remap"
-                      ? landedClicks < 3
-                        ? gridInGeneration(generation)
-                        : CHECKED_RECAPTCHA
-                      : scenario === "checkbox-guard"
-                        ? landedClicks < 1
+                      : scenario === "stale-ref-remap"
+                        ? landedClicks < 3
                           ? gridInGeneration(generation)
                           : CHECKED_RECAPTCHA
-                        : scenario === "text-captcha-below-fold"
-                          ? textCaptchaAt(scrolledToCaptcha ? 300 : 1475).slice(
-                              0,
-                              // The host's cap on every tree but a full one.
-                              (request.input as { readonly fullTree?: boolean }).fullTree
-                                ? undefined
-                                : 20_000,
-                            )
-                          : scenario === "text-captcha-quoted-label"
-                            ? [
-                                '- textbox "Hidden captcha" [ref=t3-abc-1-e1] [box=0,0,0,0]',
-                                `- 'textbox "Captcha: Enter characters" [ref=t3-abc-1-e7] [box=40,${scrolledToCaptcha ? 300 : 1475},300,32]'`,
-                                `- button "Continue" [ref=t3-abc-1-e8] [box=40,${scrolledToCaptcha ? 350 : 1525},120,32]`,
-                              ].join("\n")
-                            : '- img "captcha"';
+                        : scenario === "checkbox-guard"
+                          ? landedClicks < 1
+                            ? gridInGeneration(generation)
+                            : CHECKED_RECAPTCHA
+                          : scenario === "text-captcha-below-fold"
+                            ? textCaptchaAt(scrolledToCaptcha ? 300 : 1475).slice(
+                                0,
+                                // The host's cap on every tree but a full one.
+                                (request.input as { readonly fullTree?: boolean }).fullTree
+                                  ? undefined
+                                  : 20_000,
+                              )
+                            : scenario === "text-captcha-quoted-label"
+                              ? [
+                                  '- textbox "Hidden captcha" [ref=t3-abc-1-e1] [box=0,0,0,0]',
+                                  `- 'textbox "Captcha: Enter characters" [ref=t3-abc-1-e7] [box=40,${scrolledToCaptcha ? 300 : 1475},300,32]'`,
+                                  `- button "Continue" [ref=t3-abc-1-e8] [box=40,${scrolledToCaptcha ? 350 : 1525},120,32]`,
+                                ].join("\n")
+                              : '- img "captcha"';
             yield* broker.respond({
               clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
               connectionId: event.connectionId,
@@ -1150,6 +1182,17 @@ it.effect.each([
         expect(snapshots).toBe(0);
         expect(treeReads).toBe(2);
         expect(clicks).toEqual([{ locator: "aria-ref=t3-abc-1-f1e5", timeoutMs: 3_000 }]);
+      } else if (scenario === "covered-checkbox-falls-back-to-solver") {
+        // A failed direct checkbox click tries once, then hands the failure to the solver.
+        expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
+        expect(solverCalls).toBe(1);
+        expect(solverInputs[0]?.previousFailure).toContain("intercepts pointer events");
+        expect(snapshots).toBe(1);
+        expect(clicks.map((c) => c.locator)).toEqual([
+          "aria-ref=t3-abc-1-f1e5",
+          "#dismiss-cookie-banner",
+          "aria-ref=t3-abc-1-f1e5",
+        ]);
       } else if (scenario === "checkbox-then-grid") {
         expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
         // reads[0] is pass-1 tree inspection; settle reads[1] and reads[2] are separated by the settle interval.

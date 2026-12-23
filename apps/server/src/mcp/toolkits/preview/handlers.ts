@@ -767,6 +767,7 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
   });
   let actionFailure: string | undefined;
   let acted = false;
+  let triedDirectCheckbox = false;
   let needsConfirm = false;
   let sawUncheckedCaptchaCheckbox = false;
   let solvedKind: CaptchaWidgetKind | undefined;
@@ -883,11 +884,13 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     const preChallengeOpen = hasOpenCaptchaChallenge(preTree);
     if (
       !acted &&
+      !triedDirectCheckbox &&
       preCheckbox !== null &&
       !preCheckbox.checked &&
       preCheckbox.ref !== undefined &&
       !preChallengeOpen
     ) {
+      triedDirectCheckbox = true;
       plan = [{ operation: "click", input: { locator: `aria-ref=${preCheckbox.ref}` } }];
       answerKind = "click";
       checkboxClick = true;
@@ -913,11 +916,13 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
       const challengeOpen = hasOpenCaptchaChallenge(page.tree);
       if (
         !acted &&
+        !triedDirectCheckbox &&
         checkbox !== null &&
         !checkbox.checked &&
         checkbox.ref !== undefined &&
         !challengeOpen
       ) {
+        triedDirectCheckbox = true;
         plan = [{ operation: "click", input: { locator: `aria-ref=${checkbox.ref}` } }];
         answerKind = "click";
         checkboxClick = true;
@@ -975,7 +980,14 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     if (knownTree !== undefined) {
       yield* scrollTextCaptcha(knownTree);
     }
-    const finalPage = yield* snapshotPage();
+    let finalPage = yield* snapshotPage();
+    if (
+      finalPage !== null &&
+      knownTree === undefined &&
+      (yield* scrollTextCaptcha(finalPage.tree))
+    ) {
+      finalPage = yield* snapshotPage();
+    }
     if (finalPage !== null) {
       if (isCheckboxSolved(finalPage.tree)) {
         return solveCaptchaOutcome(true, false, solvedKind, undefined);
