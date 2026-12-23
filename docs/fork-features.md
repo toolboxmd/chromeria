@@ -4127,18 +4127,29 @@ sources and reasons.
 ```json
 {
   "id": "preview-tab-settlement",
-  "purpose": "Close a settled thread's unwatched agent tabs through the existing browser cleanup path, preserving human tabs. Drop when upstream closes equivalent tabs on thread settlement.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/601"],
+  "purpose": "Close a settled thread's reclaimable agent tabs through the existing browser cleanup path, preserving human, watched, site-held, and active working tabs; keep resumable delegated child tabs alive across turn pauses until parent settlement, 30-minute idle, or 32-tab capacity eviction. Drop when upstream closes equivalent tabs on thread settlement while preserving resumable delegate retention.",
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/601",
+    "https://github.com/toolboxmd/chromeria/issues/1506"
+  ],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/main...agent/601-close-tabs-on-settle"],
   "newFiles": ["apps/server/src/preview/BrowserSettlement.testkit.ts"],
   "upstreamFiles": [],
   "sharedFiles": [
     "apps/server/src/preview/ServerBrowser.ts",
     "apps/server/src/preview/ServerBrowser.test.ts",
+    "apps/server/src/preview/ServerBrowser.fork.test.ts",
     "apps/server/src/preview/CredentialLogin.integration.test.ts",
+    "docs/user/browser.md",
     "docs/map.md"
   ],
-  "keywords": ["thread.settled", "preview-tab-settlement"]
+  "keywords": [
+    "thread.settled",
+    "thread.unsettled",
+    "delegateSettledAt",
+    "isReclaimableAgentTab",
+    "preview-tab-settlement"
+  ]
 }
 ```
 

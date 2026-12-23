@@ -37,7 +37,7 @@ flowchart TD
     %% PBI: #1377 #1362 #460 PR #470 PR #527 #572 PR #585 PR #603 #614 #627
     T3C --> PBI
     BST["Settled thread browser cleanup"]
-    %% BST: #601
+    %% BST: #601 #1506
     PBI --> BST
     PWS["Replayable page subscriptions"]
     %% PWS: #622

@@ -39,7 +39,13 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { SiteHolds } from "./SiteHold.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
 import { grantPreviewPermissions, type ChromeIdentity } from "./ServerBrowserContexts.ts";
-import { settlementLayer, settleThread } from "./BrowserSettlement.testkit.ts";
+import {
+  resetSettlementTestkit,
+  setThreadShell,
+  settlementLayer,
+  settleThread,
+  unsettleThread,
+} from "./BrowserSettlement.testkit.ts";
 import * as PreviewBrowser from "./PreviewBrowser.ts";
 
 const fakeContextsLayer = Layer.succeed(ServerBrowser.ServerBrowserContextsProvider, {
@@ -644,6 +650,7 @@ const stallViewer = (viewer: ServerBrowser.ServerBrowserViewer) => {
 };
 
 beforeEach(() => {
+  resetSettlementTestkit();
   contexts.length = 0;
   encoderPageOverride = undefined;
   realContextOverride = undefined;
@@ -3703,4 +3710,415 @@ it.effect("PreviewManager tracks active event subscribers across subscribeEvents
       expect(yield* manager.hasEventSubscribers!).toBe(false);
     }),
   ).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "resumable local delegated child keeps preview tabs across auto-settle while parent is active",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* Broker.PreviewAutomationBroker;
+        const manager = yield* Manager.PreviewManager;
+        yield* ServerBrowser.ServerBrowser;
+        yield* Effect.yieldNow;
+        const parentId = ThreadId.make("delegate-local-parent");
+        const childId = ThreadId.make("delegate-local-child");
+        const sentinelId = ThreadId.make("delegate-local-sentinel");
+        setThreadShell(parentId, { title: "Parent task" });
+        setThreadShell(childId, {
+          title: "Child browser task",
+          creationSource: "mcp",
+          lineage: {
+            parentThreadId: parentId,
+            rootThreadId: parentId,
+            relationshipToParent: "subagent",
+          },
+        });
+        setThreadShell(sentinelId, { title: "Sentinel" });
+        const scopeFor = (threadId: ThreadId) => ({
+          ...scope,
+          thread: { ...testThread, threadId, providerSessionId: `session-${threadId}` },
+        });
+        const parentScope = scopeFor(parentId);
+        const childScope = scopeFor(childId);
+        const sentinelScope = scopeFor(sentinelId);
+        const openTab = (targetScope: typeof scope) =>
+          broker.invoke<PreviewAutomationStatus>({
+            scope: targetScope,
+            operation: "open",
+            input: { reuseExistingTab: false, show: false },
+          });
+        const tab1 = yield* openTab(childScope);
+        const tab2 = yield* openTab(childScope);
+        const sentinelTab = yield* openTab(sentinelScope);
+        const events = yield* manager.subscribeEvents;
+        yield* settleThread(childId);
+        // Settling an unrelated top-level thread proves the stream processed childId's settlement first.
+        yield* settleThread(sentinelId);
+        let event = yield* PubSub.take(events);
+        while (event.type !== "closed" || event.tabId !== sentinelTab.tabId)
+          event = yield* PubSub.take(events);
+        expect(
+          (yield* manager.list({ threadId: childId })).sessions.map((s) => s.tabId).toSorted(),
+        ).toEqual([tab1.tabId!, tab2.tabId!].toSorted());
+
+        // Resumed child run (thread.unsettled) keeps using tab1.
+        yield* unsettleThread(childId);
+        expect(
+          yield* broker.invoke({
+            scope: childScope,
+            tabId: PreviewTabId.make(tab1.tabId!),
+            operation: "evaluate",
+            input: { expression: "1" },
+          }),
+        ).toMatchObject({ value: "evaluated" });
+
+        // Settle child again, then parent takes over tab2 via preview_open({ tabId }).
+        yield* settleThread(childId);
+        const taken = yield* broker.invoke<PreviewAutomationStatus>({
+          scope: parentScope,
+          tabId: PreviewTabId.make(tab2.tabId!),
+          operation: "open",
+          input: { open: false },
+        });
+        expect(taken.tabId).toBe(tab2.tabId);
+        expect((yield* manager.list({ threadId: parentId })).sessions.map((s) => s.tabId)).toEqual([
+          tab2.tabId,
+        ]);
+        expect((yield* manager.list({ threadId: childId })).sessions.map((s) => s.tabId)).toEqual([
+          tab1.tabId,
+        ]);
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
+it.effect("remote-linked delegate keeps preview tabs alive across auto-settle", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const broker = yield* Broker.PreviewAutomationBroker;
+      const manager = yield* Manager.PreviewManager;
+      yield* ServerBrowser.ServerBrowser;
+      yield* Effect.yieldNow;
+      const remoteChildId = ThreadId.make("delegate-remote-child");
+      const sentinelId = ThreadId.make("delegate-remote-sentinel");
+      setThreadShell(remoteChildId, {
+        title: "Remote child",
+        creationSource: "mcp",
+        lineage: {
+          parentThreadId: null,
+          rootThreadId: remoteChildId,
+          relationshipToParent: null,
+        },
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("remote-parent-env"),
+          threadId: ThreadId.make("remote-parent-thread"),
+          title: "Remote parent",
+        },
+      });
+      setThreadShell(sentinelId, { title: "Sentinel" });
+      const remoteScope = {
+        ...scope,
+        thread: { ...testThread, threadId: remoteChildId, providerSessionId: "remote-child" },
+      };
+      const sentinelScope = {
+        ...scope,
+        thread: { ...testThread, threadId: sentinelId, providerSessionId: "remote-sentinel" },
+      };
+      const remoteTab = yield* broker.invoke<PreviewAutomationStatus>({
+        scope: remoteScope,
+        operation: "open",
+        input: { reuseExistingTab: false, show: false },
+      });
+      const sentinelTab = yield* broker.invoke<PreviewAutomationStatus>({
+        scope: sentinelScope,
+        operation: "open",
+        input: { reuseExistingTab: false, show: false },
+      });
+      const events = yield* manager.subscribeEvents;
+      yield* settleThread(remoteChildId);
+      yield* settleThread(sentinelId);
+      let event = yield* PubSub.take(events);
+      while (event.type !== "closed" || event.tabId !== sentinelTab.tabId)
+        event = yield* PubSub.take(events);
+      expect(
+        (yield* manager.list({ threadId: remoteChildId })).sessions.map((s) => s.tabId),
+      ).toEqual([remoteTab.tabId]);
+      yield* unsettleThread(remoteChildId);
+      expect(
+        yield* broker.invoke({
+          scope: remoteScope,
+          tabId: PreviewTabId.make(remoteTab.tabId!),
+          operation: "evaluate",
+          input: { expression: "1" },
+        }),
+      ).toMatchObject({ value: "evaluated" });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "settling parent cascades to settled descendants while sparing running children until they settle",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* Broker.PreviewAutomationBroker;
+        const manager = yield* Manager.PreviewManager;
+        yield* ServerBrowser.ServerBrowser;
+        yield* Effect.yieldNow;
+        const parentId = ThreadId.make("cascade-parent");
+        const settledChildId = ThreadId.make("cascade-settled-child");
+        const runningChildId = ThreadId.make("cascade-running-child");
+        setThreadShell(parentId, { title: "Parent" });
+        setThreadShell(settledChildId, {
+          title: "Settled child",
+          creationSource: "mcp",
+          lineage: {
+            parentThreadId: parentId,
+            rootThreadId: parentId,
+            relationshipToParent: "subagent",
+          },
+        });
+        setThreadShell(runningChildId, {
+          title: "Running child",
+          creationSource: "mcp",
+          lineage: {
+            parentThreadId: parentId,
+            rootThreadId: parentId,
+            relationshipToParent: "subagent",
+          },
+        });
+        const openFor = (threadId: ThreadId) =>
+          broker.invoke<PreviewAutomationStatus>({
+            scope: {
+              ...scope,
+              thread: { ...testThread, threadId, providerSessionId: `session-${threadId}` },
+            },
+            operation: "open",
+            input: { reuseExistingTab: false, show: false },
+          });
+        const settledChildTab = yield* openFor(settledChildId);
+        const runningChildTab = yield* openFor(runningChildId);
+        const events = yield* manager.subscribeEvents;
+
+        // First child settles while parent is active -> stays open.
+        yield* settleThread(settledChildId);
+        // Parent settles -> cascades to settledChildTab, spares runningChildTab.
+        yield* settleThread(parentId);
+        let event = yield* PubSub.take(events);
+        while (event.type !== "closed" || event.tabId !== settledChildTab.tabId)
+          event = yield* PubSub.take(events);
+        yield* Effect.yieldNow;
+        expect((yield* manager.list({ threadId: settledChildId })).sessions).toEqual([]);
+        expect(
+          (yield* manager.list({ threadId: runningChildId })).sessions.map((s) => s.tabId),
+        ).toEqual([runningChildTab.tabId]);
+
+        // Running child now settles -> parent is already settled, so its tab closes immediately.
+        yield* settleThread(runningChildId);
+        event = yield* PubSub.take(events);
+        while (event.type !== "closed" || event.tabId !== runningChildTab.tabId)
+          event = yield* PubSub.take(events);
+        yield* Effect.yieldNow;
+        expect((yield* manager.list({ threadId: runningChildId })).sessions).toEqual([]);
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "provider-native subagent closes reclaimable tabs on settlement even when parent is active",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const browser = yield* ServerBrowser.ServerBrowser;
+        const broker = yield* Broker.PreviewAutomationBroker;
+        const manager = yield* Manager.PreviewManager;
+        yield* Effect.yieldNow;
+        const parentId = ThreadId.make("provider-subagent-parent");
+        const childId = ThreadId.make("provider-subagent-child");
+        setThreadShell(parentId, { title: "Active parent" });
+        setThreadShell(childId, {
+          title: "Provider subagent",
+          creationSource: "provider",
+          lineage: {
+            parentThreadId: parentId,
+            rootThreadId: parentId,
+            relationshipToParent: "subagent",
+          },
+        });
+        const childScope = {
+          ...scope,
+          thread: { ...testThread, threadId: childId, providerSessionId: "provider-child" },
+        };
+        const reclaimable = yield* broker.invoke<PreviewAutomationStatus>({
+          scope: childScope,
+          operation: "open",
+          input: { reuseExistingTab: false, show: false },
+        });
+        const watched = yield* broker.invoke<PreviewAutomationStatus>({
+          scope: childScope,
+          operation: "open",
+          input: { reuseExistingTab: false, show: false },
+        });
+        yield* browser.attachViewer({
+          threadId: childId,
+          tabId: watched.tabId!,
+          canOperate: false,
+          maxWidth: 1280,
+          maxHeight: 800,
+          quality: 70,
+        });
+        const events = yield* manager.subscribeEvents;
+        yield* settleThread(childId);
+        let event = yield* PubSub.take(events);
+        while (event.type !== "closed" || event.tabId !== reclaimable.tabId)
+          event = yield* PubSub.take(events);
+        yield* Effect.yieldNow;
+        expect((yield* manager.list({ threadId: childId })).sessions.map((s) => s.tabId)).toEqual([
+          watched.tabId,
+        ]);
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "full server evicts idle tabs before settled delegate tabs and spares active or working tabs",
+  () => {
+    const now = vi.spyOn(Date, "now");
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* Broker.PreviewAutomationBroker;
+        const manager = yield* Manager.PreviewManager;
+        yield* ServerBrowser.ServerBrowser;
+        yield* Effect.yieldNow;
+        const parentId = ThreadId.make("lru-parent");
+        setThreadShell(parentId, { title: "LRU parent" });
+        const delegateIds = Array.from({ length: 4 }, (_, index) => {
+          const id = ThreadId.make(`lru-delegate-${index}`);
+          setThreadShell(id, {
+            title: `LRU delegate ${index}`,
+            creationSource: "mcp",
+            lineage: {
+              parentThreadId: parentId,
+              rootThreadId: parentId,
+              relationshipToParent: "subagent",
+            },
+          });
+          return id;
+        });
+        const openFor = (threadId: ThreadId, agentName: string) =>
+          broker.invoke<PreviewAutomationStatus>({
+            scope: {
+              ...scope,
+              thread: { ...testThread, threadId, providerSessionId: agentName },
+            },
+            operation: "open",
+            input: { reuseExistingTab: false, show: false },
+          });
+        const opened: Array<string> = [];
+        const releases = yield* Queue.unbounded<string>();
+        const minute = 60 * 1000;
+        const idleThreadId = ThreadId.make("lru-idle-thread");
+        setThreadShell(idleThreadId, { title: "Idle thread" });
+        // Tab 0 is >= 30m idle (Tier 1); delegates 1 and 2 settle (Tier 2); delegates 0 and 3 stay active.
+        for (let index = 0; index < 32; index++) {
+          const group = Math.floor(index / 8);
+          const threadId = index === 0 ? idleThreadId : delegateIds[group]!;
+          const agentName = index === 0 ? "lru-idle-agent" : `lru-agent-${group}`;
+          const timestamp =
+            index === 0 ? 0 : group === 1 ? 20 * minute : group === 2 ? 25 * minute : 28 * minute;
+          now.mockReturnValue(timestamp);
+          const { tabId } = yield* openFor(threadId, agentName);
+          opened.push(tabId!);
+          contexts.at(-1)!.page.on("close", () => Queue.offerUnsafe(releases, tabId!));
+        }
+
+        // Settle delegates 1 and 2 while parent stays active (their tabs stay open with delegateSettledAt).
+        now.mockReturnValue(29 * minute);
+        yield* settleThread(delegateIds[1]!);
+        yield* settleThread(delegateIds[2]!);
+        // Settle an unrelated sentinel to guarantee both delegate settlements have been processed.
+        const sentinelId = ThreadId.make("lru-sentinel");
+        setThreadShell(sentinelId, { title: "Sentinel" });
+        const events = yield* manager.subscribeEvents;
+        yield* settleThread(sentinelId);
+        // Advance to 31m: only tab 0 is >= 30m idle (Tier 1); delegates 1 and 2 are Tier 2.
+        now.mockReturnValue(31 * minute);
+
+        // 1st open evicts Tier 1 (>= 30m idle): opened[0].
+        expect((yield* openFor(ThreadId.make("lru-new-1"), "lru-new-1")).tabId).toBeDefined();
+        expect(yield* Queue.take(releases), "evicts >= 30m idle tab first").toBe(opened[0]);
+
+        // 2nd open evicts Tier 2 (oldest usedAt among delegateSettledAt tabs): opened[8].
+        expect((yield* openFor(ThreadId.make("lru-new-2"), "lru-new-2")).tabId).toBeDefined();
+        expect(yield* Queue.take(releases), "evicts oldest settled delegate tab next").toBe(
+          opened[8],
+        );
+
+        // Unsettle delegates 1 and 2 -> clears delegateSettledAt, so no tabs remain evictable.
+        yield* unsettleThread(delegateIds[1]!);
+        yield* unsettleThread(delegateIds[2]!);
+        yield* Effect.yieldNow;
+        // Confirm an in-flight working tab on a top-level thread is spared by settlement.
+        const busyId = ThreadId.make("lru-busy");
+        setThreadShell(busyId, { title: "Busy" });
+        const busyScope = {
+          ...scope,
+          thread: { ...testThread, threadId: busyId, providerSessionId: "lru-busy" },
+        };
+        // Server is full (32 tabs) with no evictable tabs -> fails with tabLimit.
+        expect(yield* openFor(busyId, "lru-busy").pipe(Effect.flip)).toMatchObject({
+          reason: "tabLimit",
+        });
+        // Close one active tab so busyId can open a tab and test working > 0 protection.
+        yield* broker.invoke({
+          scope: {
+            ...scope,
+            thread: { ...testThread, threadId: delegateIds[3]!, providerSessionId: "lru-agent-3" },
+          },
+          tabId: PreviewTabId.make(opened[31]!),
+          operation: "close",
+          input: {},
+        });
+        const busyTab = yield* openFor(busyId, "lru-busy");
+        const workGate = Promise.withResolvers<void>();
+        const workStarted = Promise.withResolvers<void>();
+        const busyPage = contexts.at(-1)!.page;
+        busyPage.goto.mockImplementationOnce(async () => {
+          workStarted.resolve();
+          await workGate.promise;
+        });
+        const navFiber = yield* broker
+          .invoke({
+            scope: busyScope,
+            tabId: PreviewTabId.make(busyTab.tabId!),
+            operation: "navigate",
+            input: { url: "https://example.test/busy" },
+          })
+          .pipe(Effect.forkScoped);
+        yield* Effect.promise(() => workStarted.promise);
+        // Settle busyId while working > 0 -> must spare busyTab!
+        yield* settleThread(busyId);
+        // Close a sentinel tab via settlement to drain the event stream.
+        yield* broker.invoke({
+          scope: {
+            ...scope,
+            thread: { ...testThread, threadId: delegateIds[3]!, providerSessionId: "lru-agent-3" },
+          },
+          tabId: PreviewTabId.make(opened[30]!),
+          operation: "close",
+          input: {},
+        });
+        const sentinelTab = yield* openFor(sentinelId, "lru-sentinel");
+        yield* settleThread(sentinelId);
+        let event = yield* PubSub.take(events);
+        while (event.type !== "closed" || event.tabId !== sentinelTab.tabId)
+          event = yield* PubSub.take(events);
+        expect((yield* manager.list({ threadId: busyId })).sessions.map((s) => s.tabId)).toEqual([
+          busyTab.tabId,
+        ]);
+        workGate.resolve();
+        yield* Fiber.join(navFiber);
+      }),
+    ).pipe(Effect.provide(layer), Effect.ensuring(Effect.sync(() => now.mockRestore())));
+  },
 );
