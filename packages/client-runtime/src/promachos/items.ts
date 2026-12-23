@@ -328,6 +328,28 @@ export function promachosStartsTimeGroup(lastAtMs: number, atMs: number): boolea
   return new Date(lastAtMs).toDateString() !== new Date(atMs).toDateString();
 }
 
+const inboundDateFormatCache = new Map<string, Intl.DateTimeFormat>();
+
+export function formatInboundReceivedAt(receivedAt: string | null, locale: string): string | null {
+  if (receivedAt === null) return null;
+  const parsedMs = Date.parse(receivedAt);
+  if (Number.isNaN(parsedMs)) return receivedAt;
+  // Key by local offset at the timestamp so mid-session timezone switches never serve a stale formatter.
+  // oxlint-disable-next-line effecttsgo/global-date -- device local timezone offset outside any Effect
+  const offset = new Date(parsedMs).getTimezoneOffset();
+  const key = `${locale}\0${offset}`;
+  let formatter = inboundDateFormatCache.get(key);
+  if (formatter === undefined) {
+    if (inboundDateFormatCache.size >= 32) inboundDateFormatCache.clear();
+    formatter = new Intl.DateTimeFormat(locale, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    });
+    inboundDateFormatCache.set(key, formatter);
+  }
+  return formatter.format(parsedMs);
+}
+
 export function inboundMessageDisplay(
   message: InboundMessage,
   labels?: { mail: string; status: string },

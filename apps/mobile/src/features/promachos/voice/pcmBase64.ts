@@ -23,19 +23,15 @@ const BASE64_LOOKUP = (() => {
 
 export function base64ToUint8Array(base64: string): Uint8Array {
   const cleaned = WHITESPACE_RE.test(base64) ? base64.replace(WHITESPACE_GLOBAL_RE, "") : base64;
-  const len = cleaned.length;
-  if (len === 0) return new Uint8Array(0);
-  const padding =
-    len >= 2 && cleaned.charCodeAt(len - 1) === EQUALS_CODE
-      ? cleaned.charCodeAt(len - 2) === EQUALS_CODE
-        ? 2
-        : 1
-      : 0;
-  const outputLength = ((len * 3) >> 2) - padding;
+  let dataLen = cleaned.length;
+  while (dataLen > 0 && cleaned.charCodeAt(dataLen - 1) === EQUALS_CODE) {
+    dataLen -= 1;
+  }
+  const outputLength = (dataLen * 3) >> 2;
   if (outputLength <= 0) return new Uint8Array(0);
   const bytes = new Uint8Array(outputLength);
   let outIndex = 0;
-  const fullGroupsEnd = len - (padding > 0 ? 4 : len & 3);
+  const fullGroupsEnd = dataLen - (dataLen & 3);
   for (let i = 0; i < fullGroupsEnd; i += 4) {
     const triple =
       (BASE64_LOOKUP[cleaned.charCodeAt(i) & 127]! << 18) |
@@ -46,24 +42,17 @@ export function base64ToUint8Array(base64: string): Uint8Array {
     bytes[outIndex++] = (triple >> 8) & 0xff;
     bytes[outIndex++] = triple & 0xff;
   }
-  if (fullGroupsEnd < len) {
+  const remaining = dataLen - fullGroupsEnd;
+  if (remaining >= 2) {
     const a = BASE64_LOOKUP[cleaned.charCodeAt(fullGroupsEnd) & 127] ?? 0;
-    const b =
-      fullGroupsEnd + 1 < len
-        ? (BASE64_LOOKUP[cleaned.charCodeAt(fullGroupsEnd + 1) & 127] ?? 0)
-        : 0;
+    const b = BASE64_LOOKUP[cleaned.charCodeAt(fullGroupsEnd + 1) & 127] ?? 0;
     const c =
-      fullGroupsEnd + 2 < len
-        ? (BASE64_LOOKUP[cleaned.charCodeAt(fullGroupsEnd + 2) & 127] ?? 0)
-        : 0;
-    const d =
-      fullGroupsEnd + 3 < len
-        ? (BASE64_LOOKUP[cleaned.charCodeAt(fullGroupsEnd + 3) & 127] ?? 0)
-        : 0;
-    const triple = (a << 18) | (b << 12) | (c << 6) | d;
-    if (outIndex < outputLength) bytes[outIndex++] = (triple >> 16) & 0xff;
-    if (outIndex < outputLength) bytes[outIndex++] = (triple >> 8) & 0xff;
-    if (outIndex < outputLength) bytes[outIndex++] = triple & 0xff;
+      remaining >= 3 ? (BASE64_LOOKUP[cleaned.charCodeAt(fullGroupsEnd + 2) & 127] ?? 0) : 0;
+    const triple = (a << 18) | (b << 12) | (c << 6);
+    bytes[outIndex++] = (triple >> 16) & 0xff;
+    if (remaining >= 3 && outIndex < outputLength) {
+      bytes[outIndex++] = (triple >> 8) & 0xff;
+    }
   }
   return bytes;
 }

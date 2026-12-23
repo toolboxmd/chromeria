@@ -1,7 +1,7 @@
 import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
 import type { PromachosVoiceSettingsPatch } from "@t3tools/contracts/promachosVoice";
 import { useGT } from "gt-react-native";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { Modal, Pressable, ScrollView, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { scheduleOnRN } from "react-native-worklets";
@@ -19,7 +19,7 @@ import { cn } from "../../../lib/cn";
 import { serverEnvironment } from "../../../state/server";
 import { useEnvironmentScope } from "../../../state/session";
 import { useAtomCommand } from "../../../state/use-atom-command";
-import { usePromachosVoiceCall } from "./promachosVoiceClient";
+import { usePromachosVoiceCall, usePromachosVoiceLevels } from "./promachosVoiceClient";
 import {
   PROMACHOS_VOICE_CHOICES,
   PROMACHOS_VOICE_LANGUAGE_OPTIONS,
@@ -47,8 +47,9 @@ function createExpandPanGesture(onExpand: () => void) {
   });
 }
 
-function LiveCallWaveform(props: { readonly level: number; readonly speaking: boolean }) {
-  const clamped = Math.max(0.08, Math.min(1, props.level));
+function LiveCallWaveform(props: { readonly speaking: boolean }) {
+  const levels = usePromachosVoiceLevels();
+  const clamped = Math.max(0.08, Math.min(1, Math.max(levels.inputLevel, levels.outputLevel)));
   return (
     <View className="flex-row items-center gap-1" accessibilityElementsHidden>
       {WAVE_BARS.map((bar) => {
@@ -93,17 +94,44 @@ function VoiceErrorBanner(props: { readonly message: string; readonly onDismiss:
   );
 }
 
+// Shared 1 Hz clock so island expand area and status bar reuse one interval and stay in sync.
+const secondClockListeners = new Set<() => void>();
+let secondClockNow = Date.now();
+let secondClockInterval: ReturnType<typeof setInterval> | null = null;
+
+function subscribeSecondClock(listener: () => void): () => void {
+  if (secondClockListeners.size === 0) {
+    secondClockNow = Date.now();
+    secondClockInterval = setInterval(() => {
+      secondClockNow = Date.now();
+      for (const notify of secondClockListeners) notify();
+    }, 1_000);
+  }
+  secondClockListeners.add(listener);
+  return () => {
+    secondClockListeners.delete(listener);
+    if (secondClockListeners.size === 0 && secondClockInterval !== null) {
+      clearInterval(secondClockInterval);
+      secondClockInterval = null;
+    }
+  };
+}
+
+function subscribeInactiveClock(): () => void {
+  return () => {};
+}
+
+function getSecondClockNow(): number {
+  return secondClockNow;
+}
+
 function useElapsedSeconds(startedAtMs: number | null, active: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- 1 Hz wall-clock tick for active call duration display
-  useEffect(() => {
-    if (!active || startedAtMs === null) return;
-    const interval = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(interval);
-  }, [active, startedAtMs]);
-
-  if (!active || startedAtMs === null) return 0;
+  const running = active && startedAtMs !== null;
+  const now = useSyncExternalStore(
+    running ? subscribeSecondClock : subscribeInactiveClock,
+    getSecondClockNow,
+  );
+  if (!running) return 0;
   return Math.max(0, Math.floor((Math.max(now, startedAtMs) - startedAtMs) / 1_000));
 }
 
@@ -120,7 +148,6 @@ function VoiceCallIslandExpandArea(props: {
   readonly startedAtMs: number | null;
   readonly active: boolean;
   readonly phaseLabel: string;
-  readonly level: number;
   readonly speaking: boolean;
   readonly onExpand: () => void;
 }) {
@@ -152,7 +179,7 @@ function VoiceCallIslandExpandArea(props: {
         />
       </View>
       <View className="min-w-0 flex-1 items-center justify-center">
-        <LiveCallWaveform level={props.level} speaking={props.speaking} />
+        <LiveCallWaveform speaking={props.speaking} />
       </View>
     </Pressable>
   );
@@ -251,7 +278,6 @@ export function PromachosVoiceCallOverlay() {
   // shared bar inset so scaled Android toolbars and iOS headers stay visible and tappable above.
   const headerClearance = barInset + 12;
 
-  const level = Math.max(snapshot.inputLevel, snapshot.outputLevel);
   const phaseLabel =
     snapshot.phase === "connecting"
       ? gt`Connecting…`
@@ -368,7 +394,7 @@ export function PromachosVoiceCallOverlay() {
                   className="font-mono text-base text-foreground-secondary"
                 />
                 <View className="h-7 items-center justify-center">
-                  <LiveCallWaveform level={level} speaking={snapshot.phase === "speaking"} />
+                  <LiveCallWaveform speaking={snapshot.phase === "speaking"} />
                 </View>
               </View>
 
@@ -554,7 +580,6 @@ export function PromachosVoiceCallOverlay() {
               startedAtMs={snapshot.startedAtMs}
               active={isActive}
               phaseLabel={phaseLabel}
-              level={level}
               speaking={snapshot.phase === "speaking"}
               onExpand={expandToFullscreen}
             />

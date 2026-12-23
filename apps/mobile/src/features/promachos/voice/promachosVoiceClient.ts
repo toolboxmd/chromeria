@@ -167,3 +167,11 @@ const getIsVoiceCallActive = () => promachosVoiceCallController.getSnapshot().ph
 export function useIsPromachosVoiceCallActive(): boolean {
   return useSyncExternalStore(promachosVoiceCallController.subscribe, getIsVoiceCallActive);
 }
+
+/** Isolated 20 Hz meter subscription so only the waveform leaf re-renders during a call. */
+export function usePromachosVoiceLevels() {
+  return useSyncExternalStore(
+    promachosVoiceCallController.subscribeLevels,
+    promachosVoiceCallController.getLevels,
+  );
+}

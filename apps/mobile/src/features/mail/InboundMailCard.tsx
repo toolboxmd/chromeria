@@ -1,4 +1,7 @@
-import { inboundMessageDisplay } from "@t3tools/client-runtime/promachos/items";
+import {
+  formatInboundReceivedAt,
+  inboundMessageDisplay,
+} from "@t3tools/client-runtime/promachos/items";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { InboundMessage } from "@t3tools/contracts/inboundMessage";
 import { useGT } from "gt-react-native";
@@ -11,20 +14,6 @@ import type { FilePreviewSource } from "../../components/ui/FilePreviewModal";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { feedRowClassName, PromachosChatContext } from "../promachos/PromachosBubbles";
 import { AttachmentTile, HeaderRow, MailMark, StatusPill } from "./MailCardParts";
-
-const dateFormatCache = new Map<string, Intl.DateTimeFormat>();
-
-function formatReceivedAt(ms: number, locale: string): string {
-  let formatter = dateFormatCache.get(locale);
-  if (formatter === undefined) {
-    formatter = new Intl.DateTimeFormat(locale, {
-      dateStyle: "medium",
-      timeStyle: "short",
-    });
-    dateFormatCache.set(locale, formatter);
-  }
-  return formatter.format(ms);
-}
 
 /** A received mail recorded on the thread: collapsed to one line by default, expandable to read in full. */
 export function InboundMailCard(props: {
@@ -41,13 +30,7 @@ export function InboundMailCard(props: {
   const statusLabel = gt({ context: "mail status" })`Received`;
   const display = inboundMessageDisplay(props.message, { mail: gt`Mail`, status: statusLabel });
   const hasSubject = envelope.subject.trim() !== "";
-  const parsedMs = envelope.receivedAt !== null ? Date.parse(envelope.receivedAt) : Number.NaN;
-  const formattedDate =
-    envelope.receivedAt === null
-      ? null
-      : Number.isNaN(parsedMs)
-        ? envelope.receivedAt
-        : formatReceivedAt(parsedMs, locale);
+  const formattedDate = formatInboundReceivedAt(envelope.receivedAt, locale);
 
   const rowClass = feedRowClassName(
     promachos,
