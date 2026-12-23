@@ -758,6 +758,18 @@ describe("compactItemBodies wire projection", () => {
     });
   });
 
+  it("caps a settled subagent's follow-up result like its first result", () => {
+    const followUpResult = "Follow-up findings with full trace. ".repeat(20);
+    const page = compactHistoryPageForWire({
+      items: [],
+      subagents: [makeSubagentRecord({ followUpResult })],
+    });
+    const record = page.subagents?.[0];
+    expect(record?.followUpResult?.length).toBeLessThanOrEqual(320);
+    expect(record?.followUpResult?.endsWith("…")).toBe(true);
+    expect(record?.resultOmitted).toBe(true);
+  });
+
   it("preserves failed subagent error results in full across records, items, history, and live streams", () => {
     const failedError = `Unhandled rejection in worker:\n${"at frame() src/worker.ts:42\n".repeat(30)}`;
     const failedItem = makeSubagentItem({ status: "failed", result: failedError });

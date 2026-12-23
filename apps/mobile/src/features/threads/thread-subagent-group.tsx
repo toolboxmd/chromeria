@@ -9,7 +9,10 @@ import { Pressable } from "react-native";
 import { useState } from "react";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRuntime";
+import {
+  isActiveSubagentStatus,
+  subagentLatestResult,
+} from "@t3tools/client-runtime/state/subagentRuntime";
 import type {
   EnvironmentId,
   OrchestrationV2Subagent,
@@ -100,7 +103,7 @@ export function ThreadSubagentGroup(props: {
       status: live?.status ?? item.status,
       startedAt: live?.startedAt ?? item.startedAt,
       completedAt: live?.completedAt ?? item.completedAt,
-      result: live?.result ?? item.result,
+      result: (live === undefined ? undefined : subagentLatestResult(live)) ?? item.result,
       progress: live?.progress ?? item.progress,
       // A remote launch attaches its thread on the live record after the
       // turn item was first projected.

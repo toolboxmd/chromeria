@@ -1,5 +1,6 @@
 import * as Clock from "effect/Clock";
 import { ensureThreadRecoveryIndexes } from "./forkThreadRecoveryIndexes.ts";
+import { backfillNoReplyMarkers } from "./forkNoReplyBackfill.ts";
 import * as Context from "effect/Context";
 import { ensureScheduledTaskBareSchema } from "./forkScheduledTaskBareSchema.ts";
 import { ensureExecutionPurposeSchema } from "./forkExecutionPurposeSchema.ts";
@@ -135,6 +136,7 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
       yield* ensureExecutionPurposeSchema;
       yield* dropUnusedV1Projections;
       yield* ensureThreadRecoveryIndexes;
+      yield* backfillNoReplyMarkers;
       lastSetup.durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startedAtMs);
       lastSetup.migrated = latest < BUILD_MIGRATION_HEAD;
     }).pipe(Effect.withSpan("Sqlite.setup")),

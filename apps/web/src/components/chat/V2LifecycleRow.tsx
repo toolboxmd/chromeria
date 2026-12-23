@@ -7,6 +7,7 @@ import { AgentElapsed } from "./AgentElapsed";
 import {
   projectedSubagentsToRuntime,
   subagentIconDriver,
+  subagentLatestResult,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import { use, type KeyboardEventHandler, type ReactNode } from "react";
 import { useThreadShell, useProject } from "../../state/entities";
@@ -462,7 +463,7 @@ export function SubagentNotificationLink(props: {
       status={agent.status}
       driver={agent.driver}
       title={formatSubagentDisplayTitle(agent.title ?? gt`Subagent`)}
-      result={agent.result}
+      result={subagentLatestResult(agent)}
       progress={agent.progress}
       startedAt={agent.startedAt}
       completedAt={agent.completedAt}

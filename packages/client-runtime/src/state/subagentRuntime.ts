@@ -296,6 +296,13 @@ export function workflowMemberModelSelection(
   };
 }
 
+/** Fork: the result a task's row shows, its latest follow-up's or remote run's over its first. */
+export function subagentLatestResult(
+  agent: Pick<OrchestrationV2Subagent, "followUpResult" | "remoteChild" | "result">,
+): string | null {
+  return agent.followUpResult ?? agent.remoteChild?.latestResult?.text ?? agent.result;
+}
+
 export function projectedSubagentsToRuntime(
   subagents: ReadonlyArray<{
     readonly id: string;
@@ -308,6 +315,7 @@ export function projectedSubagentsToRuntime(
     readonly childThreadId?: string | null | undefined;
     readonly workflow?: OrchestrationV2SubagentWorkflow | undefined;
     readonly result: string | null;
+    readonly followUpResult?: string | undefined;
     readonly startedAt: DateTime.Utc | null;
     readonly completedAt: DateTime.Utc | null;
     readonly updatedAt: DateTime.Utc;
@@ -335,8 +343,8 @@ export function projectedSubagentsToRuntime(
       usage: workflow === undefined ? null : workflowUsage(workflow),
       progress: subagent.progress ?? null,
       lastToolName: null,
-      result: subagent.result,
-      error: subagent.status === "failed" ? (subagent.result ?? null) : null,
+      result: subagentLatestResult(subagent),
+      error: subagent.status === "failed" ? subagentLatestResult(subagent) : null,
       outputFile: null,
       parentAgentId: null,
       agentIndex: null,

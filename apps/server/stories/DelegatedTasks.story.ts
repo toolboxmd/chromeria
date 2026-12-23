@@ -13,6 +13,27 @@ describe("Spec: Delegated Completion Delivery", () => {
 
   const taskReference = /^.*task_status .*"taskId":"node:delegated-task:[^"]+"}$/;
 
+  it.effect("[#1520] stores a quiet child reply without its marker", () => {
+    const parent = Thread.ref("quiet-child-parent");
+    const child = Thread.ref("quiet-child");
+    return story(
+      Story.runningTurn(parent, "delegate a check"),
+      Story.when(Thread.delegate(parent, "check quietly", { as: child, completionWake: "always" })),
+      Story.turnStarts(child),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.emit(Provider.assistantMessage(child, "[[no-reply]]")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.turnStarts(parent),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.projection(child, (p) => {
+        const reply = p.messages.find((message) => message.role === "assistant");
+        assert.equal(reply?.text, "");
+        // A delegated run hides its quiet reply; no person is owed a note.
+        assert.isUndefined(reply?.noReply);
+      }),
+    );
+  });
+
   it.effect("waits for an unread child steer before waking the parent", () => {
     const parent = Thread.ref("steer-parent");
     const child = Thread.ref("steer-child");
@@ -311,6 +332,9 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
           assert.lengthOf(p.subagents, 1);
           assert.equal(p.subagents[0]?.result, "READY");
           assert.equal(p.subagents[0]?.followUpResult, "NOTED");
+          // The parent's row shows the latest result.
+          const row = p.turnItems.find((item) => item.type === "subagent");
+          assert.equal(row?.type === "subagent" ? row.result : undefined, "NOTED");
           assert.isFalse(p.messages.some((message) => message.text.includes("INTERIM")));
         }),
         Story.emit(Provider.assistantMessage(child, "FINAL")),

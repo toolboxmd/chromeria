@@ -1809,12 +1809,6 @@ describe("v2 run and attempt history", () => {
     ]);
     expect(liveAnswerPreview([user, step, passed])).toBe("step");
     expect(liveAnswerPreview([user, message("[[no-reply]]", "assistant", 15)])).toBeNull();
-    expect(
-      liveAnswerPreview([
-        user,
-        message("[[no-reply]]\nDeploy green\n[[no-reply]]", "assistant", 16),
-      ]),
-    ).toBe("Deploy green");
     expect(rows(turn, "zen", ended)).toEqual(["user", "final"]);
     const followUp = message("follow-up", "user", 30);
     expect(rows([...turn, followUp], "zen", ended)).toEqual([

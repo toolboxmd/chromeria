@@ -1,20 +1,10 @@
 import * as Effect from "effect/Effect";
-import type { ProjectionStoreV2Shape } from "../../orchestration-v2/ProjectionStore.ts";
 import type {
-  ThreadId,
   OrchestrationV2DomainEvent,
   OrchestrationV2StoredEvent,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
-import {
-  deriveAssistantReplyRunFacts,
-  completedReplyNeedsRunFacts,
-  isFailedSendToUserToolItem,
-  isRunActionTurnItem,
-  presentAssistantReply,
-  type AssistantReplyRunFactEntry,
-  type AssistantReplyRunFacts,
-} from "@t3tools/shared/noReply";
+import { isFailedSendToUserToolItem, presentAssistantReply } from "@t3tools/shared/noReply";
 
 const MAX_NARRATION_TEXT_CHARS = 600;
 
@@ -24,71 +14,24 @@ function excerpt(text: string): string {
   return `${trimmed.slice(0, MAX_NARRATION_TEXT_CHARS - 3).trimEnd()}...`;
 }
 
-/** Derives per-run user, action, and failed `send_to_user` facts from a thread's turn items. */
-export function deriveVoiceTurnItemRunFacts(
-  items: ReadonlyArray<OrchestrationV2TurnItem>,
-): ReadonlyMap<string, AssistantReplyRunFacts> {
-  const entries: AssistantReplyRunFactEntry[] = items.map((item) => ({
-    runId: item.runId,
-    itemId: item.id,
-    ordinal: item.ordinal,
-    isUserCreatedMessage: item.type === "user_message" && item.createdBy === "user",
-    isTurnStart: item.type === "user_message" && item.inputIntent === "turn_start",
-    isActionItem: isRunActionTurnItem(item),
-    isFailedSendToUser: isFailedSendToUserToolItem(item),
-  }));
-  return deriveAssistantReplyRunFacts(entries);
-}
-
 export interface PromachosVoiceNarrationState {
   cursor: number;
-  readonly initialCursor: number;
-  readonly seededFromSnapshot: boolean;
   readonly seenItemStates: Map<string, string>;
   readonly seenRunStatuses: Map<string, string>;
-  readonly observedRunStarts: Set<string>;
-  readonly runsWithUserMessage: Set<string>;
-  readonly runsWithActionItem: Set<string>;
   readonly runsWithFailedSendToUser: Set<string>;
   readonly runsWithRealReply: Set<string>;
-  readonly runsWithMarkerOnlyReply: Set<string>;
   readonly runsWithError: Set<string>;
 }
 
-export function createNarrationState(
-  initialCursor: number,
-  initialTurnItems?: ReadonlyArray<OrchestrationV2TurnItem> | undefined,
-): PromachosVoiceNarrationState {
-  const state: PromachosVoiceNarrationState = {
+export function createNarrationState(initialCursor: number): PromachosVoiceNarrationState {
+  return {
     cursor: initialCursor,
-    initialCursor,
-    seededFromSnapshot: initialTurnItems !== undefined,
     seenItemStates: new Map(),
     seenRunStatuses: new Map(),
-    observedRunStarts: new Set(),
-    runsWithUserMessage: new Set(),
-    runsWithActionItem: new Set(),
     runsWithFailedSendToUser: new Set(),
     runsWithRealReply: new Set(),
-    runsWithMarkerOnlyReply: new Set(),
     runsWithError: new Set(),
   };
-  if (initialTurnItems) rememberRunFacts(state, initialTurnItems);
-  return state;
-}
-
-function rememberRunFacts(
-  state: PromachosVoiceNarrationState,
-  items: ReadonlyArray<OrchestrationV2TurnItem>,
-) {
-  for (const item of items) {
-    if (item.runId === null) continue;
-    state.observedRunStarts.add(item.runId);
-    if (item.type === "user_message" && item.createdBy === "user")
-      state.runsWithUserMessage.add(item.runId);
-    if (isRunActionTurnItem(item)) state.runsWithActionItem.add(item.runId);
-    if (isFailedSendToUserToolItem(item)) state.runsWithFailedSendToUser.add(item.runId);
-  }
 }
 
 /**
@@ -146,75 +89,30 @@ function formatTurnItemForNarration(
 ): string | null {
   const dedupeKey = `${item.id}:${item.status}`;
   if (state.seenItemStates.get(item.id) === dedupeKey) return null;
-  if (item.runId !== null && isRunActionTurnItem(item)) {
-    state.runsWithActionItem.add(item.runId);
-  }
 
   switch (item.type) {
-    case "user_message": {
-      if (item.runId !== null) {
-        if (item.inputIntent === "turn_start") {
-          state.observedRunStarts.add(item.runId);
-        }
-        if (item.createdBy === "user") {
-          state.runsWithUserMessage.add(item.runId);
-        }
-      }
-      return null;
-    }
-
     case "assistant_message": {
       if (item.status !== "completed") return null;
-      const runObservedFromStart =
-        item.runId !== null &&
-        (state.seededFromSnapshot ||
-          state.initialCursor === 0 ||
-          state.observedRunStarts.has(item.runId));
-      const runHasUser =
-        item.runId === null
-          ? undefined
-          : state.runsWithUserMessage.has(item.runId)
-            ? true
-            : runObservedFromStart
-              ? false
-              : undefined;
-      const runHasActionItem =
-        item.runId === null || !runObservedFromStart
-          ? undefined
-          : state.runsWithActionItem.has(item.runId);
-      const runHasFailedSendToUser =
-        item.runId !== null && state.runsWithFailedSendToUser.has(item.runId);
       const hasAttachments = (item.attachments?.length ?? 0) > 0;
       const presented = presentAssistantReply(item.text, {
-        streaming: false,
-        runHasUser,
-        runHasActionItem,
-        runHasFailedSendToUser,
+        noReply: item.noReply,
         hasAttachments,
         textOmitted: item.textOmitted === true,
       });
       if (presented.kind === "hidden") {
         state.seenItemStates.set(item.id, dedupeKey);
-        if (item.runId !== null) {
-          state.runsWithMarkerOnlyReply.add(item.runId);
-        }
         return null;
       }
+      state.seenItemStates.set(item.id, dedupeKey);
       if (presented.kind === "noReplyNote") {
-        state.seenItemStates.set(item.id, dedupeKey);
-        if (item.runId !== null) {
-          state.runsWithRealReply.add(item.runId);
-        }
+        if (item.runId !== null) state.runsWithRealReply.add(item.runId);
         return hasAttachments
           ? "[Thread reply from Promachos agent] No reply (sent attachments)."
           : "[Thread reply from Promachos agent] No reply.";
       }
       const text = presented.text.trim();
       if (text.length === 0) return null;
-      state.seenItemStates.set(item.id, dedupeKey);
-      if (item.runId !== null) {
-        state.runsWithRealReply.add(item.runId);
-      }
+      if (item.runId !== null) state.runsWithRealReply.add(item.runId);
       return `[Thread reply from Promachos agent] ${excerpt(text)}`;
     }
 
@@ -282,42 +180,8 @@ function formatTurnItemForNarration(
   }
 }
 
-// A voice call can join arbitrarily far into a run. Exact markers need
-// facts from before the event cursor, and a recent timeline page can miss them.
-export function makeThreadNarrator(
-  projections: ProjectionStoreV2Shape,
-  threadId: ThreadId,
-  cursor: number,
-) {
+export function makeThreadNarrator(cursor: number) {
   const state = createNarrationState(cursor);
-  return Effect.fnUntraced(function* (stored: OrchestrationV2StoredEvent) {
-    const event = stored.event;
-    if (
-      stored.sequence > state.cursor &&
-      event.type === "turn-item.updated" &&
-      event.payload.type === "assistant_message" &&
-      event.payload.status === "completed" &&
-      completedReplyNeedsRunFacts(event.payload.text)
-    ) {
-      const runId = event.payload.runId;
-      if (
-        runId !== null &&
-        cursor > 0 &&
-        !state.observedRunStarts.has(runId) &&
-        !state.runsWithFailedSendToUser.has(runId)
-      ) {
-        const records = yield* projections
-          .getThreadRecords(threadId, ["turnItems"], {
-            turnItemRunId: runId,
-            replyFactCandidatesOnly: true,
-          })
-          .pipe(Effect.orElseSucceed(() => null));
-        if (records !== null) {
-          state.observedRunStarts.add(runId);
-          rememberRunFacts(state, records.turnItems);
-        }
-      }
-    }
-    return formatThreadEventForNarration(stored, state);
-  });
+  return (stored: OrchestrationV2StoredEvent) =>
+    Effect.sync(() => formatThreadEventForNarration(stored, state));
 }

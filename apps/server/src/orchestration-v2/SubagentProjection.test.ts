@@ -514,6 +514,19 @@ it("orders a task's assistant messages by turn item, not by timestamps", () => {
   assert.equal(result.text, "All steps passed.");
   assert.equal(result.messageId, report.message.id);
   assert.equal(result.turnItemId, report.turnItem.id);
+  // Fork: a later quiet `[[no-reply]]` reply is no report, even stored unnormalized.
+  const quiet = message("quiet", "[[no-reply]]", 3);
+  assert.equal(
+    subagentResultForRun(
+      {
+        ...projection,
+        messages: [report.message, quiet.message],
+        turnItems: [report.turnItem, quiet.turnItem],
+      },
+      run,
+    ).text,
+    "All steps passed.",
+  );
   const reported = { runAttemptId: run.activeAttemptId, ordinal: 1, model: "gpt-5.4-mini" };
   assert.equal(
     subagentResultForRun(

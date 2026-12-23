@@ -111,9 +111,19 @@ type CompactableSubagent = {
   readonly prompt: string;
   readonly progress?: string | undefined;
   readonly result: string | null;
+  readonly followUpResult?: string | undefined;
   readonly promptOmitted?: true;
   readonly resultOmitted?: true;
 };
+
+// A long link destination would otherwise fill the preview and cut the text after it.
+const compactSubagentResult = (result: string) =>
+  compactSingleLinePreview(
+    result.replace(MARKDOWN_LINK, (match, label: string, destination?: string) =>
+      destination === undefined ? match : label,
+    ),
+    COMPACT_SUBAGENT_RESULT_PREVIEW_CHARS,
+  );
 
 function compactSettledSubagentBodies<T extends CompactableSubagent>(value: T): T {
   if (!isSettledTurnItemStatus(value.status)) return value;
@@ -132,27 +142,29 @@ function compactSettledSubagentBodies<T extends CompactableSubagent>(value: T): 
   }
 
   let nextResult = value.result;
+  let nextFollowUpResult = value.followUpResult;
   let nextResultOmitted = value.resultOmitted;
   // Failed subagents carry error diagnostics in `result`, and `projection.subagents` has no fetch RPC.
-  if (
-    value.status !== "failed" &&
-    value.result !== null &&
-    value.result.length > COMPACT_SUBAGENT_RESULT_PREVIEW_CHARS
-  ) {
-    // A long link destination would otherwise fill the preview and cut the text after it.
-    nextResult = compactSingleLinePreview(
-      value.result.replace(MARKDOWN_LINK, (match, label: string, destination?: string) =>
-        destination === undefined ? match : label,
-      ),
-      COMPACT_SUBAGENT_RESULT_PREVIEW_CHARS,
-    );
-    nextResultOmitted = true;
+  if (value.status !== "failed") {
+    if (value.result !== null && value.result.length > COMPACT_SUBAGENT_RESULT_PREVIEW_CHARS) {
+      nextResult = compactSubagentResult(value.result);
+      nextResultOmitted = true;
+    }
+    // Fork: a follow-up's result is shown in place of `result`, under the same cap.
+    if (
+      value.followUpResult !== undefined &&
+      value.followUpResult.length > COMPACT_SUBAGENT_RESULT_PREVIEW_CHARS
+    ) {
+      nextFollowUpResult = compactSubagentResult(value.followUpResult);
+      nextResultOmitted = true;
+    }
   }
 
   if (
     nextPrompt === value.prompt &&
     nextPromptOmitted === value.promptOmitted &&
     nextResult === value.result &&
+    nextFollowUpResult === value.followUpResult &&
     nextResultOmitted === value.resultOmitted
   ) {
     return value;
@@ -161,6 +173,7 @@ function compactSettledSubagentBodies<T extends CompactableSubagent>(value: T): 
     ...value,
     prompt: nextPrompt,
     result: nextResult,
+    ...(nextFollowUpResult === undefined ? {} : { followUpResult: nextFollowUpResult }),
     ...(nextPromptOmitted === true ? { promptOmitted: true as const } : {}),
     ...(nextResultOmitted === true ? { resultOmitted: true as const } : {}),
   };
