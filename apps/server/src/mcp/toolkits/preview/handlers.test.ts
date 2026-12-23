@@ -40,6 +40,7 @@ import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
 import {
   captchaPlan,
   claimPreviewRecording,
+  compactTreeForSolver,
   layerStandard,
   remapCaptchaPlan,
   solveCaptcha,
@@ -418,6 +419,21 @@ it("captchaPlan drops a step that names nothing to click and falls back past bla
     { operation: "click", input: { x: 10, y: 20 } },
     { operation: "click", input: { x: 30, y: 40 } },
   ]);
+  expect(
+    captchaPlan({
+      present: true,
+      kind: "type",
+      text: "K7PQ2",
+      x: 200,
+      y: 316,
+      steps: [{ locator: "#submit" }],
+    }),
+  ).toEqual([
+    { operation: "click", input: { x: 200, y: 316 } },
+    { operation: "type", input: { text: "K7PQ2", clear: true } },
+    { operation: "click", input: { locator: "#submit" } },
+  ]);
+  expect(captchaPlan({ present: true, kind: "type", text: "", locator: "#captcha" })).toBeNull();
 });
 
 it("captchaPlan caps a grid's steps at the largest challenge", () => {
@@ -458,6 +474,62 @@ it("remapCaptchaPlan follows a grid's refs onto a fresher tree, or refuses", () 
   // Two candidates in the same place are ambiguous, not a match.
   const ambiguous = fresh.replace("t3-abc-3-f2e3] [box=0,120", "t3-abc-3-f2e13] [box=100,120");
   expect(remapCaptchaPlan(plan.slice(0, 1), read, ambiguous)).toBeNull();
+  // Single-quoted YAML lines (names containing ": ") and drag source/target refs remap too.
+  const quotedRead = [
+    "- 'button \"Slider: knob\" [ref=t3-abc-2-e1] [box=10,20,40,40]'",
+    "- 'generic \"Target: slot\" [ref=t3-abc-2-e2] [box=210,20,40,40]'",
+  ].join("\n");
+  const quotedFresh = [
+    "- 'button \"Slider: knob\" [ref=t3-abc-3-e1] [box=10,20,40,40]'",
+    "- 'generic \"Target: slot\" [ref=t3-abc-3-e9] [box=210,20,40,40]'",
+  ].join("\n");
+  expect(
+    remapCaptchaPlan(
+      [
+        {
+          operation: "drag",
+          input: { source: "aria-ref=t3-abc-2-e1", target: "aria-ref=t3-abc-2-e2" },
+        },
+      ],
+      quotedRead,
+      quotedFresh,
+    ),
+  ).toEqual([
+    {
+      operation: "drag",
+      input: { source: "aria-ref=t3-abc-3-e1", target: "aria-ref=t3-abc-3-e9" },
+    },
+  ]);
+});
+
+it("compactTreeForSolver drops bulky unselected select options and bounds huge trees around captchas", () => {
+  const longForm = [
+    '- combobox "Country" [ref=t3-abc-1-e1] [box=20,20,200,24]:',
+    '  - option "Country 0" [selected] [box=0,0,0,0]',
+    ...Array.from({ length: 240 }, (_, i) => `  - option "Country ${i + 1}" [box=0,0,0,0]`),
+    '- combobox "Captcha pick" [ref=t3-abc-1-e2] [box=20,60,200,24]:',
+    ...Array.from({ length: 4 }, (_, i) => `  - option "Choice ${i}" [box=0,0,0,0]`),
+    '- textbox "Type the characters in the image" [ref=t3-abc-1-e3] [box=20,120,200,24]',
+  ].join("\n");
+  const compacted = compactTreeForSolver(longForm)!;
+  expect(compacted).toContain('option "Country 0" [selected]');
+  expect(compacted).toContain("240 options omitted");
+  expect(compacted).not.toContain('option "Country 1"');
+  // Small selects keep all their options for select-based captchas.
+  expect(compacted).toContain('option "Choice 3"');
+  expect(compacted).toContain("t3-abc-1-e3");
+
+  // An oversized non-option tree (>20k chars) stays within 20k and keeps the captcha refs at the bottom.
+  const huge = [
+    ...Array.from({ length: 400 }, (_, i) => `- paragraph: ${"x".repeat(70)} item ${i}`),
+    '- textbox "Type the characters in the image" [ref=t3-abc-1-e99] [box=20,120,200,24]',
+    '- button "Continue" [ref=t3-abc-1-e100] [box=20,160,100,24]',
+  ].join("\n");
+  expect(huge.length).toBeGreaterThan(25_000);
+  const windowed = compactTreeForSolver(huge)!;
+  expect(windowed.length).toBeLessThanOrEqual(20_000);
+  expect(windowed).toContain("t3-abc-1-e99");
+  expect(windowed).toContain("t3-abc-1-e100");
 });
 
 // Broker replies cross asynchronous boundaries. Advance only the settle delay as it
@@ -683,8 +755,8 @@ it.effect.each([
           expect(reveals).toBe(0);
           expect(acts).toBe(1);
           expect(snapshots).toBe(2);
-          // The page settles before the next screenshot: two tree reads that agree.
-          expect(treeReads).toBe(2);
+          // Pass 1 checks the cheap tree first, then settles with two agreeing reads.
+          expect(treeReads).toBe(3);
         } else if (scenario === "grid") {
           // One call clears a grid: the first tile, then the remaining tiles and Verify land
           // together, and the next read sees the widget gone.
@@ -778,10 +850,12 @@ it.effect.each([
   "checkbox-then-grid",
   "open-grid-first-pass",
   "failed-step-feedback",
+  "failed-act-then-unseen",
   "no-extra-read-after-solver-null",
   "stale-ref-remap",
   "checkbox-guard",
   "text-captcha-below-fold",
+  "text-captcha-quoted-label",
   "widget-unseen",
 ] as const)("solveCaptcha optimization: %s", (scenario) => {
   let solverCalls = 0;
@@ -810,14 +884,21 @@ it.effect.each([
             solverInputs.push(input);
             solverCalls++;
             if (scenario === "stale-ref-remap") {
+              const read = /t3-abc-(\d+)-/.exec(input.accessibilityTree ?? "")?.[1];
               return Effect.succeed({
                 present: true,
                 kind: "click",
-                locator: "aria-ref=t3-abc-1-f2e3",
-                steps: [{ locator: "t3-abc-1-f2e4" }, { locator: "aria-ref=t3-abc-1-f2e9" }],
+                locator: `aria-ref=t3-abc-${read}-f2e3`,
+                steps: [
+                  { locator: `t3-abc-${read}-f2e4` },
+                  { locator: `aria-ref=t3-abc-${read}-f2e9` },
+                ],
               });
             }
-            if (scenario === "text-captcha-below-fold") {
+            if (
+              scenario === "text-captcha-below-fold" ||
+              scenario === "text-captcha-quoted-label"
+            ) {
               // A viewport capture shows the widget only once its box is inside the viewport.
               const tree = input.accessibilityTree ?? "";
               return Effect.succeed(
@@ -853,6 +934,13 @@ it.effect.each([
                 locator: "#tile-1",
                 steps: [{ locator: "#tile-2" }, { locator: "t3-abc-2-f2e9" }],
               });
+            }
+            if (scenario === "failed-act-then-unseen") {
+              return Effect.succeed(
+                solverCalls === 1
+                  ? { present: true, kind: "click", locator: "#stale" }
+                  : { present: false },
+              );
             }
             if (scenario === "failed-step-feedback") {
               if (solverCalls === 1) {
@@ -973,7 +1061,10 @@ it.effect.each([
                 });
                 return;
               }
-              if (scenario === "failed-step-feedback" && clickInput.locator === "#stale") {
+              if (
+                (scenario === "failed-step-feedback" || scenario === "failed-act-then-unseen") &&
+                clickInput.locator === "#stale"
+              ) {
                 yield* broker.respond({
                   clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
                   connectionId: event.connectionId,
@@ -1025,7 +1116,13 @@ it.effect.each([
                                 ? undefined
                                 : 20_000,
                             )
-                          : '- img "captcha"';
+                          : scenario === "text-captcha-quoted-label"
+                            ? [
+                                '- textbox "Hidden captcha" [ref=t3-abc-1-e1] [box=0,0,0,0]',
+                                `- 'textbox "Captcha: Enter characters" [ref=t3-abc-1-e7] [box=40,${scrolledToCaptcha ? 300 : 1475},300,32]'`,
+                                `- button "Continue" [ref=t3-abc-1-e8] [box=40,${scrolledToCaptcha ? 350 : 1525},120,32]`,
+                              ].join("\n")
+                            : '- img "captcha"';
             yield* broker.respond({
               clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
               connectionId: event.connectionId,
@@ -1049,17 +1146,18 @@ it.effect.each([
       if (scenario === "checkbox-direct") {
         expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
         expect(solverCalls).toBe(0);
-        // The tree read after the click sees the checkbox done: no second screenshot.
-        expect(snapshots).toBe(1);
-        expect(treeReads).toBe(1);
+        // Pass 1 clicks the checkbox from the lightweight tree and settle confirms it: zero PNGs.
+        expect(snapshots).toBe(0);
+        expect(treeReads).toBe(2);
         expect(clicks).toEqual([{ locator: "aria-ref=t3-abc-1-f1e5", timeoutMs: 3_000 }]);
       } else if (scenario === "checkbox-then-grid") {
         expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
-        expect(reads[1]!).toBeGreaterThan(reads[0]!);
-        // The model reads the open grid, never the spinning checkbox before it.
+        // reads[0] is pass-1 tree inspection; settle reads[1] and reads[2] are separated by the settle interval.
+        expect(reads[2]!).toBeGreaterThan(reads[1]!);
+        // The model reads the open grid, never the spinning checkbox before it, with only one PNG.
         expect(solverCalls).toBe(1);
         expect(solverInputs[0]?.accessibilityTree).toContain('button "Verify"');
-        expect(snapshots).toBe(2);
+        expect(snapshots).toBe(1);
         expect(clicks.map((c) => c.locator)).toEqual([
           "aria-ref=t3-abc-1-f1e5",
           "#tile-1",
@@ -1075,6 +1173,10 @@ it.effect.each([
           "#tile-2",
           "aria-ref=t3-abc-2-f2e9",
         ]);
+      } else if (scenario === "failed-act-then-unseen") {
+        // When zero steps landed, a later present:false must not claim solved.
+        expect(result).toMatchObject({ solved: false, revealed: false });
+        expect(result.detail).toContain("did not land");
       } else if (scenario === "failed-step-feedback") {
         expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
         expect(solverCalls).toBe(3);
@@ -1092,25 +1194,31 @@ it.effect.each([
         expect(solverCalls).toBe(1);
         expect(snapshots).toBe(1);
         expect(clicks.map((c) => c.locator)).toEqual([
-          "aria-ref=t3-abc-1-f2e3",
-          "aria-ref=t3-abc-1-f2e4",
-          "aria-ref=t3-abc-3-f2e4",
-          "aria-ref=t3-abc-3-f2e9",
+          "aria-ref=t3-abc-2-f2e3",
+          "aria-ref=t3-abc-2-f2e4",
+          "aria-ref=t3-abc-4-f2e4",
+          "aria-ref=t3-abc-4-f2e9",
         ]);
       } else if (scenario === "checkbox-guard") {
         // The checkbox is never clicked under the open grid, and the model is told why.
         expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
         expect(solverCalls).toBe(2);
         expect(solverInputs[1]?.previousFailure).toContain("checkbox click was skipped");
-        expect(clicks.map((c) => c.locator)).toEqual(["aria-ref=t3-abc-2-f2e3"]);
+        expect(clicks.map((c) => c.locator)).toEqual(["aria-ref=t3-abc-3-f2e3"]);
         expect(snapshots).toBe(2);
       } else if (scenario === "text-captcha-below-fold") {
-        // The widget is scrolled into view before the capture the solver reads, so its answer
-        // types the characters and presses Continue.
+        // Pass 1 reads the cheap tree, jumps the widget into view, then takes one PNG and compacts
+        // bulky select options before calling the solver.
         expect(result).toEqual({ solved: true, revealed: false, kind: "type" });
         expect(operations.slice(0, 4)).toEqual(["snapshot", "evaluate", "snapshot", "type"]);
+        expect(snapshots).toBe(2);
         expect(solverInputs[0]?.accessibilityTree).toContain("[box=40,300,");
+        expect(solverInputs[0]?.accessibilityTree).toContain("700 options omitted");
+        expect(solverInputs[0]?.accessibilityTree).not.toContain('option "Country number 1"');
         expect(clicks.map((c) => c.locator)).toEqual(["aria-ref=t3-abc-1-e8"]);
+      } else if (scenario === "text-captcha-quoted-label") {
+        expect(result).toEqual({ solved: true, revealed: false, kind: "type" });
+        expect(operations).toContain("evaluate");
       } else if (scenario === "widget-unseen") {
         expect(result).toMatchObject({ solved: false, revealed: false });
         expect(result.detail).toBe("The solver saw no captcha widget in the page capture.");
