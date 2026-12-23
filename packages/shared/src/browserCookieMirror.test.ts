@@ -119,6 +119,37 @@ describe("CDP mirror boundary", () => {
     ]);
   });
 
+  it("falls back to per-cookie writes when a Chromium batch fails so valid cookies still apply", async () => {
+    const applied: string[] = [];
+    const send = vi.fn(async (method: string, params?: unknown) => {
+      if (
+        method === "Storage.setCookies" &&
+        params &&
+        typeof params === "object" &&
+        "cookies" in params
+      ) {
+        const cookies = (params as { cookies: ReadonlyArray<{ name: string }> }).cookies;
+        if (cookies.some((item) => item.name === "bad")) {
+          throw new Error("Protocol error (Storage.setCookies): Invalid cookie fields");
+        }
+        for (const item of cookies) applied.push(item.name);
+      }
+      return {};
+    });
+    const store = cdpCookieMirrorStore({ send });
+    const good1 = { ...cookie, name: "good1" };
+    const bad = { ...cookie, name: "bad" };
+    const good2 = { ...cookie, name: "good2" };
+    await expect(
+      store.apply([
+        { type: "set", cookie: good1 },
+        { type: "set", cookie: bad },
+        { type: "set", cookie: good2 },
+      ]),
+    ).rejects.toThrow("Could not apply browser mirror cookies.");
+    expect(applied).toEqual(["good1", "good2"]);
+  });
+
   it("redacts failed reads and writes even when the browser error contains a cookie payload", async () => {
     const sentinel = "synthetic-cookie-do-not-log";
     const send = vi.fn(async () => {

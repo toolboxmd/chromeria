@@ -232,18 +232,25 @@ it.effect(
           { host: "accounts.example.test", reason: "device-bound, not mirrored" },
         ]);
 
+        // Idle wait below the 30s full-scan interval performs zero desktop cookie reads (no 4 Hz polling).
+        mocks.storeRead.mockClear();
+        yield* TestClock.adjust("25 seconds");
+        yield* mirror.connection({ action: "status", environmentId });
+        expect(mocks.storeRead).not.toHaveBeenCalled();
+
         // Cookie change event wakes observation within 250ms without waiting for the 30s full scan.
         expect(cookieChangedListener).toBeDefined();
         watchDirtyRead = true;
         cookieChangedListener!();
         yield* TestClock.adjust("250 millis");
         yield* Deferred.await(observedAfterDirty);
+        expect(mocks.storeRead).toHaveBeenCalledTimes(1);
 
         // Disabling Chrome mirroring clears previously recorded limitations on the next scan.
         keyCommand = undefined;
         // Wait for the dirty-wake tick to release its lock before advancing past the 30s interval.
         yield* mirror.connection({ action: "status", environmentId });
-        yield* TestClock.adjust("30 seconds");
+        yield* TestClock.adjust("5 seconds");
         yield* Deferred.await(disabledScanStarted);
         const afterDisable = yield* mirror.connection({ action: "status", environmentId });
         expect(afterDisable.limitations).toEqual([]);
