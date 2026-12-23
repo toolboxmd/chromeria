@@ -20,27 +20,29 @@ import {
   resolveBrowserProfiles,
 } from "@t3tools/contracts/browserProfile";
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
+import {
+  isDelegatedAppThread,
+  isProviderNativeSubagentThread,
+  type OrchestrationV2AppThread,
+} from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
   DEFAULT_BROWSER_RECORDING_FRAME_RATE,
   FILL_PREVIEW_VIEWPORT,
   PreviewViewportSetting as PreviewViewportSettingSchema,
-  PreviewTabId,
   PreviewClearProfileError,
+  PREVIEW_TITLE_MAX_LENGTH,
+  truncatePreviewTitle,
+  type PreviewReportProfilesInput,
+  type PreviewReportStatusInput,
   type PreviewNavStatus,
   type PreviewSessionSnapshot,
   type PreviewViewportSetting,
   type PreviewAppearancePreference,
-  PREVIEW_TITLE_MAX_LENGTH,
-  truncatePreviewTitle,
+  PreviewTabId,
   type PreviewViewerResource,
 } from "@t3tools/contracts/preview";
 import {
-  PreviewWatchError,
-  PreviewWatchStartInput,
-  PreviewWatchStopInput,
-  type PreviewWatchReadInput,
-  type PreviewWatchReadResult,
   PREVIEW_AUTOMATION_SERVER_OPERATIONS,
   SERVER_BROWSER_AUTOMATION_CLIENT_ID,
   type PreviewAutomationActionEvent,
@@ -54,7 +56,6 @@ import {
   type PreviewAutomationNavigateInput,
   type PreviewAutomationNetworkEntry,
   type PreviewAutomationOpenInput,
-  PreviewAutomationReadPageInput,
   type PreviewAutomationPressInput,
   type PreviewAutomationRequest,
   type PreviewAutomationResizeInput,
@@ -66,6 +67,12 @@ import {
   type PreviewAutomationTypeInput,
   type PreviewAutomationUploadInput,
   type PreviewAutomationWaitForInput,
+  PreviewWatchError,
+  PreviewWatchStartInput,
+  PreviewWatchStopInput,
+  type PreviewWatchReadInput,
+  type PreviewWatchReadResult,
+  PreviewAutomationReadPageInput,
 } from "@t3tools/contracts/previewAutomation";
 import type {
   PreviewAutomationFillCredentialInput,
@@ -103,14 +110,13 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type {
-  BrowserContext,
   CDPSession,
   Download,
   FileChooser,
   Frame,
   Page,
+  BrowserContext,
 } from "playwright-core";
-
 import { PENDING_ATTACHMENT_THREAD_SEGMENT } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
@@ -134,13 +140,13 @@ import { ServerLoginCookies } from "./ServerLoginCookies.ts";
 import {
   grantPreviewPermissions,
   pagePainting,
-  agentColorScheme,
   presentAsChrome,
+  ServerBrowserContexts,
+  agentColorScheme,
   previewViewportSize,
   previewViewportZoom,
   RENDER_SCALE,
   resizeAgentViewport,
-  ServerBrowserContexts,
   viewportAtZoom,
 } from "./ServerBrowserContexts.ts";
 import { PageWatchStore } from "./PageWatchStore.ts";
@@ -558,6 +564,9 @@ interface PendingDialog {
 interface ServerTab {
   authorize: () => Promise<void>;
   threadId: ThreadId;
+  parentThreadId: ThreadId | null;
+  rootThreadId: ThreadId;
+  delegateSettledAt: number | null;
   readonly tabId: string;
   readonly page: Page;
   readonly cdp: CDPSession;
@@ -731,6 +740,22 @@ const AGENT_TAB_IDLE_MS = 30 * 60 * 1000;
 const IDLE_SWEEP_INTERVAL = "1 minute";
 /** Longer than almost every pause between two steps of an agent. */
 const UNWATCHED_PAINT_MS = 2 * 60 * 1000;
+
+const isResumableDelegate = (
+  thread: Pick<OrchestrationV2AppThread, "lineage" | "delegatedFrom" | "creationSource">,
+) => isDelegatedAppThread(thread) && !isProviderNativeSubagentThread(thread);
+
+const isThreadEnded = (
+  shell: Pick<
+    OrchestrationV2AppThread,
+    "settledOverride" | "settledAt" | "archivedAt" | "deletedAt"
+  > | null,
+) =>
+  shell === null ||
+  shell.settledOverride === "settled" ||
+  shell.settledAt !== null ||
+  shell.archivedAt !== null ||
+  shell.deletedAt !== null;
 
 const DOWNLOAD_LIMIT = 20;
 const ABORTED_NAVIGATION_DOWNLOAD_WAIT_MS = 5_000;
@@ -938,6 +963,7 @@ const make = Effect.gen(function* () {
       readonly threadId?: string;
       promise?: Promise<ServerTab>;
       settled?: boolean;
+      delegateSettledAt?: number | null;
     }
   >();
   // Retain the original invocation across a failed launch or a desktop reconnect.
@@ -967,16 +993,32 @@ const make = Effect.gen(function* () {
     return filled;
   };
   const siteHolds = new SiteHolds();
+  const hasActiveViewer = (tab: ServerTab) => tab.viewers.values().some((viewer) => !viewer.paused);
+  const isVisible = (tab: ServerTab, explicitReveal = false) =>
+    hasActiveViewer(tab) || desktopChannel.isShown(tab, !explicitReveal);
+  const reclaimingTabs = new Set<ServerTab>();
   // A tab holding its site waits for the person, so no automatic cleanup closes it.
-  const mayCloseSettledTab = (tab: ServerTab) =>
-    tab.desktop === null &&
+  const isReclaimableAgentTab = (tab: ServerTab) =>
     tab.control.agentId !== null &&
     tab.control.controller === null &&
+    !reclaimingTabs.has(tab) &&
+    tab.working === 0 &&
+    // A paused viewer still holds the tab open.
     tab.viewers.size === 0 &&
+    !isVisible(tab) &&
     tab.watches.size === 0 &&
     siteHolds.heldBy(tab.tabId).length === 0 &&
     // A check still being read may be about to hold this tab for the person.
     !siteHolds.verdictPendingOn(tab.tabId);
+  const readThreadLineage = async (threadId: ThreadId) => {
+    const shell = await runPromise(
+      orchestrator.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null)),
+    );
+    return {
+      parentThreadId: shell?.lineage.parentThreadId ?? null,
+      rootThreadId: shell?.lineage.rootThreadId ?? threadId,
+    };
+  };
   const closedSessions = new Set<string>();
   let hostConnectionId: string | null = null;
   let viewerResizeOrder = 0;
@@ -1567,7 +1609,7 @@ const make = Effect.gen(function* () {
     tabs.delete(key);
     tab.closing = true;
     siteHolds.cancelPending(tab.tabId);
-    tab.viewerAttached?.resolve();
+    tab.onViewerActive?.();
     clearAbortedNavigation(tab);
     // A desktop page outlives the connection unless its session closed with it.
     const end =
@@ -1596,7 +1638,8 @@ const make = Effect.gen(function* () {
         .close({ runBeforeUnload: tab.dialog === null && tab.crash === undefined })
         .catch(() => page.close())
         .catch(Function.constVoid);
-      if (tab.isolatedContext) void closed.then(() => closeUnusedContext(tab)).catch(Function.constVoid);
+      if (tab.isolatedContext)
+        void closed.then(() => closeUnusedContext(tab)).catch(Function.constVoid);
     }
     void tab.recording?.encoder.close().catch(Function.constVoid);
     void NodeFSP.rm(downloadDir(tab), { recursive: true, force: true }).catch(Function.constVoid);
@@ -1731,6 +1774,8 @@ const make = Effect.gen(function* () {
         (run, agent) => whilePainting(tab, run, agent),
       );
       let pendingFileChooserOffer = Promise.resolve();
+      const threadId = ThreadId.make(snapshot.threadId);
+      const lineage = await readThreadLineage(threadId);
       const tab: ServerTab = (createdTab = {
         setPainting,
         painting: true,
@@ -1738,7 +1783,10 @@ const make = Effect.gen(function* () {
         working: 0,
         caughtUp: Promise.resolve(),
         authorize,
-        threadId: ThreadId.make(snapshot.threadId),
+        threadId,
+        parentThreadId: lineage.parentThreadId,
+        rootThreadId: lineage.rootThreadId,
+        delegateSettledAt: null,
         tabId: snapshot.tabId,
         page,
         cdp,
@@ -1748,7 +1796,7 @@ const make = Effect.gen(function* () {
         createdAt: Date.now(),
         usedAt: Date.now(),
         viewers: new Set(),
-        viewerAttached: null,
+        onViewerActive: null,
         consoleEntries: [],
         networkEntries: [],
         actionTimeline: [],
@@ -2085,6 +2133,15 @@ const make = Effect.gen(function* () {
           timestamp: new Date().toISOString(),
         });
       });
+      // Playwright reports what a page throws and never catches here, not as a console message.
+      page.on("pageerror", (error) => {
+        pushBounded(tab.consoleEntries, {
+          level: "error",
+          text: `Uncaught ${String(error)}`.slice(0, 2_000),
+          timestamp: new Date().toISOString(),
+          source: "exception",
+        });
+      });
       page.on("dialog", (dialog) => {
         // Closing is already decided, so an unsaved-changes guard must not keep the page open.
         if (tab.closing && dialog.type() === "beforeunload") {
@@ -2133,7 +2190,11 @@ const make = Effect.gen(function* () {
         throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
       }
       tabs.set(key, tab);
-      if (pendingTabs.get(key)?.settled && mayCloseSettledTab(tab)) {
+      const pending = pendingTabs.get(key);
+      if (pending?.delegateSettledAt !== undefined && pending.delegateSettledAt !== null) {
+        tab.delegateSettledAt = pending.delegateSettledAt;
+      }
+      if (pending?.settled && tab.desktop === null && isReclaimableAgentTab(tab)) {
         dropTab(tab, true);
         throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
       }
@@ -2838,23 +2899,22 @@ const make = Effect.gen(function* () {
       });
   };
 
-  const isVisible = (tab: ServerTab) => tab.viewers.size > 0 || desktopChannel.isShown(tab);
-
-  const reclaimingTabs = new Set<ServerTab>();
   const idleAgentTabs = () => {
     const cutoff = Date.now() - AGENT_TAB_IDLE_MS;
-    return [...tabs.values()].filter(
-      (tab) =>
-        tab.control.agentId !== null &&
-        !reclaimingTabs.has(tab) &&
-        // A paused viewer still holds the tab open.
-        tab.viewers.size === 0 &&
-        !isVisible(tab) &&
-        tab.watches.size === 0 &&
-        siteHolds.heldBy(tab.tabId).length === 0 &&
-        !siteHolds.verdictPendingOn(tab.tabId) &&
-        tab.usedAt < cutoff,
-    );
+    return [...tabs.values()].filter((tab) => isReclaimableAgentTab(tab) && tab.usedAt < cutoff);
+  };
+
+  // Tier 1: idle >= AGENT_TAB_IDLE_MS (oldest usedAt). Tier 2: settled delegate tabs (oldest usedAt).
+  const evictableAgentTab = () => {
+    const idle = idleAgentTabs().sort((left, right) => left.usedAt - right.usedAt)[0];
+    if (idle) return idle;
+    return [...tabs.values()]
+      .filter((tab) => isReclaimableAgentTab(tab) && tab.delegateSettledAt !== null)
+      .sort(
+        (left, right) =>
+          left.usedAt - right.usedAt ||
+          (left.delegateSettledAt ?? 0) - (right.delegateSettledAt ?? 0),
+      )[0];
   };
 
   // The desktop app renders every server tab, so idle desktop agent tabs would otherwise
@@ -2862,16 +2922,14 @@ const make = Effect.gen(function* () {
   // only when an agent needs one and has room for it.
   const freeIdleAgentSlot = async (agentSessionId: string) => {
     if (!serverAtTabLimit() || agentAtTabLimit(agentSessionId)) return;
-    const longestIdle = idleAgentTabs().sort((left, right) => left.usedAt - right.usedAt)[0];
-    if (longestIdle) {
-      reclaimingTabs.add(longestIdle);
+    const victim = evictableAgentTab();
+    if (victim) {
+      reclaimingTabs.add(victim);
       try {
-        await runPromise(
-          manager.close({ threadId: longestIdle.threadId, tabId: longestIdle.tabId }),
-        );
-        dropTab(longestIdle, false);
+        await runPromise(manager.close({ threadId: victim.threadId, tabId: victim.tabId }));
+        dropTab(victim, false);
       } finally {
-        reclaimingTabs.delete(longestIdle);
+        reclaimingTabs.delete(victim);
       }
     }
   };
@@ -2891,7 +2949,7 @@ const make = Effect.gen(function* () {
               options.reclaimIdleSlot &&
               serverAtTabLimit() &&
               !agentAtTabLimit(input.automationOwner) &&
-              idleAgentTabs().length > 0
+              evictableAgentTab() !== undefined
             ) {
               await freeIdleAgentSlot(input.automationOwner);
             }
@@ -2967,7 +3025,10 @@ const make = Effect.gen(function* () {
     agent: boolean,
   ): Promise<A> => {
     tab.working += 1;
-    if (agent) tab.usedAt = Date.now();
+    if (agent) {
+      tab.usedAt = Date.now();
+      tab.delegateSettledAt = null;
+    }
     syncPainting(tab);
     try {
       // `run` then checks that the request has time left and the tab still the same owner.
@@ -3254,7 +3315,9 @@ const make = Effect.gen(function* () {
           ).then((title) => title || null),
     ]);
     if (threadId !== tab.threadId) throw takeoverError(tab.tabId);
-    const visible = isVisible(tab);
+    tab.control.assertOpen();
+    // Viewers and desktop reports can change during the title and viewport reads.
+    const visible = isVisible(tab, explicitReveal);
     const status = {
       resource: resource(tab),
       available: true,
@@ -3665,9 +3728,10 @@ const make = Effect.gen(function* () {
         }
         await authorize();
         await recording.authorize();
-        const { mimeType, count, bytes } = await recording.encoder.evaluate(() =>
-          (globalThis as unknown as EncoderWindow).__t3Recorder.stop(),
-        );
+        const { mimeType, count, bytes } = (await stopRecordingEncoder(
+          recording,
+          screencastStopped,
+        )) ?? { mimeType: null, count: 0, bytes: 0 };
         // Checked before the transfer so an oversized video never lands in this process.
         if (bytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES) {
           throw new ServerBrowserPage.ServerBrowserOperationError({
@@ -3909,6 +3973,7 @@ const make = Effect.gen(function* () {
     if (from === threadId || !(await runPromise(localThreadTitle(from)))) return;
     const threadTitle = await runPromise(localThreadTitle(threadId));
     if (!threadTitle) return;
+    const nextLineage = await readThreadLineage(threadId);
     if (tab.control.controller !== null)
       throw new BrowserControlInterrupted({
         message: "A human controls this tab.",
@@ -3952,6 +4017,9 @@ const make = Effect.gen(function* () {
             for (const [, hold] of siteHolds.heldBy(tabId)) hold.threadId = threadId;
             tabs.delete(oldKey);
             tab.threadId = threadId;
+            tab.parentThreadId = nextLineage.parentThreadId;
+            tab.rootThreadId = nextLineage.rootThreadId;
+            tab.delegateSettledAt = null;
             tab.authorize = resourceAuthorization;
             tab.openerTabId = undefined;
             tabs.set(key, tab);
@@ -4005,8 +4073,10 @@ const make = Effect.gen(function* () {
       if (
         tab.threadId === request.threadId &&
         (tab.control.agentId === request.agentSessionId || tab.tabId === request.tabId)
-      )
+      ) {
         tab.usedAt = now;
+        tab.delegateSettledAt = null;
+      }
     }
   };
 
@@ -4489,7 +4559,9 @@ const make = Effect.gen(function* () {
                 Math.max(1, Math.min(navigationTimeout, deadlineMs - performance.now()) / 2);
               const turn = () => Math.max(1, turnEnds - performance.now());
               if (url)
-                await opened.page.waitForLoadState("load", { timeout: turn() }).catch(Function.constVoid);
+                await opened.page
+                  .waitForLoadState("load", { timeout: turn() })
+                  .catch(Function.constVoid);
               await Promise.race([
                 opened.siteHoldCheck,
                 new Promise((resolve) => setTimeout(resolve, turn())),
@@ -4593,34 +4665,40 @@ const make = Effect.gen(function* () {
                   force: reveal === true,
                 }),
               );
-              // Only an explicit show is sure to reach a client; desktop tabs are visible without a viewer.
-              // Skip waiting when zero clients are subscribed to preview events and could receive the reveal.
-              const remainingMs = deadlineMs - performance.now();
-              if (reveal === true && tab.viewers.size === 0 && tab.desktop === null) {
-                const hasClients =
-                  manager.hasEventSubscribers === undefined
-                    ? true
-                    : await runPromise(manager.hasEventSubscribers);
-                if (hasClients) {
-                  shown = awaitViewer(tab, Math.min(REVEAL_VIEWER_WAIT_MS, remainingMs));
+              // Fork: with no client subscribed to preview events, nobody can receive the reveal.
+              const canReveal =
+                tab.desktop !== null ||
+                manager.hasEventSubscribers === undefined ||
+                (await runPromise(manager.hasEventSubscribers));
+              if (reveal === true && canReveal && !isVisible(tab, true)) {
+                const remainingMs = Math.max(0, deadlineMs - performance.now());
+                const { promise, resolve } = Promise.withResolvers<void>();
+                tab.onViewerActive = resolve;
+                const viewer = Effect.promise(() => promise);
+                if (tab.desktop === null) {
+                  await runPromise(
+                    Effect.timeoutOption(viewer, Math.min(REVEAL_VIEWER_WAIT_MS, remainingMs)),
+                  );
+                } else {
+                  await runPromise(
+                    Effect.raceFirst(
+                      viewer,
+                      desktopChannel.awaitShown(
+                        tab,
+                        Math.min(REVEAL_DESKTOP_SHOWN_WAIT_MS, remainingMs),
+                      ),
+                    ),
+                  );
                 }
+                tab.onViewerActive = null;
               }
-              // A desktop panel reports the revealed tab shown a few hops after the reveal.
-              else if (reveal === true && !isVisible(tab))
-                shown = runPromise(
-                  desktopChannel.awaitShown(
-                    tab,
-                    Math.max(0, Math.min(REVEAL_DESKTOP_SHOWN_WAIT_MS, remainingMs)),
-                  ),
-                ).then(Function.constVoid);
             }
-            await shown;
             // A check still being classified is waited for only while the request has time.
             // The open has already happened, so expiry here reports only a hold, never a timeout.
             await classifiedBy(tab, deadlineMs - 100, tab.page.url(), false);
             const held = siteHoldOf(tab);
             if (held) throw siteHoldError(held);
-            return statusWithTitle(tab, request.agentSessionId);
+            return statusWithTitle(tab, request.agentSessionId, reveal === true);
           },
           deadlineMs,
           authorize,
@@ -5988,6 +6066,7 @@ const make = Effect.gen(function* () {
             await releaseViewerInput(viewer, session);
             viewer.requestedSize = null;
           });
+          tab.viewers.delete(viewer);
           syncPainting(tab);
           if (tab.desktop && !tab.closing) await applySetting(tab, tab.setting);
           resumeHumanControl(tab);
@@ -6333,19 +6412,63 @@ const make = Effect.gen(function* () {
     Stream.runForEach(mirrorManagerEvent),
     Effect.forkScoped,
   );
+  const markDelegateSettled = (threadId: ThreadId) => {
+    const settledAt = Date.now();
+    for (const pending of pendingTabs.values()) {
+      if (pending.threadId === threadId) pending.delegateSettledAt = settledAt;
+    }
+    for (const tab of tabs.values()) {
+      if (tab.threadId === threadId && tab.working === 0 && tab.delegateSettledAt === null) {
+        tab.delegateSettledAt = settledAt;
+      }
+    }
+  };
   yield* orchestrator.streamDomainEvents.pipe(
     Stream.runForEach((event) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         if (event.type === "thread.deleted" || event.type === "thread.archived") {
           watches.terminateThread(event.threadId, "thread_deleted");
           return;
         }
+        if (event.type === "thread.unsettled") {
+          for (const pending of pendingTabs.values()) {
+            if (pending.threadId === event.threadId) {
+              pending.settled = false;
+              pending.delegateSettledAt = null;
+            }
+          }
+          for (const tab of tabs.values()) {
+            if (tab.threadId === event.threadId) tab.delegateSettledAt = null;
+          }
+          return;
+        }
         if (event.type !== "thread.settled") return;
+        if (isResumableDelegate(event.payload)) {
+          const parentThreadId = event.payload.lineage.parentThreadId;
+          const parentEnded =
+            parentThreadId !== null &&
+            isThreadEnded(
+              yield* orchestrator
+                .getThreadShell(parentThreadId)
+                .pipe(Effect.orElseSucceed(() => null)),
+            );
+          if (!parentEnded) {
+            markDelegateSettled(event.threadId);
+            return;
+          }
+        }
         for (const pending of pendingTabs.values()) {
           if (pending.threadId === event.threadId) pending.settled = true;
         }
         for (const tab of tabs.values()) {
-          if (tab.threadId === event.threadId && mayCloseSettledTab(tab)) dropTab(tab, true);
+          if (tab.desktop !== null || !isReclaimableAgentTab(tab)) continue;
+          if (
+            tab.threadId === event.threadId ||
+            (tab.delegateSettledAt !== null &&
+              (tab.parentThreadId === event.threadId || tab.rootThreadId === event.threadId))
+          ) {
+            dropTab(tab, true);
+          }
         }
       }),
     ),

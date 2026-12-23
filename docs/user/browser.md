@@ -179,10 +179,14 @@ restarting the server also ends the hold; the next check starts a new one.
 ## Tab lifetime and limits
 
 When a thread settles, its agent tabs close unless you are watching or
-controlling them, or a page watch is active. Tabs you opened yourself stay open. Agent tabs also close
-after 30 minutes unused unless someone is watching them or a page watch is active.
-The agent browser allows up to 8 tabs per agent session and 32 per environment;
-agents can close or reuse tabs to make room.
+controlling them, or a page watch is active. Resumable delegated child threads
+keep their tabs open across turn pauses while their parent thread stays active,
+then close them when the parent settles. Tabs you opened yourself stay open.
+Agent tabs also close after 30 minutes unused unless someone is watching them or
+a page watch is active. The agent browser allows up to 8 tabs per agent session
+and 32 per environment; when the environment limit is full, Chromeria reclaims
+the oldest unused tabs first, then paused delegated child tabs, and agents can
+also close or reuse tabs to make room.
 
 **View browser**, under an agent's tool call on web and desktop or in the
 thread's top bar on a phone, opens the tab that call used. A server restart
