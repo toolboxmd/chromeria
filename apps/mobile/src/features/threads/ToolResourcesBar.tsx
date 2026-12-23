@@ -14,17 +14,6 @@ import { previewEnvironment } from "../../state/preview";
 
 const savedTabs = createSavedBrowserTabJudge();
 
-function toolResourceKey(item: ToolResource): string {
-  if ("_tag" in item) {
-    return item._tag === "peer-attachment"
-      ? `peer:${item.reference.environmentId}:${item.reference.attachmentId}:${item.reference.digest}`
-      : `download:${item.resource.environmentId}:${item.resource.threadId}:${item.resource.tabId}:${item.digest}:${item.name}`;
-  }
-  return item.type === "device"
-    ? `device:${item.hostId}:${item.deviceId}`
-    : `preview:${item.environmentId}:${item.threadId}:${item.tabId}:${item.serverEpoch}`;
-}
-
 /** The thread's resources from tool results, without browser tabs from an ended server run. */
 export function ToolResourcesBar(props: {
   readonly environmentId: EnvironmentId;
@@ -70,13 +59,13 @@ export function ToolResourcesBar(props: {
           {shown.map((item) =>
             "_tag" in item ? (
               <ToolArtifactButton
-                key={toolResourceKey(item)}
+                key={JSON.stringify(item)}
                 environmentId={props.environmentId}
                 resource={item}
               />
             ) : (
               <Pressable
-                key={toolResourceKey(item)}
+                key={JSON.stringify(item)}
                 accessibilityRole="button"
                 onPress={() => props.onOpen(item)}
                 className="px-3 py-2"
