@@ -22,6 +22,7 @@ import { makeExternalBrowserContext } from "./testing/BrowserExternal.fixture.ts
 import { BrowserControlInterrupted } from "./SessionControl.ts";
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
 import { SessionControl } from "./SessionControl.ts";
+import { textCaptchaIntoView } from "../mcp/toolkits/preview/handlers.ts";
 
 describe("snapshot deadline diagnostics", () => {
   const never = () => new Promise<never>(() => {});
@@ -693,6 +694,79 @@ describe("server browser element refs", () => {
       text: "ab12",
     });
     expect(await page.locator("#captchaAnswer").inputValue()).toBe("ab12");
+  });
+
+  it("textCaptchaIntoView scrolls instantly on smooth-scroll pages, shows the image above, and reports false on no-op", async () => {
+    await page.setContent(`<!doctype html>
+      <html style="scroll-behavior: smooth">
+      <body style="margin:0">
+        <div style="height: 1500px"></div>
+        <img alt="Captcha" width="300" height="100" style="display:block;background:#eee">
+        <label>Captcha: Enter the characters<input id="captchaAnswer"></label>
+        <div style="height: 1000px"></div>
+      </body>
+      </html>`);
+    await page.evaluate("scrollTo({ top: 0, behavior: 'instant' })");
+    const snap = async () =>
+      ServerBrowserPage.snapshot({
+        page,
+        cdp,
+        renderScale: 1,
+        fullTree: true,
+        consoleEntries: [],
+        networkEntries: [],
+        actionTimeline: [],
+      });
+
+    // Below the fold on a smooth-scrolling page: must jump immediately, not animate.
+    const expr1 = textCaptchaIntoView(String((await snap()).accessibilityTree));
+    expect(expr1).toBeDefined();
+    const scrolled1 = await ServerBrowserPage.evaluate(
+      cdp,
+      { expression: expr1!, world: "isolated" },
+      3_000,
+      undefined,
+      "isolated",
+    );
+    expect(scrolled1).toBe(true);
+    const box1 = await page.locator("img[alt='Captcha']").boundingBox();
+    expect(box1!.y).toBeGreaterThanOrEqual(0);
+    expect(box1!.y + box1!.height).toBeLessThanOrEqual(800);
+
+    // Scrolled past the image so the textbox sits near the top edge (y=20) while its image is clipped above:
+    // must scroll back up so the image is inside the viewport.
+    await page.evaluate(
+      "scrollTo({ top: document.getElementById('captchaAnswer').getBoundingClientRect().top + scrollY - 20, behavior: 'instant' })",
+    );
+    const expr2 = textCaptchaIntoView(String((await snap()).accessibilityTree));
+    expect(expr2).toBeDefined();
+    const scrolled2 = await ServerBrowserPage.evaluate(
+      cdp,
+      { expression: expr2!, world: "isolated" },
+      3_000,
+      undefined,
+      "isolated",
+    );
+    expect(scrolled2).toBe(true);
+    const box2 = await page.locator("img[alt='Captcha']").boundingBox();
+    expect(box2!.y).toBeGreaterThanOrEqual(0);
+
+    // Non-scrollable page where the textbox is below the viewport: scroll is a no-op and must return false.
+    await page.setContent(`<!doctype html>
+      <body style="margin:0;overflow:hidden;height:800px">
+        <div style="height: 1200px"></div>
+        <label>Enter the characters<input id="captchaAnswer"></label>
+      </body>`);
+    const expr3 = textCaptchaIntoView(String((await snap()).accessibilityTree));
+    expect(expr3).toBeDefined();
+    const scrolled3 = await ServerBrowserPage.evaluate(
+      cdp,
+      { expression: expr3!, world: "isolated" },
+      3_000,
+      undefined,
+      "isolated",
+    );
+    expect(scrolled3).toBe(false);
   });
 
   it("shows dotted fields as dots wherever their value appears, keeping text values and refs", async () => {
