@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -133,7 +134,11 @@ it.effect(
             generation: replacement.generation,
           })).connected,
         ).toBe(false);
-      }).pipe(Effect.provide(DesktopCookieMirror.layer.pipe(Layer.provide(dependencies))));
+      }).pipe(
+        Effect.provide(DesktopCookieMirror.layer.pipe(Layer.provide(dependencies))),
+        Effect.provideService(HostProcess.Environment, { HOME: stateDir }),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      );
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );
 
@@ -242,6 +247,10 @@ it.effect(
         yield* Deferred.await(disabledScanStarted);
         const afterDisable = yield* mirror.connection({ action: "status", environmentId });
         expect(afterDisable.limitations).toEqual([]);
-      }).pipe(Effect.provide(DesktopCookieMirror.layer.pipe(Layer.provide(dependencies))));
+      }).pipe(
+        Effect.provide(DesktopCookieMirror.layer.pipe(Layer.provide(dependencies))),
+        Effect.provideService(HostProcess.Environment, { HOME: stateDir }),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      );
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );
