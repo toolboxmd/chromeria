@@ -8,7 +8,7 @@ import {
   type PromachosNotice,
   type PromachosTurnItemDisposition,
 } from "@t3tools/client-runtime/promachos/items";
-import { presentAssistantReply } from "@t3tools/shared/noReply";
+import { isStreamingNoReplyMarkerStart, presentAssistantReply } from "@t3tools/shared/noReply";
 
 import type { WorkLogEntry } from "../../session-logic";
 import {
@@ -171,8 +171,7 @@ export function promachosTimelineRows(
             const hidden =
               override !== null && override !== undefined
                 ? override
-                : presentAssistantReply(row.message.text ?? "", { streaming: true }).kind ===
-                  "hidden";
+                : isStreamingNoReplyMarkerStart(row.message.text ?? "");
             if (!hidden) {
               typing = true;
             }

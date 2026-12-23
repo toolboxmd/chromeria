@@ -507,8 +507,8 @@ describe("promachosFeedRows", () => {
       ).toEqual([]);
     }
 
-    // Streaming prefixes suppress typing row; diverging stream shows typing row.
-    for (const prefix of ["", "[", "[[no-", "[[no-reply]]"]) {
+    // A stream that started as the marker suppresses the typing row; a diverging one shows it.
+    for (const prefix of ["[", "[[no-", "[[no-reply]]"]) {
       const streaming = runFeed([
         {
           ...baseItem(RunId.make("run-stream"), 1, 1),

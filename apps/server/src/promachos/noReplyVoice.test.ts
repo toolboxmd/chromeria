@@ -222,13 +222,27 @@ describe("Promachos voice readers of quiet replies", () => {
       "[Thread reply from Promachos agent] PR #1259 is ready.",
     );
 
-    // A quiet reply the server owes a note for narrates it and the run's completion.
+    // Ingestion stores the quiet reply blank, then the run's end marks it `noReply` on the same
+    // item; that second update narrates the note and the run's completion.
+    const owedState = createNarrationState(0);
+    const owedBlank = reply(1, owedRun, "");
+    assert.isNull(formatThreadEventForNarration(owedBlank, owedState));
     assert.strictEqual(
-      formatThreadEventForNarration(reply(4, owedRun, "", { noReply: true }), state),
+      formatThreadEventForNarration(
+        {
+          ...owedBlank,
+          sequence: 2,
+          event: {
+            ...owedBlank.event,
+            payload: { ...owedBlank.event.payload, noReply: true } as OrchestrationV2TurnItem,
+          },
+        },
+        owedState,
+      ),
       "[Thread reply from Promachos agent] No reply.",
     );
     assert.strictEqual(
-      formatThreadEventForNarration(makeRunCompletedEvent(5, owedRun), state),
+      formatThreadEventForNarration(makeRunCompletedEvent(3, owedRun), owedState),
       "[Thread update] The agent run completed.",
     );
 

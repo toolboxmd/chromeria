@@ -75,8 +75,16 @@ export function isExactNoReplyMarker(text: string): boolean {
   return sliceMatchesMarker(text, start, end);
 }
 
+/**
+ * True once a streaming reply's text has started as the marker and could still finish as it.
+ * Blank text is a reply not yet written, so it keeps the typing indicator.
+ */
+export function isStreamingNoReplyMarkerStart(text: string): boolean {
+  return skipAsciiWsForward(text, 0, text.length) < text.length && isStreamingNoReplyPrefix(text);
+}
+
 /** True while streaming text could still finish as an exact `NO_REPLY_MARKER` (incl. trailing whitespace). */
-export function isStreamingNoReplyPrefix(text: string): boolean {
+function isStreamingNoReplyPrefix(text: string): boolean {
   const start = skipAsciiWsForward(text, 0, text.length);
   const remaining = text.length - start;
   if (remaining === 0) return true;

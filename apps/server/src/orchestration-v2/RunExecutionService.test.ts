@@ -4926,6 +4926,7 @@ it.effect(
           readonly scheduledTaskId?: string;
           readonly forkPrismContinuationSourceRunId?: RunId;
           readonly hasPersistedRunActionItem?: () => Effect.Effect<boolean, never>;
+          readonly hasPersistedRunUserMessage?: () => Effect.Effect<boolean, never>;
           readonly events: (
             ids: BackgroundScenarioIds,
           ) => ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>;
@@ -5108,6 +5109,9 @@ it.effect(
               ...(opts.hasPersistedRunActionItem === undefined
                 ? {}
                 : { hasPersistedRunActionItem: opts.hasPersistedRunActionItem }),
+              ...(opts.hasPersistedRunUserMessage === undefined
+                ? {}
+                : { hasPersistedRunUserMessage: opts.hasPersistedRunUserMessage }),
               message: {
                 messageId,
                 text: "Do the thing",
@@ -5611,6 +5615,18 @@ it.effect(
             events: (ids: BackgroundScenarioIds) => [markerMessage(ids), markerItem(ids)],
           },
           [],
+        ],
+        [
+          // A person steered into the wake, so its quiet reply owes the note.
+          "steered-wake",
+          {
+            createdBy: "system" as const,
+            creationSource: "server" as const,
+            hasPersistedRunUserMessage: () => Effect.succeed(true),
+            hasPersistedRunActionItem: () => Effect.succeed(false),
+            events: (ids: BackgroundScenarioIds) => [markerMessage(ids)],
+          },
+          ['message:msg-quiet:""'],
         ],
         [
           "user-turn-later-reply",

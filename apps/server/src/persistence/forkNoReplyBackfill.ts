@@ -168,6 +168,15 @@ export const backfillNoReplyMarkers = Effect.gen(function* () {
         WHERE json_valid(payload_json) AND ${isMarker("$.followUpResult")}
       `;
       yield* sql`
+        UPDATE orchestration_v2_projection_subagents
+        SET payload_json = json_set(
+          payload_json,
+          '$.remoteChild.latestResult.text',
+          '(The thread in the linked environment ended without a reply.)'
+        )
+        WHERE json_valid(payload_json) AND ${isMarker("$.remoteChild.latestResult.text")}
+      `;
+      yield* sql`
         UPDATE orchestration_v2_projection_turn_items
         SET payload_json = json_set(payload_json, '$.result', ${noResult})
         WHERE type = 'subagent' AND json_valid(payload_json) AND ${isMarker("$.result")}

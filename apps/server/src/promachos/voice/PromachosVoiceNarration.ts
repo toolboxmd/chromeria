@@ -87,7 +87,8 @@ function formatTurnItemForNarration(
   item: OrchestrationV2TurnItem,
   state: PromachosVoiceNarrationState,
 ): string | null {
-  const dedupeKey = `${item.id}:${item.status}`;
+  // A quiet reply is first stored blank, then marked `noReply` when the run owes its note.
+  const dedupeKey = `${item.id}:${item.status}${item.type === "assistant_message" && item.noReply ? ":noReply" : ""}`;
   if (state.seenItemStates.get(item.id) === dedupeKey) return null;
 
   switch (item.type) {

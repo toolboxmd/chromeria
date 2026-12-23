@@ -859,6 +859,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
   ) => Effect.Effect<WorktreeHandoffTool | undefined>;
   /** True when the run already persisted a server-side action item (e.g. delegated subagent). */
   readonly hasPersistedRunActionItem?: () => Effect.Effect<boolean, never>;
+  /** Fork: whether a person's message is stored in this run, such as a steer into a wake. */
+  readonly hasPersistedRunUserMessage?: () => Effect.Effect<boolean, never>;
   /** Restores inline context handoffs if the provider drops this turn's prompt before persisting it. */
   readonly loadDroppedInlineHandoffs?: () => Effect.Effect<
     ReadonlyArray<OrchestrationV2ContextHandoff>,
@@ -2546,11 +2548,17 @@ export const layer: Layer.Layer<
               (reply.hasAttachments || trimAsciiWhitespace(stripNoReplyMarker(reply.text)) !== ""),
           );
           if (hasSubstantiveReply) return;
-          const runHasUser = runStartedByUser(input.message);
           let runHasActionItem =
             rootOtherActionItemIds.size > 0 || rootSucceededSendToUserItemIds.size > 0;
-          if (runHasUser && !runHasActionItem && input.hasPersistedRunActionItem !== undefined) {
-            runHasActionItem = yield* input.hasPersistedRunActionItem();
+          let runHasUser = runStartedByUser(input.message);
+          // Stored facts only matter while the run did nothing seen here.
+          if (!runHasActionItem) {
+            if (!runHasUser && input.hasPersistedRunUserMessage !== undefined) {
+              runHasUser = yield* input.hasPersistedRunUserMessage();
+            }
+            if (runHasUser && input.hasPersistedRunActionItem !== undefined) {
+              runHasActionItem = yield* input.hasPersistedRunActionItem();
+            }
           }
           const hasAttachments =
             (marker.message?.attachments.length ?? 0) > 0 ||

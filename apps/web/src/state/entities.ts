@@ -4,7 +4,7 @@ import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import { msg } from "gt-react";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
-import { isStreamingNoReplyPrefix } from "@t3tools/shared/noReply";
+import { isStreamingNoReplyMarkerStart } from "@t3tools/shared/noReply";
 import {
   subagentChildTarget,
   type ThreadRelationshipShellInput,
@@ -405,7 +405,7 @@ export function useAssistantMessageText(
 }
 
 const isStreamingNoReplyText = (text: string | null): boolean | null =>
-  text === null ? null : isStreamingNoReplyPrefix(text);
+  text === null ? null : isStreamingNoReplyMarkerStart(text);
 
 /**
  * True while a hideable streaming assistant message is still a prefix of the no-reply marker.

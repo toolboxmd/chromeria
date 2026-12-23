@@ -66,7 +66,14 @@ it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("forkNoReplyBackfill"
         ) VALUES (
           'task:quiet', 'thread:quiet', 'node:root', 'codex', 'codex', 'codex', 'app_owned',
           'completed', ${at},
-          ${JSON.stringify({ result: "[[no-reply]]", followUpResult: " [[no-reply]]" })}
+          ${JSON.stringify({
+            result: "[[no-reply]]",
+            followUpResult: " [[no-reply]]",
+            remoteChild: {
+              label: "box",
+              latestResult: { runId: "run:there", text: "[[no-reply]]" },
+            },
+          })}
         )
       `;
       yield* item("item-task", "run:task", "subagent", "completed", { result: "[[no-reply]]" });
@@ -129,6 +136,13 @@ it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("forkNoReplyBackfill"
       `;
       assert.deepEqual(JSON.parse(task!.payload_json), {
         result: "Child task completed without an assistant result.",
+        remoteChild: {
+          label: "box",
+          latestResult: {
+            runId: "run:there",
+            text: "(The thread in the linked environment ended without a reply.)",
+          },
+        },
       });
 
       // It runs once: later startups skip the scan.

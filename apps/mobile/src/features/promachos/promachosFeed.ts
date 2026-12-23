@@ -9,7 +9,7 @@ import type {
   ThreadFeedActivity,
   ThreadFeedEntry,
 } from "@t3tools/client-runtime/work-log/thread-feed";
-import { presentAssistantReply } from "@t3tools/shared/noReply";
+import { isStreamingNoReplyMarkerStart, presentAssistantReply } from "@t3tools/shared/noReply";
 
 /** The one status row a Promachos chat shows while he works. */
 export const PROMACHOS_STATUS_ROW_ID = "promachos-status";
@@ -77,8 +77,7 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
             row.message.projectedItem?.item.type === "assistant_message" &&
             row.message.projectedItem.item.textOmitted === true;
           if (row.message.streaming) {
-            const presented = presentAssistantReply(row.message.text ?? "", { streaming: true });
-            if (presented.kind !== "hidden") {
+            if (!isStreamingNoReplyMarkerStart(row.message.text ?? "")) {
               status = { ...statusRow(row, undefined, status), id: PROMACHOS_TYPING_ROW_ID };
             }
             break;
