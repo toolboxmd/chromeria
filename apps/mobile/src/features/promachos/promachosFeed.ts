@@ -34,9 +34,7 @@ export function getPromachosVoiceCallReceipt(entry: ThreadFeedEntry): VoiceCallR
   return entry.type === "thinking" ? entry.voiceCallReceipt : undefined;
 }
 
-export function promachosVoiceReceiptForTurnItem(
-  item: OrchestrationV2TurnItem,
-): VoiceCallReceipt | null {
+function promachosVoiceReceiptForTurnItem(item: OrchestrationV2TurnItem): VoiceCallReceipt | null {
   return item.type === "system_notice" && item.voiceCallReceipt !== undefined
     ? item.voiceCallReceipt
     : null;

@@ -1,10 +1,4 @@
-import {
-  DEFAULT_PROMACHOS_VOICE_LANGUAGE,
-  DEFAULT_PROMACHOS_VOICE_MODEL,
-  DEFAULT_PROMACHOS_VOICE_NAME,
-  DEFAULT_PROMACHOS_VOICE_SPEED,
-  PROMACHOS_VOICE_PRESET_VOICES,
-} from "@t3tools/contracts/promachosVoice";
+import { PROMACHOS_VOICE_PRESET_VOICES } from "@t3tools/contracts/promachosVoice";
 import {
   isSecretReference,
   type SettingsSecretValue,
@@ -26,13 +20,6 @@ export const PROMACHOS_VOICE_LANGUAGE_OPTIONS = [
   { code: "sv", nativeName: "Svenska" },
   { code: "zh", nativeName: "中文" },
 ] as const;
-
-export const PROMACHOS_VOICE_DEFAULTS = {
-  model: DEFAULT_PROMACHOS_VOICE_MODEL,
-  voice: DEFAULT_PROMACHOS_VOICE_NAME,
-  speed: DEFAULT_PROMACHOS_VOICE_SPEED,
-  language: DEFAULT_PROMACHOS_VOICE_LANGUAGE,
-} as const;
 
 export const PROMACHOS_VOICE_CHOICES = PROMACHOS_VOICE_PRESET_VOICES;
 
