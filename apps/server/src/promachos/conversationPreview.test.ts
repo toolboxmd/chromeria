@@ -167,6 +167,7 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
     readonly runId?: string | null;
     readonly role: "user" | "assistant";
     readonly text: string;
+    readonly noReply?: true;
     readonly sec: number;
     readonly attachments?: ReadonlyArray<{
       readonly type: "image";
@@ -177,17 +178,8 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
     }>;
   };
 
-  type PreviewTestTool = {
-    readonly id: string;
-    readonly runId: string;
-    readonly toolName: string;
-    readonly status: "completed" | "failed" | "cancelled";
-    readonly output?: unknown;
-  };
-
   const makeProjection = (
     messages: ReadonlyArray<PreviewTestMessage>,
-    tools: ReadonlyArray<PreviewTestTool> = [],
   ): Pick<OrchestrationV2ThreadProjection, "thread" | "messages" | "runs" | "turnItems"> => ({
     thread: {
       id: threadId,
@@ -213,26 +205,7 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
       deletedAt: null,
     },
     runs: [] as ReadonlyArray<OrchestrationV2Run>,
-    turnItems: tools.map((tool, index) => ({
-      id: tool.id,
-      threadId,
-      runId: RunId.make(tool.runId),
-      nodeId: null,
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      ordinal: index + 1,
-      status: tool.status,
-      title: null,
-      startedAt: t(1),
-      completedAt: t(1),
-      updatedAt: t(1),
-      type: "dynamic_tool",
-      toolName: tool.toolName,
-      input: {},
-      ...(tool.output === undefined ? {} : { output: tool.output }),
-    })) as unknown as OrchestrationV2ThreadProjection["turnItems"],
+    turnItems: [],
     messages: messages.map((msg): OrchestrationV2ConversationMessage => ({
       id: MessageId.make(msg.id),
       threadId,
@@ -247,6 +220,7 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
       createdBy: msg.role === "user" ? "user" : "agent",
       creationSource: "web",
       text: msg.text,
+      ...(msg.noReply ? { noReply: true } : {}),
       attachments: (msg.attachments ?? []) as OrchestrationV2ConversationMessage["attachments"],
       streaming: false,
       createdAt: t(msg.sec),
@@ -254,10 +228,7 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
     })),
   });
 
-  const querySqlPreview = (
-    messages: ReadonlyArray<PreviewTestMessage>,
-    tools: ReadonlyArray<PreviewTestTool> = [],
-  ) =>
+  const querySqlPreview = (messages: ReadonlyArray<PreviewTestMessage>) =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`
@@ -280,23 +251,9 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
             ${msg.id}, ${threadId}, ${runId}, ${msg.role}, 0, ${iso}, ${iso},
             ${JSON.stringify({
               text: msg.text,
+              ...(msg.noReply ? { noReply: true } : {}),
               createdBy: msg.role === "user" ? "user" : "agent",
               attachments: msg.attachments ?? [],
-            })}
-          )
-        `;
-      }
-      for (const [index, tool] of tools.entries()) {
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            ${tool.id}, ${threadId}, ${tool.runId}, ${index + 1}, 'dynamic_tool', ${tool.status},
-            '2026-12-10T10:00:01.000Z',
-            ${JSON.stringify({
-              type: "dynamic_tool",
-              toolName: tool.toolName,
-              ...(tool.output === undefined ? {} : { output: tool.output }),
             })}
           )
         `;
@@ -333,57 +290,16 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
   );
 
   effectIt.effect(
-    "strips standalone first/last-line markers (even past 1000 newlines), keeps two marker lines, and keeps protected markers as No reply in JS and SQL",
+    "skips quiet replies stored blank, pages past them, and shows a noReply reply as No reply in JS and SQL",
     () =>
       Effect.gen(function* () {
-        const longLeadingMarker = [
-          {
-            id: "m1",
-            role: "assistant" as const,
-            text: `${NO_REPLY_MARKER}${"\n".repeat(1_050)}Build failed.`,
-            sec: 1,
-          },
-        ];
-        const jsLong = conversationPreviewFromProjection(makeProjection(longLeadingMarker));
-        const sqlLong = yield* querySqlPreview(longLeadingMarker);
-        assert.strictEqual(jsLong?.text, "Build failed.");
-        assert.deepStrictEqual(sqlLong, jsLong);
-
-        const twoMarkers = [
-          {
-            id: "m1",
-            role: "assistant" as const,
-            text: `${NO_REPLY_MARKER}\n${NO_REPLY_MARKER}`,
-            sec: 1,
-          },
-        ];
-        const jsTwo = conversationPreviewFromProjection(makeProjection(twoMarkers));
-        const sqlTwo = yield* querySqlPreview(twoMarkers);
-        assert.strictEqual(jsTwo?.text, `${NO_REPLY_MARKER} ${NO_REPLY_MARKER}`);
-        assert.deepStrictEqual(sqlTwo, jsTwo);
-
-        const midMarkerAtTruncationBoundary = [
-          {
-            id: "m1",
-            role: "assistant" as const,
-            text: `A${" ".repeat(986)}\n${NO_REPLY_MARKER}\nB`,
-            sec: 1,
-          },
-        ];
-        const jsMid = conversationPreviewFromProjection(
-          makeProjection(midMarkerAtTruncationBoundary),
-        );
-        const sqlMid = yield* querySqlPreview(midMarkerAtTruncationBoundary);
-        assert.strictEqual(jsMid?.text, `A ${NO_REPLY_MARKER}`);
-        assert.deepStrictEqual(sqlMid, jsMid);
-
         // Exceeds one SQL candidate batch (8 rows) of consecutive hidden wakes.
         const manyHiddenWakes: Array<PreviewTestMessage> = [
           { id: "m0", role: "assistant", text: "Older real reply.", sec: 1 },
           ...Array.from({ length: 10 }, (_, idx) => ({
             id: `w${idx + 1}`,
             role: "assistant" as const,
-            text: NO_REPLY_MARKER,
+            text: "",
             sec: idx + 2,
           })),
         ];
@@ -393,154 +309,27 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
         assert.strictEqual(jsPaged?.text, "Older real reply.");
         assert.deepStrictEqual(sqlPaged, jsPaged);
 
-        const userProtectedMessages = [
-          { id: "u1", runId: "run-user", role: "user" as const, text: "Any alerts left?", sec: 1 },
-          {
-            id: "a1",
-            runId: "run-user",
-            role: "assistant" as const,
-            text: NO_REPLY_MARKER,
-            sec: 2,
-          },
-          {
-            id: "a2",
-            runId: "run-wake",
-            role: "assistant" as const,
-            text: NO_REPLY_MARKER,
-            sec: 3,
-          },
-        ];
-        const jsUserProtected = conversationPreviewFromProjection(
-          makeProjection(userProtectedMessages),
-        );
-        const sqlUserProtected = yield* querySqlPreview(userProtectedMessages);
-        assert.strictEqual(jsUserProtected?.id, MessageId.make("a1"));
-        assert.strictEqual(jsUserProtected?.noReply, true);
-        assert.strictEqual(jsUserProtected?.text, "");
-        assert.deepStrictEqual(sqlUserProtected, jsUserProtected);
-
-        const blankUserReply: PreviewTestMessage[] = [
+        const owedNote: Array<PreviewTestMessage> = [
           { id: "u1", runId: "run-user", role: "user", text: "Any alerts left?", sec: 1 },
-          { id: "a1", runId: "run-user", role: "assistant", text: "\n", sec: 2 },
+          { id: "a1", runId: "run-user", role: "assistant", text: "", noReply: true, sec: 2 },
+          { id: "a2", runId: "run-wake", role: "assistant", text: "", sec: 3 },
         ];
-        const jsBlankUser = conversationPreviewFromProjection(makeProjection(blankUserReply));
-        const sqlBlankUser = yield* querySqlPreview(blankUserReply);
-        assert.strictEqual(jsBlankUser?.id, MessageId.make("u1"));
-        assert.strictEqual(jsBlankUser?.text, "Any alerts left?");
-        assert.deepStrictEqual(sqlBlankUser, jsBlankUser);
+        const jsNote = conversationPreviewFromProjection(makeProjection(owedNote));
+        const sqlNote = yield* querySqlPreview(owedNote);
+        assert.deepStrictEqual(jsNote, {
+          id: MessageId.make("a1"),
+          role: "assistant",
+          text: "",
+          noReply: true,
+          updatedAt: t(2),
+        });
+        assert.deepStrictEqual(sqlNote, jsNote);
 
-        // Provider-labelled failed send_to_user ("t3-code · send_to_user complete").
-        const failedSendMessages = [
-          { id: "a1", runId: "run-old", role: "assistant" as const, text: "Old reply.", sec: 1 },
-          {
-            id: "a2",
-            runId: "run-fail",
-            role: "assistant" as const,
-            text: NO_REPLY_MARKER,
-            sec: 2,
-          },
-        ];
-        const failedSendTools: ReadonlyArray<PreviewTestTool> = [
-          {
-            id: "t-fail",
-            runId: "run-fail",
-            toolName: "t3-code · send_to_user complete",
-            status: "failed",
-          },
-        ];
-        const jsFailedSend = conversationPreviewFromProjection(
-          makeProjection(failedSendMessages, failedSendTools),
-        );
-        const sqlFailedSend = yield* querySqlPreview(failedSendMessages, failedSendTools);
-        assert.strictEqual(jsFailedSend?.id, MessageId.make("a2"));
-        assert.strictEqual(jsFailedSend?.noReply, true);
-        assert.deepStrictEqual(sqlFailedSend, jsFailedSend);
-
-        // Completed send_to_user whose nested MCP text block contains {"error":"delivery failed"}.
-        const nestedErrorTools: ReadonlyArray<PreviewTestTool> = [
-          {
-            id: "t-nested-err",
-            runId: "run-fail",
-            toolName: "send_to_user",
-            status: "completed",
-            output: {
-              content: [{ type: "text", text: JSON.stringify({ error: "delivery failed" }) }],
-            },
-          },
-        ];
-        const jsNestedErr = conversationPreviewFromProjection(
-          makeProjection(failedSendMessages, nestedErrorTools),
-        );
-        const sqlNestedErr = yield* querySqlPreview(failedSendMessages, nestedErrorTools);
-        assert.strictEqual(jsNestedErr?.id, MessageId.make("a2"));
-        assert.strictEqual(jsNestedErr?.noReply, true);
-        assert.deepStrictEqual(sqlNestedErr, jsNestedErr);
-
-        const attachedMessages: ReadonlyArray<PreviewTestMessage> = [
-          { id: "a1", runId: "run-old", role: "assistant" as const, text: "Old reply.", sec: 1 },
-          {
-            id: "a2",
-            runId: "run-att",
-            role: "assistant" as const,
-            text: NO_REPLY_MARKER,
-            sec: 2,
-            attachments: [
-              {
-                type: "image",
-                id: "att-1",
-                name: "chart.png",
-                mimeType: "image/png",
-                sizeBytes: 128,
-              },
-            ],
-          },
-        ];
-        const jsAttached = conversationPreviewFromProjection(makeProjection(attachedMessages));
-        const sqlAttached = yield* querySqlPreview(attachedMessages);
-        assert.strictEqual(jsAttached?.id, MessageId.make("a2"));
-        assert.strictEqual(jsAttached?.noReply, true);
-        assert.deepStrictEqual(sqlAttached, jsAttached);
-
-        const userMarkerMessages = [
-          { id: "u1", role: "user" as const, text: NO_REPLY_MARKER, sec: 1 },
-        ];
-        const jsUser = conversationPreviewFromProjection(makeProjection(userMarkerMessages));
-        const sqlUser = yield* querySqlPreview(userMarkerMessages);
+        // A person's own text is never classified as a quiet reply.
+        const userMarker = [{ id: "u1", role: "user" as const, text: NO_REPLY_MARKER, sec: 1 }];
+        const jsUser = conversationPreviewFromProjection(makeProjection(userMarker));
         assert.strictEqual(jsUser?.text, NO_REPLY_MARKER);
-        assert.deepStrictEqual(sqlUser, jsUser);
-
-        // User-started run with a delegated action item hides exact [[no-reply]] in both JS and SQL.
-        const delegatedMessages = [
-          {
-            id: "u-del",
-            runId: "run-del",
-            role: "user" as const,
-            text: "Check the page in the background",
-            sec: 1,
-          },
-          {
-            id: "a-del",
-            runId: "run-del",
-            role: "assistant" as const,
-            text: NO_REPLY_MARKER,
-            sec: 2,
-          },
-        ];
-        const delegatedTools: ReadonlyArray<PreviewTestTool> = [
-          {
-            id: "ti-del-tool",
-            runId: "run-del",
-            toolName: "mcp__t3-code__delegate_task",
-            status: "completed",
-          },
-        ];
-        const jsDelegated = conversationPreviewFromProjection(
-          makeProjection(delegatedMessages, delegatedTools),
-        );
-        const sqlDelegated = yield* querySqlPreview(delegatedMessages, delegatedTools);
-        assert.strictEqual(jsDelegated?.id, MessageId.make("u-del"));
-        assert.strictEqual(jsDelegated?.text, "Check the page in the background");
-        assert.deepStrictEqual(sqlDelegated, jsDelegated);
+        assert.deepStrictEqual(yield* querySqlPreview(userMarker), jsUser);
 
         // Exceeding MAX_PREVIEW_CANDIDATE_PAGES stops scanning and falls back to an empty preview.
         const beyondPageCap: Array<PreviewTestMessage> = [
@@ -548,12 +337,11 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
           ...Array.from({ length: MAX_PREVIEW_CANDIDATE_PAGES * 8 + 4 }, (_, idx) => ({
             id: `cap-${String(idx + 1).padStart(3, "0")}`,
             role: "assistant" as const,
-            text: NO_REPLY_MARKER,
+            text: "",
             sec: idx + 2,
           })),
         ];
-        const sqlBeyondCap = yield* querySqlPreview(beyondPageCap);
-        assert.isNull(sqlBeyondCap);
+        assert.isNull(yield* querySqlPreview(beyondPageCap));
       }),
   );
 

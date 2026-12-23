@@ -87,7 +87,11 @@ vi.mock("../ui/dialog", () => ({
   DialogTitle: ({ children }: { children: ReactNode }) => children,
 }));
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
-import { NotificationSubagentOpenButton, SubagentNotificationLink } from "./V2LifecycleRow";
+import {
+  NotificationSubagentOpenButton,
+  SubagentNotificationLink,
+  SubagentTurnItemLink,
+} from "./V2LifecycleRow";
 import { TimelineRowCtx } from "./timelineRowContext";
 
 /** The transcript card reads row state the timeline provides; these cases need none of it. */
@@ -401,3 +405,56 @@ it.each(
     expect(state.queries).toEqual([]);
   },
 );
+
+it("shows a follow-up's result on a task's turn item and notification rows", async () => {
+  // The live record keeps the task's first result; the follow-up's own result is the latest.
+  state.subagents = [
+    {
+      ...remoteAgent,
+      childThreadId: ThreadId.make("local-child"),
+      remoteChild: undefined,
+      result: "READY",
+      followUpResult: "NOTED",
+    },
+  ];
+  state.configs = new Map();
+  state.connected = [];
+  const item = {
+    id: "item-task",
+    type: "subagent",
+    subagentId: NodeId.make("remote-agent"),
+    providerInstanceId: "cursor",
+    origin: "app_owned",
+    driver: "cursor",
+    status: "completed",
+    title: "Remote roast",
+    prompt: "Roast the draft",
+    progress: undefined,
+    result: "NOTED",
+    startedAt: remoteAgent.startedAt,
+    completedAt: remoteAgent.completedAt,
+    childThreadId: ThreadId.make("local-child"),
+  } as never;
+  await using screen = await render(
+    inTimelineRow(
+      <>
+        <SubagentTurnItemLink parentRef={parentRef} item={item} onOpenThread={vi.fn()} />
+        <SubagentNotificationLink
+          parentRef={parentRef}
+          subagentId={NodeId.make("remote-agent")}
+          outcome="completed"
+          createdAt="2026-09-16T12:02:00Z"
+          timestampFormat="locale"
+          onOpenThread={vi.fn()}
+          fallback={<span>fallback</span>}
+        />
+      </>,
+    ),
+  );
+  const rows = screen.container.querySelectorAll('[data-v2-item-type="subagent"]');
+  expect(rows).toHaveLength(2);
+  for (const row of rows) {
+    expect(row.textContent).toContain("NOTED");
+    expect(row.textContent).not.toContain("READY");
+  }
+});

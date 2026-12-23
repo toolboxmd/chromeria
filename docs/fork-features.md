@@ -1080,6 +1080,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
   ],
   "upstreamFiles": [
     "packages/provider-core/src/server/notification.ts",
+    "apps/server/src/orchestration-v2/WireProjection.ts",
+    "packages/client-runtime/src/state/subagentRuntime.test.ts",
     "apps/server/stories/DelegatedTasks.story.ts",
     "apps/server/stories/QueueAndHolds.story.ts",
     "apps/server/src/workflows/WorkflowAgentThreads.ts",
@@ -1881,7 +1883,9 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/client-runtime/src/promachos/*",
     "packages/contracts/src/promachosHome.ts",
     "packages/shared/src/noReply.test.ts",
-    "packages/shared/src/noReply.ts"
+    "packages/shared/src/noReply.ts",
+    "apps/server/src/persistence/forkNoReplyBackfill.test.ts",
+    "apps/server/src/persistence/forkNoReplyBackfill.ts"
   ],
   "upstreamFiles": [
     "apps/web/src/components/sidebar/SidebarSearchResults.tsx",
@@ -1975,8 +1979,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/native/voiceTranscription.android.ts",
     "apps/mobile/src/native/voiceTranscription.android.test.ts",
     "apps/mobile-nitro/src/features/thread/Timeline.tsx",
-    "apps/server/src/orchestration-v2/ThreadSearch.test.ts",
-    "apps/server/src/orchestration-v2/ThreadSearch.ts",
     "packages/shared/src/threadFindText.test.ts",
     "packages/shared/src/threadFindText.ts"
   ],

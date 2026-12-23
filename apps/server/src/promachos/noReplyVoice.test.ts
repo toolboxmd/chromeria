@@ -27,7 +27,7 @@ import {
 import { buildPromachosVoiceSystemInstruction } from "./voice/PromachosVoicePrompt.ts";
 import { executePromachosVoiceToolCall } from "./voice/PromachosVoiceTools.ts";
 
-describe("Promachos voice no-reply marker readers", () => {
+describe("Promachos voice readers of quiet replies", () => {
   const threadId = ThreadId.make("thread-voice-no-reply");
   const now = DateTime.makeUnsafe("2026-12-10T12:00:00.000Z");
 
@@ -45,6 +45,7 @@ describe("Promachos voice no-reply marker readers", () => {
       | {
           readonly type: "assistant_message";
           readonly text: string;
+          readonly noReply?: true;
           readonly streaming: boolean;
           readonly status?: "running" | "completed";
           readonly attachments?: ReadonlyArray<{
@@ -123,6 +124,7 @@ describe("Promachos voice no-reply marker readers", () => {
       type: "assistant_message",
       messageId: MessageId.make(`msg-${overrides.id}`),
       text: overrides.text,
+      ...(overrides.noReply ? { noReply: true as const } : {}),
       streaming: overrides.streaming,
       ...(overrides.attachments ? { attachments: overrides.attachments } : {}),
     };
@@ -171,98 +173,88 @@ describe("Promachos voice no-reply marker readers", () => {
     },
   });
 
-  it("hides silent wake markers and completion while narrating protected markers, failed send_to_user, and attachments", () => {
+  const reply = (
+    sequence: number,
+    runId: RunId,
+    text: string,
+    options: { readonly noReply?: true; readonly attachments?: true } = {},
+  ) =>
+    makeTurnItemEvent(
+      sequence,
+      makeTurnItem({
+        id: TurnItemId.make(`item-${sequence}`),
+        runId,
+        ordinal: sequence,
+        type: "assistant_message",
+        text,
+        streaming: false,
+        ...(options.noReply ? { noReply: true as const } : {}),
+        ...(options.attachments
+          ? {
+              attachments: [
+                {
+                  type: "image" as const,
+                  id: "att-1",
+                  name: "chart.png",
+                  mimeType: "image/png",
+                  sizeBytes: 128,
+                },
+              ],
+            }
+          : {}),
+      }),
+    );
+
+  it("stays quiet for a blank quiet reply and narrates a reply marked noReply", () => {
     const state = createNarrationState(0);
     const wakeRun = RunId.make("run-wake");
     const userRun = RunId.make("run-user");
+    const owedRun = RunId.make("run-owed");
     const failedSendRun = RunId.make("run-failed-send");
     const attachRun = RunId.make("run-attach");
 
-    // 1. Silent wake: marker and run completion stay silent.
-    assert.isNull(
-      formatThreadEventForNarration(
-        makeTurnItemEvent(
-          1,
-          makeTurnItem({
-            id: TurnItemId.make("item-wake-marker"),
-            runId: wakeRun,
-            ordinal: 1,
-            type: "assistant_message",
-            text: `  ${NO_REPLY_MARKER}\n`,
-            streaming: false,
-          }),
-        ),
-        state,
-      ),
-    );
+    // A quiet wake, stored blank: the reply and the run's completion stay silent.
+    assert.isNull(formatThreadEventForNarration(reply(1, wakeRun, ""), state));
     assert.isNull(formatThreadEventForNarration(makeRunCompletedEvent(2, wakeRun), state));
 
-    // 2. Boundary marker is stripped on real text.
-    const stripped = formatThreadEventForNarration(
-      makeTurnItemEvent(
-        3,
-        makeTurnItem({
-          id: TurnItemId.make("item-stripped"),
-          runId: userRun,
-          ordinal: 2,
-          type: "assistant_message",
-          text: `${NO_REPLY_MARKER}\nPR #1259 is ready.\n${NO_REPLY_MARKER}`,
-          streaming: false,
-        }),
-      ),
-      state,
+    assert.strictEqual(
+      formatThreadEventForNarration(reply(3, userRun, "PR #1259 is ready."), state),
+      "[Thread reply from Promachos agent] PR #1259 is ready.",
     );
-    assert.strictEqual(stripped, "[Thread reply from Promachos agent] PR #1259 is ready.");
 
-    // 3. User-created run with exact marker narrates the note and run completion.
-    const userMarkerRun = RunId.make("run-user-marker");
-    assert.isNull(
-      formatThreadEventForNarration(
-        makeTurnItemEvent(
-          4,
-          makeTurnItem({
-            id: TurnItemId.make("item-user-q"),
-            runId: userMarkerRun,
-            ordinal: 3,
-            type: "user_message",
-            createdBy: "user",
-            text: "Any updates?",
-          }),
-        ),
-        state,
-      ),
-    );
+    // Ingestion stores the quiet reply blank, then the run's end marks it `noReply` on the same
+    // item; that second update narrates the note and the run's completion.
+    const owedState = createNarrationState(0);
+    const owedBlank = reply(1, owedRun, "");
+    assert.isNull(formatThreadEventForNarration(owedBlank, owedState));
     assert.strictEqual(
       formatThreadEventForNarration(
-        makeTurnItemEvent(
-          5,
-          makeTurnItem({
-            id: TurnItemId.make("item-user-marker"),
-            runId: userMarkerRun,
-            ordinal: 4,
-            type: "assistant_message",
-            text: NO_REPLY_MARKER,
-            streaming: false,
-          }),
-        ),
-        state,
+        {
+          ...owedBlank,
+          sequence: 2,
+          event: {
+            ...owedBlank.event,
+            payload: { ...owedBlank.event.payload, noReply: true } as OrchestrationV2TurnItem,
+          },
+        },
+        owedState,
       ),
       "[Thread reply from Promachos agent] No reply.",
     );
     assert.strictEqual(
-      formatThreadEventForNarration(makeRunCompletedEvent(6, userMarkerRun), state),
+      formatThreadEventForNarration(makeRunCompletedEvent(3, owedRun), owedState),
       "[Thread update] The agent run completed.",
     );
 
-    // 4. Failed send_to_user narrates the failure, keeps the marker note, and narrates completion.
+    // A failed send_to_user narrates the failure, the note, and the completion.
     assert.strictEqual(
       formatThreadEventForNarration(
         makeTurnItemEvent(
-          7,
+          6,
           makeTurnItem({
             id: TurnItemId.make("item-failed-send"),
             runId: failedSendRun,
-            ordinal: 5,
+            ordinal: 6,
             type: "dynamic_tool",
             toolName: "mcp__t3-code__send_to_user",
             status: "failed",
@@ -273,158 +265,28 @@ describe("Promachos voice no-reply marker readers", () => {
       "[Thread error] Failed to send message to user.",
     );
     assert.strictEqual(
-      formatThreadEventForNarration(
-        makeTurnItemEvent(
-          8,
-          makeTurnItem({
-            id: TurnItemId.make("item-failed-send-marker"),
-            runId: failedSendRun,
-            ordinal: 6,
-            type: "assistant_message",
-            text: NO_REPLY_MARKER,
-            streaming: false,
-          }),
-        ),
-        state,
-      ),
+      formatThreadEventForNarration(reply(7, failedSendRun, "", { noReply: true }), state),
       "[Thread reply from Promachos agent] No reply.",
     );
     assert.strictEqual(
-      formatThreadEventForNarration(makeRunCompletedEvent(9, failedSendRun), state),
+      formatThreadEventForNarration(makeRunCompletedEvent(8, failedSendRun), state),
       "[Thread update] The agent run completed.",
     );
 
-    // 5. Attachment-bearing marker narrates the attachment note and completion.
     assert.strictEqual(
       formatThreadEventForNarration(
-        makeTurnItemEvent(
-          10,
-          makeTurnItem({
-            id: TurnItemId.make("item-attach-marker"),
-            runId: attachRun,
-            ordinal: 7,
-            type: "assistant_message",
-            text: NO_REPLY_MARKER,
-            streaming: false,
-            attachments: [
-              {
-                type: "image",
-                id: "att-1",
-                name: "chart.png",
-                mimeType: "image/png",
-                sizeBytes: 128,
-              },
-            ],
-          }),
-        ),
+        reply(9, attachRun, "", { noReply: true, attachments: true }),
         state,
       ),
       "[Thread reply from Promachos agent] No reply (sent attachments).",
     );
-    assert.strictEqual(
-      formatThreadEventForNarration(makeRunCompletedEvent(11, attachRun), state),
-      "[Thread update] The agent run completed.",
-    );
 
-    // 5b. User-started run that launches a background command and ends with "\n" or [[no-reply]] suppresses premature completion.
-    const userSilentBgRun = RunId.make("run-user-silent-bg");
-    assert.isNull(
-      formatThreadEventForNarration(
-        makeTurnItemEvent(
-          12,
-          makeTurnItem({
-            id: TurnItemId.make("item-user-bg"),
-            runId: userSilentBgRun,
-            ordinal: 8,
-            type: "user_message",
-            createdBy: "user",
-            text: "ok mozesz git",
-          }),
-        ),
-        state,
-      ),
-    );
-    assert.isNull(
-      formatThreadEventForNarration(
-        makeTurnItemEvent(
-          13,
-          makeTurnItem({
-            id: TurnItemId.make("item-assistant-blank"),
-            runId: userSilentBgRun,
-            ordinal: 9,
-            type: "assistant_message",
-            text: "\n",
-            streaming: false,
-          }),
-        ),
-        state,
-      ),
-    );
-    assert.isNull(formatThreadEventForNarration(makeRunCompletedEvent(14, userSilentBgRun), state));
-
-    const delegatedState = createNarrationState(0);
-    const userDelegatedNoReplyRun = RunId.make("run-user-delegated-no-reply");
-    assert.isNull(
-      formatThreadEventForNarration(
-        makeTurnItemEvent(
-          1,
-          makeTurnItem({
-            id: TurnItemId.make("item-user-del"),
-            runId: userDelegatedNoReplyRun,
-            ordinal: 1,
-            type: "user_message",
-            createdBy: "user",
-            text: "check that page",
-          }),
-        ),
-        delegatedState,
-      ),
-    );
-    assert.isNull(
-      formatThreadEventForNarration(
-        makeTurnItemEvent(
-          2,
-          makeTurnItem({
-            id: TurnItemId.make("item-user-del-tool"),
-            runId: userDelegatedNoReplyRun,
-            ordinal: 2,
-            type: "dynamic_tool",
-            toolName: "mcp__t3-code__delegate_task",
-            status: "completed",
-          }),
-        ),
-        delegatedState,
-      ),
-    );
-    assert.isNull(
-      formatThreadEventForNarration(
-        makeTurnItemEvent(
-          3,
-          makeTurnItem({
-            id: TurnItemId.make("item-user-del-marker"),
-            runId: userDelegatedNoReplyRun,
-            ordinal: 3,
-            type: "assistant_message",
-            text: NO_REPLY_MARKER,
-            streaming: false,
-          }),
-        ),
-        delegatedState,
-      ),
-    );
-    assert.isNull(
-      formatThreadEventForNarration(
-        makeRunCompletedEvent(4, userDelegatedNoReplyRun),
-        delegatedState,
-      ),
-    );
-
-    // 5c. EMPTY_RESPONSE error item + failed run still narrates the error and run failure.
+    // An EMPTY_RESPONSE error item and failed run still narrate.
     const emptyErrRun = RunId.make("run-empty-err");
     assert.strictEqual(
       formatThreadEventForNarration(
         makeTurnItemEvent(
-          15,
+          10,
           makeTurnItem({
             id: TurnItemId.make("item-empty-err"),
             runId: emptyErrRun,
@@ -444,73 +306,13 @@ describe("Promachos voice no-reply marker readers", () => {
       "[Thread error] The provider completed the turn without a response.",
     );
     assert.strictEqual(
-      formatThreadEventForNarration(makeRunStatusEvent(16, emptyErrRun, "failed"), state),
+      formatThreadEventForNarration(makeRunStatusEvent(11, emptyErrRun, "failed"), state),
       "[Thread update] The agent run failed.",
-    );
-
-    // 6. Mid-run call start without snapshot keeps unknown run unknown across waiting -> running updates.
-    const unseededState = createNarrationState(10);
-    const preCallRun = RunId.make("run-pre-call");
-    assert.strictEqual(
-      formatThreadEventForNarration(makeRunStatusEvent(11, preCallRun, "waiting"), unseededState),
-      "[Thread update] The agent run is waiting for user input or approval.",
-    );
-    assert.isNull(
-      formatThreadEventForNarration(makeRunStatusEvent(12, preCallRun, "running"), unseededState),
-    );
-    assert.strictEqual(
-      formatThreadEventForNarration(
-        makeTurnItemEvent(
-          13,
-          makeTurnItem({
-            id: TurnItemId.make("item-unknown-marker"),
-            runId: preCallRun,
-            ordinal: 8,
-            type: "assistant_message",
-            text: NO_REPLY_MARKER,
-            streaming: false,
-          }),
-        ),
-        unseededState,
-      ),
-      "[Thread reply from Promachos agent] No reply.",
-    );
-    assert.strictEqual(
-      formatThreadEventForNarration(makeRunCompletedEvent(14, preCallRun), unseededState),
-      "[Thread update] The agent run completed.",
-    );
-
-    const seededState = createNarrationState(10, [
-      makeTurnItem({
-        id: TurnItemId.make("item-seed-user"),
-        runId: preCallRun,
-        ordinal: 1,
-        type: "user_message",
-        createdBy: "user",
-        text: "Run check",
-      }),
-    ]);
-    assert.strictEqual(
-      formatThreadEventForNarration(
-        makeTurnItemEvent(
-          11,
-          makeTurnItem({
-            id: TurnItemId.make("item-seeded-user-marker"),
-            runId: preCallRun,
-            ordinal: 2,
-            type: "assistant_message",
-            text: NO_REPLY_MARKER,
-            streaming: false,
-          }),
-        ),
-        seededState,
-      ),
-      "[Thread reply from Promachos agent] No reply.",
     );
   });
 
   it.effect(
-    "omits silent wake markers in reconnect history and get_status while preserving protected markers as No reply",
+    "omits quiet replies from reconnect history and get_status while keeping a noReply reply's note",
     () =>
       Effect.gen(function* () {
         const makeTestLayer = (turnItems: ReadonlyArray<OrchestrationV2TurnItem>) => {
@@ -541,39 +343,39 @@ describe("Promachos voice no-reply marker readers", () => {
             Layer.mock(Orchestrator.OrchestratorV2)({}),
           );
         };
-
-        // Case A: silent wake marker after real reply is skipped in reconnect and get_status.
         const run1 = RunId.make("run-1");
-        const run2 = RunId.make("run-2-wake");
-        const run3 = RunId.make("run-3-streaming");
+        const userAsk = makeTurnItem({
+          id: TurnItemId.make("u1"),
+          runId: run1,
+          ordinal: 1,
+          type: "user_message",
+          createdBy: "user",
+          text: "Deploy staging",
+        });
+        const earlier = makeTurnItem({
+          id: TurnItemId.make("a1"),
+          runId: run1,
+          ordinal: 2,
+          type: "assistant_message",
+          text: "Staging deploy is live.",
+          streaming: false,
+        });
+
+        // A quiet wake stored blank, then a streaming marker prefix, are both skipped.
         const wakeLayer = makeTestLayer([
-          makeTurnItem({
-            id: TurnItemId.make("u1"),
-            runId: run1,
-            ordinal: 1,
-            type: "user_message",
-            createdBy: "user",
-            text: "Deploy staging",
-          }),
-          makeTurnItem({
-            id: TurnItemId.make("a1"),
-            runId: run1,
-            ordinal: 2,
-            type: "assistant_message",
-            text: `${NO_REPLY_MARKER}\nStaging deploy is live.`,
-            streaming: false,
-          }),
+          userAsk,
+          earlier,
           makeTurnItem({
             id: TurnItemId.make("a2"),
-            runId: run2,
+            runId: RunId.make("run-2-wake"),
             ordinal: 3,
             type: "assistant_message",
-            text: `  ${NO_REPLY_MARKER}  `,
+            text: "",
             streaming: false,
           }),
           makeTurnItem({
             id: TurnItemId.make("a3"),
-            runId: run3,
+            runId: RunId.make("run-3-streaming"),
             ordinal: 4,
             type: "assistant_message",
             text: "[[no-",
@@ -581,7 +383,6 @@ describe("Promachos voice no-reply marker readers", () => {
             status: "running",
           }),
         ]);
-
         const wakeInstruction = yield* buildPromachosVoiceSystemInstruction({
           threadId,
           language: "en",
@@ -590,7 +391,6 @@ describe("Promachos voice no-reply marker readers", () => {
         assert.include(wakeInstruction, "Promachos: Staging deploy is live.");
         assert.notInclude(wakeInstruction, NO_REPLY_MARKER);
         assert.notInclude(wakeInstruction, "Promachos: No reply");
-
         const wakeStatus = yield* executePromachosVoiceToolCall({
           threadId,
           sessionScopes: [AuthOrchestrationReadScope],
@@ -599,131 +399,31 @@ describe("Promachos voice no-reply marker readers", () => {
         assert.strictEqual(wakeStatus.status, "completed");
         assert.strictEqual(wakeStatus.response.latestAssistantMessage, "Staging deploy is live.");
 
-        // Case B: protected user-run marker is preserved in reconnect and reported by get_status (not the stale earlier answer).
-        const run4 = RunId.make("run-4-user-marker");
-        const protectedLayer = makeTestLayer([
-          makeTurnItem({
-            id: TurnItemId.make("u1"),
-            runId: run1,
-            ordinal: 1,
-            type: "user_message",
-            createdBy: "user",
-            text: "Deploy staging",
-          }),
-          makeTurnItem({
-            id: TurnItemId.make("a1"),
-            runId: run1,
-            ordinal: 2,
-            type: "assistant_message",
-            text: "Staging deploy is live.",
-            streaming: false,
-          }),
-          makeTurnItem({
-            id: TurnItemId.make("u4"),
-            runId: run4,
-            ordinal: 3,
-            type: "user_message",
-            createdBy: "user",
-            text: "Did prod finish?",
-          }),
+        // A quiet reply marked noReply reads as the note, not the stale earlier answer.
+        const owedLayer = makeTestLayer([
+          userAsk,
+          earlier,
           makeTurnItem({
             id: TurnItemId.make("a4"),
-            runId: run4,
-            ordinal: 4,
-            type: "assistant_message",
-            text: NO_REPLY_MARKER,
-            streaming: false,
-          }),
-        ]);
-
-        const protectedInstruction = yield* buildPromachosVoiceSystemInstruction({
-          threadId,
-          language: "en",
-        }).pipe(Effect.provide(protectedLayer));
-        assert.include(protectedInstruction, "User: Did prod finish?");
-        assert.include(protectedInstruction, "Promachos: No reply");
-        assert.notInclude(protectedInstruction, NO_REPLY_MARKER);
-
-        const protectedStatus = yield* executePromachosVoiceToolCall({
-          threadId,
-          sessionScopes: [AuthOrchestrationReadScope],
-          call: { id: "tc-status-protected", name: "get_status", args: {} },
-        }).pipe(Effect.provide(protectedLayer));
-        assert.strictEqual(protectedStatus.status, "completed");
-        assert.strictEqual(protectedStatus.response.latestAssistantMessage, "No reply");
-
-        // Case C: failed send_to_user run marker reports No reply in get_status instead of stale reply.
-        const run5 = RunId.make("run-5-failed-send");
-        const failedSendLayer = makeTestLayer([
-          makeTurnItem({
-            id: TurnItemId.make("a1"),
-            runId: run1,
-            ordinal: 1,
-            type: "assistant_message",
-            text: "Earlier reply.",
-            streaming: false,
-          }),
-          makeTurnItem({
-            id: TurnItemId.make("t5"),
-            runId: run5,
-            ordinal: 2,
-            type: "dynamic_tool",
-            toolName: "send_to_user",
-            status: "failed",
-          }),
-          makeTurnItem({
-            id: TurnItemId.make("a5"),
-            runId: run5,
+            runId: RunId.make("run-4-owed"),
             ordinal: 3,
             type: "assistant_message",
-            text: NO_REPLY_MARKER,
+            text: "",
+            noReply: true,
             streaming: false,
           }),
         ]);
-        const failedSendStatus = yield* executePromachosVoiceToolCall({
+        const owedInstruction = yield* buildPromachosVoiceSystemInstruction({
+          threadId,
+          language: "en",
+        }).pipe(Effect.provide(owedLayer));
+        assert.include(owedInstruction, "Promachos: No reply");
+        const owedStatus = yield* executePromachosVoiceToolCall({
           threadId,
           sessionScopes: [AuthOrchestrationReadScope],
-          call: { id: "tc-status-failed-send", name: "get_status", args: {} },
-        }).pipe(Effect.provide(failedSendLayer));
-        assert.strictEqual(failedSendStatus.response.latestAssistantMessage, "No reply");
-
-        // Case D: user run with streaming prefix ("[[no-re" or "[[no-reply]]\n") hides the raw prefix in get_status.
-        const run6 = RunId.make("run-6-user-stream");
-        for (const prefix of ["[[no-re", `${NO_REPLY_MARKER}\n`]) {
-          const userStreamLayer = makeTestLayer([
-            makeTurnItem({
-              id: TurnItemId.make("a1"),
-              runId: run1,
-              ordinal: 1,
-              type: "assistant_message",
-              text: "Earlier reply.",
-              streaming: false,
-            }),
-            makeTurnItem({
-              id: TurnItemId.make("u6"),
-              runId: run6,
-              ordinal: 2,
-              type: "user_message",
-              createdBy: "user",
-              text: "Any news?",
-            }),
-            makeTurnItem({
-              id: TurnItemId.make("a6"),
-              runId: run6,
-              ordinal: 3,
-              type: "assistant_message",
-              text: prefix,
-              streaming: true,
-              status: "running",
-            }),
-          ]);
-          const streamStatus = yield* executePromachosVoiceToolCall({
-            threadId,
-            sessionScopes: [AuthOrchestrationReadScope],
-            call: { id: "tc-status-user-stream", name: "get_status", args: {} },
-          }).pipe(Effect.provide(userStreamLayer));
-          assert.strictEqual(streamStatus.response.latestAssistantMessage, "Earlier reply.");
-        }
+          call: { id: "tc-status-owed", name: "get_status", args: {} },
+        }).pipe(Effect.provide(owedLayer));
+        assert.strictEqual(owedStatus.response.latestAssistantMessage, "No reply");
       }),
   );
 });

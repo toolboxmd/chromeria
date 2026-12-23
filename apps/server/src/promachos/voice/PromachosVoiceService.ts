@@ -2234,7 +2234,7 @@ const make = Effect.gen(function* () {
         yield* emitState("listening");
 
         // 3. Cursor-tracked thread event narration fiber.
-        const narrate = makeThreadNarrator(projections, binding.threadId, initialEventCursor);
+        const narrate = makeThreadNarrator(initialEventCursor);
         const narrationFiber = yield* eventSink
           .stream({ threadId: binding.threadId, afterSequence: initialEventCursor })
           .pipe(

@@ -75,7 +75,7 @@ describe("promachosFeedRows", () => {
     const reply = row({
       type: "message",
       id: "reply",
-      message: { role: "assistant", streaming: true },
+      message: { role: "assistant", streaming: true, text: "Here is" },
     });
     expect(promachosFeedRows([row({ type: "thinking", id: "live" }), reply])).toEqual([
       expect.objectContaining({ id: PROMACHOS_TYPING_ROW_ID }),
@@ -452,7 +452,7 @@ describe("promachosFeedRows", () => {
     expect(getPromachosVoiceCallReceipt(groupedReceiptRow as ThreadFeedEntry)).toEqual(receipt);
   });
 
-  it("hides wake marker and streaming prefixes on phone, and keeps user, failed send_to_user, attachment, and cold-page markers", () => {
+  it("hides quiet replies and streaming marker prefixes on phone, and keeps a reply marked noReply", () => {
     const threadId = ThreadId.make("thread-phone-no-reply");
     const t = (sec: number) =>
       DateTime.makeUnsafe(`2026-12-10T12:00:${String(sec).padStart(2, "0")}.000Z`);
@@ -472,16 +472,7 @@ describe("promachosFeedRows", () => {
       updatedAt: t(sec),
     });
 
-    const runFeed = (
-      items: ReadonlyArray<OrchestrationV2TurnItem>,
-      options?: {
-        readonly hasMoreHistory?: boolean;
-        readonly historyGaps?: ReadonlyArray<{
-          readonly seamItemId: string;
-          readonly ordinal: number;
-        }>;
-      },
-    ) => {
+    const runFeed = (items: ReadonlyArray<OrchestrationV2TurnItem>) => {
       const feed = buildThreadFeed(
         items.map((item, position) => ({
           item,
@@ -497,29 +488,27 @@ describe("promachosFeedRows", () => {
         promachosRunIds(feed),
         promachosWorkGroupIds(feed),
       );
-      return promachosFeedRows(presented, {
-        sourceFeed: feed,
-        hasMoreHistory: options?.hasMoreHistory,
-        historyGaps: options?.historyGaps,
-      });
+      return promachosFeedRows(presented);
     };
 
-    // Wake marker is hidden (no bubble, no time header).
-    expect(
-      runFeed([
-        {
-          ...baseItem(RunId.make("run-wake"), 1, 1),
-          id: TurnItemId.make("wake-1"),
-          type: "assistant_message",
-          messageId: MessageId.make("wake-1"),
-          text: "  [[no-reply]]\n",
-          streaming: false,
-        },
-      ]),
-    ).toEqual([]);
+    // A quiet reply, stored blank or as an older server's exact marker, is hidden.
+    for (const text of ["", "  [[no-reply]]\n"]) {
+      expect(
+        runFeed([
+          {
+            ...baseItem(RunId.make("run-wake"), 1, 1),
+            id: TurnItemId.make("wake-1"),
+            type: "assistant_message",
+            messageId: MessageId.make("wake-1"),
+            text,
+            streaming: false,
+          },
+        ]),
+      ).toEqual([]);
+    }
 
-    // Streaming prefixes suppress typing row; diverging stream shows typing row.
-    for (const prefix of ["", "[", "[[no-", "[[no-reply]]"]) {
+    // A stream that started as the marker suppresses the typing row; a diverging one shows it.
+    for (const prefix of ["[", "[[no-", "[[no-reply]]"]) {
       const streaming = runFeed([
         {
           ...baseItem(RunId.make("run-stream"), 1, 1),
@@ -546,205 +535,20 @@ describe("promachosFeedRows", () => {
     ]);
     expect(diverged.map((entry) => entry.id)).toContain(PROMACHOS_TYPING_ROW_ID);
 
-    // Cold-page split, user run, collapsed failed send_to_user, and attachments are kept.
-    const coldRun = RunId.make("run-cold");
-    const userRun = RunId.make("run-user");
-    const failedSendRun = RunId.make("run-failed-send");
-    const attachRun = RunId.make("run-attach");
-    const kept = runFeed(
-      [
-        {
-          ...baseItem(coldRun, 1, 1),
-          id: TurnItemId.make("a-cold"),
-          type: "assistant_message",
-          messageId: MessageId.make("a-cold"),
-          text: "[[no-reply]]",
-          streaming: false,
-        },
-        {
-          ...baseItem(userRun, 2, 2),
-          id: TurnItemId.make("u-user"),
-          type: "user_message",
-          createdBy: "user",
-          creationSource: "mobile",
-          messageId: MessageId.make("u-user"),
-          inputIntent: "turn_start",
-          text: "Ping",
-          attachments: [],
-        },
-        {
-          ...baseItem(userRun, 3, 3),
-          id: TurnItemId.make("a-user"),
-          type: "assistant_message",
-          messageId: MessageId.make("a-user"),
-          text: "[[no-reply]]",
-          streaming: false,
-        },
-        {
-          ...baseItem(RunId.make("run-user-delegated"), 3, 3),
-          id: TurnItemId.make("u-user-delegated"),
-          type: "user_message",
-          createdBy: "user",
-          creationSource: "mobile",
-          messageId: MessageId.make("u-user-delegated"),
-          inputIntent: "turn_start",
-          text: "Delegate check",
-          attachments: [],
-        },
-        {
-          ...baseItem(RunId.make("run-user-delegated"), 4, 4),
-          id: TurnItemId.make("t-user-delegated"),
-          type: "dynamic_tool",
-          toolName: "mcp__t3-code__delegate_task",
-          input: { task: "Check" },
-        },
-        {
-          ...baseItem(RunId.make("run-user-delegated"), 5, 5),
-          id: TurnItemId.make("a-user-delegated"),
-          type: "assistant_message",
-          messageId: MessageId.make("a-user-delegated"),
-          text: "[[no-reply]]",
-          streaming: false,
-        },
-        {
-          ...baseItem(RunId.make("run-user-deferred"), 6, 6),
-          id: TurnItemId.make("u-user-deferred"),
-          type: "user_message",
-          createdBy: "user",
-          creationSource: "mobile",
-          messageId: MessageId.make("u-user-deferred"),
-          inputIntent: "turn_start",
-          text: "Do 200 steps",
-          attachments: [],
-        },
-        {
-          ...baseItem(RunId.make("run-user-deferred"), 7, 7),
-          id: TurnItemId.make("c-user-deferred"),
-          type: "command_execution",
-          input: "pnpm test",
-          deferredWork: {
-            itemCount: 160,
-            lastOrdinal: 170,
-            cursor: "cursor-1",
-          },
-        },
-        {
-          ...baseItem(RunId.make("run-user-deferred"), 171, 8),
-          id: TurnItemId.make("a-user-deferred"),
-          type: "assistant_message",
-          messageId: MessageId.make("a-user-deferred"),
-          text: "[[no-reply]]",
-          streaming: false,
-        },
-        {
-          ...baseItem(failedSendRun, 4, 4),
-          status: "failed",
-          id: TurnItemId.make("t-failed-send"),
-          type: "dynamic_tool",
-          toolName: "mcp__t3-code__send_to_user",
-          input: { message: "Update" },
-        },
-        {
-          ...baseItem(failedSendRun, 5, 5),
-          id: TurnItemId.make("a-failed-send"),
-          type: "assistant_message",
-          messageId: MessageId.make("a-failed-send"),
-          text: "[[no-reply]]",
-          streaming: false,
-        },
-        {
-          ...baseItem(attachRun, 6, 6),
-          id: TurnItemId.make("a-attach"),
-          type: "assistant_message",
-          messageId: MessageId.make("a-attach"),
-          text: "[[no-reply]]",
-          attachments: [
-            {
-              type: "image",
-              id: "att-1",
-              name: "shot.png",
-              mimeType: "image/png",
-              sizeBytes: 64,
-            },
-          ],
-          streaming: false,
-        },
-      ],
-      { hasMoreHistory: true },
-    );
-
-    const keptIds = kept
-      .filter(
-        (entry): entry is Extract<ThreadFeedEntry, { readonly type: "message" }> =>
-          entry.type === "message" && entry.message.role === "assistant",
-      )
-      .map((entry) => entry.message.id);
-    expect(keptIds).toEqual([
-      MessageId.make("a-cold"),
-      MessageId.make("a-user"),
-      MessageId.make("a-user-deferred"),
-      MessageId.make("a-failed-send"),
-      MessageId.make("a-attach"),
-    ]);
-
-    // Mid-run history gap (automated turn_start before gap, marker at newer seam) and a run
-    // ending right before a gap stay visible (unknown) instead of hiding a possible steer.
-    const midGapRun = RunId.make("run-mid-gap");
-    const tailGapRun = RunId.make("run-tail-gap");
-    const gapKept = runFeed(
-      [
-        {
-          ...baseItem(midGapRun, 1, 1),
-          id: TurnItemId.make("u-mid-gap-start"),
-          type: "user_message",
-          createdBy: "system",
-          creationSource: "server",
-          messageId: MessageId.make("u-mid-gap-start"),
-          inputIntent: "turn_start",
-          text: "Scheduled wake",
-          attachments: [],
-        },
-        {
-          ...baseItem(midGapRun, 10, 10),
-          id: TurnItemId.make("a-mid-gap"),
-          type: "assistant_message",
-          messageId: MessageId.make("a-mid-gap"),
-          text: "[[no-reply]]",
-          streaming: false,
-        },
-        {
-          ...baseItem(tailGapRun, 11, 11),
-          id: TurnItemId.make("u-tail-gap-start"),
-          type: "user_message",
-          createdBy: "system",
-          creationSource: "server",
-          messageId: MessageId.make("u-tail-gap-start"),
-          inputIntent: "turn_start",
-          text: "Second wake",
-          attachments: [],
-        },
-        {
-          ...baseItem(tailGapRun, 12, 12),
-          id: TurnItemId.make("a-tail-gap"),
-          type: "assistant_message",
-          messageId: MessageId.make("a-tail-gap"),
-          text: "[[no-reply]]",
-          streaming: false,
-        },
-      ],
+    // A quiet reply the server marked noReply keeps its bubble for the "No reply" note.
+    const owed = runFeed([
       {
-        historyGaps: [
-          { seamItemId: "a-mid-gap", ordinal: 10 },
-          { seamItemId: "after-tail-gap", ordinal: 20 },
-        ],
+        ...baseItem(RunId.make("run-user"), 1, 1),
+        id: TurnItemId.make("a-owed"),
+        type: "assistant_message",
+        messageId: MessageId.make("a-owed"),
+        text: "",
+        noReply: true,
+        streaming: false,
       },
-    );
-    const gapKeptIds = gapKept
-      .filter(
-        (entry): entry is Extract<ThreadFeedEntry, { readonly type: "message" }> =>
-          entry.type === "message" && entry.message.role === "assistant",
-      )
-      .map((entry) => entry.message.id);
-    expect(gapKeptIds).toEqual([MessageId.make("a-mid-gap"), MessageId.make("a-tail-gap")]);
+    ]);
+    expect(owed.flatMap((entry) => (entry.type === "message" ? [entry.message.id] : []))).toEqual([
+      MessageId.make("a-owed"),
+    ]);
   });
 });

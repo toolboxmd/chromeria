@@ -4712,6 +4712,7 @@ it.effect.each([
   "long-error",
   "foreign-error",
   "recoverable-error",
+  "quiet-marker",
 ] as const)("review-r2 legacy result preserves %s", (kind) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -4750,13 +4751,18 @@ it.effect.each([
       const providerError = "Provider failed: authentication expired on the destination.";
       const longError = `Provider failed: ${"detail ".repeat(10_000)}end of error.`;
       let expected = providerError;
-      const completed = kind === "successor" || kind === "recoverable-error";
+      const completed =
+        kind === "successor" || kind === "recoverable-error" || kind === "quiet-marker";
       yield* Ref.set(thread.status, completed ? "completed" : "failed");
       yield* Ref.set(thread.reply, "First run failed.");
       if (kind === "successor") {
         yield* Ref.set(thread.laterReply, "Recovery succeeded.");
         yield* Ref.set(thread.successor, true);
         expected = "Recovery succeeded.";
+      } else if (kind === "quiet-marker") {
+        // A peer that predates no-reply normalization still stores the marker.
+        yield* Ref.set(thread.reply, "[[no-reply]]");
+        expected = "(The thread in the linked environment ended without a reply.)";
       } else if (kind === "recoverable-error") {
         expected = "Completed after a recoverable tool error.";
         yield* Ref.set(thread.reply, expected);

@@ -7,6 +7,7 @@ import { AgentElapsed } from "./AgentElapsed";
 import {
   projectedSubagentsToRuntime,
   subagentIconDriver,
+  subagentLatestResult,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import { use, type KeyboardEventHandler, type ReactNode } from "react";
 import { useThreadShell, useProject } from "../../state/entities";
@@ -462,7 +463,7 @@ export function SubagentNotificationLink(props: {
       status={agent.status}
       driver={agent.driver}
       title={formatSubagentDisplayTitle(agent.title ?? gt`Subagent`)}
-      result={agent.result}
+      result={subagentLatestResult(agent)}
       progress={agent.progress}
       startedAt={agent.startedAt}
       completedAt={agent.completedAt}
@@ -631,7 +632,9 @@ function SubagentTimelineLink(props: {
   const request = !props.event && threadId ? requests?.get(threadId) : undefined;
   const attention = request === "approval" ? gt`Needs approval` : request ? gt`Needs input` : null;
   const statusLabel = props.event?.label ?? attention ?? m(subagentStatusVisual(liveStatus).label);
-  const result = (agent?.result ?? props.result)?.trim();
+  // Fork: a follow-up's result stays off the live record's first `result`.
+  const latestResult = (agent === null ? null : subagentLatestResult(agent)) ?? props.result;
+  const result = latestResult?.trim();
   const progress = (agent?.progress ?? props.progress)?.trim();
   const settled = SETTLED_SUBAGENT_STATUSES.has(status ?? liveStatus);
   const rawDetail = settled ? result || progress : progress || result;
@@ -651,7 +654,7 @@ function SubagentTimelineLink(props: {
       model={agent?.executedModel ?? agent?.model ?? null}
       modelSelection={agent?.modelSelection}
       status={liveStatus}
-      result={agent?.result ?? props.result}
+      result={latestResult}
       progress={agent?.progress ?? props.progress}
     />
   );

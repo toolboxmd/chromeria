@@ -2078,6 +2078,8 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   nodeId: Schema.NullOr(NodeId),
   role: Schema.Literals(["user", "assistant", "system"]),
   text: Schema.String,
+  /** Fork: a quiet `[[no-reply]]` turn the user is owed a "No reply" note for; `text` is empty. */
+  noReply: Schema.optional(Schema.Literal(true)),
   context: Schema.optional(OrchestrationMessageContext),
   attachments: Schema.Array(ChatAttachment),
   mediaSizes: Schema.optional(OrchestrationV2MessageMediaSizes),
@@ -2557,6 +2559,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       delivery: Schema.optional(Schema.Literal("async")),
       messageId: MessageId,
       text: Schema.String,
+      noReply: OrchestrationV2ConversationMessage.fields.noReply,
       textOmitted: DedupedBodyMarker,
       attachments: Schema.optional(Schema.Array(ChatAttachment)),
       mediaSizes: OrchestrationV2ConversationMessage.fields.mediaSizes,
@@ -3068,7 +3071,7 @@ export const OrchestrationV2LatestVisibleMessageSummary = Schema.Struct({
   id: MessageId,
   role: OrchestrationV2ConversationMessage.fields.role,
   text: Schema.String,
-  noReply: Schema.optional(Schema.Literal(true)),
+  noReply: OrchestrationV2ConversationMessage.fields.noReply,
   updatedAt: Schema.DateTimeUtc,
 });
 export type OrchestrationV2LatestVisibleMessageSummary =

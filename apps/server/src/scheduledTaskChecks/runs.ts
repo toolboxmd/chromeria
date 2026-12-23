@@ -7,14 +7,11 @@ import {
   type ScheduledTaskListRunsResult,
   type ScheduledTaskRunRecord,
 } from "@t3tools/contracts";
-import { completedReplyNeedsRunFacts, presentAssistantReply } from "@t3tools/shared/noReply";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import {
-  conversationPreviewText,
-  loadReplyRunFactsFromSql,
-} from "../promachos/conversationPreview.ts";
+import { conversationPreviewText } from "../promachos/conversationPreview.ts";
 import { checkedRunPassed, type CheckedRun, type CheckState } from "./state.ts";
 import { readCheckState } from "./store.ts";
 
@@ -178,16 +175,14 @@ export const listTaskRuns = Effect.fn("ScheduledTaskRuns.list")(
         ? []
         : yield* sql<{
             readonly sent_message_id: string;
-            readonly reply_message_id: string;
-            readonly run_id: string | null;
             readonly text: string | null;
+            readonly no_reply: number | null;
             readonly has_attachments: number;
           }>`
             SELECT
               sent.message_id AS sent_message_id,
-              reply.message_id AS reply_message_id,
-              reply.run_id AS run_id,
               json_extract(reply.payload_json, '$.text') AS text,
+              json_extract(reply.payload_json, '$.noReply') AS no_reply,
               CASE
                 WHEN coalesce(json_array_length(json_extract(reply.payload_json, '$.attachments')), 0) > 0
                 THEN 1 ELSE 0
@@ -201,33 +196,13 @@ export const listTaskRuns = Effect.fn("ScheduledTaskRuns.list")(
             WHERE sent.message_id IN ${sql.in(messageIds)}
             ORDER BY sent.message_id ASC, reply.created_at DESC, reply.message_id DESC
           `;
-    const candidateRunIds: string[] = [];
-    const candidateMessageIds: string[] = [];
-    for (const row of replyRows) {
-      if (completedReplyNeedsRunFacts(row.text ?? "")) {
-        if (row.run_id !== null) candidateRunIds.push(row.run_id);
-        candidateMessageIds.push(row.reply_message_id);
-      }
-    }
-    const runFacts =
-      candidateRunIds.length > 0
-        ? yield* loadReplyRunFactsFromSql(sql, candidateRunIds, candidateMessageIds)
-        : null;
     const summaries = new Map<string, string | null>();
     for (const row of replyRows) {
       if (summaries.has(row.sent_message_id)) continue;
       const text = row.text ?? "";
       const presented = presentAssistantReply(text, {
-        streaming: false,
-        runHasUser:
-          row.run_id === null ? undefined : (runFacts?.runsWithUser.has(row.run_id) ?? false),
-        runHasActionItem:
-          row.run_id === null ? undefined : (runFacts?.runsWithActionItem.has(row.run_id) ?? false),
-        runHasFailedSendToUser:
-          row.run_id !== null && (runFacts?.runsWithFailedSendToUser.has(row.run_id) ?? false),
-        hasAttachments:
-          row.has_attachments === 1 ||
-          (runFacts?.attachedAssistantMessageIds.has(row.reply_message_id) ?? false),
+        noReply: row.no_reply === 1,
+        hasAttachments: row.has_attachments === 1,
       });
       if (presented.kind === "hidden") continue;
       if (presented.kind === "noReplyNote") {

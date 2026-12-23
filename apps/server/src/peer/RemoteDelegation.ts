@@ -1,6 +1,7 @@
 import { canonicalJsonDigest } from "@t3tools/contracts";
 import { threadRequestNamespace } from "../mcp/requestIdentity.ts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { isExactNoReplyMarker } from "@t3tools/shared/noReply";
 import { routineSpan } from "@t3tools/shared/observability";
 import {
   toolAllowlistsEqual,
@@ -1281,6 +1282,9 @@ const make = Effect.gen(function* () {
     const executedModel = run?.executedModel ?? undefined;
     if (reply === undefined) return { text: undefined, executedModel };
     let text = reply.text ?? "";
+    // Fork: a quiet reply is no report. A peer that predates normalization stores its marker.
+    if (!reply.textTruncated && (text.trim() === "" || isExactNoReplyMarker(text)))
+      return { text: undefined, executedModel };
     let textOffset = reply.textTruncated ? (reply.nextTextOffset ?? null) : null;
     while (textOffset !== null) {
       const rest = yield* forwarding.readThread(scope, remote.environmentId, {
@@ -1995,6 +1999,10 @@ const make = Effect.gen(function* () {
           textOffset = page.nextTextOffset;
         }
         observation = { ...observation, result: { ...result, text, truncated: false } };
+      }
+      // Fork: a peer that predates no-reply normalization reports a quiet run as its marker.
+      if (observation.result !== undefined && isExactNoReplyMarker(observation.result.text)) {
+        observation = { ...observation, result: { ...observation.result, text: noReply } };
       }
       if (observation.result !== undefined) {
         yield* threads
