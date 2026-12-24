@@ -16,6 +16,12 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
 import * as Settings from "../serverSettings.ts";
 import * as Prism from "./PrismService.ts";
+import {
+  LocalCapacityProbe,
+  LocalCapacityRegistry,
+  makeLocalCapacityState,
+  type LocalCapacityProbeResult,
+} from "./LocalCapacity.ts";
 import { CodexCreditReads, READ_BOUND, registerCodexCreditRead } from "./CodexCredits.ts";
 import type { CodexAccountLimits } from "../provider/CodexProvider.ts";
 import { ProviderDriverError } from "../provider/Errors.ts";
@@ -3495,6 +3501,275 @@ describe("PrismService instance fallbacks", () => {
           [claudeColor, codexColor],
         );
         assert.deepStrictEqual(allExhausted.modelSelection, codexColor);
+      }),
+  );
+
+  it.effect(
+    "routes local OpenCode capacity with leases, SQLite live runs, probe timeouts, hard skips, and credit deferral",
+    () =>
+      Effect.gen(function* () {
+        const opencodeId = ProviderInstanceId.make("opencode");
+        const localStatusUrl = "http://127.0.0.1:8000/api/status";
+        const localColor = { instanceId: opencodeId, model: "omlx/qwen4" };
+        const cloudOpenCodeColor = { instanceId: opencodeId, model: "openrouter/kimi-k2" };
+        const codexColor = { instanceId, model: "configured" };
+        const nowIso = "2026-12-24T22:00:00.000Z";
+        const nowMs = Date.parse(nowIso);
+        yield* TestClock.setTime(nowMs);
+
+        const baseOpenCode = yield* buildUnavailableProviderSnapshot({
+          driverKind: "opencode",
+          instanceId: opencodeId,
+          reason: "test",
+          checkedAt: nowIso,
+        });
+        const opencodeProvider: ServerProvider = {
+          ...baseOpenCode,
+          enabled: true,
+          availability: "available",
+          models: [
+            { slug: "omlx/qwen4", name: "Qwen 4 Local", isCustom: false, capabilities: null },
+            {
+              slug: "openrouter/kimi-k2",
+              name: "Kimi K2 Cloud",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        };
+        const baseCodex = yield* provider;
+        const codexExhausted: ServerProvider = {
+          ...baseCodex,
+          usageLimits: {
+            checkedAt: nowIso,
+            windows: [
+              {
+                id: "secondary",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 100,
+                resetsAt: "2026-12-31T22:00:00.000Z",
+                windowDurationMins: 10080,
+              },
+            ],
+          },
+        };
+
+        const insertRun = (runId: string, status: string, model: string) =>
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`INSERT INTO orchestration_v2_projection_runs (
+              run_id, thread_id, ordinal, provider, provider_instance_id, status, requested_at, completed_at, payload_json
+            ) VALUES (
+              ${runId}, ${`thread:${runId}`}, 1, 'opencode', ${opencodeId}, ${status},
+              ${nowIso}, NULL, ${JSON.stringify({ modelSelection: { model } })}
+            )`;
+          });
+
+        const runScenario = <A, E>(
+          options: {
+            readonly providers: readonly ServerProvider[];
+            readonly colors: ReadonlyArray<{
+              readonly instanceId: ProviderInstanceId;
+              readonly model: string;
+            }>;
+            readonly slots?: number;
+            readonly probe: (url: string) => Effect.Effect<LocalCapacityProbeResult>;
+            readonly withCodexCredits?: boolean;
+          },
+          body: (
+            service: Prism.PrismService["Service"],
+            state: ReturnType<typeof makeLocalCapacityState>,
+          ) => Effect.Effect<A, E, SqlClient.SqlClient>,
+        ) => {
+          const state = makeLocalCapacityState();
+          const deps = Layer.mergeAll(
+            registry(options.providers),
+            Settings.layerTest({
+              prismRoles: { worker: { lanes: { medium: options.colors } } },
+              prismLocalCapacity: {
+                omlx: { statusUrl: localStatusUrl, slots: options.slots ?? 2 },
+              },
+              ...(options.withCodexCredits ? { prismUseCredits: { [instanceId]: true } } : {}),
+            }),
+          );
+          return Effect.gen(function* () {
+            if (options.withCodexCredits) {
+              yield* registerCodexCreditRead(
+                instanceId,
+                Effect.succeed({
+                  route: "native",
+                  rateLimits: {
+                    secondary: { usedPercent: 100, resetsAt: Math.floor(nowMs / 1000) + 86_400 },
+                    credits: { hasCredits: true, unlimited: false, balance: "50" },
+                  },
+                } satisfies CodexAccountLimits),
+              );
+            }
+            const service = yield* Prism.PrismService;
+            return yield* body(service, state);
+          }).pipe(
+            Effect.scoped,
+            Effect.provideService(CodexCreditReads, new Map()),
+            Effect.provideService(LocalCapacityRegistry, state),
+            Effect.provideService(LocalCapacityProbe, options.probe),
+            Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))),
+          );
+        };
+
+        // 1. Two parallel reserve:true calls stay local at slots:2; third defers to cloud Color 2.
+        //    Releasing lease after SQLite commit does NOT double-count; cancellation releases immediately.
+        yield* runScenario(
+          {
+            providers: [opencodeProvider],
+            colors: [localColor, cloudOpenCodeColor],
+            slots: 2,
+            probe: () => Effect.succeed({ kind: "ok", activeRequests: 0 }),
+          },
+          (service, state) =>
+            Effect.gen(function* () {
+              // Read-only preview (reserve omitted) leaves zero leases.
+              const preview = yield* service.resolve({ projectId, role: "worker" });
+              assert.deepStrictEqual(preview.modelSelection, localColor);
+              assert.strictEqual(state.leases.size, 0);
+
+              const [r1, r2] = yield* Effect.all(
+                [
+                  service.resolve({ projectId, role: "worker", reserve: true }),
+                  service.resolve({ projectId, role: "worker", reserve: true }),
+                ],
+                { concurrency: "unbounded" },
+              );
+              assert.deepStrictEqual(r1.modelSelection, localColor);
+              assert.deepStrictEqual(r2.modelSelection, localColor);
+
+              const r3 = yield* service.resolve({ projectId, role: "worker", reserve: true });
+              assert.deepStrictEqual(r3.modelSelection, cloudOpenCodeColor);
+
+              // Commit r1 to SQLite and release r1's lease; r2 is cancelled before dispatch and releases.
+              yield* insertRun("run:1", "running", localColor.model);
+              yield* r1.release;
+              yield* r2.release;
+              assert.strictEqual(state.leases.size, 0);
+
+              // Only 1 SQLite run active (no double-count), so next call still stays local.
+              const r4 = yield* service.resolve({ projectId, role: "worker", reserve: true });
+              assert.deepStrictEqual(r4.modelSelection, localColor);
+              yield* r4.release;
+            }),
+        );
+
+        // 2. Live running Drafter holds its seat even when HTTP probe reports active_requests: 0;
+        //    queued and waiting rows do NOT consume seats.
+        yield* runScenario(
+          {
+            providers: [opencodeProvider],
+            colors: [localColor, cloudOpenCodeColor],
+            slots: 1,
+            probe: () => Effect.succeed({ kind: "ok", activeRequests: 0 }),
+          },
+          (service) =>
+            Effect.gen(function* () {
+              yield* insertRun("run:queued", "queued", localColor.model);
+              yield* insertRun("run:waiting", "waiting", localColor.model);
+              const whileOnlyQueued = yield* service.resolve({ projectId, role: "worker" });
+              assert.deepStrictEqual(whileOnlyQueued.modelSelection, localColor);
+
+              yield* insertRun("run:live", "running", localColor.model);
+              const whileRunning = yield* service.resolve({ projectId, role: "worker" });
+              assert.deepStrictEqual(whileRunning.modelSelection, cloudOpenCodeColor);
+            }),
+        );
+
+        // 3. External load (probe active_requests >= slots with 0 local SQLite runs) defers to cloud Color 2.
+        yield* runScenario(
+          {
+            providers: [opencodeProvider],
+            colors: [localColor, cloudOpenCodeColor],
+            slots: 2,
+            probe: () => Effect.succeed({ kind: "ok", activeRequests: 2 }),
+          },
+          (service) =>
+            Effect.gen(function* () {
+              const resolved = yield* service.resolve({ projectId, role: "worker" });
+              assert.deepStrictEqual(resolved.modelSelection, cloudOpenCodeColor);
+            }),
+        );
+
+        // 4. Probe timeout defers to cloud Color 2 when available, and launches locally via localBusy when alone.
+        yield* runScenario(
+          {
+            providers: [opencodeProvider],
+            colors: [localColor, cloudOpenCodeColor],
+            slots: 2,
+            probe: () => Effect.succeed({ kind: "timeout" }),
+          },
+          (service) =>
+            Effect.gen(function* () {
+              const withCloud = yield* service.resolve({ projectId, role: "worker" });
+              assert.deepStrictEqual(withCloud.modelSelection, cloudOpenCodeColor);
+            }),
+        );
+        yield* runScenario(
+          {
+            providers: [opencodeProvider],
+            colors: [localColor],
+            slots: 2,
+            probe: () => Effect.succeed({ kind: "timeout" }),
+          },
+          (service) =>
+            Effect.gen(function* () {
+              const localOnly = yield* service.resolve({ projectId, role: "worker" });
+              assert.deepStrictEqual(localOnly.modelSelection, localColor);
+            }),
+        );
+
+        // 5. Unreachable probe hard-skips local Color to cloud Color on SAME opencode instance
+        //    and never leaks statusUrl in error messages.
+        yield* runScenario(
+          {
+            providers: [opencodeProvider],
+            colors: [localColor, cloudOpenCodeColor],
+            slots: 2,
+            probe: () => Effect.succeed({ kind: "unreachable" }),
+          },
+          (service) =>
+            Effect.gen(function* () {
+              const fallback = yield* service.resolve({ projectId, role: "worker" });
+              assert.deepStrictEqual(fallback.modelSelection, cloudOpenCodeColor);
+            }),
+        );
+        yield* runScenario(
+          {
+            providers: [opencodeProvider],
+            colors: [localColor],
+            slots: 2,
+            probe: () => Effect.succeed({ kind: "unreachable" }),
+          },
+          (service) =>
+            Effect.gen(function* () {
+              const error = yield* Effect.flip(service.resolve({ projectId, role: "worker" }));
+              assert.strictEqual(error.code, "provider_unavailable");
+              assert.isFalse(error.message.includes(localStatusUrl));
+              assert.isTrue(error.message.includes("omlx"));
+            }),
+        );
+
+        // 6. Busy local Color + credits-only Codex Color defers Codex credits and launches locally via localBusy pass.
+        yield* runScenario(
+          {
+            providers: [opencodeProvider, codexExhausted],
+            colors: [localColor, codexColor],
+            slots: 1,
+            probe: () => Effect.succeed({ kind: "ok", activeRequests: 1 }),
+            withCodexCredits: true,
+          },
+          (service) =>
+            Effect.gen(function* () {
+              const resolved = yield* service.resolve({ projectId, role: "worker" });
+              assert.deepStrictEqual(resolved.modelSelection, localColor);
+            }),
+        );
       }),
   );
 });

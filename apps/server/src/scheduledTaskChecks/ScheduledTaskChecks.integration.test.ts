@@ -1952,7 +1952,11 @@ it.effect(
                   picks++;
                   const picked = { ...selection, model: "picked" };
                   return picks === 1
-                    ? Effect.succeed({ modelSelection: picked, modelSelections: [picked] })
+                    ? Effect.succeed({
+                        modelSelection: picked,
+                        modelSelections: [picked],
+                        release: Effect.void,
+                      })
                     : Effect.fail(
                         new OrchestratorMcpFailure({
                           code: "provider_unavailable",
@@ -3255,6 +3259,7 @@ it.effect(
                   ? Effect.succeed({
                       modelSelection: picked,
                       modelSelections: [picked],
+                      release: Effect.void,
                     })
                   : Effect.suspend(() => {
                       refusals += 1;

@@ -481,6 +481,25 @@ const SavedTelemetryTier = Schema.Unknown.pipe(
   Schema.withDecodingDefault(Effect.succeed(DEFAULT_TELEMETRY_TIER)),
 );
 
+export const PrismLocalCapacityEntry = Schema.Struct({
+  statusUrl: TrimmedNonEmptyString.check(
+    Schema.makeFilter((value) => {
+      try {
+        const parsed = new URL(value);
+        return (
+          parsed.protocol === "http:" ||
+          parsed.protocol === "https:" ||
+          "Local capacity statusUrl must use http: or https:."
+        );
+      } catch {
+        return "Local capacity statusUrl must be a valid URL.";
+      }
+    }),
+  ),
+  slots: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+});
+export type PrismLocalCapacityEntry = typeof PrismLocalCapacityEntry.Type;
+
 export const ClientSettingsSchema = Schema.Struct({
   notificationMode: NotificationMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("off" as const)),
@@ -1596,6 +1615,10 @@ export const ServerSettings = Schema.Struct({
   prismInstanceFallbacks: Schema.Record(ProviderInstanceId, Schema.Array(ProviderInstanceId)).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  /** Per-prefix local inference server capacity limits Prism checks before admitting OpenCode runs. */
+  prismLocalCapacity: Schema.Record(TrimmedNonEmptyString, PrismLocalCapacityEntry).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   worktreeCleanup: WorktreeCleanup.pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   storageCleanup: StorageCleanupSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(StorageCleanupSettings)({}))),
@@ -2430,6 +2453,9 @@ export const ServerSettingsPatch = Schema.Struct({
   prismUseCredits: Schema.optionalKey(Schema.Record(ProviderInstanceId, Schema.Boolean)),
   prismInstanceFallbacks: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, Schema.Array(ProviderInstanceId)),
+  ),
+  prismLocalCapacity: Schema.optionalKey(
+    Schema.Record(TrimmedNonEmptyString, Schema.NullOr(PrismLocalCapacityEntry)),
   ),
   spectrum: Schema.optionalKey(SpectrumSettings),
   threadIdleModes: Schema.optionalKey(Schema.Record(ThreadId, Schema.NullOr(ThreadIdleMode))),

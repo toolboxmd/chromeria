@@ -69,6 +69,7 @@
     "offeredSourceControlProviders": { "value": {}, "locked": true },
     "previousWorktreesDirectories": { "value": [], "locked": true },
     "prismInstanceFallbacks": { "value": {}, "locked": true },
+    "prismLocalCapacity": { "value": {}, "locked": true },
     "prismRoleOverridesPartial": { "value": false, "locked": true },
     "prismRoles": { "value": {}, "locked": true },
     "prismUseCredits": { "value": {}, "locked": true },

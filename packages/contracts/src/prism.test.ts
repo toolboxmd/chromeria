@@ -399,4 +399,38 @@ describe("resolveFallbackInstanceChain", () => {
     });
     expect(decodeServerSettings({}).prismInstanceFallbacks).toEqual({});
   });
+
+  it("validates and round-trips prismLocalCapacity in ServerSettings", () => {
+    const valid = {
+      omlx: { statusUrl: "http://127.0.0.1:8000/api/status", slots: 2 },
+      "bestia-vllm": { statusUrl: "https://vllm.example/metrics", slots: 4 },
+    };
+    const stored = decodeServerSettings({ prismLocalCapacity: valid });
+    expect(stored.prismLocalCapacity).toEqual(valid);
+    expect(decodeServerSettings(encodeServerSettings(stored)).prismLocalCapacity).toEqual(valid);
+    expect(decodeServerSettings({}).prismLocalCapacity).toEqual({});
+
+    expect(() =>
+      decodeServerSettings({
+        prismLocalCapacity: { omlx: { statusUrl: "file:///etc/passwd", slots: 1 } },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettings({
+        prismLocalCapacity: { omlx: { statusUrl: "not-a-url", slots: 1 } },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettings({
+        prismLocalCapacity: { omlx: { statusUrl: "http://127.0.0.1:8000/api/status", slots: 0 } },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettings({
+        prismLocalCapacity: {
+          omlx: { statusUrl: "http://127.0.0.1:8000/api/status", slots: 1.5 },
+        },
+      }),
+    ).toThrow();
+  });
 });

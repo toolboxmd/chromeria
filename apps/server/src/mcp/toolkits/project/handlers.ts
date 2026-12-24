@@ -805,7 +805,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 Effect.flatMap((projects) => projects.workspaceScanDirectory(cwd)),
                 Effect.catchCause(() => Effect.succeed(cwd)),
               );
-              const { modelSelection } = yield* prism.resolve({
+              const { modelSelection, release: releaseLocalCapacity } = yield* prism.resolve({
                 bare: input.bare !== undefined,
                 projectId,
                 workspaceRoot: cwd,
@@ -814,6 +814,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 lane: input.lane,
                 explicit: validatedModelSelection,
                 inherited,
+                reserve: startsRun,
                 validate: (selection) =>
                   Prism.validateLaunchSelection(
                     selection,
@@ -825,131 +826,134 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                     Effect.provideService(ProviderRegistry.ProviderRegistry, providerRegistry),
                   ),
               });
-              if (modelSelection === undefined)
-                return yield* new OrchestratorMcpFailure({
-                  code: "invalid_request",
-                  message:
-                    "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
-                });
-              const inheritedRuntimeMode =
-                projectDefaults !== undefined && input.runtimeMode === undefined
-                  ? yield* resolveRuntimeMode(runtimeMode, projectDefaults.defaultRuntimeMode).pipe(
-                      Effect.orElseSucceed(() => runtimeMode),
-                    )
-                  : runtimeMode;
-              const providers = yield* providerRegistry.getProviders;
-              const startedRuntimeMode = yield* resolveRuntimeMode(
-                inheritedRuntimeMode,
-                input.runtimeMode,
-                {
-                  modelSelection,
-                  supportedRuntimeModes: providers.find(
-                    (provider) => provider.instanceId === modelSelection.instanceId,
-                  )?.supportedRuntimeModes,
-                },
-              );
-              let bareReadGrant: BareReadGrant | undefined;
-              if (input.bare !== undefined) {
-                if (context.limits.runtimeMode === "full-access") bareReadGrant = { type: "all" };
-                else {
-                  const callerRoot =
-                    caller?.worktreePath ??
-                    (caller === undefined
-                      ? undefined
-                      : yield* Project.ProjectService.pipe(
-                          Effect.flatMap((projects) => projects.getById(caller.projectId)),
-                          Effect.mapError(unavailable),
-                          Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot),
-                        ));
-                  bareReadGrant = {
-                    type: "roots",
-                    roots: callerRoot === undefined ? [] : [callerRoot],
-                  };
+              return yield* Effect.gen(function* () {
+                if (modelSelection === undefined)
+                  return yield* new OrchestratorMcpFailure({
+                    code: "invalid_request",
+                    message:
+                      "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
+                  });
+                const inheritedRuntimeMode =
+                  projectDefaults !== undefined && input.runtimeMode === undefined
+                    ? yield* resolveRuntimeMode(
+                        runtimeMode,
+                        projectDefaults.defaultRuntimeMode,
+                      ).pipe(Effect.orElseSucceed(() => runtimeMode))
+                    : runtimeMode;
+                const providers = yield* providerRegistry.getProviders;
+                const startedRuntimeMode = yield* resolveRuntimeMode(
+                  inheritedRuntimeMode,
+                  input.runtimeMode,
+                  {
+                    modelSelection,
+                    supportedRuntimeModes: providers.find(
+                      (provider) => provider.instanceId === modelSelection.instanceId,
+                    )?.supportedRuntimeModes,
+                  },
+                );
+                let bareReadGrant: BareReadGrant | undefined;
+                if (input.bare !== undefined) {
+                  if (context.limits.runtimeMode === "full-access") bareReadGrant = { type: "all" };
+                  else {
+                    const callerRoot =
+                      caller?.worktreePath ??
+                      (caller === undefined
+                        ? undefined
+                        : yield* Project.ProjectService.pipe(
+                            Effect.flatMap((projects) => projects.getById(caller.projectId)),
+                            Effect.mapError(unavailable),
+                            Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot),
+                          ));
+                    bareReadGrant = {
+                      type: "roots",
+                      roots: callerRoot === undefined ? [] : [callerRoot],
+                    };
+                  }
                 }
-              }
-              const launchedFrom = McpInvocationContext.callerThread(scope);
-              return yield* ThreadMessageIntake.launchThread({
-                ...(launchedFrom === undefined ? {} : { launchedFrom }),
-                ...(reviewPullRequest === undefined ? {} : { reviewPullRequest }),
-                purposeIntent: effectivePurposeIntent,
-                ...(caller?.activeRunId == null
-                  ? {}
-                  : { purposeParentRun: { threadId: caller.id, runId: caller.activeRunId } }),
-                commandId,
-                threadId,
-                ...(input.tools === undefined ? {} : { tools: input.tools }),
-                ...(input.bare === undefined
-                  ? {}
-                  : {
-                      bare: input.bare,
-                      bareReadGrant,
-                    }),
-                projectId,
-                title: firstLineTitle(input.title) ?? input.title,
-                ...(input.generateTitle === undefined
-                  ? {}
-                  : { generateTitle: input.generateTitle }),
-                ...(input.generateTitle === true ? {} : { titleRenamed: true }),
-                modelSelection,
-                runtimeMode: startedRuntimeMode,
-                interactionMode,
-                // A worker gets its caller's tools as they are now; later changes stay with the caller.
-                ...(caller?.toolOverrides === undefined
-                  ? {}
-                  : { toolOverrides: caller.toolOverrides }),
-                workspaceStrategy: strategy ?? { type: "root" },
-                // A blank message is no message: clients that fill every optional field send "".
-                ...(!input.message?.trim() && attachments.length === 0
-                  ? {}
-                  : {
-                      initialMessage: {
-                        messageId,
-                        ...(caller === undefined ? {} : { senderThreadId: caller.id }),
-                        // A linked environment's agent has no thread here; the link names it.
-                        ...(caller === undefined && scope.client?.senderThread !== undefined
-                          ? { linkedSender: scope.client.senderThread }
-                          : {}),
-                        text: input.message ?? "",
-                        attachments,
-                        ...(input.outputSchema === undefined
-                          ? {}
-                          : { outputSchema: input.outputSchema }),
-                      },
-                    }),
-                createdBy: "agent",
-                creationSource: "mcp",
-                // Fork: an agent's thread belongs to its caller's owner (toolboxmd/chromeria#170).
-                ...(caller === undefined ? {} : { owner: threadOwner(caller) }),
-                // An agent's launch never records the Promachos role: only the user's own
-                // Promachos conversations may answer for them (toolboxmd/chromeria#532).
-                ...(input.prismRole === "promachos" ? { defaultKeepWarm: true } : {}),
-                ...(linkOrigin === undefined ? {} : { linkOrigin }),
-                // Kept only for genuine linked peers: a local caller cannot supply delegatedFrom.
-                ...(effectiveDelegatedFrom === undefined
-                  ? {}
-                  : { delegatedFrom: effectiveDelegatedFrom }),
-                // A link's word for it, like `delegatedFrom`: nothing else may name a run.
-                ...(linkOrigin === undefined || input.workflowRun === undefined
-                  ? {}
-                  : { workflowRun: input.workflowRun }),
-              }).pipe(
-                Effect.mapError((error) => {
-                  if (error._tag === "AttachmentClaimError") {
-                    return new OrchestratorMcpFailure({
-                      code: "orchestration_error",
-                      message: error.message,
-                    });
-                  }
-                  if (error._tag === "ThreadManagementProviderInstanceDisabledError") {
-                    return new OrchestratorMcpFailure({
-                      code: "invalid_request",
-                      message: error.message,
-                    });
-                  }
-                  if (error._tag === "ThreadLaunchError") return launchFailure(error);
-                  return unavailable();
-                }),
-              );
+                const launchedFrom = McpInvocationContext.callerThread(scope);
+                return yield* ThreadMessageIntake.launchThread({
+                  ...(launchedFrom === undefined ? {} : { launchedFrom }),
+                  ...(reviewPullRequest === undefined ? {} : { reviewPullRequest }),
+                  purposeIntent: effectivePurposeIntent,
+                  ...(caller?.activeRunId == null
+                    ? {}
+                    : { purposeParentRun: { threadId: caller.id, runId: caller.activeRunId } }),
+                  commandId,
+                  threadId,
+                  ...(input.tools === undefined ? {} : { tools: input.tools }),
+                  ...(input.bare === undefined
+                    ? {}
+                    : {
+                        bare: input.bare,
+                        bareReadGrant,
+                      }),
+                  projectId,
+                  title: firstLineTitle(input.title) ?? input.title,
+                  ...(input.generateTitle === undefined
+                    ? {}
+                    : { generateTitle: input.generateTitle }),
+                  ...(input.generateTitle === true ? {} : { titleRenamed: true }),
+                  modelSelection,
+                  runtimeMode: startedRuntimeMode,
+                  interactionMode,
+                  // A worker gets its caller's tools as they are now; later changes stay with the caller.
+                  ...(caller?.toolOverrides === undefined
+                    ? {}
+                    : { toolOverrides: caller.toolOverrides }),
+                  workspaceStrategy: strategy ?? { type: "root" },
+                  // A blank message is no message: clients that fill every optional field send "".
+                  ...(!input.message?.trim() && attachments.length === 0
+                    ? {}
+                    : {
+                        initialMessage: {
+                          messageId,
+                          ...(caller === undefined ? {} : { senderThreadId: caller.id }),
+                          // A linked environment's agent has no thread here; the link names it.
+                          ...(caller === undefined && scope.client?.senderThread !== undefined
+                            ? { linkedSender: scope.client.senderThread }
+                            : {}),
+                          text: input.message ?? "",
+                          attachments,
+                          ...(input.outputSchema === undefined
+                            ? {}
+                            : { outputSchema: input.outputSchema }),
+                        },
+                      }),
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  // Fork: an agent's thread belongs to its caller's owner (toolboxmd/chromeria#170).
+                  ...(caller === undefined ? {} : { owner: threadOwner(caller) }),
+                  // An agent's launch never records the Promachos role: only the user's own
+                  // Promachos conversations may answer for them (toolboxmd/chromeria#532).
+                  ...(input.prismRole === "promachos" ? { defaultKeepWarm: true } : {}),
+                  ...(linkOrigin === undefined ? {} : { linkOrigin }),
+                  // Kept only for genuine linked peers: a local caller cannot supply delegatedFrom.
+                  ...(effectiveDelegatedFrom === undefined
+                    ? {}
+                    : { delegatedFrom: effectiveDelegatedFrom }),
+                  // A link's word for it, like `delegatedFrom`: nothing else may name a run.
+                  ...(linkOrigin === undefined || input.workflowRun === undefined
+                    ? {}
+                    : { workflowRun: input.workflowRun }),
+                }).pipe(
+                  Effect.mapError((error) => {
+                    if (error._tag === "AttachmentClaimError") {
+                      return new OrchestratorMcpFailure({
+                        code: "orchestration_error",
+                        message: error.message,
+                      });
+                    }
+                    if (error._tag === "ThreadManagementProviderInstanceDisabledError") {
+                      return new OrchestratorMcpFailure({
+                        code: "invalid_request",
+                        message: error.message,
+                      });
+                    }
+                    if (error._tag === "ThreadLaunchError") return launchFailure(error);
+                    return unavailable();
+                  }),
+                );
+              }).pipe(Effect.ensuring(releaseLocalCapacity));
             }).pipe(
               Effect.catchTags({
                 OrchestratorMcpFailure: Effect.fn("mcp.confirmLaunchRefusal")(function* (
