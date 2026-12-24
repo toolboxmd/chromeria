@@ -1369,12 +1369,17 @@ describe("write-path exact keys (#1528)", () => {
       "write-path": "**/SKILL.md",
       "must-know-before": "true",
     });
+    entry(keys, "edit-test", "Read test rules before editing tests.", {
+      "write-path": "**/*.test.*",
+      "must-know-before": "true",
+    });
     entry(keys, "read-sensitive-db", "Open chromeria-v2.sqlite read-only.", {
       path: "**/chromeria-v2.sqlite",
       "must-know-before": "true",
     });
     const config: ServingConfig = { exactKeys: [keys], sessionStart: [], cue: [], cueUrl: null };
     const skillFile = NodePath.join(ws, "skills/ops/SKILL.md");
+    const testFile = NodePath.join(ws, "tests/bar.test.ts");
     const dbFile = NodePath.join(ws, "userdata/chromeria-v2.sqlite");
     const sel = (tool: string, toolInput: Record<string, unknown>, harness = "claude") =>
       Store.load(config.exactKeys, new Map()).pipe(
@@ -1397,7 +1402,7 @@ describe("write-path exact keys (#1528)", () => {
           return select(harness, raw, config, library);
         }),
       );
-    return { ws, skillFile, dbFile, sel };
+    return { ws, skillFile, testFile, dbFile, sel };
   };
 
   it.effect("matches write-path on dedicated edit/write tools and never on read-only tools", () =>
@@ -1523,6 +1528,66 @@ describe("write-path exact keys (#1528)", () => {
         assert.deepStrictEqual(res.candidates, [], command);
       }
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "scopes shell write-path matching to written segments and redirect targets (#1542)",
+    () =>
+      Effect.gen(function* () {
+        const { skillFile, testFile, dbFile, sel } = setup();
+        // False positives now fixed: read-only references paired with scratch writes/redirects
+        for (const command of [
+          `cat ${skillFile} > /tmp/x`,
+          `cat ${skillFile}; echo x > /tmp/y`,
+          `rg foo ${testFile} && rm -f /tmp/scratch.py`,
+          `diff ${skillFile} other.md > /tmp/d.patch`,
+          `python3 -c "print(open('${skillFile}').read())" > /tmp/out.txt`,
+          `cat ${skillFile} | tee /tmp/out.txt`,
+          `cp ${skillFile} /tmp/backup.md`,
+          `dd if=${skillFile} of=/tmp/out.bin`,
+          `bash -c "cat ${skillFile} > /tmp/x"`,
+          `(cat ${skillFile}) > /tmp/y`,
+          `python3 -c "print(open('${skillFile}').read())"; python3 -c "open('/tmp/x', 'w').write('y')"`,
+        ]) {
+          const res = yield* sel("Bash", { command });
+          assert.deepStrictEqual(res.candidates, [], command);
+        }
+
+        // Real writes still denied: redirect targets, write-command targets, compound/nested scripts
+        for (const command of [
+          `echo x > ${skillFile}`,
+          `cat a >> ${skillFile}`,
+          `sed -i '' 's/a/b/' ${skillFile}`,
+          `perl -0pi -e 's/a/b/' ${skillFile}`,
+          `rm ${skillFile}`,
+          `mv /tmp/x ${skillFile}`,
+          `mv ${skillFile} /tmp/x`,
+          `cp /tmp/x ${skillFile}`,
+          `tee ${skillFile}`,
+          `dd if=/tmp/x of=${skillFile}`,
+          `git restore ${skillFile}`,
+          `git checkout -- ${skillFile}`,
+          `bash -c "echo x > ${skillFile}"`,
+          `python3 -c "open('${skillFile}','w').write('x')"`,
+          `python3 - <<'EOF'\nfrom pathlib import Path\nPath('${skillFile}').write_text('x')\nEOF`,
+          `cat a; echo x > ${skillFile}`,
+          `{ rm ${skillFile}; }`,
+        ]) {
+          const res = yield* sel("Bash", { command });
+          assert.deepStrictEqual(
+            res.candidates.map((c) => c.key),
+            ["write-path:**/SKILL.md"],
+            command,
+          );
+        }
+
+        // path: still matches a read path even when stdout is redirected elsewhere
+        const pathRead = yield* sel("Bash", { command: `cat ${dbFile} > /tmp/x` });
+        assert.deepStrictEqual(
+          pathRead.candidates.map((c) => c.key),
+          ["path:**/chromeria-v2.sqlite"],
+        );
+      }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect("preserves existing path: behavior on both reads and writes", () =>
