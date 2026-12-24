@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 
 import { extract, firstMatch, globRegex, hasCommand, normalizeError, words } from "./Matcher.ts";
 import { reads } from "./Reads.ts";
+import { tooLateAfterAction } from "./Selection.ts";
 import { select, type ServingConfig } from "./Select.ts";
 import * as Store from "./Store.ts";
 
@@ -638,6 +639,31 @@ describe("store", () => {
       NodeFS.writeFileSync(NodePath.join(d, ".git", "refs", "heads", "main"), "feedface\n");
       entry(d, "a", "A.", { command: "ls" });
       assert.deepStrictEqual((yield* Store.load([d], new Map())).owners, { [d]: "feedface" });
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("parses write-path exact keys (single and list) and rejects empty values", () =>
+    Effect.gen(function* () {
+      const d = tmp();
+      entry(d, "single", "Edit rule.", {
+        "write-path": "**/SKILL.md",
+        "must-know-before": "true",
+      });
+      entry(d, "list", "Multi edit rule.", {
+        "write-path": '["**/AGENTS.md", "**/CLAUDE.md"]',
+        "must-know-before": "true",
+      });
+      entry(d, "empty", "Bad.", { "write-path": "" });
+      const st = yield* Store.load([d], new Map());
+      assert.deepStrictEqual(
+        st.entries.map((e) => [e.id, e.writePaths, e.mustKnowBefore]),
+        [
+          ["list", ["**/AGENTS.md", "**/CLAUDE.md"], true],
+          ["single", ["**/SKILL.md"], true],
+        ],
+      );
+      assert.strictEqual(st.errors.length, 1);
+      assert.include(st.errors[0]!, "empty field value");
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });
@@ -1329,5 +1355,193 @@ describe("native shown identity selection", () => {
         assert.isNull(malformed.moment.transcript_path);
         assert.isNull(malformed.moment.native_turn);
       }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+});
+
+describe("write-path exact keys (#1528)", () => {
+  const setup = () => {
+    const d = tmp();
+    const keys = NodePath.join(d, "keys");
+    const ws = NodePath.join(d, "ws");
+    NodeFS.mkdirSync(keys);
+    NodeFS.mkdirSync(NodePath.join(ws, ".git"), { recursive: true });
+    entry(keys, "edit-skill", "Read SKILL rules before editing.", {
+      "write-path": "**/SKILL.md",
+      "must-know-before": "true",
+    });
+    entry(keys, "read-sensitive-db", "Open chromeria-v2.sqlite read-only.", {
+      path: "**/chromeria-v2.sqlite",
+      "must-know-before": "true",
+    });
+    const config: ServingConfig = { exactKeys: [keys], sessionStart: [], cue: [], cueUrl: null };
+    const skillFile = NodePath.join(ws, "skills/ops/SKILL.md");
+    const dbFile = NodePath.join(ws, "userdata/chromeria-v2.sqlite");
+    const sel = (tool: string, toolInput: Record<string, unknown>, harness = "claude") =>
+      Store.load(config.exactKeys, new Map()).pipe(
+        Effect.flatMap((library) => {
+          const raw =
+            harness === "opencode"
+              ? {
+                  hook: "tool.execute.before",
+                  directory: ws,
+                  input: { tool, sessionID: "S", callID: "c1" },
+                  output: { args: toolInput },
+                }
+              : {
+                  hook_event_name: "PreToolUse",
+                  session_id: "S",
+                  cwd: ws,
+                  tool_name: tool,
+                  tool_input: toolInput,
+                };
+          return select(harness, raw, config, library);
+        }),
+      );
+    return { ws, skillFile, dbFile, sel };
+  };
+
+  it.effect("matches write-path on dedicated edit/write tools and never on read-only tools", () =>
+    Effect.gen(function* () {
+      const { skillFile, sel } = setup();
+      for (const [harness, tool, input] of [
+        ["claude", "Edit", { file_path: skillFile }],
+        ["claude", "Write", { file_path: skillFile }],
+        ["claude", "MultiEdit", { file_path: skillFile }],
+        ["claude", "NotebookEdit", { notebook_path: skillFile }],
+        ["grok", "search_replace", { file_path: skillFile }],
+        ["grok", "write", { file_path: skillFile }],
+        ["grok", "edit_file", { target_file: skillFile }],
+        ["grok", "write_file", { path: skillFile }],
+        [
+          "codex",
+          "apply_patch",
+          { command: `*** Begin Patch\n*** Update File: ${skillFile}\n*** End Patch` },
+        ],
+        [
+          "codex",
+          "apply_patch",
+          {
+            command: `*** Begin Patch\n*** Update File: other.md\n*** Move to: ${skillFile}\n*** End Patch`,
+          },
+        ],
+        [
+          "opencode",
+          "apply_patch",
+          { patchText: `*** Begin Patch\n*** Add File: ${skillFile}\n*** End Patch` },
+        ],
+        [
+          "opencode",
+          "patch",
+          { patchText: `*** Begin Patch\n*** Update File: ${skillFile}\n*** End Patch` },
+        ],
+        ["opencode", "edit", { filePath: skillFile }],
+        ["opencode", "write", { filePath: skillFile }],
+      ] as const) {
+        const res = yield* sel(tool, input, harness);
+        assert.deepStrictEqual(
+          res.candidates.map((c) => [c.entry, c.key, c.must_know, tooLateAfterAction(c)]),
+          [["edit-skill", "write-path:**/SKILL.md", true, true]],
+          `${harness}:${tool}`,
+        );
+      }
+
+      for (const [harness, tool, input] of [
+        ["claude", "Read", { file_path: skillFile }],
+        ["claude", "Grep", { path: skillFile, pattern: "foo" }],
+        ["claude", "Glob", { path: skillFile, pattern: "*.md" }],
+        ["claude", "LS", { path: skillFile }],
+        ["grok", "read_file", { target_file: skillFile }],
+        ["opencode", "read", { filePath: skillFile }],
+      ] as const) {
+        const res = yield* sel(tool, input, harness);
+        assert.deepStrictEqual(res.candidates, [], `${harness}:${tool}`);
+      }
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("matches write-path on shell commands only when they have write intent", () =>
+    Effect.gen(function* () {
+      const { skillFile, sel } = setup();
+      for (const command of [
+        `echo "x" > ${skillFile}`,
+        `echo "x" >> ${skillFile}`,
+        `printf "x" >| ${skillFile}`,
+        `cat > ${skillFile} <<'EOF'\nhello\nEOF`,
+        `echo "x" | tee ${skillFile}`,
+        `sed -i '' 's/a/b/' ${skillFile}`,
+        `sed 's/a/b/' -i ${skillFile}`,
+        `sed --in-place 's/a/b/' ${skillFile}`,
+        `perl -pi -e 's/a/b/' ${skillFile}`,
+        `perl -0pi -e 's/a/b/' ${skillFile}`,
+        `mv ${skillFile}.tmp ${skillFile}`,
+        `cp a.md ${skillFile}`,
+        `rm -f ${skillFile}`,
+        `touch ${skillFile}`,
+        `install -m 644 a.md ${skillFile}`,
+        `chmod 644 ${skillFile}`,
+        `python3 -c "from pathlib import Path; Path('${skillFile}').write_text('x')"`,
+        `python3 -c "open('${skillFile}', 'w').write('x')"`,
+        `node -e "require('fs').writeFileSync('${skillFile}', 'x')"`,
+        `bash -c "echo x > ${skillFile}"`,
+      ]) {
+        const res = yield* sel("Bash", { command });
+        assert.deepStrictEqual(
+          res.candidates.map((c) => c.key),
+          ["write-path:**/SKILL.md"],
+          command,
+        );
+      }
+
+      for (const command of [
+        `cat ${skillFile}`,
+        `cat ${skillFile} 2>/dev/null`,
+        `cat ${skillFile} 2>&1 | head -n 20`,
+        `ls -la ${skillFile}`,
+        `head -n 50 ${skillFile}`,
+        `tail -n 20 ${skillFile}`,
+        `wc -l ${skillFile}`,
+        `rg "foo" ${skillFile}`,
+        `rg rm ${skillFile}`,
+        `rg '<details>' ${skillFile}`,
+        `rg -n "cp|mv|rm" ${skillFile}`,
+        `grep -n "bar" ${skillFile}`,
+        `grep -n '=>' ${skillFile}`,
+        `grep -nE "setup|install" ${skillFile}`,
+        `awk 'NR>=10&&NR<=20' ${skillFile}`,
+        `sed -n '1,20p' ${skillFile}`,
+        `perl -ne 'print' ${skillFile}`,
+        `git diff ${skillFile}`,
+        `git status ${skillFile}`,
+        `git log -p ${skillFile}`,
+        `git show HEAD:skills/ops/SKILL.md`,
+        `pytest ${skillFile}`,
+        `vp test run ${skillFile}`,
+        `python3 -c "print(open('${skillFile}').read())"`,
+        `node -e "console.log(require('fs').readFileSync('${skillFile}', 'utf8'))"`,
+      ]) {
+        const res = yield* sel("Bash", { command });
+        assert.deepStrictEqual(res.candidates, [], command);
+      }
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("preserves existing path: behavior on both reads and writes", () =>
+    Effect.gen(function* () {
+      const { dbFile, sel } = setup();
+      for (const [tool, input] of [
+        ["Read", { file_path: dbFile }],
+        ["Edit", { file_path: dbFile }],
+        ["Bash", { command: `cat ${dbFile}` }],
+        ["Bash", { command: `sqlite3 -readonly ${dbFile} .tables` }],
+        ["Bash", { command: `rm ${dbFile}` }],
+      ] as const) {
+        const res = yield* sel(tool, input);
+        assert.deepStrictEqual(
+          res.candidates.map((c) => c.key),
+          ["path:**/chromeria-v2.sqlite"],
+          `${tool}: ${JSON.stringify(input)}`,
+        );
+      }
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });
