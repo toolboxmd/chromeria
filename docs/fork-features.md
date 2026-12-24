@@ -317,7 +317,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "https://github.com/toolboxmd/chromeria/issues/1041",
     "https://github.com/toolboxmd/chromeria/issues/1099",
     "https://github.com/toolboxmd/chromeria/issues/1103",
-    "https://github.com/toolboxmd/chromeria/issues/1508"
+    "https://github.com/toolboxmd/chromeria/issues/1508",
+    "https://github.com/toolboxmd/chromeria/issues/1522"
   ],
   "prs": [
     "https://github.com/toolboxmd/t3code/pull/9",
@@ -364,6 +365,9 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/web/src/components/pullRequest/pullRequestDetailSnapshot.ts"
   ],
   "upstreamFiles": [
+    "apps/server/vite.config.ts",
+    "scripts/lib/server-compile-cache.ts",
+    "scripts/lib/server-compile-cache.test.ts",
     "oxlint-plugin-t3code/legacy-mock-soup-allowlist.json",
     "apps/web/src/components/pullRequest/pullRequestDetail.logic.ts",
     "docs/user/browser.md",
