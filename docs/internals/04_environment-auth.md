@@ -31,6 +31,10 @@ model.
   bearer auth. Plain paired DPoP sessions renew in place so live sockets and Sharing & access rows
   stay stable; T3 Connect, CLI, and desktop sessions never self-renew so revoking/unlinking cuts
   them off.
+- **ContextMD hooks.** Plain bearer requests without Origin, cookies or DPoP can reuse a scope
+  decision until session expiry or 30 seconds, whichever comes first. Local session removal evicts
+  it immediately. CLI revocations reach the cache on the next two-second poll plus the database
+  read. A failed poll clears the cache so the next request must authenticate again.
 - **WebSocket tickets and per-RPC authorization.** Bearer and DPoP clients mint short-lived tickets
   over authenticated HTTP so long-lived tokens never appear in socket URLs. DPoP RPC tickets stay
   proof-key bound at upgrade. A successful handshake grants no extra authority: every RPC declares

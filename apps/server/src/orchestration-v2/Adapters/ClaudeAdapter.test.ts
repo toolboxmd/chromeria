@@ -110,6 +110,7 @@ import {
 import { ClaudeSettingsLaunchArgError } from "../../provider/Drivers/ClaudeSkills.ts";
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
+import { withClaudeRequestRecords } from "../../contextmd/Harnesses.ts";
 import { withInlineContext } from "../ContextHandoffDelivery.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
 import * as ClaudeAdapter from "./ClaudeAdapter.ts";
@@ -2351,10 +2352,10 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
           ),
           { recursive: true },
         );
-        assert.deepStrictEqual((yield* opened()).env, {
-          PATH: "/usr/bin",
-          CLAUDE_CODE_ENABLE_CFC: "1",
-        });
+        assert.deepStrictEqual(
+          (yield* opened()).env,
+          withClaudeRequestRecords({ PATH: "/usr/bin", CLAUDE_CODE_ENABLE_CFC: "1" }),
+        );
         assert.deepStrictEqual(sharedEnv, { PATH: "/usr/bin" });
 
         const reading = yield* Deferred.make<void>();
@@ -6644,7 +6645,8 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
       apiErrorStatus: undefined,
       terminalReason: "api_error" as const,
       expected: undefined,
-      expectedClass: "provider_error" as const,
+      // Fork: an API error without a status is a retryable transport failure.
+      expectedClass: "transport_error" as const,
       expectedCode: "api_error",
     },
     {
@@ -6840,7 +6842,8 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
       const terminal = yield* h.awaitTerminal(1);
       assert.equal(terminal.status, "failed");
       if (terminal.status !== "failed") return;
-      assert.equal(terminal.failure.class, expectedLimit ? "usage_limit" : "provider_error");
+      // Fork: an API error without a status is a retryable transport failure.
+      assert.equal(terminal.failure.class, expectedLimit ? "usage_limit" : "transport_error");
       assert.equal(
         terminal.failure.resetAt,
         expectedLimit ? "2026-09-25T01:10:00.000Z" : undefined,
@@ -7081,9 +7084,12 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
           inputTokens: ownIn,
           outputTokens: ownOut,
         });
+        // Fork: a resumed process's baseline comes only from the transcript's cost-state,
+        // which this harness has none of, so only a fresh process claims other usage (the
+        // fork's transcript-restored cases cover the proved baseline).
         assert.deepEqual(
           completed.providerTurn.turnTokenUsage?.otherUsage,
-          scenario === "no anchor" ? undefined : { inputTokens: 90_000, outputTokens: 3000 },
+          scenario === "fresh" ? { inputTokens: 90_000, outputTokens: 3000 } : undefined,
         );
       }).pipe(Effect.provide(layerAdapterTest)),
   );
@@ -8226,7 +8232,7 @@ describe("ClaudeAdapter rollback", () => {
         providerTurnId: h.lastProviderTurn().id,
       });
       assert.equal((yield* h.awaitTerminal(1)).status, "interrupted");
-      assert.equal(h.lastProviderTurn().nativeTurnRef?.nativeId, uuids[row.head]);
+      assert.equal(h.lastProviderTurn().nativeConversationHeadRef?.nativeId, uuids[row.head]);
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
@@ -8254,7 +8260,7 @@ describe("ClaudeAdapter rollback", () => {
           providerTurnId: h.lastProviderTurn().id,
         });
         assert.equal((yield* h.awaitTerminal(1)).status, "interrupted");
-        assert.equal(h.lastProviderTurn().nativeTurnRef?.nativeId, steers[1]);
+        assert.equal(h.lastProviderTurn().nativeConversationHeadRef?.nativeId, steers[1]);
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
@@ -8275,7 +8281,8 @@ describe("ClaudeAdapter rollback", () => {
             ]);
             yield* h.awaitTerminal(1);
             const turn = h.lastProviderTurn();
-            assert.equal(turn.nativeTurnRef?.nativeId, mainUuid);
+            // Fork: the turn ref names the prompt; the conversation head carries the message cursor.
+            assert.equal(turn.nativeConversationHeadRef?.nativeId, mainUuid);
             assert.equal(turn.model, "claude-opus-4-5");
             const rb = yield* h.runtime.rollbackThread({
               providerThread: h.providerThread,
@@ -8339,7 +8346,8 @@ describe("ClaudeAdapter rollback", () => {
             ...turn,
             id: ProviderTurnId.make("earlier"),
             ordinal: turn.ordinal - 1,
-            nativeTurnRef: {
+            // Fork: the conversation head, not the turn ref, carries the message cursor.
+            nativeConversationHeadRef: {
               driver: ClaudeAdapter.CLAUDE_PROVIDER,
               nativeId: earlierCursor,
               strength: "weak" as const,
