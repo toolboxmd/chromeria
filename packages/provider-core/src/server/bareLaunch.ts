@@ -22,10 +22,7 @@ export class BareLaunchError extends Schema.TaggedError<BareLaunchError>()("Bare
 export function unsupportedBare(driver: ProviderDriverKind) {
   return {
     supported: false as const,
-    reason:
-      driver === "antigravity"
-        ? "No installed/enabled stripping interface for Antigravity."
-        : `No demonstrated bare stripping interface for ${driver}.`,
+    reason: `No demonstrated bare stripping interface for ${driver}.`,
   };
 }
 export const namesT3Mcp = (bare: ThreadBare) =>

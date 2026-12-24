@@ -847,6 +847,8 @@ export function buildAntigravityAcpSpawnInput(input: {
   readonly baseEnv?: NodeJS.ProcessEnv;
   readonly auth?: AntigravityAuthConfig;
   readonly logFile?: string | undefined;
+  /** Fork: a custom agent from the profile's `config/agents`, instead of the default one. */
+  readonly agentName?: string | undefined;
 }): AcpSessionRuntime.AcpSpawnInput {
   return {
     command: input.installation.executablePath,
@@ -858,6 +860,7 @@ export function buildAntigravityAcpSpawnInput(input: {
       // The CLI joins this beneath gemini-dir, including when the value is absolute.
       "antigravity-acp",
       ...(input.logFile === undefined ? [] : ["--log-file", input.logFile]),
+      ...(input.agentName === undefined ? [] : ["--agent", input.agentName]),
     ],
     cwd: input.cwd,
     env: antigravityEnvironment(

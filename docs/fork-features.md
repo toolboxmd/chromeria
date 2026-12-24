@@ -3030,7 +3030,8 @@ sources and reasons.
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/289",
     "https://github.com/toolboxmd/chromeria/issues/320",
-    "https://github.com/toolboxmd/chromeria/issues/319"
+    "https://github.com/toolboxmd/chromeria/issues/319",
+    "https://github.com/toolboxmd/chromeria/issues/1465"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/compare/main...feat/289-bare-launch",
@@ -3070,7 +3071,10 @@ sources and reasons.
     "apps/web/src/components/chat/ComposerBareControl.tsx",
     "apps/web/src/components/chat/ThreadBareBadge.tsx",
     "packages/client-runtime/src/bareLaunch.test.ts",
-    "packages/client-runtime/src/bareLaunch.ts"
+    "packages/client-runtime/src/bareLaunch.ts",
+    "apps/server/src/orchestration-v2/Adapters/AntigravityBareAdapter.ts",
+    "apps/server/src/orchestration-v2/Adapters/AntigravityBareAdapter.test.ts",
+    "apps/server/src/provider/antigravityBareProfile.ts"
   ],
   "upstreamFiles": [
     "apps/server/benchmarks/WireTransferBenchmarkLayers.integration.ts",
@@ -3132,7 +3136,8 @@ sources and reasons.
     "packages/contracts/src/server.ts",
     "apps/mobile/src/state/threadOutboxDelivery.test.ts",
     "apps/mobile/src/state/use-composer-drafts.test.ts",
-    "apps/mobile/src/state/use-composer-drafts.ts"
+    "apps/mobile/src/state/use-composer-drafts.ts",
+    "apps/server/src/orchestration-v2/Adapters/AntigravityAdapter.ts"
   ],
   "sharedFiles": [
     "apps/server/src/orchestration-v2/ProviderTurnControlService.ts",
@@ -3218,7 +3223,13 @@ sources and reasons.
     "apps/web/src/components/chat/useComposerSend.ts",
     "packages/client-runtime/package.json",
     "packages/client-runtime/src/operations/commands.test.ts",
-    "packages/client-runtime/src/operations/commands.ts"
+    "packages/client-runtime/src/operations/commands.ts",
+    "apps/server/src/provider/AntigravityAuth.ts",
+    "apps/server/src/provider/AntigravityAuth.test.ts",
+    "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+    "apps/server/src/provider/Drivers/AntigravityDriver.test.ts",
+    "apps/server/src/provider/antigravityAuthSupport.ts",
+    "apps/server/src/provider/antigravityHelperProfile.ts"
   ],
   "keywords": [
     "BareLaunch",

@@ -64,6 +64,7 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
     readonly forwardCallback?: Effect.Effect<void, ProviderSetupError>;
     readonly codeLogin?: boolean;
     readonly profileDirectory?: string;
+    readonly bareDirectory?: string;
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -82,6 +83,7 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
   const auth = yield* makeAntigravityAuth({
     instanceId,
     profileDirectory,
+    bareDirectory: options.bareDirectory ?? path.join(profileDirectory, "bare"),
     makeRuntime: (input) =>
       Effect.gen(function* () {
         events.push("process-open");
@@ -401,7 +403,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
       yield* fs.makeDirectory(stagingDirectory);
       const stagedToken = path.join(stagingDirectory, "antigravity-oauth-token");
       yield* fs.writeFileString(stagedToken, "interrupted Windows copy fixture");
-      const harness = yield* makeHarness({ profileDirectory });
+      const bareDirectory = path.join(path.dirname(profileDirectory), "bare");
+      const bareAcp = path.join(bareDirectory, "thread-one", "antigravity-acp");
+      yield* fs.makeDirectory(path.join(bareAcp, "conversations"), { recursive: true });
+      const bareToken = path.join(bareAcp, "antigravity-oauth-token");
+      yield* fs.writeFileString(bareToken, "token agy refreshed in a bare home");
+      const harness = yield* makeHarness({ profileDirectory, bareDirectory });
       const processScope = yield* Scope.make();
       yield* Effect.addFinalizer(() => Scope.close(processScope, Exit.void));
       const stop = Effect.gen(function* () {
@@ -423,6 +430,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
       assert.equal(result.phase, "idle");
       assert.isFalse(yield* fs.exists(helperToken));
       assert.isFalse(yield* fs.exists(stagedToken));
+      assert.isFalse(yield* fs.exists(bareToken));
+      assert.isTrue(yield* fs.exists(path.join(bareAcp, "conversations")));
       assert.deepEqual(harness.events, [
         "sessions-stop",
         "chat-close",

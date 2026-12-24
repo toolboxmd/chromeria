@@ -7,6 +7,7 @@ import { ProviderSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { CodexSettings } from "@t3tools/contracts/settings";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -35,6 +36,11 @@ import {
   prepareOpenCodeBareEnvironment,
 } from "@t3tools/provider-core/server/BareProviderRuntime";
 import {
+  antigravityBareSupport,
+  prepareAntigravityBareProfile,
+  resolveAntigravityBareHome,
+} from "../../provider/antigravityBareProfile.ts";
+import {
   GROK_BARE_DISALLOWED,
   GROK_BARE_TOOLS,
   GROK_BARE_COMMANDS,
@@ -47,6 +53,7 @@ import {
   buildGrokAcpSpawnInput,
 } from "../../../../../packages/provider-grok/src/server/acpSupport.ts";
 
+const windowsHost = HostProcess.Platform.defaultValue() === "win32";
 const threadId = ThreadId.make("thread:bare-options");
 const selection = { instanceId: ProviderInstanceId.make("codex"), model: "test" };
 const bare = { additions: [] };
@@ -373,7 +380,93 @@ it("Grok keeps mode-derived argv and gates both tool and command identities", ()
   ).toBe("pre_tool_use");
 });
 
+it.each([
+  { version: "1.5.32", supported: true },
+  { version: "1.6.0", supported: true },
+  { version: "1.5.31", supported: false, reason: "1.5.32" },
+  { version: null, supported: false, reason: "version is not known" },
+  { version: "1.5.32", installed: false, supported: false, reason: "not installed" },
+  { version: "1.5.32", platform: "win32", supported: false, reason: "Windows" },
+  { version: "1.5.32", platform: "win32", authMethod: "gemini-api-key", supported: true },
+] as const)("Antigravity bare support: $version $platform $authMethod", (row) => {
+  const support = antigravityBareSupport({
+    installed: true,
+    platform: "darwin",
+    authMethod: "oauth-personal",
+    ...row,
+  });
+  expect(support).toEqual(
+    row.supported
+      ? { supported: true }
+      : { supported: false, reason: expect.stringContaining(row.reason) },
+  );
+});
+
 it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("bare homes", (it) => {
+  it.effect.skipIf(windowsHost)(
+    "gives each Antigravity thread its own agent and links, never copies, its sign-in",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const instanceProfile = `${root}/instance`;
+        const instanceAuth = `${instanceProfile}/antigravity-acp`;
+        yield* fs.makeDirectory(instanceAuth, { recursive: true });
+        yield* fs.writeFileString(`${instanceAuth}/antigravity-oauth-token`, "FAKE_TOKEN");
+        yield* fs.makeDirectory(`${instanceProfile}/config`);
+        yield* fs.writeFileString(
+          `${instanceProfile}/config/mcp_config.json`,
+          '{"mcpServers":{"mine":{"command":"x"}}}',
+        );
+        const home = (thread: string) =>
+          resolveAntigravityBareHome({
+            stateDir: root,
+            instanceId: ProviderInstanceId.make("agy"),
+            threadId: ThreadId.make(thread),
+          });
+        const first = yield* home("one");
+        // Resume finds the same home, and no workspace file can guess another thread's agent.
+        expect(yield* home("one")).toEqual(first);
+        expect((yield* home("two")).agentName).not.toBe(first.agentName);
+        expect(first.agentName).toMatch(/^t3-bare-[0-9a-f]{64}$/);
+
+        const prepare = prepareAntigravityBareProfile({
+          bare: first,
+          profileDirectory: instanceProfile,
+        });
+        yield* prepare;
+        const token = `${first.profileDirectory}/antigravity-acp/antigravity-oauth-token`;
+        expect(yield* fs.readLink(token)).toBe(`${instanceAuth}/antigravity-oauth-token`);
+        expect(
+          yield* fs.readFileString(`${first.profileDirectory}/config/agents/${first.agentName}.md`),
+        ).toBe(`---
+name: ${first.agentName}
+description: Bare launch
+inheritCustomizations: false
+excludeDefaultComponents: true
+inheritMcp: false
+mcpServers: []
+tools: [read_file, write_file, edit_file, run_command, manage_task]
+---
+.
+`);
+        expect(yield* fs.readDirectory(`${first.profileDirectory}/config`)).toEqual(["agents"]);
+
+        // agy may replace the link while it refreshes a token; the next start links it again.
+        yield* fs.remove(token);
+        yield* fs.writeFileString(token, "STALE_COPY");
+        yield* prepare;
+        expect(yield* fs.readLink(token)).toBe(`${instanceAuth}/antigravity-oauth-token`);
+        expect(yield* fs.readFileString(token)).toBe("FAKE_TOKEN");
+
+        yield* fs.writeFileString(
+          `${first.profileDirectory}/config/hooks.json`,
+          '{"x":{"Stop":[]}}',
+        );
+        expect((yield* prepare.pipe(Effect.flip)).message).toContain("hooks");
+      }),
+  );
+
   it.effect(
     "links the native credential owner and leaves managed authentication without auth.json",
     () =>
