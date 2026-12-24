@@ -158,9 +158,8 @@ page on the same site without a check during that time, the agent can continue.
 DataDome sliders and blocks stop the agent immediately.
 
 When a page shows a Cloudflare check, Chromeria waits for it to clear, then lets
-the agent's captcha tool try up to three times. If the page clears, the agent
-continues. You are asked to step in only when all three tries fail. If you take
-control of the tab first, the tool leaves the check to you.
+the agent's captcha tool try up to three times. You are asked to step in only if
+all three fail, or if you take control of the tab first.
 
 If an anti-bot check remains or a site blocks the agent (DataDome,
 Cloudflare, Akamai, HUMAN or Imperva), agents stop acting on that site in that
