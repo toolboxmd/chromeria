@@ -64,6 +64,12 @@ import { __setClientSettingsForTests } from "../../hooks/useSettings";
 import { rememberTimelinePosition } from "./timelineScrollAnchoring";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 
+const remoteConnection = vi.hoisted(() => ({ connected: true }));
+vi.mock(import("../../state/environments"), async (original) => ({
+  ...(await original()),
+  useConnectedEnvironmentIds: (() =>
+    remoteConnection.connected ? ["environment-cavallo"] : []) as never,
+}));
 const environmentQuery = vi.hoisted(() => ({
   error: "Pull request not found" as string | null,
   data: null as unknown,
@@ -1272,6 +1278,28 @@ describe("MessagesTimeline messages", () => {
     expect(screen.text()).toContain(source);
     expect(screen.container.querySelector("script, img")).toBeNull();
     expect((globalThis as { __t3Xss?: number }).__t3Xss).toBeUndefined();
+  });
+
+  it("copies a quote, and the whole reply, as plain text or Markdown", async () => {
+    const reply =
+      "Here is the draft:\n\n> **Dear Sir,**\n>\n> See [the form](https://example.com).<br><br><br>Thanks.\n>\n> Best,  \n> Luke\n>\n> ```py\n> # Configuration\n> enabled = True\n> ```";
+    const quote =
+      "Dear Sir,\n\nSee the form.\n\n\nThanks.\n\nBest,\nLuke\n\n# Configuration\nenabled = True";
+    await using screen = await renderTimeline([message(reply, { role: "assistant" })]);
+    using writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+
+    await page.getByRole("button", { name: "Copy quote as plain text" }).click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenLastCalledWith(quote));
+
+    const copyMessage = screen.button("Copy message");
+    for (const [item, copied] of [
+      ["Copy as plain text", `Here is the draft:\n\n${quote}`],
+      ["Copy as Markdown", reply],
+    ] as const) {
+      await click(copyMessage);
+      await page.getByRole("menuitem", { name: item }).click();
+      await vi.waitFor(() => expect(writeText).toHaveBeenLastCalledWith(copied));
+    }
   });
 
   it("renders sanitized raw HTML in assistant messages", async () => {
@@ -2608,6 +2636,54 @@ it("shows T3 Code's push hooks approval as its own question and another server's
   expect(other.element().querySelector('[data-approval-detail="push-hooks"]')).toBeNull();
   await other.getByRole("button", { name: "Decline", exact: true }).click();
   expect(onRespondToApproval).toHaveBeenLastCalledWith(otherRequest, "decline");
+});
+
+it("opens a remote child in its environment, and read-only through this one after disconnect", async () => {
+  const onOpenThread = vi.fn();
+  const entries = [
+    {
+      id: "subagent-remote",
+      kind: "event",
+      createdAt: CREATED_AT,
+      projectedItem: v2Item("subagent", {
+        id: "subagent-remote",
+        subagentId: "node-subagent-remote",
+        title: "Remote roast",
+        origin: "app_owned",
+        driver: "cursor",
+        providerInstanceId: "cursor",
+        childThreadId: null,
+        remoteChild: {
+          environmentId: "environment-cavallo",
+          threadId: "thread-remote-child",
+          label: "cavallo",
+        },
+        prompt: "Roast the draft",
+        progress: "Reading the draft",
+        result: null,
+      }),
+    },
+  ] as unknown as ReadonlyArray<Entry>;
+  {
+    await using screen = await renderTimeline(entries, { onOpenThread });
+    const fold = screen.buttons(/^Worked for/)[0];
+    if (fold) await click(fold);
+    await vi.waitFor(() => expect(screen.buttons("Open Remote roast")).toHaveLength(1));
+    await click(screen.button("Open Remote roast"));
+    expect(onOpenThread).toHaveBeenCalledWith("thread-remote-child", "environment-cavallo");
+  }
+  remoteConnection.connected = false;
+  onOpenThread.mockClear();
+  try {
+    await using screen = await renderTimeline(entries, { onOpenThread });
+    const disconnectedFold = screen.buttons(/^Worked for/)[0];
+    if (disconnectedFold) await click(disconnectedFold);
+    await vi.waitFor(() => expect(screen.text()).toContain("Remote roast"));
+    await click(screen.button("Open Remote roast"));
+    expect(onOpenThread).not.toHaveBeenCalled();
+  } finally {
+    remoteConnection.connected = true;
+  }
 });
 
 it("keeps concurrent approvals actionable outside collapsed work and restores settled rows", async () => {
