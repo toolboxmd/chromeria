@@ -21,6 +21,8 @@ export const ServerProviderUsageWindow = Schema.Struct({
   resetsAt: Schema.optional(IsoDateTime),
   /** The account keeps working past this limit, at extra cost. */
   overageAllowed: Schema.optional(Schema.Boolean),
+  /** True when the provider explicitly reported this bucket has not started yet (e.g. Unix epoch). */
+  unstarted: Schema.optional(Schema.Boolean),
   windowDurationMins: Schema.optional(NonNegativeInt),
 });
 export type ServerProviderUsageWindow = typeof ServerProviderUsageWindow.Type;
@@ -70,9 +72,14 @@ export const ServerProviderUsageLimits = Schema.Struct({
 });
 export type ServerProviderUsageLimits = typeof ServerProviderUsageLimits.Type;
 
-/** Partial updates merge windows by id; omitted windows remain unchanged. */
+/**
+ * Partial updates merge windows by id; omitted windows remain unchanged.
+ * `clearsProbeFailure` marks an update carrying every window the provider
+ * currently reports, so it can stand in for a failed probe.
+ */
 export const ProviderUsageLimitsUpdate = Schema.Struct({
   windows: Schema.Array(ServerProviderUsageWindow),
+  clearsProbeFailure: Schema.optional(Schema.Boolean),
 });
 export type ProviderUsageLimitsUpdate = typeof ProviderUsageLimitsUpdate.Type;
 
