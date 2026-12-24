@@ -59,24 +59,82 @@ export function windowLimitsModel(
   return model !== null && scopeToken(model).includes(window.id.slice(SCOPED_WINDOW_PREFIX.length));
 }
 
-export function exhaustedUsageWindow(
+const DEFAULT_PACE_SPILLOVER_MARGIN_PERCENT = 15;
+
+function filterApplicableUsageWindows(
   provider: ServerProvider | undefined,
-  now: number,
-  model?: string | null,
+  model: string | null | undefined,
+  predicate: (window: ServerProviderUsageWindow) => boolean,
 ) {
   const windows = planUsageWindows(provider?.driver, provider?.usageLimits?.windows ?? []);
   // Claude's monthly spend cap covers extra usage when the account has plan windows.
   const hasClaudePlanWindows =
     provider?.driver === "claudeAgent" &&
     windows.some((window) => window.id === "five_hour" || window.id === "seven_day");
-  const exhausted = windows.filter(
+  const matching = windows.filter(
     (window) =>
       !(hasClaudePlanWindows && window.id === "monthly_spend") &&
-      (window.usedPercent ?? 0) >= 100 &&
+      predicate(window) &&
       (model == null || window.modelIds === undefined || window.modelIds.includes(model)) &&
       (model == null ||
         window.providerIds === undefined ||
-        window.providerIds.includes(model.split("/")[0] ?? "")) &&
+        window.providerIds.includes(model.split("/")[0] ?? "")),
+  );
+  return { windows, matching };
+}
+
+function selectUsageWindowForModel(
+  provider: ServerProvider | undefined,
+  windows: ReadonlyArray<ServerProviderUsageWindow>,
+  matching: ReadonlyArray<ServerProviderUsageWindow>,
+  model: string,
+): ServerProviderUsageWindow | undefined {
+  switch (provider?.driver) {
+    case "claudeAgent":
+      return matching.find((window) => windowLimitsModel(window, model));
+    case "cursor": {
+      if (
+        !windows.some(({ id }) => id === "apiPercentUsed") ||
+        !windows.some(({ id }) => id === "autoPercentUsed")
+      )
+        return matching.find(({ id }) => id === "totalPercentUsed");
+      const api = matching.find((window) => window.id === "apiPercentUsed");
+      const auto = matching.find((window) => window.id === "autoPercentUsed");
+      return /^(auto|default|grok|composer)/.test(model) ? auto && api : api;
+    }
+    case "antigravity": {
+      // `agy usage` meters Gemini and Claude/GPT ("3p-") models in separate buckets.
+      // A saved default is an alias of the model the instance advertises as its default.
+      const slug = provider.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
+      const family = slug.match(/^(gemini|claude|gpt)-/)?.[1];
+      return matching.find((window) => {
+        const pool = window.id.match(/^(gemini|3p)-/)?.[1];
+        return (
+          pool === undefined ||
+          family === undefined ||
+          (pool === "gemini") === (family === "gemini")
+        );
+      });
+    }
+    case "opencode":
+      return matching.find(
+        (window) => !window.id.startsWith("go_") || model.startsWith("opencode-go/"),
+      );
+    default:
+      return matching[0];
+  }
+}
+
+export function exhaustedUsageWindow(
+  provider: ServerProvider | undefined,
+  now: number,
+  model?: string | null,
+) {
+  const { windows, matching: exhausted } = filterApplicableUsageWindows(
+    provider,
+    model,
+    (window) =>
+      (window.usedPercent ?? 0) >= 100 &&
       (!window.resetsAt ||
         !Number.isFinite(Date.parse(window.resetsAt)) ||
         Date.parse(window.resetsAt) > now),
@@ -121,45 +179,33 @@ export function exhaustedUsageWindow(
         return limits[0];
     }
   }
-  switch (provider?.driver) {
-    case "claudeAgent":
-      return exhausted.find((window) => windowLimitsModel(window, model));
-    case "cursor": {
-      if (
-        !windows.some(({ id }) => id === "apiPercentUsed") ||
-        !windows.some(({ id }) => id === "autoPercentUsed")
-      )
-        return exhausted.find(({ id }) => id === "totalPercentUsed");
-      const api = exhausted.find((window) => window.id === "apiPercentUsed");
-      const auto = exhausted.find((window) => window.id === "autoPercentUsed");
-      const total =
-        !windows.some(({ id }) => id === "apiPercentUsed") ||
-        !windows.some(({ id }) => id === "autoPercentUsed")
-          ? exhausted.find((window) => window.id === "totalPercentUsed")
-          : undefined;
-      return total ?? (/^(auto|default|grok|composer)/.test(model) ? auto && api : api);
+  return selectUsageWindowForModel(provider, windows, exhausted, model);
+}
+
+/** Returns an active rolling usage window whose spend is ahead of elapsed time by more than `marginPercent`. */
+export function aheadOfPaceUsageWindow(
+  provider: ServerProvider | undefined,
+  now: number,
+  model?: string | null,
+  marginPercent = DEFAULT_PACE_SPILLOVER_MARGIN_PERCENT,
+): ServerProviderUsageWindow | undefined {
+  const { windows, matching: ahead } = filterApplicableUsageWindows(provider, model, (window) => {
+    if (!Number.isFinite(window.usedPercent)) return false;
+    const resetsAt = resetMillis(window);
+    if (
+      resetsAt === null ||
+      window.windowDurationMins === undefined ||
+      window.windowDurationMins <= 0
+    ) {
+      return false;
     }
-    case "antigravity": {
-      // `agy usage` meters Gemini and Claude/GPT ("3p-") models in separate buckets.
-      // A saved default is an alias of the model the instance advertises as its default.
-      const slug = provider.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
-      const family = slug.match(/^(gemini|claude|gpt)-/)?.[1];
-      return exhausted.find((window) => {
-        const pool = window.id.match(/^(gemini|3p)-/)?.[1];
-        return (
-          pool === undefined ||
-          family === undefined ||
-          (pool === "gemini") === (family === "gemini")
-        );
-      });
-    }
-    case "opencode":
-      return exhausted.find(
-        (window) => !window.id.startsWith("go_") || model.startsWith("opencode-go/"),
-      );
-    default:
-      return exhausted[0];
-  }
+    const length = window.windowDurationMins * MINUTE;
+    const elapsedPercent = ((length - (resetsAt - now)) / length) * 100;
+    if (elapsedPercent <= 0 || elapsedPercent >= 100) return false;
+    return window.usedPercent > elapsedPercent + marginPercent;
+  });
+  if (model == null) return ahead[0];
+  return selectUsageWindowForModel(provider, windows, ahead, model);
 }
 
 function selectionOptionsCompatible(

@@ -21,7 +21,11 @@ import { isProviderDriverKind, type ProviderInstanceId } from "@t3tools/contract
 import { isProviderAvailable, type ServerProvider } from "@t3tools/contracts/server";
 import { resolveProjectProviderInstanceEnabled } from "@t3tools/contracts/settings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { exhaustedUsageWindow, resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+import {
+  aheadOfPaceUsageWindow,
+  exhaustedUsageWindow,
+  resolveNewThreadModelSelection,
+} from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -284,6 +288,18 @@ function usageBlock(
     : undefined;
 }
 
+function isAheadOfPace(
+  provider: ServerProvider,
+  now: number,
+  model: string,
+  exactSlugOnly?: boolean,
+): boolean {
+  const slug =
+    findProviderModel(provider, model, exactSlugOnly ? { exactSlugOnly: true } : undefined)?.slug ??
+    model;
+  return aheadOfPaceUsageWindow(provider, now, slug) !== undefined;
+}
+
 export class PrismService extends Context.Service<
   PrismService,
   {
@@ -482,300 +498,342 @@ const make = Effect.gen(function* () {
       const skip = (candidate: ModelSelection, reason: string) =>
         skipped.push(`${candidate.instanceId}/${candidate.model}: ${reason}`);
       const enablementProjectId = input.targetProjectId ?? input.projectId;
-      for (const candidate of candidates) {
+      const satisfiedCandidates = new Set<number>();
+      const paceDeferredAttempts = new Set<string>();
+      // Pass 1 prefers Colors within pace; pass 2 falls back to ahead-of-pace non-exhausted Colors.
+      for (const allowAheadOfPace of [false, true]) {
         if (started.length >= count) break;
-        // Project fallback only applies when the inherited default and its instance chain all fail.
-        if (candidate === projectFallback && started.length > 0) break;
-        const primaryProvider = projectProvider(
-          rawProviders.find((p) => p.instanceId === candidate.instanceId),
-        );
-        const primaryMatch = findProviderModel(primaryProvider, candidate.model);
-        const resolvedSourceModel = primaryMatch?.slug ?? candidate.model;
-        const attemptInstanceIds = [
-          candidate.instanceId,
-          ...resolveFallbackInstanceChain(
-            candidate.instanceId,
-            fallbacks,
-            sameDriver(rawProviders, candidate.instanceId),
-          ),
-        ];
-        for (const attemptInstanceId of attemptInstanceIds) {
-          const isFallback = attemptInstanceId !== candidate.instanceId;
-          const exactSlugOnly = isFallback && primaryMatch !== undefined;
-          const attempt = isFallback
-            ? { ...candidate, instanceId: attemptInstanceId, model: resolvedSourceModel }
-            : candidate;
-          let rawProvider = rawProviders.find((p) => p.instanceId === attempt.instanceId);
-          let provider = projectProvider(rawProvider);
-          if (!rawProvider || !provider?.enabled) {
-            skip(attempt, provider ? "provider is disabled" : "provider is not configured");
-            continue;
-          }
-          const projectOverride =
-            saved.projectSettingsOverrides[enablementProjectId]?.providerInstances?.[
-              attempt.instanceId
-            ]?.enabled;
-          const projectEnabled =
-            projectOverride !== undefined
-              ? projectOverride
-              : Object.hasOwn(saved.providerInstances, attempt.instanceId)
-                ? resolveProjectProviderInstanceEnabled(
-                    saved,
-                    enablementProjectId,
-                    attempt.instanceId,
-                  )
-                : provider.enabled;
-          if (!projectEnabled) {
-            skip(attempt, "provider is disabled for this project");
-            continue;
-          }
-          const showRoom = failures.filter(
-            (f) =>
-              f.provider_instance_id === attempt.instanceId &&
-              (f.reset_at === null || limitShowsRoom(provider, f, now)),
+        if (allowAheadOfPace && paceDeferredAttempts.size === 0) break;
+        for (const [candidateIndex, candidate] of candidates.entries()) {
+          if (started.length >= count) break;
+          if (satisfiedCandidates.has(candidateIndex)) continue;
+          // Project fallback only applies when the inherited default and its instance chain all fail.
+          if (candidate === projectFallback && started.length > 0) break;
+          const primaryProvider = projectProvider(
+            rawProviders.find((p) => p.instanceId === candidate.instanceId),
           );
-          if (showRoom.length > 0) {
-            // A slow check outlives this decision and clears the limit for the next one.
-            const clearing = yield* clearRefilled(
-              showRoom,
-              registry.refreshUsageLimits(attempt.instanceId).pipe(
-                Effect.andThen(registry.getProviders),
-                Effect.map((all) => all.find((p) => p.instanceId === attempt.instanceId)),
-              ),
-            ).pipe(
-              Effect.provideService(SqlClient.SqlClient, sql),
-              Effect.catchCause((cause) =>
-                Effect.logWarning("Prism could not check a refilled usage limit.", { cause }).pipe(
-                  Effect.as<ReadonlyArray<UsageLimitFailure>>([]),
-                ),
-              ),
-              Effect.forkDetach,
-            );
-            const cleared = Option.getOrElse(
-              yield* Fiber.join(clearing).pipe(Effect.timeoutOption(READ_BOUND)),
-              (): ReadonlyArray<UsageLimitFailure> => [],
-            );
-            failures = failures.filter((f) => !cleared.includes(f));
-            rawProviders = yield* registry.getProviders;
-            rawProvider =
-              rawProviders.find((p) => p.instanceId === attempt.instanceId) ?? rawProvider;
-            provider = projectProvider(rawProvider) ?? provider;
-          }
-          const block = usageBlock(provider, failures, now, attempt.model, exactSlugOnly);
-          if (block !== undefined) {
-            // No credit check for an unavailable instance or an unadvertised model.
-            const mayUseCredits =
-              provider.availability !== "unavailable" &&
-              findProviderModel(provider, attempt.model, { exactSlugOnly }) !== undefined;
-            const credits: CodexCreditAdmission = mayUseCredits
-              ? (creditAdmissions.get(rawProvider) ??
-                (yield* codexCreditAdmission(provider, now, settings.getSettings, failures)))
-              : { admitted: false };
-            if (mayUseCredits) creditAdmissions.set(rawProvider, credits);
-            if (!credits.admitted) {
-              skip(
-                attempt,
-                credits.reason ? `${block}; credits cannot cover it: ${credits.reason}` : block,
-              );
+          const primaryMatch = findProviderModel(primaryProvider, candidate.model);
+          const resolvedSourceModel = primaryMatch?.slug ?? candidate.model;
+          const attemptInstanceIds = [
+            candidate.instanceId,
+            ...resolveFallbackInstanceChain(
+              candidate.instanceId,
+              fallbacks,
+              sameDriver(rawProviders, candidate.instanceId),
+            ),
+          ];
+          for (const attemptInstanceId of attemptInstanceIds) {
+            const attemptKey = `${candidateIndex}:${attemptInstanceId}`;
+            if (allowAheadOfPace && !paceDeferredAttempts.has(attemptKey)) continue;
+            const isFallback = attemptInstanceId !== candidate.instanceId;
+            const exactSlugOnly = isFallback && primaryMatch !== undefined;
+            const attempt = isFallback
+              ? { ...candidate, instanceId: attemptInstanceId, model: resolvedSourceModel }
+              : candidate;
+            let rawProvider = rawProviders.find((p) => p.instanceId === attempt.instanceId);
+            let provider = projectProvider(rawProvider);
+            if (!rawProvider || !provider?.enabled) {
+              skip(attempt, provider ? "provider is disabled" : "provider is not configured");
               continue;
             }
-          }
-          // A validator can re-probe stale unavailable snapshots before refusing the candidate.
-          const rechecking =
-            provider.availability === "unavailable" && input.validate !== undefined;
-          if (provider.availability === "unavailable" && !rechecking) {
-            skip(attempt, "provider is unavailable");
-            continue;
-          }
-          if (!rechecking && isColdWorkspaceCatalog(rawProvider, input.workspaceRoot)) {
-            const scanned = yield* scanWorkspaceSnapshot(
-              registry,
-              attempt.instanceId,
-              input.workspaceRoot,
-              input.workspaceScanCwd,
+            const projectOverride =
+              saved.projectSettingsOverrides[enablementProjectId]?.providerInstances?.[
+                attempt.instanceId
+              ]?.enabled;
+            const projectEnabled =
+              projectOverride !== undefined
+                ? projectOverride
+                : Object.hasOwn(saved.providerInstances, attempt.instanceId)
+                  ? resolveProjectProviderInstanceEnabled(
+                      saved,
+                      enablementProjectId,
+                      attempt.instanceId,
+                    )
+                  : provider.enabled;
+            if (!projectEnabled) {
+              skip(attempt, "provider is disabled for this project");
+              continue;
+            }
+            const showRoom = failures.filter(
+              (f) =>
+                f.provider_instance_id === attempt.instanceId &&
+                (f.reset_at === null || limitShowsRoom(provider, f, now)),
             );
-            if (scanned !== undefined) {
-              rawProviders = scanned;
-              const scannedRawProvider = rawProviders.find(
-                (p) => p.instanceId === attempt.instanceId,
+            if (showRoom.length > 0) {
+              // A slow check outlives this decision and clears the limit for the next one.
+              const clearing = yield* clearRefilled(
+                showRoom,
+                registry.refreshUsageLimits(attempt.instanceId).pipe(
+                  Effect.andThen(registry.getProviders),
+                  Effect.map((all) => all.find((p) => p.instanceId === attempt.instanceId)),
+                ),
+              ).pipe(
+                Effect.provideService(SqlClient.SqlClient, sql),
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Prism could not check a refilled usage limit.", {
+                    cause,
+                  }).pipe(Effect.as<ReadonlyArray<UsageLimitFailure>>([])),
+                ),
+                Effect.forkDetach,
               );
-              if (scannedRawProvider === undefined) {
-                skip(attempt, "provider is not configured");
+              const cleared = Option.getOrElse(
+                yield* Fiber.join(clearing).pipe(Effect.timeoutOption(READ_BOUND)),
+                (): ReadonlyArray<UsageLimitFailure> => [],
+              );
+              failures = failures.filter((f) => !cleared.includes(f));
+              rawProviders = yield* registry.getProviders;
+              rawProvider =
+                rawProviders.find((p) => p.instanceId === attempt.instanceId) ?? rawProvider;
+              provider = projectProvider(rawProvider) ?? provider;
+            }
+            const block = usageBlock(provider, failures, now, attempt.model, exactSlugOnly);
+            if (block !== undefined) {
+              // No credit check for an unavailable instance or an unadvertised model.
+              const mayUseCredits =
+                provider.availability !== "unavailable" &&
+                findProviderModel(provider, attempt.model, { exactSlugOnly }) !== undefined;
+              const credits: CodexCreditAdmission = mayUseCredits
+                ? (creditAdmissions.get(rawProvider) ??
+                  (yield* codexCreditAdmission(provider, now, settings.getSettings, failures)))
+                : { admitted: false };
+              if (mayUseCredits) creditAdmissions.set(rawProvider, credits);
+              if (!credits.admitted) {
+                skip(
+                  attempt,
+                  credits.reason ? `${block}; credits cannot cover it: ${credits.reason}` : block,
+                );
                 continue;
               }
-              if (scannedRawProvider !== rawProvider) {
-                rawProvider = scannedRawProvider;
-                provider = projectProvider(rawProvider) ?? provider;
-                if (!provider.enabled) {
-                  skip(attempt, "provider is disabled");
-                  continue;
-                }
-                if (!isProviderLaunchEligible(provider)) {
-                  skip(attempt, "provider is unavailable");
-                  continue;
-                }
-                const scannedBlock = usageBlock(
-                  provider,
-                  failures,
-                  now,
-                  attempt.model,
-                  exactSlugOnly,
+            }
+            if (
+              !allowAheadOfPace &&
+              block === undefined &&
+              isAheadOfPace(provider, now, attempt.model, exactSlugOnly)
+            ) {
+              paceDeferredAttempts.add(attemptKey);
+              continue;
+            }
+            // A validator can re-probe stale unavailable snapshots before refusing the candidate.
+            const rechecking =
+              provider.availability === "unavailable" && input.validate !== undefined;
+            if (provider.availability === "unavailable" && !rechecking) {
+              skip(attempt, "provider is unavailable");
+              continue;
+            }
+            if (!rechecking && isColdWorkspaceCatalog(rawProvider, input.workspaceRoot)) {
+              const scanned = yield* scanWorkspaceSnapshot(
+                registry,
+                attempt.instanceId,
+                input.workspaceRoot,
+                input.workspaceScanCwd,
+              );
+              if (scanned !== undefined) {
+                rawProviders = scanned;
+                const scannedRawProvider = rawProviders.find(
+                  (p) => p.instanceId === attempt.instanceId,
                 );
-                if (scannedBlock !== undefined) {
-                  const mayUseCredits =
-                    findProviderModel(provider, attempt.model, { exactSlugOnly }) !== undefined;
-                  const credits: CodexCreditAdmission = mayUseCredits
-                    ? (creditAdmissions.get(rawProvider) ??
-                      (yield* codexCreditAdmission(provider, now, settings.getSettings, failures)))
-                    : { admitted: false };
-                  if (mayUseCredits) creditAdmissions.set(rawProvider, credits);
-                  if (!credits.admitted) {
-                    skip(
-                      attempt,
-                      credits.reason
-                        ? `${scannedBlock}; credits cannot cover it: ${credits.reason}`
-                        : scannedBlock,
-                    );
+                if (scannedRawProvider === undefined) {
+                  skip(attempt, "provider is not configured");
+                  continue;
+                }
+                if (scannedRawProvider !== rawProvider) {
+                  rawProvider = scannedRawProvider;
+                  provider = projectProvider(rawProvider) ?? provider;
+                  if (!provider.enabled) {
+                    skip(attempt, "provider is disabled");
+                    continue;
+                  }
+                  if (!isProviderLaunchEligible(provider)) {
+                    skip(attempt, "provider is unavailable");
+                    continue;
+                  }
+                  const scannedBlock = usageBlock(
+                    provider,
+                    failures,
+                    now,
+                    attempt.model,
+                    exactSlugOnly,
+                  );
+                  if (scannedBlock !== undefined) {
+                    const mayUseCredits =
+                      findProviderModel(provider, attempt.model, { exactSlugOnly }) !== undefined;
+                    const credits: CodexCreditAdmission = mayUseCredits
+                      ? (creditAdmissions.get(rawProvider) ??
+                        (yield* codexCreditAdmission(
+                          provider,
+                          now,
+                          settings.getSettings,
+                          failures,
+                        )))
+                      : { admitted: false };
+                    if (mayUseCredits) creditAdmissions.set(rawProvider, credits);
+                    if (!credits.admitted) {
+                      skip(
+                        attempt,
+                        credits.reason
+                          ? `${scannedBlock}; credits cannot cover it: ${credits.reason}`
+                          : scannedBlock,
+                      );
+                      continue;
+                    }
+                  }
+                  if (
+                    !allowAheadOfPace &&
+                    scannedBlock === undefined &&
+                    isAheadOfPace(provider, now, attempt.model, exactSlugOnly)
+                  ) {
+                    paceDeferredAttempts.add(attemptKey);
                     continue;
                   }
                 }
               }
             }
-          }
-          const model = findProviderModel(provider, attempt.model, { exactSlugOnly });
-          if (!model && !rechecking && (preferences.length > 0 || provider.models.length > 0)) {
-            skip(attempt, "model is not advertised by the provider");
-            continue;
-          }
-          const selection = colorModelSelection(
-            { ...attempt, model: model?.slug ?? attempt.model },
-            provider.driver,
-          );
-          // Duplicate option IDs are intrinsically malformed and stay fatal even on backups.
-          const duplicateColorOptions = invalidOptionSelections(attempt.options ?? [], undefined);
-          const duplicateSelectionOptions =
-            duplicateColorOptions.length > 0
-              ? duplicateColorOptions
-              : invalidOptionSelections(selection.options ?? [], undefined);
-          if (duplicateSelectionOptions.length > 0) {
-            return yield* new OrchestratorMcpFailure({
-              code: "invalid_request",
-              message: `Model ${selection.model} on provider ${selection.instanceId} rejected options: ${duplicateSelectionOptions.join(" ")}`,
-            });
-          }
-          const validated = yield* (
-            input.validate ? input.validate(selection) : Effect.succeed(selection)
-          ).pipe(
-            Effect.catchIf(
-              (error) =>
-                error.code === "provider_unavailable" ||
-                error.code === "model_unavailable" ||
-                (isFallback && error.code === "invalid_request"),
-              (error) => Effect.succeed(error.message),
-            ),
-          );
-          if (typeof validated === "string") {
-            skip(attempt, validated.replace(/\.$/, ""));
-            continue;
-          }
-          let rawRefreshedProvider: ServerProvider | undefined;
-          let refreshedProvider: ServerProvider | undefined;
-          if (input.validate !== undefined) {
-            rawProviders = yield* registry.getProviders;
-            rawRefreshedProvider = rawProviders.find((p) => p.instanceId === validated.instanceId);
-            if (rawRefreshedProvider === undefined) {
-              skip(attempt, "provider is not configured");
+            const model = findProviderModel(provider, attempt.model, { exactSlugOnly });
+            if (!model && !rechecking && (preferences.length > 0 || provider.models.length > 0)) {
+              skip(attempt, "model is not advertised by the provider");
               continue;
             }
-            refreshedProvider = withWorkspaceCatalog(rawRefreshedProvider, input.workspaceRoot);
-          }
-          const advertisedModel =
-            refreshedProvider !== undefined
-              ? findProviderModel(
-                  refreshedProvider,
-                  exactSlugOnly ? attempt.model : validated.model,
-                  { exactSlugOnly },
-                )
-              : model;
-          if (
-            exactSlugOnly &&
-            (validated.model !== attempt.model ||
-              (refreshedProvider !== undefined && advertisedModel === undefined))
-          ) {
-            skip(attempt, "model is not advertised by the provider");
-            continue;
-          }
-          if (
-            rawRefreshedProvider !== undefined &&
-            refreshedProvider !== undefined &&
-            rawRefreshedProvider !== rawProvider
-          ) {
-            if (!isProviderLaunchEligible(refreshedProvider)) {
-              skip(attempt, "provider is unavailable");
-              continue;
-            }
-            const refreshedBlock = usageBlock(
-              refreshedProvider,
-              failures,
-              now,
-              validated.model,
-              exactSlugOnly,
+            const selection = colorModelSelection(
+              { ...attempt, model: model?.slug ?? attempt.model },
+              provider.driver,
             );
-            if (refreshedBlock !== undefined) {
-              const mayUseCredits = advertisedModel !== undefined;
-              const credits: CodexCreditAdmission = mayUseCredits
-                ? (creditAdmissions.get(rawRefreshedProvider) ??
-                  (yield* codexCreditAdmission(
+            // Duplicate option IDs are intrinsically malformed and stay fatal even on backups.
+            const duplicateColorOptions = invalidOptionSelections(attempt.options ?? [], undefined);
+            const duplicateSelectionOptions =
+              duplicateColorOptions.length > 0
+                ? duplicateColorOptions
+                : invalidOptionSelections(selection.options ?? [], undefined);
+            if (duplicateSelectionOptions.length > 0) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: `Model ${selection.model} on provider ${selection.instanceId} rejected options: ${duplicateSelectionOptions.join(" ")}`,
+              });
+            }
+            const validated = yield* (
+              input.validate ? input.validate(selection) : Effect.succeed(selection)
+            ).pipe(
+              Effect.catchIf(
+                (error) =>
+                  error.code === "provider_unavailable" ||
+                  error.code === "model_unavailable" ||
+                  (isFallback && error.code === "invalid_request"),
+                (error) => Effect.succeed(error.message),
+              ),
+            );
+            if (typeof validated === "string") {
+              skip(attempt, validated.replace(/\.$/, ""));
+              continue;
+            }
+            let rawRefreshedProvider: ServerProvider | undefined;
+            let refreshedProvider: ServerProvider | undefined;
+            if (input.validate !== undefined) {
+              rawProviders = yield* registry.getProviders;
+              rawRefreshedProvider = rawProviders.find(
+                (p) => p.instanceId === validated.instanceId,
+              );
+              if (rawRefreshedProvider === undefined) {
+                skip(attempt, "provider is not configured");
+                continue;
+              }
+              refreshedProvider = withWorkspaceCatalog(rawRefreshedProvider, input.workspaceRoot);
+            }
+            const advertisedModel =
+              refreshedProvider !== undefined
+                ? findProviderModel(
                     refreshedProvider,
-                    now,
-                    settings.getSettings,
-                    failures,
-                  )))
-                : { admitted: false };
-              if (mayUseCredits) creditAdmissions.set(rawRefreshedProvider, credits);
-              if (!credits.admitted) {
-                skip(
-                  attempt,
-                  credits.reason
-                    ? `${refreshedBlock}; credits cannot cover it: ${credits.reason}`
-                    : refreshedBlock,
-                );
+                    exactSlugOnly ? attempt.model : validated.model,
+                    { exactSlugOnly },
+                  )
+                : model;
+            if (
+              exactSlugOnly &&
+              (validated.model !== attempt.model ||
+                (refreshedProvider !== undefined && advertisedModel === undefined))
+            ) {
+              skip(attempt, "model is not advertised by the provider");
+              continue;
+            }
+            if (
+              rawRefreshedProvider !== undefined &&
+              refreshedProvider !== undefined &&
+              rawRefreshedProvider !== rawProvider
+            ) {
+              if (!isProviderLaunchEligible(refreshedProvider)) {
+                skip(attempt, "provider is unavailable");
+                continue;
+              }
+              const refreshedBlock = usageBlock(
+                refreshedProvider,
+                failures,
+                now,
+                validated.model,
+                exactSlugOnly,
+              );
+              if (refreshedBlock !== undefined) {
+                const mayUseCredits = advertisedModel !== undefined;
+                const credits: CodexCreditAdmission = mayUseCredits
+                  ? (creditAdmissions.get(rawRefreshedProvider) ??
+                    (yield* codexCreditAdmission(
+                      refreshedProvider,
+                      now,
+                      settings.getSettings,
+                      failures,
+                    )))
+                  : { admitted: false };
+                if (mayUseCredits) creditAdmissions.set(rawRefreshedProvider, credits);
+                if (!credits.admitted) {
+                  skip(
+                    attempt,
+                    credits.reason
+                      ? `${refreshedBlock}; credits cannot cover it: ${credits.reason}`
+                      : refreshedBlock,
+                  );
+                  continue;
+                }
+              }
+              if (
+                !allowAheadOfPace &&
+                refreshedBlock === undefined &&
+                isAheadOfPace(refreshedProvider, now, validated.model, exactSlugOnly)
+              ) {
+                paceDeferredAttempts.add(attemptKey);
                 continue;
               }
             }
-          }
-          // New Color options must be advertised; legacy effort still works with older catalogs.
-          const descriptors = advertisedModel?.capabilities?.optionDescriptors;
-          const invalidColorOptions = invalidOptionSelections(
-            attempt.options ?? [],
-            preferences.length > 0 ? (descriptors ?? []) : descriptors,
-          );
-          const invalid =
-            invalidColorOptions.length > 0
-              ? invalidColorOptions
-              : invalidOptionSelections(validated.options ?? [], descriptors);
-          if (invalid.length > 0) {
-            const message = `Model ${validated.model} on provider ${validated.instanceId} rejected options: ${invalid.join(" ")}`;
-            if (
-              isFallback &&
-              invalidOptionSelections(attempt.options ?? [], undefined).length === 0
-            ) {
-              skip(attempt, message);
+            // New Color options must be advertised; legacy effort still works with older catalogs.
+            const descriptors = advertisedModel?.capabilities?.optionDescriptors;
+            const invalidColorOptions = invalidOptionSelections(
+              attempt.options ?? [],
+              preferences.length > 0 ? (descriptors ?? []) : descriptors,
+            );
+            const invalid =
+              invalidColorOptions.length > 0
+                ? invalidColorOptions
+                : invalidOptionSelections(validated.options ?? [], descriptors);
+            if (invalid.length > 0) {
+              const message = `Model ${validated.model} on provider ${validated.instanceId} rejected options: ${invalid.join(" ")}`;
+              if (
+                isFallback &&
+                invalidOptionSelections(attempt.options ?? [], undefined).length === 0
+              ) {
+                skip(attempt, message);
+                continue;
+              }
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message,
+              });
+            }
+            const key = prismSelectionKey(validated);
+            if (startedKeys.has(key)) {
+              skip(attempt, "selection is already included in this Run group");
               continue;
             }
-            return yield* new OrchestratorMcpFailure({
-              code: "invalid_request",
-              message,
-            });
+            startedKeys.add(key);
+            satisfiedCandidates.add(candidateIndex);
+            started.push(validated);
+            break;
           }
-          const key = prismSelectionKey(validated);
-          if (startedKeys.has(key)) {
-            skip(attempt, "selection is already included in this Run group");
-            continue;
-          }
-          startedKeys.add(key);
-          started.push(validated);
-          break;
         }
       }
       const [first, ...rest] = started;
