@@ -39,6 +39,7 @@ import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRe
 import {
   blockingUsageLimitFailures,
   clearRefilled,
+  failureCoversModel,
   initializeResetRedemptions,
   limitRestarted,
   limitShowsRoom,
@@ -275,7 +276,11 @@ function usageBlock(
   if (window)
     return `${window.label} usage window is exhausted ${window.resetsAt ? `until ${window.resetsAt}` : "with no reported reset"}`;
   const failure = failures
-    .filter((f) => f.provider_instance_id === provider.instanceId)
+    .filter(
+      (f) =>
+        f.provider_instance_id === provider.instanceId &&
+        failureCoversModel(provider.driver, f, slug),
+    )
     .reduce<UsageLimitFailure | undefined>(
       (latest, f) =>
         latest === undefined || Date.parse(f.reset_at ?? "") > Date.parse(latest.reset_at ?? "")
@@ -558,9 +563,11 @@ const make = Effect.gen(function* () {
               skip(attempt, "provider is disabled for this project");
               continue;
             }
+            const { driver } = provider;
             const showRoom = failures.filter(
               (f) =>
                 f.provider_instance_id === attempt.instanceId &&
+                failureCoversModel(driver, f, attempt.model) &&
                 (f.reset_at === null || limitShowsRoom(provider, f, now)),
             );
             if (showRoom.length > 0) {

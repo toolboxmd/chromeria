@@ -34,6 +34,8 @@ export interface UsageLimitFailure {
   readonly turn_item_id: string;
   readonly provider_instance_id: string;
   readonly driver: string | null;
+  /** The failed run's selected model. */
+  readonly model: string | null;
   readonly run_id: string;
   readonly failed_at: string;
   /** Grok reports exhausted balance without a reset time. */
@@ -67,9 +69,23 @@ export function limitRestarted(
 }
 
 /**
+ * Whether a recorded failure limits `model`. OpenCode routes each `provider/model` prefix to its
+ * own upstream credentials, as `launchKey` in DelegateLaunches does. Other drivers, and failures
+ * recorded without a prefix, limit the whole instance.
+ */
+export function failureCoversModel(
+  driver: string,
+  failure: Pick<UsageLimitFailure, "model">,
+  model: string,
+) {
+  const slash = failure.model?.indexOf("/") ?? -1;
+  return driver !== "opencode" || slash < 0 || model.startsWith(failure.model!.slice(0, slash + 1));
+}
+
+/**
  * Unexpired usage-limit failures that still block their instance: each failed run's latest root
  * error, by the executing run's instance, minus those voided by a confirmed reset or a later
- * completed run on that instance.
+ * completed run on that instance (on OpenCode, one under the same model prefix).
  */
 export const blockingUsageLimitFailures = Effect.fn("ResetRedemptions.blockingFailures")(function* (
   now: DateTime.DateTime,
@@ -77,6 +93,7 @@ export const blockingUsageLimitFailures = Effect.fn("ResetRedemptions.blockingFa
   const sql = yield* SqlClient.SqlClient;
   return yield* sql<UsageLimitFailure>`
       SELECT item.turn_item_id, r.provider_instance_id, thread.driver, r.run_id,
+        json_extract(r.payload_json, '$.modelSelection.model') AS model,
         item.updated_at AS failed_at,
         CASE WHEN json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
           THEN json_extract(item.payload_json, '$.failure.resetAt') END AS reset_at
@@ -115,6 +132,13 @@ export const blockingUsageLimitFailures = Effect.fn("ResetRedemptions.blockingFa
             AND later.provider_instance_id = r.provider_instance_id
             AND json_valid(later.payload_json)
             AND (thread.driver IS NULL OR later_thread.driver IS NULL OR later_thread.driver = thread.driver)
+            -- The SQL form of failureCoversModel: the prefix is everything through the first slash.
+            AND (COALESCE(thread.driver, later_thread.driver) IS NOT 'opencode'
+              OR COALESCE(instr(json_extract(r.payload_json, '$.modelSelection.model'), '/'), 0) = 0
+              OR substr(json_extract(later.payload_json, '$.modelSelection.model'), 1,
+                  instr(json_extract(r.payload_json, '$.modelSelection.model'), '/'))
+                = substr(json_extract(r.payload_json, '$.modelSelection.model'), 1,
+                  instr(json_extract(r.payload_json, '$.modelSelection.model'), '/')))
             AND julianday(COALESCE(json_extract(later.payload_json, '$.startedAt'), later.requested_at)) > julianday(item.updated_at)
             AND julianday(COALESCE(later.completed_at, later.requested_at)) > julianday(item.updated_at)
         )
