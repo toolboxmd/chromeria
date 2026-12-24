@@ -37,6 +37,7 @@ import * as Harness from "../../testkit/ProviderReplayHarness.ts";
 import * as Persistence from "../persistence/Sqlite.ts";
 import * as Providers from "../provider/ProviderRegistry.ts";
 import { ServerActivation } from "../serverActivation.ts";
+import { ensureCheckSchema } from "../scheduledTaskChecks/store.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as Settings from "../serverSettings.ts";
 import * as Hooks from "../wight/AdmissionHooks.ts";
@@ -528,10 +529,32 @@ it.effect(
       });
       yield* insert("past-only", { nextRunAt: past });
       yield* insert("null-next", { nextRunAt: null });
+      // Command tasks run no agent turn, so they never warm; a sooner one does not count.
+      yield* ensureCheckSchema;
+      const check = (id: string, state: object) => sql`
+        INSERT INTO fork_scheduled_task_checks (task_id, revision, state_json)
+        VALUES (${id}, 1, ${JSON.stringify(state)})`;
+      yield* insert("command-only", {});
+      yield* check("command-only", { kind: "command" });
+      yield* insert("command-stamped", {});
+      yield* check("command-stamped", {
+        version: "destination-automation-v1",
+        state: { kind: "command" },
+      });
+      yield* insert("checked-agent", {});
+      yield* check("checked-agent", { kind: "agent" });
+      yield* insert("mixed-command", { threadId: "thread:mixed", nextRunAt: soon });
+      yield* check("mixed-command", { kind: "command" });
+      yield* insert("mixed-agent", { threadId: "thread:mixed", nextRunAt: later });
 
-      assert.deepEqual(yield* KeepWarm.readScheduledThreads(), [
-        { id: ThreadId.make("thread:multi"), nextRunAt: soon },
-      ]);
+      assert.deepEqual(
+        (yield* KeepWarm.readScheduledThreads()).toSorted((a, b) => a.id.localeCompare(b.id)),
+        [
+          { id: ThreadId.make("thread:checked-agent"), nextRunAt: soon },
+          { id: ThreadId.make("thread:mixed"), nextRunAt: later },
+          { id: ThreadId.make("thread:multi"), nextRunAt: soon },
+        ],
+      );
     }).pipe(Effect.provide(layer)),
 );
 

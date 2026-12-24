@@ -26,6 +26,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
+import { ensureCheckSchema } from "../scheduledTaskChecks/store.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { readWightThread } from "../wight/admission.ts";
@@ -219,13 +220,15 @@ export const readDelegatingThreads = Effect.fn("KeepWarm.readDelegatingThreads")
 
 /**
  * Threads with an enabled bound non-fresh-session timer scheduled task, and the earliest future
- * run time per thread. Webhook schedules and `fresh_session` / `new_thread` modes are excluded.
+ * run time per thread. Webhook schedules, command tasks (no agent turn to warm) and
+ * `fresh_session` / `new_thread` modes are excluded.
  */
 export const readScheduledThreads = Effect.fn("KeepWarm.readScheduledThreads")(function* (
   threadId?: ThreadId,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const now = iso(yield* Clock.currentTimeMillis);
+  yield* ensureCheckSchema;
   const rows = yield* sql<{ readonly id: string; readonly nextRunAt: string }>`
     SELECT thread_id AS "id", MIN(next_run_at) AS "nextRunAt"
     FROM scheduled_tasks
@@ -237,6 +240,15 @@ export const readScheduledThreads = Effect.fn("KeepWarm.readScheduledThreads")(f
       AND next_run_at > ${now}
       AND json_extract(schedule_json, '$.type') <> 'webhook'
       AND coalesce(json_extract(schedule_json, '$.schedule.type'), '') <> 'webhook'
+      AND NOT EXISTS (
+        SELECT 1 FROM fork_scheduled_task_checks AS state
+        WHERE state.task_id = scheduled_tasks.task_id
+          -- Stamped states nest the value under $.state.
+          AND coalesce(
+            json_extract(state.state_json, '$.state.kind'),
+            json_extract(state.state_json, '$.kind')
+          ) = 'command'
+      )
     GROUP BY thread_id
   `;
   return rows.map((row): ScheduledWarmThread => ({
