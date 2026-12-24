@@ -3,6 +3,7 @@ import {
   CheckpointRef,
   NodeId,
   ProviderTurnId,
+  ProviderThreadId,
   RunAttemptId,
   TurnItemId,
   RuntimeRequestId,
@@ -41,6 +42,48 @@ import {
 } from "./MessagesTimeline.logic";
 
 describe("deriveMessagesTimelineRows", () => {
+  it("folds consecutive keep-warm pings and their replies into one growing line", () => {
+    const message = (id: string, role: "user" | "assistant", runId: string, at: string) =>
+      ({
+        kind: "message",
+        id,
+        createdAt: at,
+        message: {
+          id: MessageId.make(id),
+          role,
+          runId: RunId.make(runId),
+          text: role === "user" ? "Prompt" : "Ok",
+          streaming: false,
+          createdAt: at,
+          updatedAt: at,
+        },
+      }) satisfies TimelineEntry;
+    const ping = (n: number, at: string) => [
+      message(`keep-warm:thread:0:${n}`, "user", `ping-${n}`, at),
+      message(`ping-reply-${n}`, "assistant", `ping-${n}`, at),
+    ];
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        message("ask", "user", "real", "2026-11-23T10:00:00Z"),
+        message("answer", "assistant", "real", "2026-11-23T10:00:01Z"),
+        ...ping(1, "2026-11-23T10:56:00Z"),
+        ...ping(2, "2026-11-23T11:51:00Z"),
+        message("back", "user", "return", "2026-11-23T12:30:00Z"),
+        ...ping(3, "2026-11-23T13:30:00Z"),
+      ],
+      latestRun: null,
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(
+      rows.flatMap((row) =>
+        row.kind === "keep-warm" ? [row.label] : row.kind === "message" ? [row.id] : [],
+      ),
+    ).toEqual(["ask", "answer", "Kept warm, 2 pings", "back", "Kept warm, 1 ping"]);
+  });
+
   it.each(["waiting"] as const)(
     "groups approval and user-input requests with commands without expanding them when %s",
     (status) => {
@@ -1370,6 +1413,102 @@ describe("deriveMessagesTimelineRows", () => {
 });
 
 describe("v2 run and attempt history", () => {
+  it("keeps a pruned command grouped with the command that owns an approval", () => {
+    const {
+      threadId,
+      historyRunId: runId,
+      visibleTurnItems,
+      base,
+      time,
+    } = makeStreamingTimelineFixture();
+    const rootNodeId = NodeId.make("root");
+    const providerThreadId = ProviderThreadId.make("provider");
+    const node = (id: string, parentNodeId = rootNodeId) => ({
+      id: NodeId.make(id),
+      threadId,
+      runId,
+      rootNodeId,
+      parentNodeId,
+      kind: "tool_call" as const,
+      status: "completed" as const,
+      countsForRun: false,
+      providerThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      runtimeRequestId: null,
+      checkpointScopeId: null,
+      startedAt: DateTime.makeUnsafe(time(1)),
+      completedAt: DateTime.makeUnsafe(time(3)),
+    });
+    const first = node("first");
+    const approval = { ...node("approval", first.id), kind: "approval_request" as const };
+    const second = node("second");
+    const items: OrchestrationV2TurnItem[] = [
+      visibleTurnItems[0]!.item,
+      {
+        ...base("pwd", runId, 1),
+        nodeId: first.id,
+        type: "command_execution",
+        input: "pwd",
+        output: "/repo",
+      },
+      {
+        ...base("approval", runId, 2),
+        nodeId: approval.id,
+        type: "approval_request",
+        requestId: RuntimeRequestId.make("request"),
+        requestKind: "command",
+        prompt: "Allow pwd?",
+      },
+      {
+        ...base("ls", runId, 3),
+        nodeId: second.id,
+        type: "command_execution",
+        input: "ls",
+        output: "file",
+      },
+      { ...visibleTurnItems[2]!.item, ordinal: 4 },
+    ];
+    const expanded = (nodes: ReadonlyArray<typeof first | typeof approval>) =>
+      deriveMessagesTimelineRows({
+        timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
+          visibleTurnItems: items.map((item, position) => ({
+            ...visibleTurnItems[0]!,
+            item,
+            position,
+            sourceItemId: item.id,
+          })),
+          optimisticMessages: [],
+          nodes,
+          attempts: [
+            {
+              id: RunAttemptId.make("attempt"),
+              runId,
+              attemptOrdinal: 1,
+              rootNodeId,
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              providerThreadId,
+              providerTurnId: null,
+              reason: "initial",
+              status: "completed",
+              startedAt: first.startedAt,
+              completedAt: second.completedAt,
+            },
+          ],
+        }),
+        expandedRunIds: new Set([runId]),
+        expandedWorkGroupIds: new Set(["work-group:pwd"]),
+        isWorking: false,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+      })
+        .filter((row) => row.kind === "work")
+        .map((row) => row.groupedEntries.map((entry) => entry.id));
+    const before = expanded([first, approval, second]);
+    expect(before).toEqual([["pwd", "approval", "ls"]]);
+    expect(expanded([first, approval])).toEqual(before);
+  });
+
   it("folds settled-turn commentary and work behind a Worked-for row", () => {
     const timelineEntries = [
       {
@@ -1672,6 +1811,7 @@ describe("v2 run and attempt history", () => {
       "live-activity-row",
     ]);
     expect(liveAnswerPreview([user, step, passed])).toBe("step");
+    expect(liveAnswerPreview([user, message("[[no-reply]]", "assistant", 15)])).toBeNull();
     expect(rows(turn, "zen", ended)).toEqual(["user", "final"]);
     const followUp = message("follow-up", "user", 30);
     expect(rows([...turn, followUp], "zen", ended)).toEqual([
