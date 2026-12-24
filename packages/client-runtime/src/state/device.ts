@@ -1,4 +1,5 @@
-import type { DeviceToolVersions } from "@t3tools/contracts/device";
+import { createResourceViewerAccessAtomFamily } from "./deviceHubAccess.ts";
+import { type DeviceToolVersions, DeviceViewerOpenInput } from "@t3tools/contracts/device";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Atom from "effect/reactivity/Atom";
 
@@ -38,6 +39,14 @@ export function createDeviceEnvironmentAtoms<R, E>(
     }) =>
       JSON.stringify([environmentId, "open", input.threadId, input.hostId ?? null, input.deviceId]),
   };
+  const viewerOpen = createEnvironmentRpcCommand(runtime, {
+    label: "environment-data:device:viewer-open",
+    tag: WS_METHODS.deviceViewerOpen,
+  });
+  const viewerClose = createEnvironmentRpcCommand(runtime, {
+    label: "environment-data:device:viewer-close",
+    tag: WS_METHODS.deviceViewerClose,
+  });
   return {
     state: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:device:state",
@@ -69,6 +78,14 @@ export function createDeviceEnvironmentAtoms<R, E>(
       tag: WS_METHODS.deviceOpen,
       scheduler,
       concurrency: openConcurrency,
+    }),
+    viewerOpen,
+    viewerClose,
+    viewerAccess: createResourceViewerAccessAtomFamily(runtime, {
+      input: DeviceViewerOpenInput,
+      open: viewerOpen,
+      renew: viewerOpen,
+      close: viewerClose,
     }),
     close: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:device:close",

@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 
 import {
   backgroundWorkHoldsCompletion,
@@ -114,6 +115,39 @@ export interface AgentAwarenessState {
   readonly deepLink: string;
 }
 
+// Dead environments never publish terminal states; expire their rows so activeCount cannot remain inflated.
+const RUNNING_AGENT_ACTIVITY_ROW_TTL_MS = 2 * 60 * 60 * 1_000;
+const WAITING_AGENT_ACTIVITY_ROW_TTL_MS = 24 * 60 * 60 * 1_000;
+export const MAX_AGENT_ACTIVITY_ROW_TTL_MS = Math.max(
+  RUNNING_AGENT_ACTIVITY_ROW_TTL_MS,
+  WAITING_AGENT_ACTIVITY_ROW_TTL_MS,
+);
+
+export function agentActivityExpiresAt(
+  state: Pick<AgentAwarenessState, "phase" | "updatedAt">,
+): number {
+  const updatedAtMs = Option.match(DateTime.make(state.updatedAt), {
+    onNone: () => Number.NaN,
+    onSome: (dt) => dt.epochMilliseconds,
+  });
+  if (Number.isNaN(updatedAtMs)) {
+    return Number.NaN;
+  }
+  const ttlMs =
+    state.phase === "running" || state.phase === "starting"
+      ? RUNNING_AGENT_ACTIVITY_ROW_TTL_MS
+      : WAITING_AGENT_ACTIVITY_ROW_TTL_MS;
+  return updatedAtMs + ttlMs;
+}
+
+export function isExpiredAgentActivityState(
+  state: Pick<AgentAwarenessState, "phase" | "updatedAt">,
+  nowMs: number,
+): boolean {
+  const expiresAt = agentActivityExpiresAt(state);
+  return !Number.isFinite(expiresAt) || nowMs > expiresAt;
+}
+
 function buildAgentAwarenessDeepLink(input: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -137,6 +171,7 @@ export interface ProjectThreadAwarenessV2Input {
     | "pendingBackgroundTasks"
     | "pendingRuntimeRequest"
     | "settledOverride"
+    | "remotePendingRequest"
     | "status"
     | "title"
     | "updatedAt"
@@ -225,6 +260,8 @@ function resolveThreadAwarenessPhaseV2(
   if (subagentRequest !== null) {
     return subagentRequest.waitsForInput === true ? "waiting_for_input" : "waiting_for_approval";
   }
+  if (thread.remotePendingRequest === "approval") return "waiting_for_approval";
+  if (thread.remotePendingRequest === "user_input") return "waiting_for_input";
   switch (thread.activityRunStatus ?? thread.status) {
     case "preparing":
     case "starting":

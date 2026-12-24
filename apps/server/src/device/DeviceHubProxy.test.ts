@@ -277,11 +277,12 @@ it.layer(makeAuthLayer("t3-device-hub-proxy-"))("device hub proxy", (it) => {
       const { handler, issueBearer } = yield* makeProxyFixture();
       const readOnly = yield* issueBearer([AuthOrchestrationReadScope]);
       const operator = yield* issueBearer([AuthOrchestrationOperateScope]);
+      // Fork: the hub tunes streams with PATCH and refuses other mutation methods.
       const path = "http://t3.test/api/device-hub/vendor/serve-emu/api/stream-settings";
       const rejected = yield* Effect.promise(() =>
         handler(
           new Request(path, {
-            method: "POST",
+            method: "PATCH",
             headers: { authorization: `Bearer ${readOnly.token}` },
           }),
         ),
@@ -290,7 +291,7 @@ it.layer(makeAuthLayer("t3-device-hub-proxy-"))("device hub proxy", (it) => {
       const allowed = yield* Effect.promise(() =>
         handler(
           new Request(path, {
-            method: "POST",
+            method: "PATCH",
             headers: { authorization: `Bearer ${operator.token}` },
           }),
         ),
@@ -364,6 +365,18 @@ it.layer(makeAuthLayer("t3-device-hub-proxy-"))("device hub proxy", (it) => {
             handler(new Request(`${hub}/webrtc/offer`, { headers: authHeader })),
           )).status,
         ).toBe(405);
+        // Fork: an undeclared query parameter never reaches the hub.
+        expect(
+          (yield* Effect.promise(() =>
+            handler(
+              new Request(`${hub}/webrtc/offer?device=session-1&upstream=other`, {
+                method: "POST",
+                headers: authHeader,
+              }),
+            ),
+          )).status,
+        ).toBe(400);
+        expect(requests).toHaveLength(3);
       }),
   );
 

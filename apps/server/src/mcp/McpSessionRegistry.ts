@@ -1,3 +1,4 @@
+import { threadRequestNamespace } from "./requestIdentity.ts";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Clock from "effect/Clock";
@@ -20,6 +21,7 @@ export interface McpCredentialRequest {
   readonly providerInstanceId: ProviderInstanceId;
   /** False omits the preview capability wherever the token is honored. Defaults to full access. */
   readonly browserToolsAvailable?: boolean;
+  readonly bareToolNames?: ReadonlyArray<string> | undefined;
   readonly capabilities?: ReadonlySet<McpInvocationContext.McpCapability>;
   readonly subagent?: boolean;
 }
@@ -33,6 +35,15 @@ export interface McpSessionRegistryShape {
   readonly resolve: (
     rawToken: string,
   ) => Effect.Effect<McpInvocationContext.McpThreadInvocationScope | undefined>;
+  /** The newest unexpired provider scope, without exposing its credential. */
+  readonly scopeForThread: (
+    threadId: ThreadId,
+  ) => Effect.Effect<McpInvocationContext.McpThreadInvocationScope | undefined>;
+  /**
+   * Records a sign of life for every credential bound to `threadId`. Provider
+   * turns call this so that a session which is plainly alive keeps its
+   * credential even when it goes a long time without touching an MCP tool.
+   */
   readonly touch: (threadId: ThreadId) => Effect.Effect<void>;
   readonly revokeProviderSession: (providerSessionId: string) => Effect.Effect<void>;
   readonly revokeThread: (threadId: ThreadId) => Effect.Effect<void>;
@@ -134,7 +145,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
       const browserToolsAvailable = request.browserToolsAvailable ?? true;
       const scope: McpInvocationContext.McpThreadInvocationScope = {
         environmentId,
-        requestNamespace: providerSessionId,
+        requestNamespace: threadRequestNamespace(environmentId, request.threadId),
         thread: {
           threadId: ThreadId.make(request.threadId),
           providerSessionId,
@@ -150,6 +161,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           ...(request.capabilities ?? (browserToolsAvailable ? (["preview"] as const) : [])),
         ]),
         issuedAt: issuedAlive.wallMs,
+        ...(request.bareToolNames === undefined ? {} : { bareToolNames: request.bareToolNames }),
       };
       yield* SynchronizedRef.update(state, ({ records }) => {
         const next = new Map(records);
@@ -176,7 +188,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   })(function* (rawToken) {
     if (rawToken.length === 0) return undefined;
     const tokenHash = yield* hashToken(rawToken);
-    return yield* SynchronizedRef.modifyEffect(state, ({ records }) =>
+    const scope = yield* SynchronizedRef.modifyEffect(state, ({ records }) =>
       Effect.gen(function* () {
         const record = records.get(tokenHash);
         if (!record || record.expired) return [undefined, { records }] as const;
@@ -191,6 +203,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         return [record.scope, { records: next }] as const;
       }),
     );
+    return scope;
   });
 
   const touch: McpSessionRegistryShape["touch"] = Effect.fn("McpSessionRegistry.touch")(
@@ -222,6 +235,17 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   return McpSessionRegistry.of({
     issue,
     resolve,
+    scopeForThread: Effect.fn("McpSessionRegistry.scopeForThread")(function* (threadId) {
+      const alive = yield* currentAliveMark;
+      const { records } = yield* SynchronizedRef.get(state);
+      const scope = Array.from(records.values()).findLast(
+        (record) =>
+          record.scope.thread.threadId === threadId &&
+          !record.expired &&
+          idleMs(record.lastAlive, alive) <= livenessWindowMs,
+      )?.scope;
+      return scope;
+    }),
     touch,
     revokeProviderSession: Effect.fn("McpSessionRegistry.revokeProviderSession")(
       function* (providerSessionId) {

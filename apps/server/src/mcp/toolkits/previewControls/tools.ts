@@ -1,3 +1,4 @@
+import * as McpRouting from "../../McpRouting.ts";
 import { NonNegativeInt } from "@t3tools/contracts/baseSchemas";
 import { clampedPositiveInt, OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PreviewListResult, PreviewTabId } from "@t3tools/contracts/preview";
@@ -25,10 +26,12 @@ const PreviewListTool = Tool.make("t3_preview_list", {
   ...shared,
   description:
     "List this thread's preview tabs. Only `runtime:'server'` entries can be automated here. Others are in the user's local desktop app. Never pass a non-server `tabId` to a `preview_*` tool. Tell the user that tab is on their local desktop and this environment cannot reach it.",
-  parameters: Schema.Struct({
-    cursor: Schema.optional(NonNegativeInt),
-    limit: Schema.optional(clampedPositiveInt(50)),
-  }),
+  parameters: McpRouting.parameters(
+    Schema.Struct({
+      cursor: Schema.optional(NonNegativeInt),
+      limit: Schema.optional(clampedPositiveInt(50)),
+    }),
+  ),
   success: Schema.Struct({
     ...PreviewListResult.fields,
     nextCursor: Schema.NullOr(NonNegativeInt),
@@ -41,7 +44,7 @@ const PreviewCloseTool = Tool.make("t3_preview_close", {
   ...shared,
   description:
     "Close one preview tab this thread owns. Use it on a tab you opened for your own check when you finish.",
-  parameters: Schema.Struct({ tabId: PreviewTabId }),
+  parameters: McpRouting.parameters(Schema.Struct({ tabId: PreviewTabId })),
   success: Schema.Struct({}),
 })
   .annotate(Tool.Destructive, true)

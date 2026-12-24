@@ -1,3 +1,4 @@
+import { makeRawThreadShell } from "../../test-fixtures";
 import { describe, expect, it } from "vite-plus/test";
 import {
   deriveWorkflowGroups,
@@ -28,6 +29,56 @@ describe("resolveSubagentRowPresentation", () => {
     expect(row.detail).toBe("Found two problems");
     expect(row.tone).toBe("completed");
     expect(row.statusLabel).toBe("Completed");
+  });
+
+  it.each(["working", "waiting_for_children"] as const)(
+    "prefers a cleared destination shell to an older %s snapshot",
+    (workState) => {
+      const remote = {
+        ...base,
+        status: "completed" as const,
+        childThreadId: null,
+        remoteChild: {
+          environmentId: "remote" as never,
+          threadId: "child" as never,
+          label: "Remote",
+          availability: "current" as const,
+          snapshot: { workState } as never,
+        },
+      };
+      expect(resolveSubagentRowPresentation(remote).live).toBe(true);
+      const row = resolveSubagentRowPresentation(
+        remote,
+        true,
+        makeRawThreadShell({
+          status: "completed",
+          activityRunStatus: null,
+          pendingBackgroundTasks: [],
+        }),
+      );
+      expect(row.live).toBe(false);
+      expect(row.statusLabel).toBe("Completed");
+      expect(row.tone).toBe("completed");
+    },
+  );
+
+  it("offers the thread of a child delegated to a linked environment once attached", () => {
+    const remote = {
+      ...base,
+      childThreadId: null,
+      remoteChild: {
+        environmentId: "environment-cavallo" as never,
+        threadId: "thread-remote" as never,
+        label: "cavallo",
+      },
+    };
+    expect(resolveSubagentRowPresentation(remote).canOpenThread).toBe(true);
+    expect(
+      resolveSubagentRowPresentation({
+        ...remote,
+        remoteChild: { environmentId: "environment-cavallo" as never, label: "cavallo" },
+      }).canOpenThread,
+    ).toBe(false);
   });
 });
 

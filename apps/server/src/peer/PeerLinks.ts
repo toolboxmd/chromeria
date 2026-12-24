@@ -1,3 +1,6 @@
+import { ensurePeerLinksSchema } from "../persistence/forkPeerLinksSchema.ts";
+import * as RemoteSecretPersistence from "../secrets/remoteSecretPersistence.ts";
+import * as PeerLinkEvents from "./PeerLinkEvents.ts";
 import {
   AuthMcpClientAccess,
   AuthMcpRegistrationError,
@@ -46,6 +49,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PeerNameLookup from "./PeerNameLookup.ts";
+import { peerLinkExpiry } from "./peerLinkExpiry.ts";
 
 const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.metadata)
@@ -80,9 +84,13 @@ const certificateErrorCode = (error: unknown) => {
   return undefined;
 };
 
+export interface StoredPeerLink extends PeerLink {
+  readonly launchIdentity: string;
+}
+
 /** A usable link: where to reach the peer and the token to send there. */
 export interface ResolvedPeerLink {
-  readonly link: PeerLink;
+  readonly link: StoredPeerLink;
   /** The first address that answered as this peer. */
   readonly url: string;
   readonly token: string;
@@ -118,7 +126,7 @@ export class PeerLinks extends Context.Service<
     /** The stored link, without asking the peer whether it answers. */
     readonly get: (
       environmentId: EnvironmentId,
-    ) => Effect.Effect<Option.Option<PeerLink>, PeerLinkError>;
+    ) => Effect.Effect<Option.Option<StoredPeerLink>, PeerLinkError>;
     /** Forgets the link here, then asks the peer to end the link's session. */
     readonly unlink: (
       environmentId: EnvironmentId,
@@ -127,7 +135,11 @@ export class PeerLinks extends Context.Service<
     readonly resolve: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<ResolvedPeerLink, PeerLinkError>;
-    /** Records the outcome of a call, so listing shows whether the peer answered last time. */
+    /** Resolve only the original credential for an outstanding secret retirement. */
+    readonly resolveSecretRecovery?: (
+      environmentId: EnvironmentId,
+      generation: string,
+    ) => Effect.Effect<Pick<ResolvedPeerLink, "url" | "token">, PeerLinkError>;
     readonly recordOutcome: (
       environmentId: EnvironmentId,
       outcome: { readonly error: string | null },
@@ -247,6 +259,8 @@ const linkLimitsHold = (peer: { readonly capabilities: ExecutionEnvironmentCapab
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const changes = yield* Effect.serviceOption(PeerLinkEvents.PeerLinkEvents);
+  yield* ensurePeerLinksSchema;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
@@ -261,6 +275,11 @@ const make = Effect.gen(function* () {
     Effect.map((bytes) => `peer-link-${Hex.encode(bytes)}`),
     Effect.orDie,
   );
+
+  const launchIdentity = (secretName: string) =>
+    digest
+      .digest(Digest.sha256, new TextEncoder().encode(secretName))
+      .pipe(Effect.map(Hex.encode), Effect.orDie);
 
   // Only the origin `peerOrigin` checked may receive a pairing code or token:
   // a redirect could forward them anywhere, including plain http.
@@ -290,6 +309,20 @@ const make = Effect.gen(function* () {
     ),
   );
 
+  yield* RemoteSecretPersistence.initializeRoutes.pipe(Effect.catch(failStorage));
+  const retireSecretLink = Effect.fn("PeerLinks.retireSecretLink")(function* (row: PeerLinkRow) {
+    const generation = yield* launchIdentity(row.secret_name);
+    yield* RemoteSecretPersistence.invalidateLink(row.environment_id, generation).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+    );
+    const obligations =
+      yield* sql`SELECT 1 FROM remote_secret_obligations WHERE environment_id=${row.environment_id} AND generation=${generation} AND ack_json IS NULL LIMIT 1`;
+    const retained = obligations.length !== 0;
+    if (retained)
+      yield* sql`INSERT INTO remote_secret_routes (generation,environment_id,secret_name,urls_json)
+        VALUES (${generation},${row.environment_id},${row.secret_name},${row.urls_json}) ON CONFLICT DO NOTHING`;
+    return retained;
+  });
   const clientFor = (origin: string) =>
     HttpApiClient.make(PeerHttpApi, { baseUrl: origin }).pipe(
       Effect.provideService(HttpClient.HttpClient, peerHttpClient),
@@ -324,6 +357,7 @@ const make = Effect.gen(function* () {
   const toLink = Effect.fn("PeerLinks.toLink")(function* (row: PeerLinkRow) {
     return {
       environmentId: EnvironmentId.make(row.environment_id),
+      launchIdentity: yield* launchIdentity(row.secret_name),
       label: row.label,
       urls: yield* decodeUrls(row.urls_json),
       access: yield* decodeAccess(row.access),
@@ -333,7 +367,7 @@ const make = Effect.gen(function* () {
       expiresAt: DateTime.makeUnsafe(row.fenced === 1 ? row.expires_at : row.linked_at),
       lastReachedAt: row.last_reached_at === null ? null : DateTime.makeUnsafe(row.last_reached_at),
       lastError: row.last_error,
-    } satisfies PeerLink;
+    } satisfies StoredPeerLink;
   }, Effect.catch(failStorage));
 
   const readRows = sql<PeerLinkRow>`
@@ -442,10 +476,8 @@ const make = Effect.gen(function* () {
           ),
         );
     },
-    (effect, origin) =>
+    (effect, origin, _input, _clientName) =>
       effect.pipe(
-        // Endpoint errors are mapped above; what is left is the transport or an
-        // answer this version cannot decode.
         Effect.catchTags({
           SchemaError: (cause) =>
             Effect.fail(
@@ -587,21 +619,24 @@ const make = Effect.gen(function* () {
       urls: origins,
       access: input.access,
       linkedAt: now,
-      expiresAt: DateTime.add(now, { seconds: issued.expires_in }),
+      expiresAt: peerLinkExpiry(now, issued.expires_in),
       lastReachedAt: now,
       lastError: null,
     };
     // The token goes under a name of its own before the row points at it,
     // so the row and its token are replaced together.
+    const urlsJson = yield* encodeUrls(origins).pipe(Effect.catch(failStorage));
+    const previous = yield* readRow(peer.environmentId);
     const secretName = yield* newSecretName;
     yield* secrets
       .set(secretName, new TextEncoder().encode(issued.access_token))
       .pipe(Effect.catch(failStorage));
     // A token no row names could never be removed.
-    const previous = yield* Effect.gen(function* () {
-      const urlsJson = yield* encodeUrls(origins).pipe(Effect.catch(failStorage));
-      const previous = yield* readRow(peer.environmentId);
-      yield* sql`
+    const retainPrevious = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const retain = Option.isSome(previous) ? yield* retireSecretLink(previous.value) : false;
+          yield* sql`
         INSERT INTO peer_environment_links (
           environment_id, secret_name, label, urls_json, access, linked_at, expires_at,
           last_reached_at, last_error, fenced
@@ -620,12 +655,17 @@ const make = Effect.gen(function* () {
           expires_at = excluded.expires_at,
           last_reached_at = excluded.last_reached_at,
           last_error = NULL
-      `.pipe(Effect.catch(failStorage));
-      return previous;
-    }).pipe(Effect.onError(() => secrets.remove(secretName).pipe(Effect.ignore)));
+      `;
+          return retain;
+        }),
+      )
+      .pipe(
+        Effect.onError(() => secrets.remove(secretName).pipe(Effect.ignore)),
+        Effect.catch(failStorage),
+      );
     // Linking again replaces the old token and ends its session there, as unlinking does.
     // A racing link may leave its own behind; it is unused either way.
-    if (Option.isSome(previous) && previous.value.secret_name !== secretName) {
+    if (Option.isSome(previous) && previous.value.secret_name !== secretName && !retainPrevious) {
       const token = yield* secrets
         .get(previous.value.secret_name)
         .pipe(Effect.orElseSucceed(() => Option.none()));
@@ -638,6 +678,7 @@ const make = Effect.gen(function* () {
         );
       }
     }
+    if (Option.isSome(changes)) yield* changes.value.changed;
     return { link: linked, alreadyLinked: false };
   });
 
@@ -647,7 +688,7 @@ const make = Effect.gen(function* () {
     linkWith(input, true);
 
   /** A peer's label follows its machine name, so the link takes the one its own address answers with. */
-  const withLabel = (link: PeerLink, label: string) =>
+  const withLabel = <L extends PeerLink>(link: L, label: string) =>
     label === link.label
       ? Effect.succeed(link)
       : sql`
@@ -737,15 +778,23 @@ const make = Effect.gen(function* () {
 
   const unlink: PeerLinks["Service"]["unlink"] = Effect.fn("PeerLinks.unlink")(
     function* (environmentId) {
-      const deleted = yield* sql<{ secret_name: string; urls_json: string }>`
-        DELETE FROM peer_environment_links WHERE environment_id = ${environmentId}
-        RETURNING secret_name, urls_json
-      `.pipe(Effect.catch(failStorage));
+      const retired = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const row = yield* readRow(environmentId);
+            if (Option.isNone(row)) return undefined;
+            const retained = yield* retireSecretLink(row.value);
+            yield* sql`DELETE FROM peer_environment_links WHERE environment_id=${environmentId}`;
+            return { secretName: row.value.secret_name, urlsJson: row.value.urls_json, retained };
+          }),
+        )
+        .pipe(Effect.catch(failStorage));
       let endedThere = false;
-      for (const row of deleted) {
+      // A retained link still owes the peer acknowledgements, so its session stays open there.
+      if (retired !== undefined && !retired.retained) {
         // Unreadable only skips the revocation; the secret is still removed below.
         const token = yield* secrets
-          .get(row.secret_name)
+          .get(retired.secretName)
           .pipe(
             Effect.catch((cause) =>
               Effect.logWarning("Could not read the unlinked peer's token", { cause }).pipe(
@@ -753,16 +802,17 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-        yield* secrets.remove(row.secret_name).pipe(Effect.catch(failStorage));
+        yield* secrets.remove(retired.secretName).pipe(Effect.catch(failStorage));
         if (Option.isSome(token)) {
           endedThere = yield* revokeAtPeer(
             environmentId,
-            row.urls_json,
+            retired.urlsJson,
             new TextDecoder().decode(token.value),
           );
         }
       }
-      return { removed: deleted.length > 0, endedThere };
+      if (Option.isSome(changes)) yield* changes.value.changed;
+      return { removed: retired !== undefined, endedThere };
     },
   );
 
@@ -846,6 +896,50 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const resolveSecretRecovery = Effect.fn("PeerLinks.resolveSecretRecovery")(function* (
+    environmentId: EnvironmentId,
+    generation: string,
+  ) {
+    const ordinary = yield* readRow(environmentId);
+    const current =
+      Option.isSome(ordinary) && (yield* launchIdentity(ordinary.value.secret_name)) === generation
+        ? ordinary.value
+        : undefined;
+    const row =
+      current ??
+      (yield* sql<Pick<PeerLinkRow, "secret_name" | "urls_json">>`
+      SELECT secret_name, urls_json FROM remote_secret_routes
+      WHERE environment_id=${environmentId} AND generation=${generation} AND EXISTS (
+        SELECT 1 FROM remote_secret_obligations WHERE environment_id=${environmentId}
+          AND generation=${generation} AND pending=1 AND ack_json IS NULL
+      )`.pipe(Effect.catch(failStorage)))[0];
+    if (row === undefined)
+      return yield* new PeerLinkError({
+        reason: "unknown_link",
+        message: "The original secret retirement route is unavailable.",
+      });
+    const stored = yield* secrets.get(row.secret_name).pipe(Effect.catch(failStorage));
+    if (Option.isNone(stored))
+      return yield* new PeerLinkError({
+        reason: "unknown_link",
+        message: "The protected secret retirement identity is unavailable.",
+      });
+    // Only the primary origin completed OAuth pairing. A replacement's
+    // alternate URLs and an unpaired descriptor are not continuity evidence.
+    const pairedOrigins = Option.isSome(ordinary)
+      ? yield* decodeUrls(ordinary.value.urls_json).pipe(Effect.catch(failStorage))
+      : [];
+    const urls = yield* decodeUrls(row.urls_json).pipe(Effect.catch(failStorage));
+    for (const url of new Set([...pairedOrigins.slice(0, 1), ...urls])) {
+      if (Option.isSome(yield* answersAs(url, environmentId)))
+        return { url, token: new TextDecoder().decode(stored.value) };
+    }
+    return yield* new PeerLinkError({
+      reason: "unreachable",
+      message: "The original secret destination is unreachable.",
+    });
+  });
+
   const recordOutcome: PeerLinks["Service"]["recordOutcome"] = (environmentId, outcome) =>
     DateTime.now.pipe(
       Effect.flatMap((now) =>
@@ -879,6 +973,7 @@ const make = Effect.gen(function* () {
     get,
     unlink,
     resolve,
+    resolveSecretRecovery,
     recordOutcome,
     recordExpiry,
   });

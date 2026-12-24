@@ -17,7 +17,13 @@ const mocks = vi.hoisted(() => ({
   setFrameCap: vi.fn<(maxWidth: number, maxHeight: number) => boolean>(),
   stopClient: vi.fn<() => void>(),
   sent: [] as PreviewStreamInput[],
-  access: { url: "ws://preview.test", token: "test" },
+  access: {
+    httpBase: "http://preview.test",
+    wsBase: "ws://preview.test",
+    query: {},
+    credentials: true,
+  },
+  refreshAccess: () => {},
   painted: null as (() => void) | null,
 }));
 
@@ -32,7 +38,11 @@ vi.mock(import("@t3tools/client-runtime/preview/server-browser-stream"), async (
 
 vi.mock(import("~/state/previewStream"), async (original) => ({
   ...(await original()),
-  usePreviewStreamAccess: () => mocks.access as never,
+  usePreviewStreamAccessState: () => ({
+    access: mocks.access,
+    error: null,
+    refresh: mocks.refreshAccess,
+  }),
 }));
 
 import { ServerBrowserSurface } from "./ServerBrowserSurface";
@@ -198,7 +208,7 @@ describe("ServerBrowserSurface frames", () => {
       { container },
     );
     await vi.waitFor(() => expect(mocks.createClient).toHaveBeenCalledTimes(1));
-    expect(mocks.createClient.mock.calls[0]?.[0]).toMatchObject({ paused: false });
+    expect(mocks.createClient.mock.calls[0]?.[0]).toMatchObject({ paused: false, quality: 82 });
     expect(mocks.stopClient).not.toHaveBeenCalled();
 
     using _timers = fakeTimers();
@@ -540,5 +550,56 @@ describe("ServerBrowserSurface frame cap", () => {
     ];
     expect(second.maxWidth).toBeGreaterThan(first.maxWidth);
     expect(second.maxHeight).toBeGreaterThan(first.maxHeight);
+  });
+
+  it("updates frameCap on DPR changes without CSS resize while keeping viewport in CSS pixels", async () => {
+    setup();
+    let dpr = 1;
+    using _dpr = vi.spyOn(window, "devicePixelRatio", "get").mockImplementation(() => dpr);
+    const mediaListeners = new Map<string, Set<() => void>>();
+    const originalMatchMedia = window.matchMedia.bind(window);
+    using _matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query) => {
+      if (!query.includes("dppx")) return originalMatchMedia(query);
+      const listeners = mediaListeners.get(query) ?? new Set<() => void>();
+      mediaListeners.set(query, listeners);
+      return {
+        matches: true,
+        media: query,
+        onchange: null,
+        addEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+          if (typeof listener === "function") listeners.add(listener as () => void);
+        },
+        removeEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+          if (typeof listener === "function") listeners.delete(listener as () => void);
+        },
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => true,
+      } as unknown as MediaQueryList;
+    });
+    const emitDprChange = (nextDpr: number) => {
+      const previousQuery = `(resolution: ${dpr}dppx)`;
+      dpr = nextDpr;
+      for (const listener of Array.from(mediaListeners.get(previousQuery) ?? [])) listener();
+    };
+
+    using _timers = fakeTimers({ shouldAdvanceTime: true });
+    const { screen } = await renderSurface("you");
+    await using _screen = screen;
+    await act(() => vi.advanceTimersByTime(1_000));
+    expect(mocks.createClient).toHaveBeenCalledOnce();
+    const initial = mocks.createClient.mock.calls[0]![0] as {
+      maxWidth: number;
+      maxHeight: number;
+    };
+    mocks.sent.length = 0;
+
+    await act(() => emitDprChange(2));
+    expect(mocks.setFrameCap).toHaveBeenLastCalledWith(initial.maxWidth * 2, initial.maxHeight * 2);
+    expect(mocks.sent).toEqual([]);
+
+    await act(() => emitDprChange(1));
+    expect(mocks.setFrameCap).toHaveBeenLastCalledWith(initial.maxWidth, initial.maxHeight);
+    expect(mocks.sent).toEqual([]);
   });
 });
