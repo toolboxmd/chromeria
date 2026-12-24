@@ -3206,4 +3206,295 @@ describe("PrismService instance fallbacks", () => {
         });
       }),
   );
+
+  it.effect(
+    "spills ahead-of-pace Colors to on-pace Colors, falls back when all are hot, and keeps explicit/exhausted semantics",
+    () =>
+      Effect.gen(function* () {
+        // 7-day window (10080 mins); at 2026-11-26T12:00:00Z, resetsAt 2026-12-01T10:48:00Z is 30% elapsed.
+        yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+        const resetsAt = "2026-12-01T10:48:00.000Z";
+        const claudeId = ProviderInstanceId.make("claudeAgent");
+        const baseCodex = yield* provider;
+        const baseClaude = yield* buildUnavailableProviderSnapshot({
+          driverKind: "claudeAgent",
+          instanceId: claudeId,
+          reason: "test",
+          checkedAt: "2026-11-26T11:55:00.000Z",
+        }).pipe(
+          Effect.map((p) => ({
+            ...p,
+            enabled: true,
+            availability: "available" as const,
+            models: [
+              {
+                slug: "claude-sonnet-4-6",
+                name: "Sonnet",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          })),
+        );
+        const weeklyWindow = (usedPercent: number, timed = true) => ({
+          id: "weekly",
+          kind: "weekly" as const,
+          label: "Weekly",
+          usedPercent,
+          ...(timed ? { windowDurationMins: 10_080, resetsAt } : {}),
+        });
+        const roleSettings = Settings.layerTest({
+          prismRoles: {
+            worker: {
+              lanes: {
+                medium: [
+                  { instanceId, model: "configured" },
+                  { instanceId: claudeId, model: "claude-sonnet-4-6" },
+                ],
+              },
+            },
+          },
+        });
+        const resolveWith = (
+          providers: readonly ServerProvider[],
+          options?: {
+            readonly explicit?: { readonly instanceId: ProviderInstanceId; readonly model: string };
+            readonly count?: number;
+          },
+        ) =>
+          Effect.gen(function* () {
+            const service = yield* Prism.PrismService;
+            return yield* service.resolve({
+              projectId,
+              role: "worker",
+              lane: "medium",
+              ...options,
+            });
+          }).pipe(
+            Effect.provide(
+              Prism.layer.pipe(Layer.provide(Layer.mergeAll(registry(providers), roleSettings))),
+            ),
+          );
+
+        const codexHot = {
+          ...baseCodex,
+          usageLimits: { checkedAt: "2026-11-26T11:55:00.000Z", windows: [weeklyWindow(70)] },
+        };
+        const claudeOnPace = {
+          ...baseClaude,
+          usageLimits: { checkedAt: "2026-11-26T11:55:00.000Z", windows: [weeklyWindow(35)] },
+        };
+        const claudeHot = {
+          ...baseClaude,
+          usageLimits: { checkedAt: "2026-11-26T11:55:00.000Z", windows: [weeklyWindow(80)] },
+        };
+        const codexUntimed = {
+          ...baseCodex,
+          usageLimits: {
+            checkedAt: "2026-11-26T11:55:00.000Z",
+            windows: [weeklyWindow(90, false)],
+          },
+        };
+        const codexExhausted = {
+          ...baseCodex,
+          usageLimits: { checkedAt: "2026-11-26T11:55:00.000Z", windows: [weeklyWindow(100)] },
+        };
+
+        // Ahead-of-pace #1 spills to on-pace #2.
+        const spilled = yield* resolveWith([codexHot, claudeOnPace]);
+        assert.deepStrictEqual(spilled.modelSelection, {
+          instanceId: claudeId,
+          model: "claude-sonnet-4-6",
+        });
+
+        // All ahead-of-pace falls back to #1 in pass 2.
+        const allHot = yield* resolveWith([codexHot, claudeHot]);
+        assert.deepStrictEqual(allHot.modelSelection, {
+          instanceId,
+          model: "configured",
+        });
+
+        // Missing window timing metadata does not falsely spill #1.
+        const untimed = yield* resolveWith([codexUntimed, claudeOnPace]);
+        assert.deepStrictEqual(untimed.modelSelection, {
+          instanceId,
+          model: "configured",
+        });
+
+        // Exhausted (>= 100%) #1 stays hard-blocked even when #2 is hot.
+        const exhaustedBlocked = yield* resolveWith([codexExhausted, claudeHot]);
+        assert.deepStrictEqual(exhaustedBlocked.modelSelection, {
+          instanceId: claudeId,
+          model: "claude-sonnet-4-6",
+        });
+
+        // Explicit selection bypasses pace spillover.
+        const explicit = yield* resolveWith([codexHot, claudeOnPace], {
+          explicit: { instanceId, model: "configured" },
+        });
+        assert.deepStrictEqual(explicit.modelSelection, {
+          instanceId,
+          model: "configured",
+        });
+
+        // Run group fills on-pace Colors first, then spills to ahead-of-pace Colors for remaining slots.
+        const runGroup = yield* resolveWith([codexHot, claudeOnPace], { count: 2 });
+        assert.deepStrictEqual(runGroup.modelSelections, [
+          { instanceId: claudeId, model: "claude-sonnet-4-6" },
+          { instanceId, model: "configured" },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "does not spend Codex credits ahead of a pace-deferred plan-quota Color in single or Run group selection",
+    () =>
+      Effect.gen(function* () {
+        // 7-day window (10080 mins); at 2026-11-26T12:00:00Z, resetsAt 2026-12-01T10:48:00Z is 30% elapsed.
+        yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+        const resetsAt = "2026-12-01T10:48:00.000Z";
+        const claudeId = ProviderInstanceId.make("claudeAgent");
+        const antigravityId = ProviderInstanceId.make("antigravity");
+        const baseCodex = yield* provider;
+        const baseClaude = yield* buildUnavailableProviderSnapshot({
+          driverKind: "claudeAgent",
+          instanceId: claudeId,
+          reason: "test",
+          checkedAt: "2026-11-26T11:55:00.000Z",
+        }).pipe(
+          Effect.map((p) => ({
+            ...p,
+            enabled: true,
+            availability: "available" as const,
+            models: [
+              {
+                slug: "claude-sonnet-4-6",
+                name: "Sonnet",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          })),
+        );
+        const baseAntigravity = yield* buildUnavailableProviderSnapshot({
+          driverKind: "antigravity",
+          instanceId: antigravityId,
+          reason: "test",
+          checkedAt: "2026-11-26T11:55:00.000Z",
+        }).pipe(
+          Effect.map((p) => ({
+            ...p,
+            enabled: true,
+            availability: "available" as const,
+            models: [
+              {
+                slug: "gemini-3-pro",
+                name: "Gemini 3 Pro",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          })),
+        );
+        const weeklyWindow = (usedPercent: number) => ({
+          id: "secondary",
+          kind: "weekly" as const,
+          label: "Weekly",
+          usedPercent,
+          windowDurationMins: 10_080,
+          resetsAt,
+        });
+        const claudeHot = {
+          ...baseClaude,
+          usageLimits: { checkedAt: "2026-11-26T11:55:00.000Z", windows: [weeklyWindow(50)] },
+        };
+        const claudeExhausted = {
+          ...baseClaude,
+          usageLimits: { checkedAt: "2026-11-26T11:55:00.000Z", windows: [weeklyWindow(100)] },
+        };
+        const codexExhausted = {
+          ...baseCodex,
+          usageLimits: { checkedAt: "2026-11-26T11:55:00.000Z", windows: [weeklyWindow(100)] },
+        };
+        const antigravityOnPace = {
+          ...baseAntigravity,
+          usageLimits: {
+            checkedAt: "2026-11-26T11:55:00.000Z",
+            windows: [{ ...weeklyWindow(20), id: "gemini-weekly" }],
+          },
+        };
+        const resolveWith = (
+          providers: readonly ServerProvider[],
+          colors: ReadonlyArray<{
+            readonly instanceId: ProviderInstanceId;
+            readonly model: string;
+          }>,
+          count?: number,
+        ) =>
+          Effect.gen(function* () {
+            yield* registerCodexCreditRead(
+              instanceId,
+              Effect.succeed({
+                route: "native",
+                rateLimits: {
+                  secondary: { usedPercent: 100, resetsAt: 1_796_122_080 },
+                  credits: { hasCredits: true, unlimited: false, balance: "50" },
+                },
+              } satisfies CodexAccountLimits),
+            );
+            const service = yield* Prism.PrismService;
+            return yield* service.resolve({
+              projectId,
+              role: "reviewer",
+              ...(count !== undefined ? { count } : {}),
+            });
+          }).pipe(
+            Effect.provide(
+              Prism.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    registry(providers),
+                    Settings.layerTest({
+                      prismRoles: { reviewer: { models: colors } },
+                      prismUseCredits: { [instanceId]: true },
+                    }),
+                  ),
+                ),
+              ),
+            ),
+            Effect.provideService(CodexCreditReads, new Map()),
+          );
+
+        const claudeColor = { instanceId: claudeId, model: "claude-sonnet-4-6" };
+        const codexColor = { instanceId, model: "configured" };
+        const antigravityColor = { instanceId: antigravityId, model: "gemini-3-pro" };
+
+        // Single selection: pace-deferred Claude (plan quota) must win over exhausted credit-funded Codex.
+        const single = yield* resolveWith([claudeHot, codexExhausted], [claudeColor, codexColor]);
+        assert.deepStrictEqual(single.modelSelection, claudeColor);
+
+        // Run group (count 2): on-pace Antigravity + pace-deferred Claude fill both slots without spending Codex credits.
+        const runGroupPlanQuota = yield* resolveWith(
+          [claudeHot, codexExhausted, antigravityOnPace],
+          [claudeColor, codexColor, antigravityColor],
+          2,
+        );
+        assert.deepStrictEqual(runGroupPlanQuota.modelSelections, [antigravityColor, claudeColor]);
+
+        // Run group (count 2): pace-deferred Claude starts first, then credit-funded Codex fills the remaining slot.
+        const runGroupWithCredits = yield* resolveWith(
+          [claudeHot, codexExhausted],
+          [claudeColor, codexColor],
+          2,
+        );
+        assert.deepStrictEqual(runGroupWithCredits.modelSelections, [claudeColor, codexColor]);
+
+        // Credits still activate when no plan quota remains.
+        const allExhausted = yield* resolveWith(
+          [claudeExhausted, codexExhausted],
+          [claudeColor, codexColor],
+        );
+        assert.deepStrictEqual(allExhausted.modelSelection, codexColor);
+      }),
+  );
 });

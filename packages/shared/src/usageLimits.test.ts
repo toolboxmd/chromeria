@@ -13,6 +13,7 @@ import {
   collectHttpQuotaSources,
   collectLimitAccounts,
   collectLimitPools,
+  aheadOfPaceUsageWindow,
   elapsedShare,
   exhaustedUsageWindow,
   paceOf,
@@ -1782,5 +1783,92 @@ describe("sameUsageLimitCommandCoverage", () => {
     ];
     expect(sameUsageLimitCommandCoverage(withCodex, withCodexLater)).toBe(true);
     expect(sameUsageLimitCommandCoverage(withCodex, [{ ...base, accounts: [] }])).toBe(false);
+  });
+});
+
+describe("aheadOfPaceUsageWindow", () => {
+  // 7-day window (10080 mins); at `now` = 2026-09-03T12:00:00Z, 50% elapsed means resetsAt = +84h (2026-09-07T00:00:00Z).
+  const halfElapsedWeekly = {
+    id: "secondary",
+    kind: "weekly" as const,
+    label: "Weekly",
+    windowDurationMins: 10_080,
+    resetsAt: "2026-09-07T00:00:00.000Z",
+  };
+
+  it.each([
+    ["ahead of pace (> elapsed + 15)", { ...halfElapsedWeekly, usedPercent: 66 }, true],
+    ["at exact threshold (elapsed + 15)", { ...halfElapsedWeekly, usedPercent: 65 }, false],
+    ["on pace", { ...halfElapsedWeekly, usedPercent: 40 }, false],
+    [
+      "missing windowDurationMins",
+      {
+        id: "secondary",
+        kind: "weekly" as const,
+        label: "Weekly",
+        usedPercent: 90,
+        resetsAt: "2026-09-07T00:00:00.000Z",
+      },
+      false,
+    ],
+    [
+      "missing resetsAt",
+      {
+        id: "secondary",
+        kind: "weekly" as const,
+        label: "Weekly",
+        usedPercent: 90,
+        windowDurationMins: 10_080,
+      },
+      false,
+    ],
+    [
+      "expired window (elapsed >= 100%)",
+      { ...halfElapsedWeekly, usedPercent: 90, resetsAt: "2026-09-03T12:00:00.000Z" },
+      false,
+    ],
+    [
+      "unstarted window (elapsed <= 0%)",
+      { ...halfElapsedWeekly, usedPercent: 90, resetsAt: "2026-09-10T12:00:00.000Z" },
+      false,
+    ],
+  ] as const)("classifies %s", (_label, candidateWindow, expectedMatch) => {
+    const p = provider({
+      usageLimits: { checkedAt: "2026-09-03T11:55:00.000Z", windows: [candidateWindow] },
+    });
+    expect(aheadOfPaceUsageWindow(p, now, "gpt-6.1-sol")).toEqual(
+      expectedMatch ? candidateWindow : undefined,
+    );
+  });
+
+  it("scopes Claude and Antigravity windows to their matching model pools", () => {
+    const claude = provider({
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [
+          { ...halfElapsedWeekly, id: "seven_day", usedPercent: 30 },
+          { ...halfElapsedWeekly, id: "seven_day_sonnet", usedPercent: 80 },
+          { ...halfElapsedWeekly, id: "monthly_spend", kind: "monthly", usedPercent: 95 },
+        ],
+      },
+    });
+    expect(aheadOfPaceUsageWindow(claude, now, "claude-opus-4-6")).toBeUndefined();
+    expect(aheadOfPaceUsageWindow(claude, now, "claude-sonnet-4-6")?.id).toBe("seven_day_sonnet");
+
+    const antigravity = provider({
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [
+          { ...halfElapsedWeekly, id: "gemini-weekly", usedPercent: 80 },
+          { ...halfElapsedWeekly, id: "3p-weekly", usedPercent: 20 },
+        ],
+      },
+    });
+    expect(aheadOfPaceUsageWindow(antigravity, now, "gemini-3-pro")?.id).toBe("gemini-weekly");
+    expect(aheadOfPaceUsageWindow(antigravity, now, "claude-sonnet-4-6")).toBeUndefined();
   });
 });
