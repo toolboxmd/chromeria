@@ -1175,3 +1175,8 @@ apps/server/src/environment/DirectEndpoints.test.ts
 
 # Web eager bundle splitting (#1508)
 apps/web/src/components/pullRequest/pullRequestDetail.logic.ts
+
+# Stable desktop server compile cache entry, upstream #64342 carried until absorption (#1522), owned by fork-maintenance.
+apps/server/vite.config.ts
+scripts/lib/server-compile-cache.ts
+scripts/lib/server-compile-cache.test.ts
