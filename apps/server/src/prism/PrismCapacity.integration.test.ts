@@ -50,14 +50,30 @@ const failure: OrchestrationV2ProviderFailure = {
 
 const providerThreadId = ProviderThreadId.make("provider-thread:recovery");
 
+// OpenCode routes each provider/model prefix to its own upstream credentials.
+const goModel = "opencode-go/deepseek-v4.1-flash";
+const goOtherModel = "opencode-go/other-model";
+const localModel = "omlx/Qwen4-35B-A3B-Uncensored-oQ4e-mtp";
+
+const completedLater = (driver: string, model: string) => ({
+  instanceId: limited.instanceId,
+  status: "completed" as const,
+  requestedAt: "2026-10-08T10:20:00Z",
+  startedAt: "2026-10-08T10:21:00Z",
+  completedAt: "2026-10-08T10:30:00Z",
+  driver,
+  model,
+});
+
 const seed = Effect.fn("capacityTest.seed")(function* (
   observed = failure,
   nodeId = recoveryRun.rootNodeId,
   retired = false,
   driver = "codex",
+  model = limited.model,
 ) {
   const error = errorFor(recoveryRun);
-  const run = { ...recoveryRun, providerThreadId };
+  const run = { ...recoveryRun, providerThreadId, modelSelection: { ...limited, model } };
   const thread: OrchestrationV2DomainEvent = {
     id: EventId.make("capacity:provider-thread"),
     threadId: run.threadId,
@@ -154,7 +170,7 @@ const dependencies = (
             instanceId: selection.instanceId,
             enabled: true,
             availability: "available" as const,
-            models: ["fixed", "small"].map((slug) => ({
+            models: ["fixed", "small", goModel, goOtherModel, localModel].map((slug) => ({
               slug,
               name: slug,
               isCustom: false,
@@ -984,10 +1000,83 @@ describe("Prism capacity from durable run failures", () => {
       },
       expected: spare,
     },
-  ])("$case", ({ later, expected }) => {
-    const deps = dependencies();
+    ...[
+      {
+        case: "does not block another OpenCode upstream",
+        failed: goModel,
+        candidate: localModel,
+        admitted: true,
+      },
+      {
+        case: "blocks another model on the same OpenCode upstream",
+        failed: goModel,
+        candidate: goOtherModel,
+        admitted: false,
+      },
+      {
+        case: "keeps the block after another OpenCode upstream completes",
+        failed: goModel,
+        candidate: goModel,
+        later: completedLater("opencode", localModel),
+        admitted: false,
+      },
+      {
+        case: "voids the block after the same OpenCode upstream completes",
+        failed: goModel,
+        candidate: goModel,
+        later: completedLater("opencode", goOtherModel),
+        admitted: true,
+      },
+      {
+        case: "blocks every OpenCode upstream for a failure recorded without a prefix",
+        failed: limited.model,
+        candidate: localModel,
+        admitted: false,
+      },
+      {
+        case: "voids a prefixless OpenCode failure after any completed run",
+        failed: limited.model,
+        candidate: goModel,
+        later: completedLater("opencode", localModel),
+        admitted: true,
+      },
+      ...["codex", "claudeAgent"].flatMap((driver) => [
+        {
+          case: `blocks the whole ${driver} instance across model prefixes`,
+          driver,
+          failed: goModel,
+          candidate: localModel,
+          admitted: false,
+        },
+        {
+          case: `voids a ${driver} block after a completed run under another model prefix`,
+          driver,
+          failed: goModel,
+          candidate: goModel,
+          later: completedLater(driver, localModel),
+          admitted: true,
+        },
+      ]),
+    ].map(({ admitted, ...row }) => ({
+      driver: "opencode",
+      later: undefined,
+      ...row,
+      expected: admitted ? { ...limited, model: row.candidate } : spare,
+    })),
+  ])("$case", (row) => {
+    const { later, expected } = row;
+    const driver = "driver" in row ? row.driver : "codex";
+    const failed = "failed" in row ? row.failed : limited.model;
+    const candidate = "candidate" in row ? row.candidate : limited.model;
+    const deps = dependencies(false, [{ ...limited, model: candidate }, spare], undefined, driver);
     return Effect.gen(function* () {
-      yield* seed({ ...failure, resetAt: "2026-10-12T19:00:00Z" });
+      yield* seed(
+        { ...failure, resetAt: "2026-10-12T19:00:00Z" },
+        recoveryRun.rootNodeId,
+        false,
+        driver,
+        failed,
+      );
       if (later !== undefined) {
         const requestedAt = DateTime.makeUnsafe(later.requestedAt);
         const startedAt = DateTime.makeUnsafe(later.startedAt);
@@ -1000,7 +1089,11 @@ describe("Prism capacity from durable run failures", () => {
           id: RunId.make("run:later"),
           ordinal: 2,
           providerInstanceId: later.instanceId,
-          modelSelection: { ...limited, instanceId: later.instanceId },
+          modelSelection: {
+            ...limited,
+            instanceId: later.instanceId,
+            ...("model" in later ? { model: later.model } : {}),
+          },
           providerThreadId: laterProviderThreadId,
           status: later.status,
           requestedAt,
@@ -1054,6 +1147,33 @@ describe("Prism capacity from durable run failures", () => {
       assert.deepStrictEqual((yield* resolve()).modelSelection, expected);
     }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
   });
+
+  it.effect.each([
+    { candidate: localModel, cleared: 0 },
+    { candidate: goOtherModel, cleared: 1 },
+  ])(
+    "clears a refilled OpenCode limit only for its own upstream ($candidate)",
+    ({ candidate, cleared }) => {
+      const deps = dependencies(
+        true,
+        [{ ...limited, model: candidate }, spare],
+        undefined,
+        "opencode",
+        10,
+      );
+      return Effect.gen(function* () {
+        yield* seed(failure, recoveryRun.rootNodeId, false, "opencode", goModel);
+        yield* TestClock.setTime(
+          DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-08T11:02:00Z")),
+        );
+        assert.deepStrictEqual((yield* resolve()).modelSelection, {
+          ...limited,
+          model: candidate,
+        });
+        assert.lengthOf(yield* voided, cleared);
+      }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
+    },
+  );
 
   it.effect("uses the completed-run instance index for the later-success lookup", () => {
     const deps = dependencies();
