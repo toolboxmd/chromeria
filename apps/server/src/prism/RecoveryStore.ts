@@ -49,8 +49,10 @@ const make = Effect.gen(function* () {
         // Read in the transaction: duplicate failure observers share one retry budget.
         const previous = yield* get(input.run.threadId);
         const record = decideRecovery({ ...input, previous });
+        const encoded = encode(record);
+        if (previous !== null && encode(previous) === encoded) return record;
         yield* sql`INSERT INTO fork_prism_recovery (thread_id, original_run_id, source_run_id, state, payload_json)
-        VALUES (${record.threadId}, ${record.originalRunId}, ${record.sourceRunId}, ${record.state}, ${encode(record)})
+        VALUES (${record.threadId}, ${record.originalRunId}, ${record.sourceRunId}, ${record.state}, ${encoded})
         ON CONFLICT(thread_id) DO UPDATE SET original_run_id=excluded.original_run_id,
           source_run_id=excluded.source_run_id, state=excluded.state, payload_json=excluded.payload_json`;
         return record;

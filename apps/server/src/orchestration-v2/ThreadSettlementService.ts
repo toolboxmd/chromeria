@@ -53,6 +53,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
+import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
 type SettlementPullRequest = Pick<ThreadPullRequestSnapshot, "state" | "closedAt" | "mergedAt">;
 
@@ -432,11 +433,45 @@ export const make = Effect.gen(function* () {
         isAutoSettlementCandidate(thread, nowMs),
     );
 
+    const awaitsDelegatedLimitRecovery = Effect.fnUntraced(function* (
+      thread: ProjectionStore.ProjectionSettlementCandidate,
+    ) {
+      if (!isDelegatedAppThread(thread) || thread.status !== "failed") return false;
+      const currentSettings = yield* settingsService.getSettings;
+      const now = yield* DateTime.now;
+      const recoveries = yield* projections.getLimitRecoveryCandidates({
+        threadId: thread.id,
+        now,
+        autoResume: currentSettings.autoResumeLimitedThreads,
+        snooze: currentSettings.snoozeLimitedThreads,
+        includePendingResumes: true,
+      });
+      const recovery = recoveries[0];
+      if (recovery === undefined) return false;
+      const armed =
+        recovery.limitRecovery?.autoResume === true &&
+        recovery.limitRecovery.runId === recovery.latestRunId &&
+        recovery.limitRecovery.resetAt === recovery.usageLimitResetAt;
+      if (armed) return true;
+      const arm = limitRecoveryCommand(
+        recovery,
+        currentSettings.autoResumeLimitedThreads,
+        DateTime.toEpochMillis(now),
+        currentSettings.snoozeLimitedThreads,
+      );
+      return (
+        arm?.type === "thread.metadata.update" &&
+        arm.limitRecovery?.autoResume === true &&
+        !(yield* projections.hasRunInterruptRequest(thread.id, arm.limitRecovery.runId))
+      );
+    });
+
     // Runs per candidate thread, thousands per sweep on busy servers; the sweep owns the span.
     const settleThread = Effect.fnUntraced(
       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
         if (settlesWithoutTimer(thread)) {
           if (isSnoozed(thread, nowMs)) return null;
+          if (yield* awaitsDelegatedLimitRecovery(thread)) return null;
           if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
           // The store returns a subagent once its parent is done, or once its own run ended and
           // the parent holds its result. A task delegated from a linked environment has no parent
