@@ -9,6 +9,7 @@ import type {
   ProviderDriverKind,
   ResolvedProviderInstanceEnvironment,
   ProviderInstanceId,
+  ProviderUsageAccess,
 } from "@t3tools/contracts/providerInstance";
 import type { ProviderConsumeResetCreditOutcome } from "@t3tools/contracts/providerUsageLimits";
 import type {
@@ -134,9 +135,10 @@ export interface ProviderDriverCreateInput<Config> {
   readonly enabled: boolean;
   /**
    * Whether the user lets T3 read this provider's usage files and sign-in. Absent means not
-   * allowed. Read it on each probe: it changes without recreating the instance.
+   * asked yet; `"denied"` means the user refused. Read it on each probe: it changes without
+   * recreating the instance.
    */
-  readonly usageAccess?: Effect.Effect<boolean>;
+  readonly usageAccess?: Effect.Effect<ProviderUsageAccess | undefined>;
   readonly config: Config;
 }
 
