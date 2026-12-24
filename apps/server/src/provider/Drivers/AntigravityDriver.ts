@@ -79,6 +79,12 @@ import {
   prepareAntigravityHelperProfile,
   resolveAntigravityHelperProfileDirectory,
 } from "../antigravityHelperProfile.ts";
+import {
+  type AntigravityBareHome,
+  antigravityBareDirectory,
+  antigravityBareSupport,
+  prepareAntigravityBareProfile,
+} from "../antigravityBareProfile.ts";
 import type { AntigravityAcpRuntimeInput } from "../acp/AntigravityAcpSupport.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
@@ -627,11 +633,22 @@ export const AntigravityDriver: ProviderDriver<
     });
     const helperProfileDirectory = resolveAntigravityHelperProfileDirectory(path, profileDirectory);
 
+    const bareSupportFor = (runtime: {
+      readonly installed: boolean;
+      readonly version: string | null | undefined;
+    }) =>
+      antigravityBareSupport({
+        ...runtime,
+        platform: hostPlatform,
+        authMethod: auth.authMethod,
+      });
+
     const prepareSpawn = Effect.fn("AntigravityDriver.prepareSpawn")(function* (
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
       profileMcpLogFile?: string,
       profileKind: AntigravityProfileKind = "instance",
+      bare?: AntigravityBareHome,
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
@@ -666,9 +683,11 @@ export const AntigravityDriver: ProviderDriver<
         auth,
       };
       const profile = yield* (
-        profileKind === "helper"
-          ? prepareAntigravityHelperProfile(profileInput)
-          : prepareAntigravityProfile({ ...profileInput, userHome })
+        bare !== undefined
+          ? prepareAntigravityBareProfile({ ...profileInput, bare })
+          : profileKind === "helper"
+            ? prepareAntigravityHelperProfile(profileInput)
+            : prepareAntigravityProfile({ ...profileInput, userHome })
       ).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -693,7 +712,9 @@ export const AntigravityDriver: ProviderDriver<
       );
       // Read after the profile is prepared: on Windows that copies the user's current mcp_config.json.
       const { readAntigravityProfileMcpNames } = yield* loadAcpSupport;
-      const profileMcpNames = yield* readAntigravityProfileMcpNames(profileDirectory).pipe(
+      const profileMcpNames = yield* readAntigravityProfileMcpNames(
+        bare?.profileDirectory ?? profileDirectory,
+      ).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.orElseSucceed((): ReadonlyArray<string> => []),
@@ -717,6 +738,7 @@ export const AntigravityDriver: ProviderDriver<
           baseEnv,
           auth,
           logFile,
+          agentName: bare?.agentName,
         }),
       };
     });
@@ -782,7 +804,12 @@ export const AntigravityDriver: ProviderDriver<
     > {
       // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables only reach the
       // agent's shell through `baseEnv`.
-      const { processEnvironment: threadEnvironment, profileMcpLogFile, ...runtimeInput } = input;
+      const {
+        processEnvironment: threadEnvironment,
+        profileMcpLogFile,
+        bare,
+        ...runtimeInput
+      } = input;
       const { executable, spawn, profileMcpNames } = yield* prepareSpawn(
         runtimeInput.cwd,
         threadEnvironment === undefined
@@ -790,6 +817,7 @@ export const AntigravityDriver: ProviderDriver<
           : { ...processEnvironment, ...threadEnvironment },
         profileMcpLogFile,
         profileKind,
+        bare,
       );
       const { makeAntigravityAcpRuntime } = yield* loadAcpSupport;
       const runtime = yield* makeAntigravityAcpRuntime({
@@ -815,6 +843,13 @@ export const AntigravityDriver: ProviderDriver<
         }
         if (refused) {
           return yield* new AcpErrors.AcpTransportError({ detail: refused.detail, cause: refused });
+        }
+        const bareSupport = bare && bareSupportFor({ installed: true, version });
+        if (bareSupport?.supported === false) {
+          return yield* new AcpErrors.AcpTransportError({
+            detail: bareSupport.reason,
+            cause: undefined,
+          });
         }
         return yield* runtime.start();
       });
@@ -1003,6 +1038,7 @@ export const AntigravityDriver: ProviderDriver<
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
       profileDirectory,
+      bareDirectory: antigravityBareDirectory(host.paths.stateDir, instanceId),
       makeRuntime: makeDisposableRuntime,
       // A new sign-in may be another account; drop any in-flight quota read first.
       onAuthenticated: (started, runtime) =>
@@ -1222,10 +1258,12 @@ export const AntigravityDriver: ProviderDriver<
         (snapshot) => snapshot.slashCommands?.some((command) => command.name === "goal") === true,
       ),
     );
+    const bareSupport = provider.snapshot.getSnapshot.pipe(Effect.map(bareSupportFor));
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
       driver: DRIVER,
       checksVersionAtHandshake: true,
+      bareSupport,
       getCapabilities: () =>
         supportsNativeGoals.pipe(
           Effect.map((nativeGoals) => ({

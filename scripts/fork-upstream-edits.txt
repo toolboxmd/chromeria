@@ -58,6 +58,7 @@ apps/server/src/orchestration-v2/NotificationMailbox.ts
 apps/server/src/orchestration-v2/Orchestrator.ts
 apps/server/src/orchestration-v2/ProviderContinuationService.test.ts
 apps/server/src/orchestration-v2/ProviderContinuationService.ts
+apps/server/src/orchestration-v2/Adapters/AntigravityAdapter.ts
 apps/server/src/orchestration-v2/Adapters/CodexAdapter.test.ts
 apps/server/src/orchestration-v2/RuntimePolicy.test.ts
 apps/server/src/orchestration-v2/ThreadCommandExecutor.ts

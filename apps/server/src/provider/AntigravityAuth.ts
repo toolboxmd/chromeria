@@ -28,7 +28,7 @@ import {
   forwardAntigravityCallback,
   validateAntigravityCallbackUrl,
 } from "./antigravityCallback.ts";
-import { clearAntigravityHelperAuth } from "./antigravityHelperProfile.ts";
+import { clearAntigravityPrivateAuth } from "./antigravityHelperProfile.ts";
 import type { ProviderAuthController } from "./ProviderAuthService.ts";
 
 const AUTH_TIMEOUT_MS = 300_000;
@@ -104,6 +104,8 @@ export interface AntigravityAuthOptions<
 > {
   readonly instanceId: ProviderInstanceId;
   readonly profileDirectory: string;
+  /** Fork: holds this instance's bare homes, which sign-out clears as well. */
+  readonly bareDirectory: string;
   readonly makeRuntime: (input: {
     readonly onAuthorizationUrl?: (url: string) => Effect.Effect<void, AcpErrors.AcpError>;
   }) => Effect.Effect<Runtime, AcpErrors.AcpError | ProviderSetupError, Scope.Scope>;
@@ -632,7 +634,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
                 );
               }
               yield* runtime.request("logout", {});
-              yield* clearAntigravityHelperAuth(options.profileDirectory).pipe(
+              yield* clearAntigravityPrivateAuth(options).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
                 Effect.provideService(Path.Path, path),
                 Effect.mapError(
@@ -640,7 +642,8 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
                     new ProviderSetupError({
                       instanceId: options.instanceId,
                       operation: "logout",
-                      detail: "Antigravity could not remove the background helper's saved sign-in.",
+                      detail:
+                        "Antigravity could not remove the sign-in saved for background helpers and bare threads.",
                       cause,
                     }),
                 ),

@@ -44,25 +44,114 @@ export const isAntigravityHelperProfileAvailable = Effect.fn("isAntigravityHelpe
   },
 );
 
-export const clearAntigravityHelperAuth = Effect.fn("clearAntigravityHelperAuth")(function* (
-  profileDirectory: string,
+const clearPrivateProfileAuth = Effect.fn("clearPrivateProfileAuth")(function* (
+  privateDirectory: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const helperDirectory = resolveAntigravityHelperProfileDirectory(path, profileDirectory);
-  const helperAcp = path.join(helperDirectory, "antigravity-acp");
-  for (const directory of [helperDirectory, helperAcp]) {
+  const privateAcp = path.join(privateDirectory, "antigravity-acp");
+  for (const directory of [privateDirectory, privateAcp]) {
     if ((yield* readEntry(fs, directory))?.type !== "Directory") return;
   }
-  const helperEntries = yield* fs.readDirectory(helperAcp);
-  const copyDirectories = helperEntries
+  const entries = yield* fs.readDirectory(privateAcp);
+  const copyDirectories = entries
     .filter((name) => name.startsWith(authCopyDirectoryPrefix))
-    .map((name) => path.join(helperAcp, name));
-  for (const directory of [helperAcp, ...copyDirectories]) {
+    .map((name) => path.join(privateAcp, name));
+  for (const directory of [privateAcp, ...copyDirectories]) {
     if ((yield* readEntry(fs, directory))?.type !== "Directory") continue;
     for (const name of authFiles) {
       yield* fs.remove(path.join(directory, name), { force: true });
     }
+  }
+});
+
+/** Bare homes count too: `agy` replaces a linked token with its own file when it refreshes one. */
+export const clearAntigravityPrivateAuth = Effect.fn("clearAntigravityPrivateAuth")(
+  function* (input: { readonly profileDirectory: string; readonly bareDirectory: string }) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const bareHomes = yield* fs
+      .readDirectory(input.bareDirectory)
+      .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])));
+    for (const directory of [
+      resolveAntigravityHelperProfileDirectory(path, input.profileDirectory),
+      ...bareHomes.map((name) => path.join(input.bareDirectory, name)),
+    ]) {
+      yield* clearPrivateProfileAuth(directory);
+    }
+  },
+);
+
+/** Removes what the instance no longer has, then lists the auth files a private profile needs. */
+const reconcileAntigravityAuthFiles = Effect.fn("reconcileAntigravityAuthFiles")(function* (
+  instanceAcp: string,
+  privateAcp: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const files = [];
+  for (const name of authFiles) {
+    const source = path.join(instanceAcp, name);
+    const destination = path.join(privateAcp, name);
+    const sourceEntry = yield* readEntry(fs, source);
+    const destinationEntry = yield* readEntry(fs, destination);
+    if (sourceEntry === undefined) {
+      if (destinationEntry !== undefined) yield* fs.remove(destination, { force: true });
+      continue;
+    }
+    if (sourceEntry.type !== "File") {
+      return yield* new AcpTransportError({
+        detail: "Antigravity instance authentication must use regular files.",
+        cause: undefined,
+      });
+    }
+    files.push({ name, source, destination, destinationEntry });
+  }
+  return files;
+});
+
+/** Points `destination` at `source`, replacing a copy or a link to anywhere else. */
+const linkAntigravityAuthFile = Effect.fn("linkAntigravityAuthFile")(function* ({
+  source,
+  destination,
+  destinationEntry,
+}: {
+  readonly source: string;
+  readonly destination: string;
+  readonly destinationEntry: FileSystem.File.Info | undefined;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const readDestinationLink = () =>
+    fs.readLink(destination).pipe(
+      Effect.map((target) => path.resolve(path.dirname(destination), target)),
+      Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
+    );
+  if (destinationEntry?.type === "SymbolicLink" && (yield* readDestinationLink()) === source) {
+    return;
+  }
+  if (destinationEntry !== undefined) yield* fs.remove(destination, { force: true });
+  yield* fs.symlink(source, destination).pipe(
+    Effect.catchReason("PlatformError", "AlreadyExists", (reason) =>
+      Effect.gen(function* () {
+        if ((yield* readDestinationLink()) !== source) {
+          return yield* new AcpTransportError({
+            detail: "Antigravity helper authentication link already points elsewhere.",
+            cause: reason,
+          });
+        }
+      }),
+    ),
+  );
+});
+
+/** Shares the instance's sign-in with a private profile by link only; no credential is copied. */
+export const linkAntigravityAuthFiles = Effect.fn("linkAntigravityAuthFiles")(function* (
+  instanceAcp: string,
+  privateAcp: string,
+) {
+  for (const file of yield* reconcileAntigravityAuthFiles(instanceAcp, privateAcp)) {
+    yield* linkAntigravityAuthFile(file);
   }
 });
 
@@ -106,21 +195,8 @@ export const prepareAntigravityHelperProfile = Effect.fn("prepareAntigravityHelp
         profileDirectory: helperDirectory,
       });
       yield* fs.makeDirectory(helperConfig, { recursive: true, mode: 0o700 });
-      for (const name of authFiles) {
-        const source = path.join(instanceAcp, name);
-        const destination = path.join(helperAcp, name);
-        const sourceEntry = yield* readEntry(fs, source);
-        const destinationEntry = yield* readEntry(fs, destination);
-        if (sourceEntry === undefined) {
-          if (destinationEntry !== undefined) yield* fs.remove(destination, { force: true });
-          continue;
-        }
-        if (sourceEntry.type !== "File") {
-          return yield* new AcpTransportError({
-            detail: "Antigravity instance authentication must use regular files.",
-            cause: undefined,
-          });
-        }
+      for (const file of yield* reconcileAntigravityAuthFiles(instanceAcp, helperAcp)) {
+        const { name, source, destination, destinationEntry } = file;
         if (profile.platform === "win32") {
           if (destinationEntry?.type === "SymbolicLink") {
             yield* fs.remove(destination, { force: true });
@@ -151,30 +227,7 @@ export const prepareAntigravityHelperProfile = Effect.fn("prepareAntigravityHelp
           );
           continue;
         }
-        const readDestinationLink = () =>
-          fs.readLink(destination).pipe(
-            Effect.map((target) => path.resolve(helperAcp, target)),
-            Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
-          );
-        if (
-          destinationEntry?.type === "SymbolicLink" &&
-          (yield* readDestinationLink()) === source
-        ) {
-          continue;
-        }
-        if (destinationEntry !== undefined) yield* fs.remove(destination, { force: true });
-        yield* fs.symlink(source, destination).pipe(
-          Effect.catchReason("PlatformError", "AlreadyExists", (reason) =>
-            Effect.gen(function* () {
-              if ((yield* readDestinationLink()) !== source) {
-                return yield* new AcpTransportError({
-                  detail: "Antigravity helper authentication link already points elsewhere.",
-                  cause: reason,
-                });
-              }
-            }),
-          ),
-        );
+        yield* linkAntigravityAuthFile(file);
       }
       return profile;
     }).pipe(
