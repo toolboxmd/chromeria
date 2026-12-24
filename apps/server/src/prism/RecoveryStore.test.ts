@@ -7,6 +7,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Persistence from "../persistence/Sqlite.ts";
 import * as Store from "./RecoveryStore.ts";
 import { decideRecovery, retryCommand } from "./recoveryPolicy.ts";
@@ -349,4 +350,39 @@ describe("Prism persisted recovery", () => {
       "closed",
     );
   });
+  it.effect(
+    "reconcile skips SQLite writes when the record is unchanged and writes when it changes",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const store = yield* Store.RecoveryStore;
+        const totalChanges = () =>
+          sql<{ count: number }>`SELECT total_changes() AS count`.pipe(
+            Effect.map((rows) => rows[0]!.count),
+          );
+        const resetWaitInput = {
+          ...input,
+          failure: {
+            ...input.failure,
+            class: "usage_limit" as const,
+            resetAt: "2026-10-08T11:00:00Z",
+          },
+        };
+        const beforeFirst = yield* totalChanges();
+        const first = yield* store.reconcile(resetWaitInput);
+        const afterFirst = yield* totalChanges();
+        assert.strictEqual(first.state, "reset_wait");
+        assert.strictEqual(afterFirst - beforeFirst, 1);
+
+        const second = yield* store.reconcile(resetWaitInput);
+        const afterSecond = yield* totalChanges();
+        assert.deepStrictEqual(second, first);
+        assert.strictEqual(afterSecond - afterFirst, 0);
+
+        const cancelled = yield* store.reconcile({ ...resetWaitInput, stoppedOrRetired: true });
+        const afterThird = yield* totalChanges();
+        assert.strictEqual(cancelled.state, "cancelled");
+        assert.strictEqual(afterThird - afterSecond, 1);
+      }).pipe(Effect.provide(Layer.provideMerge(Store.layer, Persistence.layerMemory))),
+  );
 });

@@ -1400,7 +1400,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "https://github.com/toolboxmd/chromeria/issues/1001",
     "https://github.com/toolboxmd/chromeria/issues/1020",
     "https://github.com/toolboxmd/chromeria/issues/1214",
-    "https://github.com/toolboxmd/chromeria/issues/1390"
+    "https://github.com/toolboxmd/chromeria/issues/1390",
+    "https://github.com/toolboxmd/chromeria/issues/1541"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/pull/183",
@@ -1449,6 +1450,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
   ],
   "upstreamFiles": [
     "apps/server/src/mcp/toolkits/project/tools.ts",
+    "apps/server/src/orchestration-v2/ThreadSettlementService.test.ts",
+    "apps/server/src/orchestration-v2/ThreadSettlementService.ts",
     "apps/server/src/orchestration-v2/runtimeLayer.ts",
     "apps/web/src/components/usage/UsageLimits.tsx",
     "apps/web/src/components/usage/UsageLimitsPooled.tsx",

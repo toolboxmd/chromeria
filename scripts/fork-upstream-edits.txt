@@ -172,6 +172,8 @@ packages/provider-core/src/server/subagentProjection.ts
 apps/server/src/mcp/toolkits/preview/tools.test.ts
 apps/server/src/mcp/toolkits/orchestrator/tools.ts
 apps/server/src/mcp/toolkits/project/tools.ts
+apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
+apps/server/src/orchestration-v2/ThreadSettlementService.ts
 apps/server/src/orchestration-v2/runtimeLayer.ts
 packages/provider-core/src/server/runtimeInstructions.ts
 packages/provider-core/src/server/runtimeInstructions.test.ts

@@ -1,10 +1,32 @@
 import { describe, expect, it } from "@effect/vitest";
-import { ProjectId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { ProjectId, RunId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
-import type * as ProjectionStore from "./ProjectionStore.ts";
+import * as GitManager from "../git/GitManager.ts";
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as TerminalManager from "../terminal/Manager.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as PendingSettleScripts from "./PendingSettleScripts.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
@@ -481,4 +503,189 @@ describe("worktreeUsedByOtherThread", () => {
     const archivedParent = sibling("archived-parent", { archivedAt: at(-1) });
     expect(used([childOf(archivedParent.id)], [archivedParent])).toBe(false);
   });
+});
+
+describe("ThreadSettlementService delegated usage-limit guard", () => {
+  const parentId = ThreadId.make("parent-1");
+  const runId = RunId.make("run-1");
+  const resetAt = DateTime.formatIso(at(60 * 60 * 1_000));
+
+  function delegatedFailed(id: string, overrides: Partial<SettlementShell> = {}): SettlementShell {
+    return shell({
+      id: ThreadId.make(id),
+      lineage: {
+        rootThreadId: parentId,
+        parentThreadId: parentId,
+        relationshipToParent: "subagent",
+      },
+      status: "failed",
+      latestRunId: runId,
+      latestRunCompletedAt: at(-60_000),
+      updatedAt: at(-60_000),
+      ...overrides,
+    });
+  }
+
+  function limitCandidate(
+    thread: SettlementShell,
+    limitRecovery: ProjectionStore.ProjectionLimitRecoveryCandidate["limitRecovery"],
+  ): ProjectionStore.ProjectionLimitRecoveryCandidate {
+    return {
+      id: thread.id,
+      providerInstanceId: thread.providerInstanceId,
+      status: "failed",
+      lastErrorClass: "usage_limit",
+      usageLimitResetAt: resetAt,
+      latestRunId: runId,
+      latestRunCompletedAt: thread.latestRunCompletedAt,
+      updatedAt: thread.updatedAt,
+      archivedAt: null,
+      settledOverride: null,
+      pendingRuntimeRequest: null,
+      limitRecovery,
+      snoozedUntil: null,
+    };
+  }
+
+  const runSettlementSweep = (input: {
+    readonly candidates: ReadonlyArray<SettlementShell>;
+    readonly recoveryByThreadId: ReadonlyMap<
+      ThreadId,
+      ProjectionStore.ProjectionLimitRecoveryCandidate
+    >;
+    readonly stoppedRunIds?: ReadonlySet<RunId>;
+    readonly autoResumeLimitedThreads?: boolean;
+  }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const dispatched: Array<OrchestrationV2Command> = [];
+        const warnings: Array<string> = [];
+        const swept = yield* Deferred.make<void>();
+        const settings = {
+          ...DEFAULT_SERVER_SETTINGS,
+          autoResumeLimitedThreads: input.autoResumeLimitedThreads ?? true,
+          snoozeLimitedThreads: false,
+        };
+        const layer = Layer.mergeAll(
+          Layer.succeed(Orchestrator.OrchestratorV2, {
+            dispatch: (command: OrchestrationV2Command) =>
+              Effect.sync(() => {
+                dispatched.push(command);
+              }),
+            streamReactorEvents: () => Stream.empty,
+          } as unknown as Orchestrator.OrchestratorV2["Service"]),
+          Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+            getSettlementCandidates: () =>
+              Deferred.succeed(swept, undefined).pipe(Effect.as(input.candidates)),
+            getLimitRecoveryCandidates: (options: { readonly threadId?: ThreadId }) => {
+              const row =
+                options.threadId === undefined
+                  ? undefined
+                  : input.recoveryByThreadId.get(options.threadId);
+              return Effect.succeed(row === undefined ? [] : [row]);
+            },
+            hasRunInterruptRequest: (_threadId: ThreadId, targetRunId: RunId) =>
+              Effect.succeed(input.stoppedRunIds?.has(targetRunId) ?? false),
+            getThreadsWithPullRequests: () => Effect.succeed([]),
+          } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
+          Layer.succeed(ProjectStore.ProjectStoreV2, {
+            listShells: () => Effect.succeed([]),
+          } as unknown as ProjectStore.ProjectStoreV2["Service"]),
+          Layer.succeed(ServerSettings.ServerSettingsService, {
+            getSettings: Effect.succeed(settings),
+            subscribeChanges: Effect.succeed(Stream.empty),
+          } as unknown as ServerSettings.ServerSettingsService["Service"]),
+          Layer.succeed(GitManager.GitManager, {} as unknown as GitManager.GitManager["Service"]),
+          Layer.succeed(PullRequestService.PullRequestService, {
+            subscribeMerges: Effect.succeed(Stream.empty),
+            subscribeRefreshes: Stream.empty,
+          } as unknown as PullRequestService.PullRequestService["Service"]),
+          Layer.succeed(
+            RepositoryIdentityResolver.RepositoryIdentityResolver,
+            {} as unknown as RepositoryIdentityResolver.RepositoryIdentityResolver["Service"],
+          ),
+          Layer.succeed(SecureRandom.SecureRandom, {
+            uuidV4: () => Effect.succeed("00000000-0000-4000-8000-000000000001"),
+          } as unknown as SecureRandom.SecureRandom["Service"]),
+          Layer.succeed(FileSystem.FileSystem, {} as unknown as FileSystem.FileSystem),
+          Layer.succeed(Path.Path, {} as unknown as Path.Path),
+          Layer.succeed(TerminalManager.TerminalManager, {
+            hasActiveSubprocess: () => Effect.succeed(false),
+          } as unknown as TerminalManager.TerminalManager["Service"]),
+          Layer.succeed(
+            ProjectSetupScriptRunner.ProjectSetupScriptRunner,
+            {} as unknown as ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"],
+          ),
+          Layer.succeed(PendingSettleScripts.PendingSettleScripts, {
+            unstarted: [],
+          } as unknown as PendingSettleScripts.PendingSettleScripts["Service"]),
+          Logger.layer(
+            [
+              Logger.make(({ message }) => {
+                warnings.push(String(message));
+              }),
+            ],
+            { mergeWithExisting: false },
+          ),
+        );
+        const service = yield* ThreadSettlementService.make.pipe(Effect.provide(layer));
+        yield* service.start();
+        yield* Deferred.await(swept);
+        yield* service.drain;
+        return { dispatched, warnings };
+      }),
+    );
+
+  it.effect(
+    "skips armed delegated usage-limit threads while still settling opted-out (autoResume: false) threads",
+    () =>
+      Effect.gen(function* () {
+        const armed = delegatedFailed("delegated-armed");
+        const optedOut = delegatedFailed("delegated-opted-out");
+        const unarmedActive = delegatedFailed("delegated-unarmed-active");
+        const unarmedStopped = delegatedFailed("delegated-unarmed-stopped", {
+          latestRunId: RunId.make("run-stopped"),
+        });
+
+        const { dispatched, warnings } = yield* runSettlementSweep({
+          candidates: [armed, optedOut, unarmedActive, unarmedStopped],
+          recoveryByThreadId: new Map([
+            [
+              armed.id,
+              limitCandidate(armed, {
+                runId,
+                resetAt,
+                autoResume: true,
+                snooze: false,
+              }),
+            ],
+            [
+              optedOut.id,
+              limitCandidate(optedOut, {
+                runId,
+                resetAt,
+                autoResume: false,
+                snooze: false,
+              }),
+            ],
+            [unarmedActive.id, limitCandidate(unarmedActive, null)],
+            [
+              unarmedStopped.id,
+              {
+                ...limitCandidate(unarmedStopped, null),
+                latestRunId: RunId.make("run-stopped"),
+              },
+            ],
+          ]),
+          stoppedRunIds: new Set([RunId.make("run-stopped")]),
+        });
+
+        const settledThreadIds = dispatched
+          .filter((command) => command.type === "thread.auto-settle")
+          .map((command) => command.threadId);
+        expect(settledThreadIds).toEqual([optedOut.id, unarmedStopped.id]);
+        expect(warnings).toEqual([]);
+      }),
+  );
 });
