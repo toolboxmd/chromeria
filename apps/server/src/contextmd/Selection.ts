@@ -45,7 +45,7 @@ export interface Note {
 
 /** Command and path rules govern the call itself, not recovery after it ran. */
 export const tooLateAfterAction = (c: Candidate) =>
-  c.must_know && c.key !== null && /^(?:command|path):/u.test(c.key);
+  c.must_know && c.key !== null && /^(?:command|path|write-path):/u.test(c.key);
 
 export interface Profile {
   readonly harness: string;

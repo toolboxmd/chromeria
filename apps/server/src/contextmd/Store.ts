@@ -13,7 +13,7 @@ import { normalizeError, type EntryKeys } from "./Matcher.ts";
 export const MAX_ENTRY_BYTES = 1800;
 const FILE_CONCURRENCY = 8;
 const MAX_ID_CHARS = 120;
-const KEY_FIELDS = ["command", "path", "error"];
+const KEY_FIELDS = ["command", "path", "write-path", "error"];
 const FIELDS = ["id", ...KEY_FIELDS, "must-know-before", "name", "applies", "target"];
 const CONTROL = /[\x00-\x08\x0a-\x1f\x7f-\x9f]/u;
 const PLAIN_INVALID = /[\uFEFF\uFFFE\uFFFF]/u;
@@ -103,6 +103,7 @@ interface Parsed {
   readonly long: boolean;
   readonly commands: ReadonlyArray<ReadonlyArray<string>>;
   readonly paths: ReadonlyArray<string>;
+  readonly writePaths: ReadonlyArray<string>;
   readonly rawErrors: ReadonlyArray<string>;
   readonly mustKnowBefore: boolean;
   readonly name: string | null;
@@ -309,7 +310,7 @@ const strict = (fileName: string, text: string, version: string, tolerant: boole
   const exact = KEY_FIELDS.some((k) => fields.has(k)),
     cue = fields.has("name") || fields.has("applies");
   if (!exact && !cue)
-    throw new EntryError("no_matcher", "no command, path or error key or Cue fields");
+    throw new EntryError("no_matcher", "no command, path, write-path or error key or Cue fields");
   if (cue && !(fields.has("name") && fields.has("applies")))
     throw new EntryError("cue_incomplete", `no ${fields.has("name") ? "applies" : "name"}`);
   if (fields.get("must-know-before") === true && !exact)
@@ -322,6 +323,7 @@ const strict = (fileName: string, text: string, version: string, tolerant: boole
     long: Buffer.byteLength(body, "utf8") > MAX_ENTRY_BYTES,
     commands: values("command").map((c) => trim(c).split(/[ \t]+/u)),
     paths: values("path"),
+    writePaths: values("write-path"),
     rawErrors: values("error"),
     mustKnowBefore: fields.get("must-know-before") === true,
     name: string("name"),
@@ -656,6 +658,7 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
         ...common,
         commands: result.commands,
         paths: result.paths,
+        writePaths: result.writePaths,
         errors: result.rawErrors.map(normalizeError),
         mustKnowBefore: result.mustKnowBefore,
       });

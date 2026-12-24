@@ -11,6 +11,162 @@ const WHITESPACE_RUN = new RegExp(`[${WHITESPACE}]+`, "gu");
 const WHITESPACE_EDGE = new RegExp(`^[${WHITESPACE}]+|[${WHITESPACE}]+$`, "gu");
 const WORD_BREAK = new RegExp("[" + WHITESPACE + ";&|()<>`$\"'\\\\{}]+", "u");
 const PATH_FIELDS = ["file_path", "notebook_path", "path", "filePath", "target_file"] as const;
+const WRITE_TOOLS = new Set([
+  "edit",
+  "write",
+  "multiedit",
+  "multi_edit",
+  "notebookedit",
+  "notebook_edit",
+  "edit_file",
+  "editfile",
+  "write_file",
+  "writefile",
+  "write_to_file",
+  "create_file",
+  "createfile",
+  "delete_file",
+  "deletefile",
+  "patch",
+  "patch_file",
+  "patchfile",
+  "apply_patch",
+  "applypatch",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "replace_in_file",
+  "str_replace_editor",
+  "str_replace_based_edit_tool",
+  "update_file",
+  "insert_text",
+]);
+const SHELL_WRITE_COMMANDS = new Set([
+  "tee",
+  "mv",
+  "cp",
+  "rm",
+  "rmdir",
+  "touch",
+  "install",
+  "chmod",
+  "chown",
+  "chgrp",
+  "truncate",
+  "ln",
+  "mkdir",
+  "mktemp",
+  "dd",
+  "rsync",
+  "patch",
+  "ed",
+  "ex",
+  "sponge",
+]);
+const SHELL_WRAPPERS: Readonly<Record<string, ReadonlySet<string>>> = {
+  env: new Set(["-u", "-C", "-S"]),
+  sudo: new Set(["-u", "-g", "-C", "-h", "-p", "-r", "-t"]),
+  command: new Set(),
+  exec: new Set(["-a"]),
+  nohup: new Set(),
+  time: new Set(),
+  xargs: new Set(["-I", "-L", "-n", "-P", "-d", "-E", "-s"]),
+};
+const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree"]);
+const GIT_WRITE_SUBCOMMANDS = new Set(["apply", "mv", "rm"]);
+const OUTPUT_REDIRECTION = /(?:\d+)?(>>|>\||<>|>&|>)[ \t]*([^\s;&|()]*)/gu;
+const PYTHON_WRITE_PATTERN =
+  /\.write_(?:text|bytes)\b|\.write(?:lines)?\s*\(|\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['"][rbtU]*[wa+x][rbtUwa+x]*['"]|\.open\s*\(\s*(?:mode\s*=\s*)?['"][rbtU]*[wa+x][rbtUwa+x]*['"]|\b(?:os\.(?:unlink|remove|rename|replace|chmod|mkdir|makedirs|rmdir)|shutil\.(?:copy|copy2|copyfile|copytree|move|rmtree))|\.(?:unlink|rename|replace|touch)\s*\(/u;
+const NODE_WRITE_PATTERN =
+  /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|rmSync|unlinkSync|renameSync|copyFileSync|truncateSync|chmodSync|mkdirSync|writeSync)\b|\bfs\.promises\.(?:writeFile|appendFile|rm|unlink|rename|copyFile|truncate|chmod|mkdir)\b|\bBun\.write\b|\bDeno\.write(?:Text|File)/u;
+
+const hasInPlaceFlag = (args: ReadonlyArray<string>, scriptFlags: ReadonlySet<string>) => {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") return false;
+    if (scriptFlags.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg === "--in-place" || arg.startsWith("--in-place=") || /^-[A-Za-z]*i/u.test(arg))
+      return true;
+    if (!arg.startsWith("-")) return false;
+  }
+  return false;
+};
+
+const hasShellWriteIntent = (command: string, visible: string): boolean => {
+  for (const m of visible.matchAll(OUTPUT_REDIRECTION)) {
+    const op = m[1]!;
+    const target = m[2] ?? "";
+    if (op === ">&" && (target === "-" || /^\d+$/u.test(target))) continue;
+    if (target === "/dev/null") continue;
+    return true;
+  }
+  for (const segment of visible.split(/[;&|()\n]+/u)) {
+    const tokens = segment
+      .trim()
+      .split(/\s+/u)
+      .filter((t) => t !== "");
+    let i = 0;
+    while (i < tokens.length) {
+      const tok = tokens[i]!;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(tok)) {
+        i += 1;
+        continue;
+      }
+      const name = basename(tok);
+      const valueFlags = SHELL_WRAPPERS[name];
+      if (valueFlags !== undefined) {
+        i += 1;
+        while (i < tokens.length && tokens[i]!.startsWith("-")) {
+          const flag = tokens[i]!;
+          i += 1;
+          if (flag === "--") break;
+          if (valueFlags.has(flag) && i < tokens.length) i += 1;
+        }
+        continue;
+      }
+      if (name === "uv" && tokens[i + 1] === "run") {
+        i += 2;
+        while (i < tokens.length && tokens[i]!.startsWith("-")) i += 1;
+        continue;
+      }
+      break;
+    }
+    const head = tokens[i];
+    if (head === undefined) continue;
+    const cmd = basename(head);
+    const args = tokens.slice(i + 1);
+    if (SHELL_WRITE_COMMANDS.has(cmd)) return true;
+    if (cmd === "sed" && hasInPlaceFlag(args, new Set(["-e", "-f"]))) return true;
+    if ((cmd === "perl" || cmd === "ruby") && hasInPlaceFlag(args, new Set(["-e", "-E"])))
+      return true;
+    if (cmd === "git") {
+      let j = 0;
+      while (j < args.length && args[j]!.startsWith("-")) {
+        const flag = args[j]!;
+        j += 1;
+        if (GIT_VALUE_FLAGS.has(flag) && j < args.length) j += 1;
+      }
+      if (args[j] !== undefined && GIT_WRITE_SUBCOMMANDS.has(args[j]!)) return true;
+    }
+    if (/^python(?:3(?:\.\d+)?)?$/u.test(cmd) && PYTHON_WRITE_PATTERN.test(command)) return true;
+    if ((cmd === "node" || cmd === "bun" || cmd === "deno") && NODE_WRITE_PATTERN.test(command))
+      return true;
+  }
+  return false;
+};
+
+const applyPatchPaths = (toolInput: Record<string, unknown>): ReadonlyArray<string> => {
+  const patch = toolInput["patch"] ?? toolInput["input"];
+  if (typeof patch !== "string") return [];
+  const out: string[] = [];
+  for (const m of patch.matchAll(/^\*\*\* (?:Add|Update|Delete|Move to) File: (.+)$/gmu)) {
+    const file = m[1]!.trim();
+    if (file !== "" && !out.includes(file)) out.push(file);
+  }
+  return out;
+};
 
 /**
  * Words of a shell command that name a file, so `path:` keys match files reached through
@@ -302,6 +458,7 @@ export interface Keys {
   readonly words: ReadonlyArray<string>;
   /** Absolute paths, before they are made repository-relative. */
   readonly paths: ReadonlyArray<string>;
+  readonly isWrite: boolean;
   readonly error: string | null;
 }
 
@@ -340,19 +497,28 @@ export const extract = (
   if (shellTools.includes(tool)) {
     const command = toolInput["command"] ?? toolInput["cmd"];
     if (typeof command !== "string") throw new Unsupported(`${tool}: no command`);
+    const visible = visibleCommand(command);
     return {
-      words: words(visibleCommand(command)),
+      words: words(visible),
       paths: shellPaths(words(command)),
+      isWrite: hasShellWriteIntent(command, visible),
       error: signature,
     };
   }
-  const paths = PATH_FIELDS.map((f) => toolInput[f]).filter(
+  const normalizedTool = tool.toLowerCase();
+  const fieldPaths = PATH_FIELDS.map((f) => toolInput[f]).filter(
     (v): v is string => typeof v === "string" && v !== "",
   );
+  const paths =
+    fieldPaths.length > 0
+      ? fieldPaths
+      : normalizedTool === "apply_patch" || normalizedTool === "applypatch"
+        ? applyPatchPaths(toolInput)
+        : [];
   if (paths.length === 0 && signature === null) {
     throw new Unsupported(`${tool}: no command or path`);
   }
-  return { words: [], paths, error: signature };
+  return { words: [], paths, isWrite: WRITE_TOOLS.has(normalizedTool), error: signature };
 };
 
 const escape = (c: string) => c.replace(/[.*+?^${}()|[\]\\/]/gu, "\\$&");
@@ -395,6 +561,7 @@ export const globRegex = (pattern: string) => {
 export interface EntryKeys {
   readonly commands: ReadonlyArray<ReadonlyArray<string>>;
   readonly paths: ReadonlyArray<string>;
+  readonly writePaths?: ReadonlyArray<string>;
   readonly errors: ReadonlyArray<string>;
 }
 
@@ -406,6 +573,12 @@ export const firstMatch = (entry: EntryKeys, keys: Keys, relativePaths: Readonly
   for (const pattern of entry.paths) {
     const rx = globRegex(pattern);
     if (relativePaths.some((p) => rx.test(p))) return `path:${pattern}`;
+  }
+  if (keys.isWrite) {
+    for (const pattern of entry.writePaths ?? []) {
+      const rx = globRegex(pattern);
+      if (relativePaths.some((p) => rx.test(p))) return `write-path:${pattern}`;
+    }
   }
   if (keys.error !== null) {
     for (const signature of entry.errors) {
