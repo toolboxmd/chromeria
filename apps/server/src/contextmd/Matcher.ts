@@ -65,7 +65,7 @@ const SHELL_WRITE_COMMANDS = new Set([
   "ex",
   "sponge",
 ]);
-const SHELL_KEYWORDS = new Set(["then", "do", "else", "elif", "!"]);
+const SHELL_KEYWORDS = new Set(["then", "do", "else", "elif", "!", "{"]);
 const SHELL_WRAPPERS: Readonly<Record<string, ReadonlySet<string>>> = {
   env: new Set(["-u", "-C", "-S"]),
   sudo: new Set(["-u", "-g", "-C", "-h", "-p", "-r", "-t"]),
@@ -76,12 +76,111 @@ const SHELL_WRAPPERS: Readonly<Record<string, ReadonlySet<string>>> = {
   timeout: new Set(["-k", "-s", "--kill-after", "--signal"]),
   xargs: new Set(["-I", "-L", "-n", "-P", "-d", "-E", "-s"]),
 };
+const DEST_ONLY_VALUE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+  cp: new Set(["-S", "--suffix"]),
+  install: new Set([
+    "-g",
+    "--group",
+    "-m",
+    "--mode",
+    "-o",
+    "--owner",
+    "-S",
+    "--suffix",
+    "-Z",
+    "--context",
+  ]),
+  ln: new Set(["-S", "--suffix"]),
+  rsync: new Set([
+    "-e",
+    "--rsh",
+    "--exclude",
+    "--include",
+    "--exclude-from",
+    "--include-from",
+    "--files-from",
+    "--filter",
+    "-f",
+    "--compare-dest",
+    "--copy-dest",
+    "--link-dest",
+    "--backup-dir",
+    "--suffix",
+    "--bwlimit",
+    "--chmod",
+    "--chown",
+    "--log-file",
+    "--temp-dir",
+    "-T",
+  ]),
+};
 const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree"]);
-const GIT_WRITE_SUBCOMMANDS = new Set(["apply", "mv", "rm"]);
+const GIT_WRITE_SUBCOMMANDS = new Set(["apply", "mv", "rm", "restore"]);
 const PYTHON_WRITE_PATTERN =
   /\.write_(?:text|bytes)\b|\.write(?:lines)?\s*\(|\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['"][rbtU]*[wa+x][rbtUwa+x]*['"]|\.open\s*\(\s*(?:mode\s*=\s*)?['"][rbtU]*[wa+x][rbtUwa+x]*['"]|\b(?:os\.(?:unlink|remove|rename|replace|chmod|mkdir|makedirs|rmdir)|shutil\.(?:copy|copy2|copyfile|copytree|move|rmtree))|\.(?:unlink|rename|replace|touch)\s*\(/u;
 const NODE_WRITE_PATTERN =
   /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|rmSync|unlinkSync|renameSync|copyFileSync|truncateSync|chmodSync|mkdirSync|writeSync)\b|\bfs\.promises\.(?:writeFile|appendFile|rm|unlink|rename|copyFile|truncate|chmod|mkdir)\b|\bBun\.write\b|\bDeno\.write(?:Text|File)/u;
+const RUBY_WRITE_PATTERN =
+  /\bFile\.(?:write|open|delete|unlink|rename|truncate|chmod)\b|\bFileUtils\.(?:rm|mv|cp|touch|mkdir)/u;
+const PERL_WRITE_PATTERN =
+  /\bopen\s*\([^)]*,\s*['"]\+?>>?['"]|\b(?:unlink|rename|chmod|truncate)\b/u;
+
+const pushUnique = (target: string[], items: ReadonlyArray<string>) => {
+  for (const item of items) {
+    if (item !== "" && !target.includes(item)) target.push(item);
+  }
+};
+
+const redirectPath = (target: string): ReadonlyArray<string> => {
+  const shaped = shellPaths([target]);
+  if (shaped.length > 0) return shaped;
+  if (
+    target !== "" &&
+    !target.includes("://") &&
+    !target.startsWith("-") &&
+    !target.startsWith("$")
+  ) {
+    return [target];
+  }
+  return [];
+};
+
+const destinationOperands = (
+  args: ReadonlyArray<string>,
+  valueFlags: ReadonlySet<string>,
+): ReadonlyArray<string> => {
+  const operands: string[] = [];
+  let targetDir: string | null = null;
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith("-")) {
+      if (arg === "-t" || arg === "--target-directory") {
+        if (i + 1 < args.length) {
+          targetDir = args[i + 1]!;
+          i += 1;
+        }
+        continue;
+      }
+      if (arg.startsWith("--target-directory=")) {
+        targetDir = arg.slice("--target-directory=".length);
+        continue;
+      }
+      if (valueFlags.has(arg) && i + 1 < args.length) {
+        i += 1;
+      }
+      continue;
+    }
+    operands.push(arg);
+  }
+  if (targetDir !== null) return [targetDir];
+  if (operands.length >= 2) return [operands[operands.length - 1]!];
+  return operands;
+};
 
 const hasInPlaceFlag = (args: ReadonlyArray<string>, scriptFlags: ReadonlySet<string>) => {
   for (let i = 0; i < args.length; i++) {
@@ -97,7 +196,10 @@ const hasInPlaceFlag = (args: ReadonlyArray<string>, scriptFlags: ReadonlySet<st
   return false;
 };
 
-const segmentHasWriteIntent = (tokens: ReadonlyArray<string>, rawCommand: string): boolean => {
+const segmentWriteInfo = (
+  tokens: ReadonlyArray<string>,
+  heredocBodies: ReadonlyArray<string>,
+): { readonly isWrite: boolean; readonly paths: ReadonlyArray<string> } => {
   let i = 0;
   while (i < tokens.length) {
     const tok = tokens[i]!;
@@ -126,13 +228,34 @@ const segmentHasWriteIntent = (tokens: ReadonlyArray<string>, rawCommand: string
     break;
   }
   const head = tokens[i];
-  if (head === undefined) return false;
+  if (head === undefined) return { isWrite: false, paths: [] };
   const cmd = basename(head);
   const args = tokens.slice(i + 1);
-  if (SHELL_WRITE_COMMANDS.has(cmd)) return true;
-  if (cmd === "sed" && hasInPlaceFlag(args, new Set(["-e", "-f"]))) return true;
-  if ((cmd === "perl" || cmd === "ruby") && hasInPlaceFlag(args, new Set(["-e", "-E"])))
-    return true;
+  if (cmd === "dd") {
+    const outputs: string[] = [];
+    for (const arg of args) {
+      if (arg.startsWith("of=")) pushUnique(outputs, redirectPath(arg.slice(3)));
+    }
+    return outputs.length > 0 ? { isWrite: true, paths: outputs } : { isWrite: false, paths: [] };
+  }
+  const destFlags = DEST_ONLY_VALUE_FLAGS[cmd];
+  if (destFlags !== undefined) {
+    return { isWrite: true, paths: shellPaths(destinationOperands(args, destFlags)) };
+  }
+  if (SHELL_WRITE_COMMANDS.has(cmd)) return { isWrite: true, paths: shellPaths(args) };
+  if (cmd === "sed" && hasInPlaceFlag(args, new Set(["-e", "-f"]))) {
+    return { isWrite: true, paths: shellPaths(args) };
+  }
+  if (cmd === "perl" || cmd === "ruby") {
+    if (hasInPlaceFlag(args, new Set(["-e", "-E"]))) {
+      return { isWrite: true, paths: shellPaths(args) };
+    }
+    const segmentText = [...args, ...heredocBodies].join("\n");
+    const pattern = cmd === "ruby" ? RUBY_WRITE_PATTERN : PERL_WRITE_PATTERN;
+    if (pattern.test(segmentText)) {
+      return { isWrite: true, paths: shellPaths(words(segmentText)) };
+    }
+  }
   if (cmd === "git") {
     let j = 0;
     while (j < args.length && args[j]!.startsWith("-")) {
@@ -140,12 +263,30 @@ const segmentHasWriteIntent = (tokens: ReadonlyArray<string>, rawCommand: string
       j += 1;
       if (GIT_VALUE_FLAGS.has(flag) && j < args.length) j += 1;
     }
-    if (args[j] !== undefined && GIT_WRITE_SUBCOMMANDS.has(args[j]!)) return true;
+    const sub = args[j];
+    if (sub !== undefined && GIT_WRITE_SUBCOMMANDS.has(sub)) {
+      return { isWrite: true, paths: shellPaths(args.slice(j + 1)) };
+    }
+    if (sub === "checkout") {
+      const dashDash = args.indexOf("--", j + 1);
+      if (dashDash >= 0) {
+        return { isWrite: true, paths: shellPaths(args.slice(dashDash + 1)) };
+      }
+    }
   }
-  if (/^python(?:3(?:\.\d+)?)?$/u.test(cmd) && PYTHON_WRITE_PATTERN.test(rawCommand)) return true;
-  if ((cmd === "node" || cmd === "bun" || cmd === "deno") && NODE_WRITE_PATTERN.test(rawCommand))
-    return true;
-  return false;
+  if (/^python(?:3(?:\.\d+)?)?$/u.test(cmd)) {
+    const segmentText = [...args, ...heredocBodies].join("\n");
+    if (PYTHON_WRITE_PATTERN.test(segmentText)) {
+      return { isWrite: true, paths: shellPaths(words(segmentText)) };
+    }
+  }
+  if (cmd === "node" || cmd === "bun" || cmd === "deno") {
+    const segmentText = [...args, ...heredocBodies].join("\n");
+    if (NODE_WRITE_PATTERN.test(segmentText)) {
+      return { isWrite: true, paths: shellPaths(words(segmentText)) };
+    }
+  }
+  return { isWrite: false, paths: [] };
 };
 
 const applyPatchPaths = (toolInput: Record<string, unknown>): ReadonlyArray<string> => {
@@ -391,27 +532,44 @@ const rawSubstitutions = (text: string): ReadonlyArray<string> => {
   return out;
 };
 
-/** Detect shell write intent using the same lexer as `visibleCommand`, keeping quotes distinct from operators. */
-const hasShellWriteIntent = (command: string, rawCommand = command): boolean => {
+/** Collect shell write intent and exact written paths using the same lexer as `visibleCommand`. */
+const collectShellWrites = (
+  command: string,
+): { readonly isWrite: boolean; readonly writePaths: ReadonlyArray<string> } => {
   const text = command;
   let i = 0;
   let shell: "none" | "options" | "script" = "none";
   let pendingRedir: string | null = null;
+  let hasWrite = false;
+  const writePaths: string[] = [];
   const segment: string[] = [];
   const heredocs: Array<{ word: string; expands: boolean; stripTabs: boolean }> = [];
+  const mergeNested = (nested: {
+    readonly isWrite: boolean;
+    readonly writePaths: ReadonlyArray<string>;
+  }) => {
+    if (nested.isWrite) hasWrite = true;
+    pushUnique(writePaths, nested.writePaths);
+  };
   const flushRedir = (target: string | null) => {
-    if (pendingRedir === null) return false;
+    if (pendingRedir === null) return;
     const op = pendingRedir;
     pendingRedir = null;
-    if (op === ">&" && target !== null && (target === "-" || /^\d+$/u.test(target))) return false;
-    if (target === "/dev/null") return false;
-    return true;
+    if (op === ">&" && target !== null && (target === "-" || /^\d+$/u.test(target))) return;
+    if (target === "/dev/null") return;
+    if (target !== null && target !== "") {
+      hasWrite = true;
+      pushUnique(writePaths, redirectPath(target));
+    }
   };
-  const flushSegment = () => {
-    if (segment.length === 0) return false;
-    const hit = segmentHasWriteIntent(segment, rawCommand);
+  const flushSegment = (heredocBodies: ReadonlyArray<string> = []) => {
+    if (segment.length === 0) return;
+    const info = segmentWriteInfo(segment, heredocBodies);
     segment.length = 0;
-    return hit;
+    if (info.isWrite) {
+      hasWrite = true;
+      pushUnique(writePaths, info.paths);
+    }
   };
   while (i < text.length) {
     const ch = text[i]!;
@@ -428,30 +586,34 @@ const hasShellWriteIntent = (command: string, rawCommand = command): boolean => 
       continue;
     }
     if (ch === "\n" && heredocs.length > 0) {
-      if (flushRedir(null) || flushSegment()) return true;
+      flushRedir(null);
       shell = "none";
       let j = i + 1;
+      const bodies: string[] = [];
       for (const { word, expands, stripTabs } of heredocs) {
         const end = new RegExp(
           `(^|\\n)${stripTabs ? "\\t*" : ""}${escape(word)}(?=\\n|$)`,
           "u",
         ).exec(text.slice(j));
         const stop = end === null ? text.length : j + end.index + end[0].length;
+        const body = text.slice(j, end === null ? text.length : j + end.index);
+        bodies.push(body);
         if (expands) {
-          const body = text.slice(j, end === null ? text.length : j + end.index);
           for (const sub of rawSubstitutions(body)) {
-            if (hasShellWriteIntent(sub, sub)) return true;
+            mergeNested(collectShellWrites(sub));
           }
         }
         j = stop;
       }
       heredocs.length = 0;
+      flushSegment(bodies);
       i = j;
       continue;
     }
     if (HAS_WHITESPACE.test(ch)) {
       if (ch === "\n") {
-        if (flushRedir(null) || flushSegment()) return true;
+        flushRedir(null);
+        flushSegment();
         shell = "none";
       }
       i += 1;
@@ -462,13 +624,14 @@ const hasShellWriteIntent = (command: string, rawCommand = command): boolean => 
       continue;
     }
     if (/[;&|()]/u.test(ch)) {
-      if (flushRedir(null) || flushSegment()) return true;
+      flushRedir(null);
+      flushSegment();
       shell = "none";
       i += 1;
       continue;
     }
     if (redirection !== null) {
-      if (flushRedir(null)) return true;
+      flushRedir(null);
       const op = redirection[1]!;
       if (op === ">" || op === ">>" || op === ">|" || op === "<>" || op === ">&") {
         pendingRedir = op;
@@ -478,16 +641,16 @@ const hasShellWriteIntent = (command: string, rawCommand = command): boolean => 
     }
     const word = shellWord(text, i);
     for (const sub of word.rawRuns) {
-      if (hasShellWriteIntent(sub, sub)) return true;
+      mergeNested(collectShellWrites(sub));
     }
     if (pendingRedir !== null) {
-      if (flushRedir(word.value)) return true;
+      flushRedir(word.value);
       i = word.end;
       continue;
     }
     if (shell === "script") {
       shell = "none";
-      if (hasShellWriteIntent(word.value, word.value)) return true;
+      mergeNested(collectShellWrites(word.value));
       i = word.end;
       continue;
     }
@@ -499,7 +662,9 @@ const hasShellWriteIntent = (command: string, rawCommand = command): boolean => 
     segment.push(word.value);
     i = word.end;
   }
-  return flushRedir(null) || flushSegment();
+  flushRedir(null);
+  flushSegment();
+  return { isWrite: hasWrite, writePaths };
 };
 
 /**
@@ -585,6 +750,8 @@ export interface Keys {
   readonly words: ReadonlyArray<string>;
   /** Absolute paths, before they are made repository-relative. */
   readonly paths: ReadonlyArray<string>;
+  /** Paths written by this call, before they are made repository-relative. */
+  readonly writePaths: ReadonlyArray<string>;
   readonly isWrite: boolean;
   readonly error: string | null;
 }
@@ -624,10 +791,12 @@ export const extract = (
   if (shellTools.includes(tool)) {
     const command = toolInput["command"] ?? toolInput["cmd"];
     if (typeof command !== "string") throw new Unsupported(`${tool}: no command`);
+    const shellWrites = collectShellWrites(command);
     return {
       words: words(visibleCommand(command)),
       paths: shellPaths(words(command)),
-      isWrite: hasShellWriteIntent(command),
+      writePaths: shellWrites.writePaths,
+      isWrite: shellWrites.isWrite,
       error: signature,
     };
   }
@@ -644,7 +813,14 @@ export const extract = (
   if (paths.length === 0 && signature === null) {
     throw new Unsupported(`${tool}: no command or path`);
   }
-  return { words: [], paths, isWrite: WRITE_TOOLS.has(normalizedTool), error: signature };
+  const isWrite = WRITE_TOOLS.has(normalizedTool);
+  return {
+    words: [],
+    paths,
+    writePaths: isWrite ? paths : [],
+    isWrite,
+    error: signature,
+  };
 };
 
 const escape = (c: string) => c.replace(/[.*+?^${}()|[\]\\/]/gu, "\\$&");
@@ -692,7 +868,12 @@ export interface EntryKeys {
 }
 
 /** The first key of an entry that matches, as `kind:value`, else null. */
-export const firstMatch = (entry: EntryKeys, keys: Keys, relativePaths: ReadonlyArray<string>) => {
+export const firstMatch = (
+  entry: EntryKeys,
+  keys: Keys,
+  relativePaths: ReadonlyArray<string>,
+  relativeWritePaths?: ReadonlyArray<string>,
+) => {
   for (const prefix of entry.commands) {
     if (hasCommand(keys.words, prefix)) return `command:${prefix.join(" ")}`;
   }
@@ -701,9 +882,10 @@ export const firstMatch = (entry: EntryKeys, keys: Keys, relativePaths: Readonly
     if (relativePaths.some((p) => rx.test(p))) return `path:${pattern}`;
   }
   if (keys.isWrite) {
+    const writeTargets = relativeWritePaths ?? relativePaths;
     for (const pattern of entry.writePaths ?? []) {
       const rx = globRegex(pattern);
-      if (relativePaths.some((p) => rx.test(p))) return `write-path:${pattern}`;
+      if (writeTargets.some((p) => rx.test(p))) return `write-path:${pattern}`;
     }
   }
   if (keys.error !== null) {

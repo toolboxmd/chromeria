@@ -526,8 +526,12 @@ export const select = Effect.fn("contextmd.select")(function* (
     );
     if (keys !== null) {
       const relative = yield* Effect.forEach(keys.paths, (p) => repoRelative(p, cwd));
+      const relativeWrite =
+        keys.writePaths === keys.paths
+          ? relative
+          : yield* Effect.forEach(keys.writePaths, (p) => repoRelative(p, cwd));
       for (const e of library.entries) {
-        const key = firstMatch(e, keys, relative);
+        const key = firstMatch(e, keys, relative, relativeWrite);
         if (key === null) continue;
         candidates.push({
           matcher: "exact_key",
