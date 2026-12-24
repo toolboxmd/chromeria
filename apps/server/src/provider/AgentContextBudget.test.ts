@@ -70,6 +70,7 @@ import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 import * as CredentialVault from "../preview/CredentialVault.ts";
 import * as IssueLinks from "../issueLinks/IssueLinks.ts";
+import * as PreviewHandlers from "../mcp/toolkits/preview/handlers.ts";
 import * as ServerBrowser from "../preview/ServerBrowser.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
@@ -295,7 +296,9 @@ const layerRuntime = RuntimeLayer.layerProduction.pipe(Layer.provideMerge(layerV
 // Fork: the server browser reads threads and fills vault credentials, and issue links read
 // threads, so both sit on the runtime as in the server.
 const layerForkServices = Layer.mergeAll(
-  ServerBrowser.layer.pipe(Layer.provide(CredentialVault.layer)),
+  ServerBrowser.layer.pipe(
+    Layer.provide(Layer.merge(CredentialVault.layer, PreviewHandlers.layerChallengeSolver)),
+  ),
   IssueLinks.layerLive,
 ).pipe(Layer.provideMerge(layerRuntime));
 

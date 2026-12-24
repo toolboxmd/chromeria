@@ -4582,11 +4582,12 @@ sources and reasons.
 ```json
 {
   "id": "site-hold",
-  "purpose": "Stop agent actions on a site in one browser profile after an anti-bot check or block, show the tab to the user, and resume after a human passes it.",
+  "purpose": "Stop agent actions on a site in one browser profile after an anti-bot check or block (a Cloudflare challenge only once it outlasts a wait and three captcha-solver attempts), show the tab to the user, and resume after a human passes it.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/993",
     "https://github.com/toolboxmd/chromeria/issues/995",
-    "https://github.com/toolboxmd/chromeria/issues/1183"
+    "https://github.com/toolboxmd/chromeria/issues/1183",
+    "https://github.com/toolboxmd/chromeria/issues/1526"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/pull/1003",
@@ -4594,6 +4595,7 @@ sources and reasons.
   ],
   "newFiles": [
     "apps/mobile/src/features/browser/SiteHoldBanner.tsx",
+    "apps/server/src/preview/ChallengeSolver.ts",
     "apps/server/src/preview/SiteHold.test.ts",
     "apps/server/src/preview/SiteHold.ts",
     "apps/web/src/components/preview/SiteHoldBanner.tsx",
@@ -4606,10 +4608,15 @@ sources and reasons.
     "apps/mobile/src/features/browser/BrowserPreviewRouteScreen.tsx",
     "apps/mobile/src/features/threads/ThreadDetailScreen.tsx",
     "apps/server/src/mcp/WebResearchSession.integration.test.ts",
+    "apps/server/src/mcp/toolkits/preview/handlers.ts",
     "apps/server/src/preview/CredentialLogin.integration.test.ts",
     "apps/server/src/preview/Manager.ts",
+    "apps/server/src/preview/PageSubscriptions.integration.test.ts",
+    "apps/server/src/preview/ServerBrowser.fork.test.ts",
     "apps/server/src/preview/ServerBrowser.test.ts",
     "apps/server/src/preview/ServerBrowser.ts",
+    "apps/server/src/provider/AgentContextBudget.test.ts",
+    "apps/server/src/server.ts",
     "apps/server/src/webResearch/SessionRead.ts",
     "apps/web/src/components/ChatView.tsx",
     "packages/contracts/src/preview.ts",

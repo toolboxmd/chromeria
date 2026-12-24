@@ -361,6 +361,73 @@ describe("SiteHolds challenge settle", () => {
     }
   });
 
+  it("leaves a challenge that clears after 8 s to the page, whatever a caller's deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const holds = new SiteHolds();
+      const attempt = vi.fn(async () => "failed" as const);
+      const pending = holds.passChallenge("tab-a", "shop.test", attempt);
+      expect(holds.escalatePending("tab-a"), "a deadline does not end it").toBe(false);
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(holds.classifyingOn("tab-a"), "other agent actions still wait").toBe(true);
+      holds.noteCleanDocument("tab-a", "shop.test");
+      await expect(pending).resolves.toBe("clean");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(attempt).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds a challenge only once a third attempt left no clean document", async () => {
+    vi.useFakeTimers();
+    try {
+      const holds = new SiteHolds();
+      const outcomes: Array<() => Promise<"solved" | "failed">> = [
+        async () => Promise.reject(new Error("the solver broke")),
+        // A solve the page never confirms is a failed attempt.
+        async () => "solved",
+        async () => "failed",
+      ];
+      const attempt = vi.fn((count: number) => outcomes[count - 1]!());
+      const pending = holds.passChallenge("tab-a", "shop.test", attempt);
+      // The site challenges the tab again after the second attempt; the budget stays one.
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(attempt).toHaveBeenCalledTimes(2);
+      expect(holds.passChallenge("tab-a", "shop.test", attempt)).toBe(pending);
+      expect(holds.passingOn("tab-a")).toBe(true);
+      await vi.advanceTimersByTimeAsync(6_000);
+      await expect(pending).resolves.toBe("hold");
+      expect(attempt).toHaveBeenCalledTimes(3);
+      expect(holds.classifyingOn("tab-a")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops the running attempt once the page clears, and tries none where nobody may act", async () => {
+    vi.useFakeTimers();
+    try {
+      const holds = new SiteHolds();
+      let running: AbortSignal | undefined;
+      const cleared = holds.passChallenge("tab-a", "shop.test", (_count, signal) => {
+        running = signal;
+        return new Promise(() => {});
+      });
+      const refused = vi.fn(async () => "refused" as const);
+      const controlled = holds.passChallenge("tab-b", "shop.test", refused);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(running?.aborted).toBe(false);
+      holds.noteCleanDocument("tab-a", "shop.test");
+      expect(running?.aborted).toBe(true);
+      await expect(cleared).resolves.toBe("clean");
+      await expect(controlled).resolves.toBe("hold");
+      expect(refused).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("escalates immediately when a waiting operation hits its deadline", async () => {
     vi.useFakeTimers();
     try {

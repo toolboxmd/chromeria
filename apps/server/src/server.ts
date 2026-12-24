@@ -143,6 +143,7 @@ import * as McpServerIcons from "./mcp/McpServerIcons.ts";
 import * as McpSignInNotices from "./mcp/McpSignInNotices.ts";
 import * as McpGatewayHttp from "./mcp/McpGatewayHttp.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
+import * as PreviewHandlers from "./mcp/toolkits/preview/handlers.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import * as DeviceMirrorLifecycleReactor from "./device/DeviceMirrorLifecycleReactor.ts";
 import * as DeviceHubProxy from "./device/DeviceHubProxy.ts";
@@ -1214,6 +1215,7 @@ const layerMakeRoutes = Layer.mergeAll(
       ServerBrowser.layer.pipe(
         Layer.provide(Layer.merge(DesktopBrowserChannel.layer, PreviewAgentActivity.layer)),
         Layer.provide(CredentialVault.layer),
+        Layer.provide(PreviewHandlers.layerChallengeSolver),
       ),
     ),
     Layer.provide(PreviewBrowser.layer),

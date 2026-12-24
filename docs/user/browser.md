@@ -157,11 +157,15 @@ Chromeria waits briefly before asking you to step in. If the tab loads a new
 page on the same site without a check during that time, the agent can continue.
 DataDome sliders and blocks stop the agent immediately.
 
+When a page shows a Cloudflare check, Chromeria waits for it to clear, then lets
+the agent's captcha tool try up to three times. You are asked to step in only if
+all three fail, or if you take control of the tab first.
+
 If an anti-bot check remains or a site blocks the agent (DataDome,
 Cloudflare, Akamai, HUMAN or Imperva), agents stop acting on that site in that
 browser profile, and the tab opens for you with a banner. The thread's chat
 shows the same notice above the composer, with **Open tab** to reach the tab.
-Agents never solve checks. To pass one, choose **Take control**, complete the check, choose
+From then on only you can pass the check: choose **Take control**, complete the check, choose
 **Release control**, and tell the agent to continue. Releasing on a page that
 still shows the check keeps the hold, and so does releasing while another tab
 of that profile meets the check again: reload the page you passed the check

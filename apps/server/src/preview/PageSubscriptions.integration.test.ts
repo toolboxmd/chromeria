@@ -36,6 +36,7 @@ import * as Environment from "../environment/ServerEnvironment.ts";
 import * as Settings from "../serverSettings.ts";
 import * as Manager from "./Manager.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import { ChallengeSolver } from "./ChallengeSolver.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
 import * as PreviewBrowser from "./PreviewBrowser.ts";
 import * as Desktop from "./DesktopBrowserChannel.ts";
@@ -117,6 +118,7 @@ const fixture = () =>
       }),
       Layer.mock(Vault.CredentialVault)({ uris: () => Effect.succeed([]) }),
       Layer.mock(SecretRequests.SecretRequests)({}),
+      Layer.mock(ChallengeSolver)({}),
     ).pipe(Layer.provideMerge(Database.layerMemory));
     const native = ServerBrowser.layer.pipe(
       Layer.provideMerge(PreviewAgentActivity.layer),
