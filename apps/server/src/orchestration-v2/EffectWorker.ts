@@ -1,4 +1,5 @@
 import { CommandId, type RunId } from "@t3tools/contracts/baseSchemas";
+import { executionPurposeOf } from "@t3tools/contracts/executionPurpose";
 import { causeErrorTag, errorTag } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -36,6 +37,7 @@ import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationServic
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
+import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
 
@@ -79,7 +81,10 @@ const cannotSettleRun = (cause: Cause.Cause<unknown>) =>
     Option.exists(
       (error) =>
         isOrchestrationEffectExecutionError(error) &&
-        ProviderTurnStartService.isProviderTurnStartRunStateMissingError(error.cause),
+        (ProviderTurnStartService.isProviderTurnStartRunStateMissingError(error.cause) ||
+          // A last restart attempt whose Stop failed already settled its run before start.
+          (error.effectType === "provider-turn.restart" &&
+            !ProviderTurnStartService.isProviderTurnStartError(error.cause))),
     ),
   );
 
@@ -182,7 +187,17 @@ export const layerExecutor: Layer.Layer<
               Effect.tapError(() =>
                 willRetry
                   ? Effect.void
-                  : threads.recoverDelegatedTask(effect.threadId, { sourceRunId }),
+                  : threads
+                      .recordRestartCutDecline(
+                        effect.threadId,
+                        sourceRunId,
+                        RESTART_CUT_REASONS.EFFECT_FAILED,
+                      )
+                      .pipe(
+                        Effect.andThen(
+                          threads.recoverDelegatedTask(effect.threadId, { sourceRunId }),
+                        ),
+                      ),
               ),
               Effect.mapError(
                 (cause) =>
@@ -294,6 +309,9 @@ export const layerExecutor: Layer.Layer<
               .interrupt({
                 threadId: effect.threadId,
                 providerSessionId: request.providerSessionId,
+                ...(request.replacementProviderSessionId === undefined
+                  ? {}
+                  : { replacementProviderSessionId: request.replacementProviderSessionId }),
                 providerThreadId: request.providerThreadId,
                 providerTurnId: request.providerTurnId,
                 ...(request.subagent === undefined
@@ -324,6 +342,7 @@ export const layerExecutor: Layer.Layer<
                 Effect.catchIf(
                   (cause) =>
                     request.subagent === undefined &&
+                    request.replacementProviderSessionId === undefined &&
                     isNonRetryableProviderTurnControlFailure(
                       request.type,
                       Cause.pretty(Cause.fail(cause)),
@@ -427,6 +446,15 @@ export const layerExecutor: Layer.Layer<
                     // orchestrator checks its Stop marker instead of treating this as a new send.
                     yield* threads
                       .dispatch({
+                        purposeSource: {
+                          version: 1,
+                          scope: executionPurposeOf(run).scope,
+                          provenance: {
+                            type: "source_run",
+                            threadId: effect.threadId,
+                            runId: run.id,
+                          },
+                        },
                         type: "message.dispatch",
                         commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
                         threadId: effect.threadId,
@@ -491,50 +519,65 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
-          case "provider-turn.restart":
+          case "provider-turn.restart": {
+            const restartRequest = effect.request;
             return providerTurnControl
               .interruptAndAwaitTerminal({
                 threadId: effect.threadId,
-                providerSessionId: effect.request.providerSessionId,
-                providerThreadId: effect.request.providerThreadId,
-                providerTurnId: effect.request.providerTurnId,
-                interruptedAttemptId: effect.request.interruptedAttemptId,
-                ...(effect.request.sessionTransition?.type === "replace"
+                providerSessionId: restartRequest.providerSessionId,
+                providerThreadId: restartRequest.providerThreadId,
+                providerTurnId: restartRequest.providerTurnId,
+                interruptedAttemptId: restartRequest.interruptedAttemptId,
+                ...(restartRequest.interruption === undefined
+                  ? {}
+                  : { interruption: restartRequest.interruption }),
+                ...(restartRequest.sessionTransition?.type === "replace"
                   ? {
                       replacementProviderSessionId:
-                        effect.request.sessionTransition.replacementProviderSessionId,
+                        restartRequest.sessionTransition.replacementProviderSessionId,
                     }
                   : {}),
               })
               .pipe(
                 Effect.andThen(
-                  effect.request.sessionTransition?.type === "replace"
+                  restartRequest.sessionTransition?.type === "replace"
                     ? providerSessions.detach({
-                        providerSessionId: effect.request.providerSessionId,
+                        providerSessionId: restartRequest.providerSessionId,
                         threadId: effect.threadId,
                         detail: "Selection change requires a provider session restart.",
                       })
-                    : effect.request.sessionTransition?.type === "detach"
+                    : restartRequest.sessionTransition?.type === "detach"
                       ? providerSessions.detach({
-                          providerSessionId: effect.request.providerSessionId,
+                          providerSessionId: restartRequest.providerSessionId,
                           threadId: effect.threadId,
                           detail: "Provider thread handoff replaced this session binding.",
                         })
                       : Effect.void,
                 ),
+                Effect.tapError((cause) =>
+                  willRetry
+                    ? Effect.void
+                    : providerTurnStart.settleUnstartedRun({
+                        threadId: effect.threadId,
+                        runId: restartRequest.runId,
+                        cause,
+                        reason: { type: "stop-unconfirmed" },
+                      }),
+                ),
                 Effect.andThen(
                   // Failed interruption or detach must not report the old process stopped.
-                  startRun(effect, effect.request.runId, willRetry, options?.launchSlot),
+                  startRun(effect, restartRequest.runId, willRetry, options?.launchSlot),
                 ),
                 Effect.mapError(
                   (cause) =>
                     new OrchestrationEffectExecutionError({
                       effectId: effect.id,
-                      effectType: effect.request.type,
+                      effectType: restartRequest.type,
                       cause,
                     }),
                 ),
               );
+          }
           case "runtime-request.respond": {
             const requestId = effect.request.requestId;
             return runtimeRequests
@@ -754,6 +797,7 @@ export const layerExecutor: Layer.Layer<
                 threadId: effect.threadId,
                 commandId: effect.commandId,
                 reason: effect.request.reason,
+                forkRetirementStop: effect.request.forkRetirementStop,
               })
               .pipe(
                 Effect.mapError(
@@ -845,6 +889,12 @@ export interface OrchestrationEffectWorkerOptions {
   readonly maxAttempts?: number;
 }
 
+/** Fork: attempts before an effect fails; replay tests lower it to reach the last-attempt path. */
+export class EffectWorkerMaxAttempts extends Context.Reference<number>(
+  "t3/orchestration-v2/EffectWorker/EffectWorkerMaxAttempts",
+  { defaultValue: () => 5 },
+) {}
+
 export const layerWithOptions = (
   options: OrchestrationEffectWorkerOptions = {},
 ): Layer.Layer<
@@ -858,7 +908,7 @@ export const layerWithOptions = (
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       const executor = yield* OrchestrationEffectExecutorV2;
       const workerId = options.workerId ?? `orchestration-v2:${process.pid}`;
-      const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
+      const maxAttempts = Math.max(1, options.maxAttempts ?? (yield* EffectWorkerMaxAttempts));
       const wasCancelled = (effectId: string) =>
         outbox.get(effectId).pipe(
           Effect.map(
@@ -991,7 +1041,13 @@ export const layerWithOptions = (
               return true;
             }
             return false;
-          }).pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
+          }).pipe(
+            Effect.onError((cause) =>
+              requeueClaim(effect, cause).pipe(
+                Effect.ensuring(outbox.clearCancellation(effect.id)),
+              ),
+            ),
+          );
           if (cancelledBeforeExecution) return true;
 
           const slot =

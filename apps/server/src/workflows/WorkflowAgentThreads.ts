@@ -9,6 +9,7 @@ import {
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
+  delegatedTaskReportRuns,
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
 } from "@t3tools/provider-core/server/subagentProjection";
@@ -143,7 +144,10 @@ const make = Effect.gen(function* () {
     const current = yield* settings.getSettings.pipe(
       Effect.mapError(failed("Could not read settings")),
     );
-    return resolveProjectSettings(current, projectId, project.value).settings;
+    return {
+      settings: resolveProjectSettings(current, projectId, project.value).settings,
+      workspaceRoot: project.value.workspaceRoot,
+    };
   });
 
   const projectIdOf = Effect.fn("WorkflowAgentThreads.projectIdOf")(function* (project: string) {
@@ -204,7 +208,12 @@ const make = Effect.gen(function* () {
         });
       }
       const projectId = yield* projectIdOf(input.project);
-      const defaults = yield* projectDefaults(projectId);
+      const { settings: defaults, workspaceRoot: projectWorkspaceRoot } =
+        yield* projectDefaults(projectId);
+      const workspaceRoot =
+        input.launch?.workspace?.type === "existing_worktree"
+          ? input.launch.workspace.worktreePath
+          : projectWorkspaceRoot;
       const modelSelection: ModelSelection | undefined =
         input.model === undefined
           ? (resolveNewThreadModelSelection({
@@ -213,6 +222,7 @@ const make = Effect.gen(function* () {
               providers: yield* providers.getProviders,
               settings: defaults,
               projectId,
+              workspaceRoot,
               now: DateTime.toEpochMillis(yield* DateTime.now),
             }).selection ?? undefined)
           : {
@@ -336,19 +346,34 @@ const make = Effect.gen(function* () {
             ...(limited ? { usageLimited: true } : {}),
           };
         }
+        const readFailed = failed("Could not read the turn's reply");
+        // A step that completed silently reports from the earlier runs of its task.
+        const controls = yield* threads
+          .getThreadRecords(threadId, ["runs", "messages"], { messageRoles: ["user"] })
+          .pipe(Effect.mapError(readFailed));
+        const reportRuns = delegatedTaskReportRuns(controls, run);
+        const resultRuns = [run, ...reportRuns];
+        const resultRunIds = resultRuns.map((candidate) => candidate.id);
         const records = yield* threads
           .getThreadRecords(threadId, ["messages", "turnItems", "providerTurns"], {
             messageRoles: ["assistant"],
-            messageRunIds: [run.id],
-            turnItemRunId: run.id,
+            messageRunIds: resultRunIds,
+            turnItemRunIds: resultRunIds,
             turnItemTypes: SUBAGENT_RESULT_TURN_ITEM_TYPES,
-            providerTurnAttemptIds: run.activeAttemptId === null ? [] : [run.activeAttemptId],
+            providerTurnAttemptIds: resultRuns.flatMap((candidate) =>
+              candidate.activeAttemptId === null ? [] : [candidate.activeAttemptId],
+            ),
           })
-          .pipe(Effect.mapError(failed("Could not read the turn's reply")));
+          .pipe(Effect.mapError(readFailed));
         return {
           ending: "completed" as const,
           detail: "",
-          reply: subagentResultForRun(records, run).text,
+          reply: subagentResultForRun(
+            { ...records, runs: controls.runs },
+            run,
+            undefined,
+            reportRuns,
+          ).text,
           ...(run.output === undefined ? {} : { output: run.output.value }),
         };
       }

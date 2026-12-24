@@ -24,7 +24,11 @@ import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { Sheet } from "../../components/ui/Sheet";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListSection } from "../../components/ui/ListSection";
-import { collectMobileAssistantTextSelectors } from "../../lib/assistantCitationSelection";
+import {
+  collectMobileAssistantTextSelectors,
+  citationSegments,
+  citationText,
+} from "../../lib/assistantCitationSelection";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import {
@@ -47,6 +51,7 @@ import type {
 import type {
   OrchestrationMessageContext,
   ReviewCommentContextRecord,
+  ChildRequestNoticeAttribution,
 } from "@t3tools/contracts/composerContext";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
@@ -91,6 +96,8 @@ import { LinkRequestCard } from "./LinkRequestCard";
 import { FeedbackRequestCard } from "./FeedbackRequestCard";
 import { HandoffRequestCard } from "./HandoffRequestCard";
 import { SecretRequestCard } from "./SecretRequestCard";
+import { InboundMailCard } from "../mail/InboundMailCard";
+import { OutboundMailCard } from "../mail/OutboundMailCard";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import {
@@ -158,6 +165,7 @@ import {
   splitCodexArtifactTemplateMarkdown,
 } from "@t3tools/shared/codexMarkdownDirectives";
 import { CHAT_LIST_ANCHOR_OFFSET, resolveChatListAnchoredEndSpace } from "@t3tools/shared/chatList";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import { imageMimeType } from "@t3tools/shared/image";
 import { videoMimeType } from "@t3tools/shared/video";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
@@ -184,6 +192,8 @@ import {
   type ReactNode,
   type RefObject,
   type SetStateAction,
+  Fragment,
+  use,
 } from "react";
 import {
   Image,
@@ -202,7 +212,7 @@ import {
   type ViewInstance,
 } from "react-native";
 import { Image as ExpoImage } from "expo-image";
-import { useResolveClassNames } from "uniwind";
+import { useResolveClassNames, ScopedVariables } from "uniwind";
 import { useReduceMotionEnabled } from "../../lib/appState";
 import { useFilePreviewGallery, FilePreviewGallery } from "../../components/ui/FilePreviewGallery";
 import { assetImageSource } from "../../lib/assetImageSource";
@@ -226,7 +236,11 @@ import { MARKDOWN_IMAGE_MAX_WIDTH, resolveMarkdownImageDisplaySize } from "./mar
 import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
 import { inlineFilePreviewKind, isPdfFile } from "../../lib/filePreview";
 import { ThreadInlineFilePreview } from "./ThreadInlineFilePreview";
-import { flattenThemeColor, themeColorWithContrast } from "../../lib/mobileTheme";
+import {
+  flattenThemeColor,
+  themeColorWithContrast,
+  themeColorWithAlpha,
+} from "../../lib/mobileTheme";
 import { PresentationSource } from "../../components/ui/NativePresentation";
 import { NativeScrollViewMarker } from "../../native/NativeScrollViewMarker";
 import Animated, { FadeIn, FadeInDown, type SharedValue } from "react-native-reanimated";
@@ -238,6 +252,7 @@ import {
 } from "../../lib/clipboardWriteObserver";
 import { useDeadlinePassed } from "../../lib/clock";
 import { copyTextWithHaptic, tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { CopyConfirmationContext } from "../../lib/copyConfirmation";
 import { downloadAndShareAttachment } from "../../lib/attachmentDownload";
 import type { AttachPreviewFile } from "../../lib/mediaActionsSource";
 import { splitMarkdownDetails } from "../../lib/markdownDetails";
@@ -252,7 +267,6 @@ import {
   type NativeMarkdownTextStyle,
   type SelectableMarkdownSkill,
 } from "../../native/SelectableMarkdownText";
-
 import { AppText as Text } from "../../components/ui/AppText";
 import { Toast } from "../../components/ui/Toast";
 import { VideoPreviewModal, type VideoPreviewSource } from "../../components/ui/VideoPreviewModal";
@@ -267,6 +281,7 @@ import {
   type MediaVideoPreviewSource,
 } from "../../lib/videoPreviewSource";
 import { CopyTextButton } from "./CopyTextButton";
+import { MessageCopyMenuButton } from "./MessageCopyMenuButton";
 import { Menu } from "../../components/ui/Menu";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 import { useBarInset, useContentTopInset } from "../../components/ui/useBarInset";
@@ -287,6 +302,7 @@ import {
   type LayoutVariant,
 } from "../../lib/layout";
 import { resolveNativeMarkdownTypography } from "../../lib/appearancePreferences";
+import { promachosReplyCodeFence } from "../../lib/promachosCodeFence";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { resolveHighlightLanguage } from "../../lib/highlightLanguage";
 import { highlightCode, withTokenStarts } from "../../lib/highlights";
@@ -317,6 +333,7 @@ import {
   type WorkRowCopyRequest,
   messageFoldRunId,
   threadFeedEntryMatchesSource,
+  foldKeepWarmPings,
 } from "@t3tools/client-runtime/work-log/thread-feed";
 import {
   expandRunFold,
@@ -437,6 +454,7 @@ import { setReviewSelectedSectionIdForThread } from "../review/reviewState";
 import { mediaLibraryKind } from "../../lib/saveToMediaLibrary";
 import { useFileChipShare } from "./useFileChipShare";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
+import { useChildRequestNotice } from "./useChildRequestNotice";
 import { useOpenThreadLink } from "./useOpenThreadLink";
 import {
   MarkdownImageAvailableWidthContext,
@@ -454,7 +472,39 @@ import {
   THREAD_FEED_MAINTAIN_SCROLL_AT_END_THRESHOLD,
 } from "./threadFeedEndFollow";
 import { useMessageTimeFormatter } from "./useMessageTimeFormatter";
+import { useScrollViewInputFocus } from "./useScrollViewInputFocus";
 import { perfProbe, type PerfProbe } from "../development/perf-probe-hooks";
+import {
+  feedRowClassName,
+  PROMACHOS_ROW_GAP,
+  PromachosBubbles,
+  PromachosFeedRow,
+} from "../promachos/PromachosBubbles";
+import { PromachosChatContext } from "../promachos/PromachosChatContext";
+import { PromachosReplyContext } from "../promachos/PromachosReplyContext";
+import { threadMessageJumpLanding } from "@t3tools/client-runtime/thread-message-jump";
+import { locatePromachosReplyQuote, promachosReplyCitation } from "../promachos/promachosReply";
+import {
+  PromachosTimestampReveal,
+  PromachosTimestampRow,
+} from "../promachos/PromachosTimestampReveal";
+import {
+  PROMACHOS_NOTICE_ROW_PREFIX,
+  PROMACHOS_STATUS_ROW_ID,
+  PROMACHOS_TIME_ROW_PREFIX,
+  PROMACHOS_TYPING_ROW_ID,
+  PROMACHOS_VOICE_RECEIPT_ROW_PREFIX,
+  getPromachosVoiceCallReceipt,
+  promachosFeedRows,
+  promachosRunIds,
+  promachosWorkGroupIds,
+} from "../promachos/promachosFeed";
+import { PromachosVoiceReceiptRow } from "../promachos/voice/PromachosVoiceReceiptRow";
+import {
+  PromachosLine,
+  PromachosNoticeLine,
+  PromachosStatusLine,
+} from "../promachos/PromachosStatusLine";
 
 // iOS interactive dismissal starts only once the finger reaches the keyboard, below the floating
 // composer, so a drag toward older messages dismisses it explicitly.
@@ -538,6 +588,8 @@ export interface ThreadFeedProps {
   readonly onJumpedToMessage?: () => void;
   /** Open at the last user message instead of the end. */
   readonly openAtLastUserMessage?: boolean;
+  /** Fork: the message is loaded but the feed shows no row for it (toolboxmd/chromeria#1206). */
+  readonly onMissedJump?: () => void;
   readonly contentInsetEndAdjustment: SharedValue<number>;
   readonly keyboardOffset: number;
   readonly sendingWithKeyboard?: boolean;
@@ -1324,11 +1376,20 @@ function MessageAttachmentList(props: {
   );
 }
 
-function MessageAttachmentUnknown(props: { readonly name: string }) {
+function MessageAttachmentUnknown(props: { readonly name: string; readonly inBubble?: boolean }) {
+  // Only a Promachos user's bubble is dark gray in light appearance; others keep the screen ink.
+  const onDarkBubble = use(PromachosChatContext) && props.inBubble === true;
   return (
     <View className="flex-row items-center gap-2 py-1">
       <PierreEntryIcon path={props.name} kind="file" size={16} />
-      <Text className="min-w-0 flex-1 text-sm text-foreground" numberOfLines={1}>
+      <Text
+        className={
+          onDarkBubble
+            ? "min-w-0 flex-1 text-sm text-user-bubble-foreground"
+            : "min-w-0 flex-1 text-sm text-foreground"
+        }
+        numberOfLines={1}
+      >
         {props.name}
       </Text>
     </View>
@@ -1508,10 +1569,13 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
   readonly readAloudId?: string | undefined;
   /** The reply is finished, so a selection in it can be read from. */
   readonly readAloudReadable?: boolean;
+  /** Fork: an assistant reply, which a Promachos chat shows as bubbles (toolboxmd/chromeria#898). */
+  readonly promachosReply?: boolean;
 }) {
   const m = useMessages();
   const gt = useGT();
   const locale = useFormattingLocale();
+  const promachosBubbles = use(PromachosChatContext) && props.promachosReply === true;
   const liveMarkdown = useLiveThreadLinkLabels(
     props.markdown,
     props.environmentId,
@@ -1536,6 +1600,26 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
       ...selector,
     });
   };
+  // Fork: a right swipe on a Promachos bubble replies to it (toolboxmd/chromeria#1206).
+  const replyTo = use(PromachosReplyContext);
+  const { citationSource } = props;
+  const replyToBubble =
+    replyTo && citationSource
+      ? (markdown: string, markdownBefore: string, path: string) => {
+          const citation = promachosReplyCitation(
+            { environmentId: props.environmentId, ...citationSource },
+            citationText(markdown),
+            (quote) =>
+              locatePromachosReplyQuote(
+                citationSegments(liveMarkdown, undefined, undefined, m),
+                path,
+                quote,
+                citationText(markdownBefore),
+              ),
+          );
+          if (citation) replyTo(citation);
+        }
+      : undefined;
   const models = useModelMentions(props.environmentId, props.markdown);
   const threadIcons = useThreadChipIcons(props.environmentId, liveMarkdown);
   const withGallery = useFilePreviewGallery();
@@ -1596,6 +1680,8 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
               }
             : undefined
         }
+        promachosBubbles={promachosBubbles}
+        onReplyToBubble={replyToBubble}
       />
       {quoteChoices.length > 0 && props.onCiteAssistantText ? (
         <Sheet title={gt`Choose quote source`} onClose={() => setQuoteSelection(null)}>
@@ -1639,6 +1725,10 @@ function AssistantMarkdownBlocks(props: {
   readonly readAloud?:
     | { readonly id: string; readonly markdown: string; readonly readable: boolean }
     | undefined;
+  readonly promachosBubbles?: boolean;
+  readonly onReplyToBubble?:
+    | ((markdown: string, markdownBefore: string, path: string) => void)
+    | undefined;
 }) {
   const m = useMessages();
   const { blocks, definitions } = useMemo(() => {
@@ -1649,12 +1739,16 @@ function AssistantMarkdownBlocks(props: {
     );
     const [first] = blocks;
     // A reply rendered as one document resolves its own references; skip the extra parse.
-    const whole = blocks.length === 1 && first?.kind === "markdown" && first.segments.length === 1;
+    const whole =
+      blocks.length === 1 &&
+      first?.kind === "markdown" &&
+      first.segments.length === 1 &&
+      !props.promachosBubbles;
     return {
       blocks,
       definitions: props.definitions ?? (whole ? [] : markdownReferenceDefinitions(props.markdown)),
     };
-  }, [m, props.markdown, props.definitions]);
+  }, [m, props.markdown, props.definitions, props.promachosBubbles]);
   return blocks.map((block, blockIndex) => {
     if (block.kind === "details") {
       return (
@@ -1684,29 +1778,42 @@ function AssistantMarkdownBlocks(props: {
         );
       }
       if (segment.markdown.trim().length === 0) return null;
-      const markdownProps = {
-        markdown: renderCodexInlineDirectivesAsMarkdown(
-          withReferenceDefinitions(segment.markdown, definitions),
-        ),
-        skills: props.skills,
-        models: props.models,
-        textStyle: props.markdownStyles.nativeTextStyle,
-        onCopyThought: props.onCopyThought,
-        onCiteText: props.onCiteText
-          ? (text: string) =>
-              props.onCiteText?.(text, `${props.citationPath ?? ""}${blockIndex}:${segmentIndex}`)
-          : undefined,
-        ...props.linkHandlers,
-        renderImage: props.renderImage,
+      const displayed = (markdown: string) =>
+        renderCodexInlineDirectivesAsMarkdown(withReferenceDefinitions(markdown, definitions));
+      const path = `${props.citationPath ?? ""}${blockIndex}:${segmentIndex}`;
+      const renderText = (markdown: string, key?: string) => {
+        const markdownProps = {
+          markdown: displayed(markdown),
+          skills: props.skills,
+          models: props.models,
+          textStyle: props.markdownStyles.nativeTextStyle,
+          onCopyThought: props.onCopyThought,
+          onCiteText: props.onCiteText
+            ? (text: string) => props.onCiteText?.(text, path)
+            : undefined,
+          ...props.linkHandlers,
+          renderImage: props.renderImage,
+        };
+        return props.readAloud ? (
+          <ReadAloudMarkdownText key={key} {...markdownProps} readAloud={props.readAloud} />
+        ) : (
+          <SelectableMarkdownText key={key} {...markdownProps} />
+        );
       };
-      return props.readAloud ? (
-        <ReadAloudMarkdownText
+      return props.promachosBubbles ? (
+        <PromachosBubbles
           key={`markdown:${offset}`}
-          {...markdownProps}
-          readAloud={props.readAloud}
+          markdown={segment.markdown}
+          renderText={renderText}
+          onReply={
+            props.onReplyToBubble
+              ? (markdown, markdownBefore) =>
+                  props.onReplyToBubble?.(displayed(markdown), displayed(markdownBefore), path)
+              : undefined
+          }
         />
       ) : (
-        <SelectableMarkdownText key={`markdown:${offset}`} {...markdownProps} />
+        renderText(segment.markdown, `markdown:${offset}`)
       );
     });
   });
@@ -1747,8 +1854,8 @@ function MarkdownDetailsFold(props: {
   );
 }
 
-function useMarkdownStyles(): MarkdownStyleSets {
-  const { appearance, fontFamilies, monoFontFamily } = useAppearancePreferences();
+function useMarkdownStyles(promachos = false): MarkdownStyleSets {
+  const { appearance, themeAppearance, fontFamilies, monoFontFamily } = useAppearancePreferences();
   const nativeMarkdownTypography = resolveNativeMarkdownTypography(appearance.baseFontSize);
   const theme = useUniwindTheme();
   const markdownBodyColor = theme["--color-md-body"];
@@ -1764,10 +1871,17 @@ function useMarkdownStyles(): MarkdownStyleSets {
     theme["--color-border"],
     theme["--color-user-bubble"],
   );
-  const markdownUserBodyColor = theme["--color-user-bubble-foreground"];
+  const userBubble = promachos ? theme["--color-promachos-outbound"] : theme["--color-user-bubble"];
+  const markdownUserBodyColor = promachos
+    ? theme["--color-promachos-outbound-foreground"]
+    : theme["--color-user-bubble-foreground"];
   const markdownUserCodeBg = theme["--color-md-user-code-bg"];
-  const markdownUserCodeText = theme["--color-md-user-code-text"];
-  const markdownUserInlineCodeText = theme["--color-user-bubble-foreground-muted"];
+  const markdownUserCodeText = promachos
+    ? theme["--color-promachos-outbound-foreground"]
+    : theme["--color-md-user-code-text"];
+  const markdownUserInlineCodeText = promachos
+    ? theme["--color-promachos-outbound-foreground"]
+    : theme["--color-user-bubble-foreground-muted"];
   const markdownUserFenceBg = theme["--color-md-user-fence-bg"];
   const regularFontFamily = fontFamilies.regular;
   const boldFontFamily = fontFamilies.bold;
@@ -1778,11 +1892,16 @@ function useMarkdownStyles(): MarkdownStyleSets {
         color: markdownUserBodyColor,
         strongColor: markdownUserBodyColor,
         mutedColor: markdownUserBodyColor,
-        linkColor: themeColorWithContrast(markdownLinkColor, theme["--color-user-bubble"]),
+        linkColor: promachos
+          ? markdownUserBodyColor
+          : themeColorWithContrast(markdownLinkColor, userBubble),
         inlineCodeColor: markdownUserInlineCodeText,
         codeColor: markdownUserCodeText,
         codeBackgroundColor: markdownUserCodeBg,
-        codeBlockBackgroundColor: markdownUserFenceBg,
+        // Opaque on a Promachos bubble, so a saved diagram keeps its dark backing.
+        codeBlockBackgroundColor: promachos
+          ? theme["--color-promachos-outbound-fence"]
+          : markdownUserFenceBg,
         fileTextColor: markdownUserBodyColor,
         quoteMarkerColor: markdownUserBodyColor,
         dividerColor: markdownUserBodyColor,
@@ -1794,6 +1913,16 @@ function useMarkdownStyles(): MarkdownStyleSets {
         headingFontFamily: boldFontFamily,
         boldFontFamily,
         monoFontFamily,
+        // Fork: a Promachos user's bubble is dark gray in both appearances.
+        ...(promachos
+          ? {
+              bubble: {
+                background: userBubble,
+                foreground: markdownUserBodyColor,
+                codeScheme: "dark" as const,
+              },
+            }
+          : {}),
       },
     },
     assistant: {
@@ -1805,7 +1934,9 @@ function useMarkdownStyles(): MarkdownStyleSets {
         inlineCodeColor: markdownInlineCodeText,
         codeColor: markdownCodeText,
         codeBackgroundColor: markdownCodeBg,
-        codeBlockBackgroundColor: markdownCodeBg,
+        codeBlockBackgroundColor: promachos
+          ? promachosReplyCodeFence(theme, themeAppearance)
+          : markdownCodeBg,
         fileTextColor: markdownCodeText,
         quoteMarkerColor: markdownBlockquoteBorder,
         dividerColor: markdownHrColor,
@@ -1831,6 +1962,8 @@ function AgentMessageFoldHeader(props: {
   readonly senderThreadId?: ThreadId;
   /** A linked environment's sender title, for when this client cannot reach it. */
   readonly senderTitle?: string;
+  /** Fork: a descendant's relayed request, named by its child thread (toolboxmd/chromeria#906). */
+  readonly childRequest?: ChildRequestNoticeAttribution;
   readonly summary: string;
   readonly expanded: boolean;
   readonly onToggle: () => void;
@@ -1840,38 +1973,35 @@ function AgentMessageFoldHeader(props: {
     props.senderThreadId ? scopeThreadRef(props.environmentId, props.senderThreadId) : null,
     selectShellTitle,
   );
+  const childNotice = useChildRequestNotice(props.environmentId, props.childRequest);
+  const openLinkedThread = useOpenLinkedThread();
   const gt = useGT();
-  const label = senderShellTitle || props.senderTitle?.trim() || gt`Agent`;
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={gt`${{ label }}: ${{ summary: props.summary }}`}
-      accessibilityHint={
-        props.expanded ? gt`Double tap to hide the message.` : gt`Double tap to show the message.`
-      }
-      accessibilityState={{ expanded: props.expanded }}
-      hitSlop={4}
-      className="min-h-10 flex-row items-center gap-1.5 px-3.5 py-2"
-      onPress={() => {
-        void Haptics.selectionAsync();
-        props.onToggle();
-      }}
-    >
-      <SymbolView
-        name="bubble.left.and.bubble.right"
-        size={14}
-        weight="medium"
-        tintColorClassName="accent-user-bubble-foreground-muted"
-        type="monochrome"
-      />
-      <Text
-        numberOfLines={1}
-        className="max-w-[50%] shrink-0 font-t3-medium text-sm text-user-bubble-foreground-muted"
-      >
-        {label}
-      </Text>
+  const label =
+    senderShellTitle ||
+    props.senderTitle?.trim() ||
+    childNotice?.title ||
+    (childNotice === null ? gt`Agent` : gt`Child thread`);
+  const summary = childNotice?.summary ?? props.summary;
+  const toggle = () => {
+    void Haptics.selectionAsync();
+    props.onToggle();
+  };
+  const hint = props.expanded
+    ? gt`Double tap to hide the message.`
+    : gt`Double tap to show the message.`;
+  const symbol = (
+    <SymbolView
+      name={childNotice?.symbol ?? "bubble.left.and.bubble.right"}
+      size={14}
+      weight="medium"
+      tintColorClassName="accent-user-bubble-foreground-muted"
+      type="monochrome"
+    />
+  );
+  const summaryAndChevron = (
+    <>
       <Text numberOfLines={1} className="min-w-0 shrink text-sm text-user-bubble-foreground">
-        {props.summary}
+        {summary}
       </Text>
       <ThreadDisclosureChevron
         expanded={props.expanded}
@@ -1879,6 +2009,64 @@ function AgentMessageFoldHeader(props: {
         size={11}
         tintColor={props.iconSubtleColor}
       />
+    </>
+  );
+  if (childNotice !== null) {
+    // Sibling controls, so assistive technology reaches the link and the disclosure separately.
+    return (
+      <View className="min-h-10 flex-row items-center gap-1.5 px-3.5 py-2">
+        {symbol}
+        <Pressable
+          accessibilityRole="link"
+          accessibilityLabel={gt`Open ${{ title: label }}`}
+          hitSlop={6}
+          className="max-w-[50%] shrink-0"
+          onPress={() =>
+            openLinkedThread({
+              environmentId: String(childNotice.childRef.environmentId),
+              threadId: String(childNotice.childRef.threadId),
+            })
+          }
+        >
+          <Text
+            numberOfLines={1}
+            className="font-t3-medium text-sm text-user-bubble-foreground-muted underline"
+          >
+            {label}
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={summary}
+          accessibilityHint={hint}
+          accessibilityState={{ expanded: props.expanded }}
+          hitSlop={4}
+          className="min-w-0 flex-1 flex-row items-center gap-1.5"
+          onPress={toggle}
+        >
+          {summaryAndChevron}
+        </Pressable>
+      </View>
+    );
+  }
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={gt`${{ label }}: ${{ summary }}`}
+      accessibilityHint={hint}
+      accessibilityState={{ expanded: props.expanded }}
+      hitSlop={4}
+      className="min-h-10 flex-row items-center gap-1.5 px-3.5 py-2"
+      onPress={toggle}
+    >
+      {symbol}
+      <Text
+        numberOfLines={1}
+        className="max-w-[50%] shrink-0 font-t3-medium text-sm text-user-bubble-foreground-muted"
+      >
+        {label}
+      </Text>
+      {summaryAndChevron}
     </Pressable>
   );
 }
@@ -1955,7 +2143,7 @@ function ThreadAutomationMessageRow(props: {
   const summary = taskTitle ?? props.text.trim().split(/\r?\n/, 1)[0] ?? "";
 
   return (
-    <View className="mb-2 items-end">
+    <View className={feedRowClassName(use(PromachosChatContext), "mb-2", "items-end")}>
       <View
         className="min-w-0 rounded-[20px]"
         style={{
@@ -2203,8 +2391,12 @@ type AssistantMessageRowProps = {
   readonly threadId: ThreadId;
   readonly workspaceRoot: string | null | undefined;
   readonly threadTitle: string;
+  /** Fork: a Promachos chat hides marker-only replies and drops the reply spacing (toolboxmd/chromeria#898). */
+  readonly promachos: boolean;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly showAssistantMeta: boolean;
+  /** Fork: a settled Promachos reply offers Copy under its bubble on iOS (toolboxmd/chromeria#1446). */
+  readonly showPromachosCopy: boolean;
   readonly failedRun: boolean;
   readonly markdownContentWidth: number;
   readonly markdownStyles: MarkdownStyleSet;
@@ -2238,9 +2430,22 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
   const renderedText = liveText ?? message.text;
   // Only an agent's reply holds a Codex question block; plans and reasoning stay as written.
   const shownMarkdown = useMemo(() => blankCodexQuestionFences(renderedText), [renderedText]);
-  if (renderedText.trim().length === 0 && attachments.length === 0) {
+  const textOmitted =
+    message.projectedItem?.item.type === "assistant_message" &&
+    message.projectedItem.item.textOmitted === true;
+  const assistantPresented = presentAssistantReply(shownMarkdown, {
+    streaming: message.streaming,
+    noReply:
+      message.projectedItem?.item.type === "assistant_message" &&
+      message.projectedItem.item.noReply === true,
+    hasAttachments: attachments.length > 0,
+    textOmitted,
+  });
+  if (assistantPresented.kind === "hidden") {
     return null;
   }
+  const isNoReplyNote = assistantPresented.kind === "noReplyNote";
+  const assistantText = assistantPresented.kind === "text" ? assistantPresented.text : "";
 
   // Android does not reposition children after maxWidth clamps bubbles; definite width prevents wide-block overlap.
   const hasWideBlock = hasWideMarkdownBlock(renderedText, WIDE_MARKDOWN_BLOCK_OPTIONS);
@@ -2249,21 +2454,24 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
   const content = (
     <Animated.View
       className={cn(
-        showAssistantMeta && !failedRun ? "mb-5 px-1" : "mb-1 px-1",
-        hasWideBlock && "w-full",
+        props.promachos ? "px-1" : showAssistantMeta && !failedRun ? "mb-5 px-1" : "mb-1 px-1",
+        hasWideBlock && !isNoReplyNote && "w-full",
       )}
       {...(enterAnimated ? { entering: FadeIn.duration(220) } : {})}
     >
-      {renderedText.trim().length > 0 ? (
+      {isNoReplyNote ? (
+        <Text className="text-sm italic text-foreground-tertiary">{m(msg("No reply"))}</Text>
+      ) : assistantText.trim().length > 0 ? (
         <MarkdownImageAvailableWidthContext value={props.markdownContentWidth}>
           <AssistantMarkdownContent
-            markdown={shownMarkdown}
+            markdown={assistantText}
             environmentId={props.environmentId}
             citationSource={{ threadId: props.threadId, messageId: message.id }}
             onCiteAssistantText={props.onCiteAssistantText}
             markdownStyles={props.markdownStyles}
             linkHandlers={props.markdownLinkHandlers}
             reply={message.projectedItem}
+            promachosReply
             onUseArtifactTemplate={props.onUseArtifactTemplate}
             renderImage={props.renderMarkdownImage}
             skills={props.skills}
@@ -2278,22 +2486,36 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
         onPressPreview={props.onPressPreview}
         onPlaybackStart={props.onPlaybackStart}
       />
-      {showAssistantMeta ? (
+      {props.showPromachosCopy && !isNoReplyNote && assistantText.trim().length > 0 ? (
         <View className="mt-1 flex-row items-center gap-1">
-          <CopyTextButton
-            accessibilityLabel={m(msg("Copy message"))}
-            text={renderedText}
+          <MessageCopyMenuButton
+            text={assistantText}
             onBeforeCopy={props.onCancelPendingWorkRowCopy}
             tintColor={iconSubtleColor}
             buttonSize={props.replyActionSize.button}
             iconSize={props.replyActionSize.icon}
           />
-          <AssistantShareButton
-            text={renderedText}
-            iconColor={iconSubtleColor}
-            buttonSize={props.replyActionSize.button}
-            iconSize={props.replyActionSize.icon}
-          />
+        </View>
+      ) : null}
+      {showAssistantMeta ? (
+        <View className="mt-1 flex-row items-center gap-1">
+          {!isNoReplyNote && assistantText.trim().length > 0 ? (
+            <>
+              <MessageCopyMenuButton
+                text={assistantText}
+                onBeforeCopy={props.onCancelPendingWorkRowCopy}
+                tintColor={iconSubtleColor}
+                buttonSize={props.replyActionSize.button}
+                iconSize={props.replyActionSize.icon}
+              />
+              <AssistantShareButton
+                text={assistantText}
+                iconColor={iconSubtleColor}
+                buttonSize={props.replyActionSize.button}
+                iconSize={props.replyActionSize.icon}
+              />
+            </>
+          ) : null}
           {message.projectedItem ? (
             <AssistantForkButton
               environmentId={props.environmentId}
@@ -2304,13 +2526,15 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
               sourceTitle={props.threadTitle}
             />
           ) : null}
-          <ReadAloudButton
-            id={readAloudId}
-            text={renderedText}
-            buttonSize={props.replyActionSize.button}
-            iconSize={props.replyActionSize.icon}
-            windowsDrivePaths={props.markdownLinkHandlers.windowsDrivePaths}
-          />
+          {!isNoReplyNote && assistantText.trim().length > 0 ? (
+            <ReadAloudButton
+              id={readAloudId}
+              text={assistantText}
+              buttonSize={props.replyActionSize.button}
+              iconSize={props.replyActionSize.icon}
+              windowsDrivePaths={props.markdownLinkHandlers.windowsDrivePaths}
+            />
+          ) : null}
           <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
             {props.formatMessageTime(message.updatedAt)}
           </Text>
@@ -2334,7 +2558,31 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
   return <FilePreviewGallery value={gallery}>{content}</FilePreviewGallery>;
 });
 
-function renderFeedEntry(
+/** Fork: a Promachos chat's message rows slide aside to show their time (toolboxmd/chromeria#1205). */
+function renderFeedEntry(...[info, props]: Parameters<typeof renderFeedEntryRow>) {
+  const row = renderFeedEntryRow(info, props);
+  const entry = info.item;
+  // Every row drawn as a bubble; the dividers stored as messages stay where they are. The mode is
+  // left out on purpose: a row's wrapper must not change when the chat turns out to be his.
+  const sentAt =
+    row === null
+      ? null
+      : entry.type === "sent-message" || entry.type === "guest-pending"
+        ? entry.createdAt
+        : entry.type === "message" &&
+            !isCompactionCommandFeedEntry(entry) &&
+            !isThreadMoveMessage(entry.message) &&
+            props.workflowOpening?.messageId !== entry.message.id
+          ? entry.message.createdAt
+          : null;
+  return (
+    <PromachosTimestampRow sentAt={sentAt} formatMessageTime={props.formatMessageTime}>
+      {row}
+    </PromachosTimestampRow>
+  );
+}
+
+function renderFeedEntryRow(
   info: { item: GroupedThreadFeedRow; index: number },
   props: Pick<
     ThreadFeedProps,
@@ -2351,12 +2599,14 @@ function renderFeedEntry(
     | "workspaceRoot"
     | "worktreeSetup"
   > & {
+    /** Fork: a Promachos chat, whose replies carry no action row (toolboxmd/chromeria#898). */
+    readonly promachos: boolean;
     /** The fold row of the turn the worktree setup handed off to. */
     readonly setupFoldRowId: string | null;
     readonly setupDetailsOpen: boolean;
     readonly onOpenSetupDetails: () => void;
     readonly pendingFoldMessageId: string | null;
-    readonly formatMessageTime: (input: string) => string;
+    readonly formatMessageTime: (input: string, nowMs?: number) => string;
     readonly copiedRowId: string | null;
     readonly expandedWorkRows: Record<string, boolean>;
     readonly workRowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
@@ -2419,7 +2669,13 @@ function renderFeedEntry(
 
   if (entry.type === "pending-fold") {
     return (
-      <View className="mb-1 flex-row items-center border-b border-border-subtle px-2">
+      <View
+        className={feedRowClassName(
+          props.promachos,
+          "mb-1",
+          "flex-row items-center border-b border-border-subtle px-2",
+        )}
+      >
         <View
           className="min-h-11 min-w-0 flex-1 flex-row items-center"
           style={{
@@ -2498,6 +2754,50 @@ function renderFeedEntry(
     );
   }
 
+  if (entry.type === "thinking" && entry.id.startsWith(PROMACHOS_TIME_ROW_PREFIX)) {
+    return <PromachosLine kind="time" at={entry.createdAt} />;
+  }
+
+  if (entry.type === "keep-warm") {
+    return <PromachosLine kind="notice" label={entry.label} />;
+  }
+
+  if (entry.type === "thinking" && entry.id.startsWith(PROMACHOS_VOICE_RECEIPT_ROW_PREFIX)) {
+    const receipt = getPromachosVoiceCallReceipt(entry);
+    if (receipt !== undefined) {
+      return (
+        <PromachosVoiceReceiptRow
+          receipt={receipt}
+          environmentId={props.environmentId}
+          threadId={props.threadId}
+        />
+      );
+    }
+  }
+
+  if (entry.type === "thinking" && entry.id.startsWith(PROMACHOS_NOTICE_ROW_PREFIX)) {
+    return (
+      <PromachosNoticeLine
+        notice={entry.promachosNotice ?? { label: entry.label ?? "", tone: "neutral" }}
+        environmentId={props.environmentId}
+        threadId={props.threadId}
+      />
+    );
+  }
+
+  if (
+    entry.type === "thinking" &&
+    (entry.id === PROMACHOS_STATUS_ROW_ID || entry.id === PROMACHOS_TYPING_ROW_ID)
+  ) {
+    return (
+      <PromachosStatusLine
+        label={entry.label}
+        iconSubtleColor={iconSubtleColor}
+        typing={entry.id === PROMACHOS_TYPING_ROW_ID}
+      />
+    );
+  }
+
   if (entry.type === "thinking") {
     return (
       <ThreadThinkingRow
@@ -2535,24 +2835,25 @@ function renderFeedEntry(
 
   if (entry.type === "sent-message") {
     return (
-      <View className="mb-1 px-1">
+      <View className={props.promachos ? "px-1" : "mb-1 px-1"}>
         <MarkdownImageAvailableWidthContext value={props.markdownContentWidth}>
           <AssistantMarkdownContent
             markdown={entry.text}
             environmentId={props.environmentId}
-            citationSource={{ threadId: props.threadId, messageId: MessageId.make(entry.itemId) }}
             onCiteAssistantText={props.onCiteAssistantText}
             markdownStyles={markdownStyles.assistant}
             linkHandlers={props.markdownLinkHandlers}
             onUseArtifactTemplate={props.onUseArtifactTemplate}
             renderImage={props.renderMarkdownImage}
             skills={props.skills}
+            promachosReply
+            // Fork: a sent message has no message id, so a reply cites its feed row, as on web.
+            citationSource={{ threadId: props.threadId, messageId: MessageId.make(entry.id) }}
           />
         </MarkdownImageAvailableWidthContext>
         {entry.text.trim().length > 0 ? (
           <View className="mt-1 flex-row items-center gap-1">
-            <CopyTextButton
-              accessibilityLabel={m(msg("Copy message"))}
+            <MessageCopyMenuButton
               text={entry.text}
               onBeforeCopy={props.onCancelPendingWorkRowCopy}
               tintColor={iconSubtleColor}
@@ -2650,6 +2951,38 @@ function renderFeedEntry(
     );
   }
 
+  if (
+    entry.type === "activity-group" &&
+    entry.activities.length === 1 &&
+    entry.activities[0]!.projectedItem.item.type === "outbound_message"
+  ) {
+    const { item } = entry.activities[0]!.projectedItem;
+    return (
+      <OutboundMailCard
+        environmentId={props.environmentId}
+        threadId={item.threadId}
+        itemId={item.id}
+        message={item.outboundMessage}
+        onPressPreview={props.onPressPreview}
+      />
+    );
+  }
+
+  if (
+    entry.type === "activity-group" &&
+    entry.activities.length === 1 &&
+    entry.activities[0]!.projectedItem.item.type === "inbound_message"
+  ) {
+    const { item } = entry.activities[0]!.projectedItem;
+    return (
+      <InboundMailCard
+        environmentId={props.environmentId}
+        message={item.inboundMessage}
+        onPressPreview={props.onPressPreview}
+      />
+    );
+  }
+
   if (entry.type === "activity-group" && isFeedbackRequestActivityGroup(entry)) {
     return (
       <FeedbackRequestCard
@@ -2727,6 +3060,7 @@ function renderFeedEntry(
     // Android does not reposition children after maxWidth clamps bubbles; definite width prevents wide-block overlap.
     const hasWideBlock = hasWideMarkdownBlock(renderedText, WIDE_MARKDOWN_BLOCK_OPTIONS);
     const showAssistantMeta =
+      !props.promachos &&
       entry.terminalAssistant &&
       !feedReplyIsInProgress(message, {
         unsettledRunId: props.unsettledTurnId,
@@ -2850,9 +3184,15 @@ function renderFeedEntry(
     if (isUser) {
       const enterAnimated = isFreshTimestamp(message.createdAt);
       const bubbleContentMaxWidth = props.userBubbleMaxWidth - USER_BUBBLE_HORIZONTAL_PADDING * 2;
-      const foldRowId = presentation.attribution === "agent" ? `agent:${message.id}` : null;
+      const foldRowId =
+        presentation.attribution === "agent" || presentation.attribution === "child"
+          ? `agent:${message.id}`
+          : null;
       // A linked environment's agent sent it from a thread there.
       const senderRef =
+        (presentation.childRequest
+          ? scopeThreadRef(props.environmentId, presentation.childRequest.childThreadId)
+          : null) ??
         message.linkedSender ??
         (message.senderThreadId
           ? scopeThreadRef(props.environmentId, message.senderThreadId)
@@ -2903,7 +3243,10 @@ function renderFeedEntry(
       return (
         <Animated.View
           // A prompt sits close to its own response; the answer's margin separates turns.
-          className={cn("items-end", entry.userMessageGrouping.groupedWithNext ? "mb-1" : "mb-2")}
+          className={cn(
+            "items-end",
+            !props.promachos && (entry.userMessageGrouping.groupedWithNext ? "mb-1" : "mb-2"),
+          )}
           {...(enterAnimated ? { entering: FadeInDown.duration(220) } : {})}
         >
           {presentation.attribution === "t3code" ? (
@@ -2980,6 +3323,9 @@ function renderFeedEntry(
                   environmentId={senderRef?.environmentId ?? props.environmentId}
                   senderThreadId={senderRef?.threadId}
                   {...(message.linkedSender ? { senderTitle: message.linkedSender.title } : {})}
+                  {...(presentation.childRequest
+                    ? { childRequest: presentation.childRequest }
+                    : {})}
                   summary={composerFileLinksToPlainText(
                     replaceComposerContextReferences(renderedText, (ref) => ref.label)
                       .split(/\r?\n/)
@@ -3038,7 +3384,11 @@ function renderFeedEntry(
                         onPlaybackStart={props.onPlaybackStart}
                       />
                     ) : (
-                      <MessageAttachmentUnknown key={attachment.id} name={attachment.name} />
+                      <MessageAttachmentUnknown
+                        key={attachment.id}
+                        name={attachment.name}
+                        inBubble
+                      />
                     ),
                   )}
                   {/* An empty container still takes a gap, which pads every attachment-free bubble. */}
@@ -3070,7 +3420,11 @@ function renderFeedEntry(
                             onPlaybackStart={props.onPlaybackStart}
                           />
                         ) : (
-                          <MessageAttachmentUnknown key={attachment.id} name={attachment.name} />
+                          <MessageAttachmentUnknown
+                            key={attachment.id}
+                            name={attachment.name}
+                            inBubble
+                          />
                         );
                       })}
                     </View>
@@ -3114,7 +3468,9 @@ function renderFeedEntry(
           ) : null}
           {bubbleBodyVisible ? null : collapsedProblem}
           {modelSwitchNote}
-          {bubbleBodyVisible ? (
+          {bubbleBodyVisible &&
+          // A Promachos chat shows no row under a sent message, only while it waits to send.
+          (!props.promachos || (entry.pendingMessage && !entry.acknowledged)) ? (
             <View className="mt-1 flex-row items-center justify-end gap-1 pr-0.5">
               {foldRowId !== null && senderRef ? (
                 <OpenSenderThreadButton
@@ -3191,8 +3547,17 @@ function renderFeedEntry(
         threadId={props.threadId}
         workspaceRoot={props.workspaceRoot}
         threadTitle={props.threadTitle}
+        promachos={props.promachos}
         attachments={attachments}
         showAssistantMeta={showAssistantMeta}
+        showPromachosCopy={
+          Platform.OS === "ios" &&
+          props.promachos &&
+          message.role === "assistant" &&
+          entry.terminalAssistant &&
+          message.runId !== props.unsettledTurnId &&
+          !message.streaming
+        }
         failedRun={entry.failedRun}
         markdownContentWidth={props.markdownContentWidth}
         markdownStyles={styles}
@@ -3565,33 +3930,41 @@ function useThreadFeedPresentation(
   const [feedCache] = useState(createThreadFeedCache);
   const messages = useMessages();
   const locale = useLocale();
-  const presentation = appendPendingThreadMessages(
-    deriveThreadFeedPresentation(
-      props.feed,
-      props.latestRun,
-      expandedTurnIds,
-      new Set(
-        Object.entries(expandedWorkGroups)
-          .filter(([, expanded]) => expanded)
-          .map(([groupId]) => groupId),
+  // Fork: a Promachos chat opens every turn, so his interim replies show as bubbles too.
+  const promachos = use(PromachosChatContext);
+  const rows = foldKeepWarmPings(
+    appendPendingThreadMessages(
+      deriveThreadFeedPresentation(
+        props.feed,
+        props.latestRun,
+        promachos ? promachosRunIds(props.feed) : expandedTurnIds,
+        promachos
+          ? promachosWorkGroupIds(props.feed)
+          : new Set(
+              Object.entries(expandedWorkGroups)
+                .filter(([, expanded]) => expanded)
+                .map(([groupId]) => groupId),
+            ),
+        props.activeWorkStartedAt,
+        props.runlessWorkActive ?? false,
+        feedCache,
+        {
+          hasSubagents: props.onOpenAgents !== undefined,
+          environmentId: props.environmentId,
+          childThreadInputs: props.childThreadInputs,
+          toolCallVisibility: props.toolCallVisibility ?? "showAll",
+          revealedMessageId,
+          windowsHost: props.windowsHost ?? false,
+        },
+        messages,
+        locale,
       ),
-      props.activeWorkStartedAt,
-      props.runlessWorkActive ?? false,
-      feedCache,
-      {
-        hasSubagents: props.onOpenAgents !== undefined,
-        environmentId: props.environmentId,
-        childThreadInputs: props.childThreadInputs,
-        toolCallVisibility: props.toolCallVisibility ?? "showAll",
-        revealedMessageId,
-        windowsHost: props.windowsHost ?? false,
-      },
-      messages,
-      locale,
+      props.feed,
+      props.queuedMessages,
     ),
-    props.feed,
-    props.queuedMessages,
+    messages,
   );
+  const presentation = promachos ? promachosFeedRows(rows) : rows;
   const failedRunIds = failedFeedRunIds(props.feed, props.latestRun, feedCache);
   return { presentation, failedRunIds };
 }
@@ -3851,6 +4224,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const showToast = useStableCallback((message: string) =>
     setToast({ message, until: Date.now() + 2_000 }),
   );
+  // Fork: show a transient "Copied" toast for code blocks and message copy menus (toolboxmd/chromeria#1495).
+  const notifyCopied = useStableCallback(() => showToast(gt`Copied`));
   const copyThought = async (text: string) => {
     if (await tryCopyTextWithHaptic(text)) showToast(gt`Copied`);
     else Dialog.alert(gt`Could not copy`, gt`Try again.`);
@@ -3896,7 +4271,24 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     [androidButtonSize, androidIconSize],
   );
   const screenColor = theme["--color-screen"];
-  const userBubbleColor = theme["--color-user-bubble"];
+  // Fork: the user's bubble in a Promachos chat is a dark neutral, as its send button is, and
+  // everything drawn on it takes that bubble's ink.
+  const promachosChat = use(PromachosChatContext);
+  const userBubbleColor = promachosChat
+    ? theme["--color-promachos-outbound"]
+    : theme["--color-user-bubble"];
+  const promachosInk = theme["--color-promachos-outbound-foreground"];
+  const promachosBubbleVariables = promachosChat
+    ? {
+        "--color-primary": theme["--color-foreground"],
+        "--color-primary-foreground": theme["--color-screen"],
+        "--color-primary-text": theme["--color-foreground"],
+        "--color-user-bubble": theme["--color-promachos-outbound"],
+        "--color-user-bubble-foreground": promachosInk,
+        "--color-user-bubble-foreground-muted": themeColorWithAlpha(promachosInk, 0.78),
+        "--color-user-bubble-skill-foreground": promachosInk,
+      }
+    : null;
   const openSkillInstructions = (path: string) => {
     void Haptics.selectionAsync();
     navigation.navigate("ThreadFile", {
@@ -4535,7 +4927,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       </MarkdownImageAvailableWidthContext>
     ) : null;
   };
-  const markdownStyles = useMarkdownStyles();
+  const markdownStyles = useMarkdownStyles(use(PromachosChatContext));
   const renderReasoning: RenderReasoning = (text, options) => (
     <AssistantMarkdownContent
       markdown={text}
@@ -4682,6 +5074,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   if (jumpReady && revealedMessageId !== jumpToMessageId) {
     setInteractionState((current) => ({ ...current, revealedMessageId: jumpToMessageId }));
   }
+  const promachos = use(PromachosChatContext);
   const [appendPendingTurn] = useState(createPendingTurnAppender);
   const { presentation: basePresentedFeed, failedRunIds } = useThreadFeedPresentation(
     props,
@@ -4786,8 +5179,10 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
           ))
       : null;
   const { contentInsetEndAdjustment } = props;
+  const inlineInput = useScrollViewInputFocus();
   const attachList = (list: LegendListRef | null) => {
     listRef.current = list;
+    inlineInput.attachScrollView(list?.getNativeScrollRef() ?? null);
     const bottom = contentInsetEndAdjustment.get();
     if (list && bottom > 0) list.reportContentInset({ bottom });
   };
@@ -4798,8 +5193,9 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     const list = listRef.current;
     if (!list) return;
     let cancelled = false;
+    const landing = threadMessageJumpLanding(index);
     const positioning =
-      index === -1
+      landing === "missed"
         ? undefined
         : list.scrollToIndex(
             jumpsToOpenAnchor
@@ -4818,7 +5214,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       if (jumpsToOpenAnchor) {
         setOpenAnchorMessageId(null);
         setLandedListKey(feedThreadKey);
-      } else props.onJumpedToMessage?.();
+      } else if (landing === "missed") props.onMissedJump?.();
+      else props.onJumpedToMessage?.();
     });
     return () => {
       cancelled = true;
@@ -5302,6 +5699,16 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // corrects each row's height as it mounts — the feed visibly jumps.
   const getFixedItemSize = (entry: ThreadFeedRow) => {
     if (gapSeamsByRow.has(entry.id)) return undefined;
+    // Fork: Promachos rows have their own heights and gap; only the HTML frame's is known ahead.
+    if (promachos) {
+      // The setup anchor row carries the worktree row under it, whose height is not known.
+      const carriesSetup =
+        Boolean(props.worktreeSetup || props.preparingWorktree) &&
+        presentedFeed[setupAnchorIndex]?.id === entry.id;
+      return entry.type === "html-render" && !carriesSetup
+        ? htmlRenderRowHeight(htmlRenderFrameHeight(entry.render, contentWidth), PROMACHOS_ROW_GAP)
+        : undefined;
+    }
     if (entry.type === "guest-pending") return undefined;
     if (entry.type === "pending-fold") {
       return workRowSizing.fixedRowHeight === undefined
@@ -5415,6 +5822,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     reflowAnchorRef,
   ]);
 
+  // Fork: a Promachos chat spaces a row and the dividers above it in one place.
+  const FeedRows = promachos ? PromachosFeedRow : Fragment;
   const renderItem = (info: { item: GroupedThreadFeedRow; index: number }) => (
     <DisclosureRow
       key={info.item.id}
@@ -5436,82 +5845,85 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         workspaceRoot={props.workspaceRoot}
       >
         <ThreadMediaVisibility rowId={info.item.id} setRetainedRowId={setRetainedMediaRowId}>
-          {gapControls(info.item.id)}
-          {info.item.type === "message" &&
-          info.item.message.projectedItem?.item.type === "user_message" &&
-          info.item.message.projectedItem.item.freshContext ? (
-            <ThreadContextDivider
-              label={gt`New session`}
-              icon="arrow.clockwise"
-              iconColor={iconSubtleColor}
-            />
-          ) : null}
-          {renderFeedEntry(info, {
-            m,
-            detailRef: props.detailRef,
-            formatMessageTime,
-            environmentId: props.environmentId,
-            dispatchingMessageId: props.dispatchingMessageId,
-            pendingFoldMessageId,
-            setupFoldRowId,
-            worktreeSetup: props.worktreeSetup,
-            setupDetailsOpen,
-            onOpenSetupDetails: openSetupDetails,
-            onEditPendingMessage: props.onEditPendingMessage,
-            onOpenAgents: props.onOpenAgents,
-            onUseArtifactTemplate: props.onUseArtifactTemplate,
-            canCiteInThread: props.canCiteInThread === true,
-            onCiteAssistantText: props.onCiteAssistantText,
-            threadId: props.threadId,
-            copiedRowId,
-            expandedWorkRows,
-            workRowSizing,
-            workGroupScrollPositions,
-            unsettledTurnId,
-            runlessWorkActive,
-            compactionLabelsByEntryId,
-            locale,
-            onCancelPendingWorkRowCopy: cancelPendingWorkRowCopy,
-            onCopyWorkRow,
-            onToggleWorkGroup,
-            onToggleWorkRow,
-            onToggleToolRow,
-            onToggleUserMessage,
-            onToggleTurnFold,
-            onPressPreview,
-            onPlaybackStart: onInlinePlaybackStart,
-            markdownLinkHandlers,
-            renderMarkdownImage,
-            renderViewedImage,
-            renderReasoning,
-            iconSubtleColor,
-            replyActionSize,
-            screenColor,
-            userBubbleColor,
-            markdownStyles,
-            reviewCommentColors,
-            reviewCommentBubbleWidth,
-            themeAppearance,
-            duoColumns,
-            userBubbleMaxWidth,
-            markdownContentWidth,
-            contentWidth,
-            threadTitle: props.threadTitle,
-            skills: props.skills,
-            workspaceRoot: props.workspaceRoot,
-            workflowOpening,
-          })}
-          {props.worktreeSetup && info.index === setupAnchorIndex ? (
-            <WorktreeSetupCard
-              key={props.threadId}
-              {...props.worktreeSetup}
-              chipCarried={setupFoldRowId !== null}
-              detailsOpen={setupDetailsOpen}
-              onOpenDetails={openSetupDetails}
-            />
-          ) : props.preparingWorktree && info.index === setupAnchorIndex ? (
-            <WorktreePreparingHeader />
-          ) : null}
+          <FeedRows>
+            {gapControls(info.item.id)}
+            {info.item.type === "message" &&
+            info.item.message.projectedItem?.item.type === "user_message" &&
+            info.item.message.projectedItem.item.freshContext ? (
+              <ThreadContextDivider
+                label={gt`New session`}
+                icon="arrow.clockwise"
+                iconColor={iconSubtleColor}
+              />
+            ) : null}
+            {renderFeedEntry(info, {
+              m,
+              promachos,
+              detailRef: props.detailRef,
+              formatMessageTime,
+              environmentId: props.environmentId,
+              dispatchingMessageId: props.dispatchingMessageId,
+              pendingFoldMessageId,
+              setupFoldRowId,
+              worktreeSetup: props.worktreeSetup,
+              setupDetailsOpen,
+              onOpenSetupDetails: openSetupDetails,
+              onEditPendingMessage: props.onEditPendingMessage,
+              onOpenAgents: props.onOpenAgents,
+              onUseArtifactTemplate: props.onUseArtifactTemplate,
+              canCiteInThread: props.canCiteInThread === true,
+              onCiteAssistantText: props.onCiteAssistantText,
+              threadId: props.threadId,
+              copiedRowId,
+              expandedWorkRows,
+              workRowSizing,
+              workGroupScrollPositions,
+              unsettledTurnId,
+              runlessWorkActive,
+              compactionLabelsByEntryId,
+              locale,
+              onCancelPendingWorkRowCopy: cancelPendingWorkRowCopy,
+              onCopyWorkRow,
+              onToggleWorkGroup,
+              onToggleWorkRow,
+              onToggleToolRow,
+              onToggleUserMessage,
+              onToggleTurnFold,
+              onPressPreview,
+              onPlaybackStart: onInlinePlaybackStart,
+              markdownLinkHandlers,
+              renderMarkdownImage,
+              renderViewedImage,
+              renderReasoning,
+              iconSubtleColor,
+              replyActionSize,
+              screenColor,
+              userBubbleColor,
+              markdownStyles,
+              reviewCommentColors,
+              reviewCommentBubbleWidth,
+              themeAppearance,
+              duoColumns,
+              userBubbleMaxWidth,
+              markdownContentWidth,
+              contentWidth,
+              threadTitle: props.threadTitle,
+              skills: props.skills,
+              workspaceRoot: props.workspaceRoot,
+              workflowOpening,
+            })}
+            {props.worktreeSetup && info.index === setupAnchorIndex ? (
+              <WorktreeSetupCard
+                key={props.threadId}
+                {...props.worktreeSetup}
+                chipCarried={setupFoldRowId !== null}
+                detailsOpen={setupDetailsOpen}
+                onOpenDetails={openSetupDetails}
+              />
+            ) : props.preparingWorktree && info.index === setupAnchorIndex ? (
+              <WorktreePreparingHeader />
+            ) : null}
+          </FeedRows>
         </ThreadMediaVisibility>
       </MessageImageGalleryScope>
     </DisclosureRow>
@@ -5531,7 +5943,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     );
   }
 
-  return (
+  const feed = (
     <PresentationSource identifier={fileShareSourceIdentifier} style={{ flex: 1 }}>
       <View ref={viewportRef} className="flex-1" onLayout={handleViewportLayout}>
         {/* In a split, rows only re-wrap in the render that hands the list its new width. A native
@@ -5561,9 +5973,12 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             {...(usesNativeAutomaticInsets ? { contentInset: { top: anchorTopInset } } : {})}
             freeze={props.freeze}
             // A send with the keyboard open scrolls to the end once the keyboard has closed; following
-            // the new row while it closes jumps the feed against the keyboard.
+            // the new row while it closes jumps the feed against the keyboard. Following the end while
+            // a field in a row has focus would push that field under the header.
             maintainScrollAtEnd={
-              jumpReady || props.sendingWithKeyboard ? false : THREAD_FEED_MAINTAIN_SCROLL_AT_END
+              jumpReady || props.sendingWithKeyboard || inlineInput.focused
+                ? false
+                : THREAD_FEED_MAINTAIN_SCROLL_AT_END
             }
             maintainScrollAtEndThreshold={THREAD_FEED_MAINTAIN_SCROLL_AT_END_THRESHOLD}
             maintainVisibleContentPosition
@@ -5583,7 +5998,9 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
               const { attribution } = resolveUserMessagePresentation(entry.message);
               return attribution === "automation" || attribution === "agent"
                 ? `message:${attribution}`
-                : `message:${entry.message.role}`;
+                : attribution === "child"
+                  ? "message:agent"
+                  : `message:${entry.message.role}`;
             }}
             getFixedItemSize={getFixedItemSize}
             drawDistance={500}
@@ -5638,20 +6055,22 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             ListHeaderComponent={
               <>
                 {usesNativeAutomaticInsets ? null : <View style={{ height: topContentInset }} />}
-                {setupAnchorIndex < 0 && props.worktreeSetup ? (
-                  <WorktreeSetupCard
-                    key={props.threadId}
-                    {...props.worktreeSetup}
-                    chipCarried={setupFoldRowId !== null}
-                    detailsOpen={setupDetailsOpen}
-                    onOpenDetails={openSetupDetails}
-                  />
-                ) : setupAnchorIndex < 0 && props.preparingWorktree ? (
-                  <WorktreePreparingHeader />
-                ) : null}
-                {props.historyControls ? (
-                  <ThreadFeedLoadEarlierControl {...props.historyControls} />
-                ) : null}
+                <FeedRows>
+                  {setupAnchorIndex < 0 && props.worktreeSetup ? (
+                    <WorktreeSetupCard
+                      key={props.threadId}
+                      {...props.worktreeSetup}
+                      chipCarried={setupFoldRowId !== null}
+                      detailsOpen={setupDetailsOpen}
+                      onOpenDetails={openSetupDetails}
+                    />
+                  ) : setupAnchorIndex < 0 && props.preparingWorktree ? (
+                    <WorktreePreparingHeader />
+                  ) : null}
+                  {props.historyControls ? (
+                    <ThreadFeedLoadEarlierControl {...props.historyControls} />
+                  ) : null}
+                </FeedRows>
               </>
             }
             ListFooterComponent={
@@ -5660,7 +6079,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
               props.statusLines?.length ||
               gapSeamsByRow.has(null) ||
               props.footer ? (
-                <>
+                <FeedRows>
                   {gapControls(null)}
                   {props.pendingHandoff ? (
                     <ThreadHandoffDivider
@@ -5682,7 +6101,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                     <ThreadStatusLine key={line.key} line={line} iconColor={iconSubtleColor} />
                   ))}
                   {props.footer}
-                </>
+                </FeedRows>
               ) : null
             }
             contentContainerStyle={{
@@ -5742,13 +6161,21 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       </View>
     </PresentationSource>
   );
+  // Always wrapped, so the feed keeps its state when the chat turns out to be his.
+  return (
+    <ScopedVariables variables={promachosBubbleVariables ?? {}}>
+      <CopyConfirmationContext value={notifyCopied}>
+        <PromachosTimestampReveal>{feed}</PromachosTimestampReveal>
+      </CopyConfirmationContext>
+    </ScopedVariables>
+  );
 });
 
 function ThreadFeedGapControl(props: { loading?: boolean; onLoad: () => Promise<unknown> }) {
   const gt = useGT();
   const loading = props.loading === true;
   return (
-    <View className="mb-3 items-center px-2">
+    <View className={feedRowClassName(use(PromachosChatContext), "mb-3", "items-center px-2")}>
       <Button
         label={loading ? gt`Loading skipped activity…` : gt`Load skipped activity`}
         tone="secondary"
@@ -5772,7 +6199,9 @@ function ThreadFeedLoadEarlierControl(props: ThreadFeedHistoryControls) {
     return null;
   }
   return (
-    <View className="mb-3 items-center gap-1.5 px-2">
+    <View
+      className={feedRowClassName(use(PromachosChatContext), "mb-3", "items-center gap-1.5 px-2")}
+    >
       {props.hasMoreHistory ? (
         <View className="self-center">
           <Button
