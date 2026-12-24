@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Clock from "effect/Clock";
 import * as Path from "effect/Path";
 import * as Record from "effect/Record";
@@ -34,6 +35,7 @@ import type {
   PreviewAutomationSaveSecretResult,
 } from "@t3tools/contracts/previewCredential";
 import * as ServerBrowser from "../../../preview/ServerBrowser.ts";
+import { ChallengeSolver, type ChallengeAction } from "../../../preview/ChallengeSolver.ts";
 import { externalReplay, requestDigest, CurrentRequest } from "../../McpRequestReceipts.ts";
 import { loadCaller } from "../../threadAccess.ts";
 import { assertSameLink, callerLinkOrigin, fencingLinkOrigin } from "../../linkOrigin.ts";
@@ -601,13 +603,31 @@ const treeOf = (
       ? undefined
       : JSON.stringify(snapshot.accessibilityTree);
 
-export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
-  input: PreviewAutomationSolveCaptchaInput,
-) {
-  const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
-  const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+/** The broker lifts the flag onto its error; the server browser keeps it in `detail`. */
+const isStaleRef = (failure: object): boolean =>
+  ("staleRef" in failure && failure.staleRef === true) ||
+  ("detail" in failure &&
+    typeof failure.detail === "object" &&
+    failure.detail !== null &&
+    isStaleRef(failure.detail));
+
+/** The solver behind `preview_solve_captcha`, on whatever tab `invokeRaw` reaches. */
+const runCaptchaSolver = Effect.fn("PreviewToolkit.runCaptchaSolver")(function* <
+  E extends { readonly message: string },
+>({
+  invokeRaw,
+  reveal,
+  wallMs,
+}: {
+  readonly invokeRaw: <A>(
+    operation: PreviewAutomationOperation,
+    operationInput: Record<string, unknown>,
+    timeoutMs?: number,
+  ) => Effect.Effect<A, E>;
+  readonly reveal: () => Effect.Effect<boolean>;
+  readonly wallMs: number;
+}) {
   const textGenerationOption = yield* Effect.serviceOption(TextGeneration.TextGeneration);
-  const managerOption = yield* Effect.serviceOption(Manager.PreviewManager);
   const serverSettingsOption = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -636,36 +656,6 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     settings === null
       ? null
       : (preferred ?? fallbackTextGenerationModelSelection(settings.providerInstances, () => true));
-  let tabId = input.tabId;
-  if (tabId === undefined) {
-    const status = yield* broker.invoke<PreviewAutomationStatus>({
-      scope,
-      operation: "status",
-      input: {},
-    });
-    tabId = status.tabId ?? undefined;
-  }
-  const invokeRaw = <A>(
-    operation: PreviewAutomationOperation,
-    operationInput: Record<string, unknown>,
-    timeoutMs?: number,
-  ) =>
-    broker.invoke<A>({
-      scope,
-      operation,
-      input: operationInput,
-      ...(timeoutMs === undefined ? {} : { timeoutMs }),
-      ...(tabId === undefined ? {} : { tabId }),
-    });
-  const reveal = () =>
-    tabId === undefined || managerOption._tag === "None"
-      ? Effect.succeed(false)
-      : managerOption.value
-          .requestReveal({ threadId: scope.thread.threadId, tabId, force: true })
-          .pipe(
-            Effect.as(true),
-            Effect.orElseSucceed(() => false),
-          );
   if (textGenerationOption._tag === "None" || selection === null)
     return solveCaptchaOutcome(
       false,
@@ -674,7 +664,6 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
       "No text-generation provider can read the page.",
     );
   const textGeneration = textGenerationOption.value;
-  const wallMs = input.timeoutMs ?? SOLVE_CAPTCHA_WALL_MS;
   const startedAt = yield* Clock.currentTimeMillis;
   const remainingWallMs = () =>
     Clock.currentTimeMillis.pipe(Effect.map((now) => wallMs - (now - startedAt)));
@@ -851,7 +840,7 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
         remapped = true;
         const fresh = yield* readTree();
         const rest = fresh === undefined ? null : remapCaptchaPlan(steps.slice(index), tree, fresh);
-        const stale = "staleRef" in result.failure && result.failure.staleRef === true;
+        const stale = isStaleRef(result.failure);
         if (fresh !== undefined && rest !== null && (stale || !sameStepNativeRefs(rest[0], step))) {
           steps = [...steps.slice(0, index), ...rest];
           tree = fresh;
@@ -1017,6 +1006,71 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
         : `The widget survived ${passesRun} passes.`),
   );
 });
+
+export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
+  input: PreviewAutomationSolveCaptchaInput,
+) {
+  const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
+  const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+  const managerOption = yield* Effect.serviceOption(Manager.PreviewManager);
+  let tabId = input.tabId;
+  if (tabId === undefined) {
+    const status = yield* broker.invoke<PreviewAutomationStatus>({
+      scope,
+      operation: "status",
+      input: {},
+    });
+    tabId = status.tabId ?? undefined;
+  }
+  return yield* runCaptchaSolver({
+    invokeRaw: <A>(
+      operation: PreviewAutomationOperation,
+      operationInput: Record<string, unknown>,
+      timeoutMs?: number,
+    ) =>
+      broker.invoke<A>({
+        scope,
+        operation,
+        input: operationInput,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        ...(tabId === undefined ? {} : { tabId }),
+      }),
+    reveal: () =>
+      tabId === undefined || managerOption._tag === "None"
+        ? Effect.succeed(false)
+        : managerOption.value
+            .requestReveal({ threadId: scope.thread.threadId, tabId, force: true })
+            .pipe(
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            ),
+    wallMs: input.timeoutMs ?? SOLVE_CAPTCHA_WALL_MS,
+  });
+});
+
+/** Lets the server browser try the same solver before a challenge becomes a Site hold. */
+export const layerChallengeSolver = Layer.effect(
+  ChallengeSolver,
+  Effect.gen(function* () {
+    const context = yield* Effect.context<
+      | FileSystem.FileSystem
+      | Path.Path
+      | ServerConfig.ServerConfig
+      | ServerSettings.ServerSettingsService
+      | TextGeneration.TextGeneration
+    >();
+    return ChallengeSolver.of({
+      // The hold that follows a last failure reveals the tab, so an attempt never does.
+      solve: Effect.fn("ChallengeSolver.solve")((invokeRaw: ChallengeAction) =>
+        runCaptchaSolver({
+          invokeRaw,
+          reveal: () => Effect.succeed(false),
+          wallMs: SOLVE_CAPTCHA_WALL_MS,
+        }).pipe(Effect.provideContext(context)),
+      ),
+    });
+  }),
+);
 
 const decodeActInput = Record.map(PreviewAutomationActInputs, (schema) =>
   Schema.decodeUnknownEffect(schema),

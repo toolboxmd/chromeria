@@ -36,7 +36,9 @@ import * as Manager from "./Manager.ts";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { SiteHolds } from "./SiteHold.ts";
+import { ChallengeSolver, type ChallengeAction } from "./ChallengeSolver.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
+import { ServerBrowserOperationError } from "./ServerBrowserPage.ts";
 import { grantPreviewPermissions, type ChromeIdentity } from "./ServerBrowserContexts.ts";
 import {
   resetSettlementTestkit,
@@ -429,6 +431,11 @@ let contextStarted: (() => void) | null = null;
 let pageCopy = "";
 let keyCopy = "";
 let focusedFrame: ReturnType<typeof makeFrame> | null = null;
+/** What each solver attempt does, by number; without one, an attempt fails. */
+let challengeAttempt:
+  | ((attempt: number, act: ChallengeAction) => Effect.Effect<boolean, ServerBrowserOperationError>)
+  | null = null;
+let challengeAttempts = 0;
 let contextFailure: Error | null = null;
 let pageSetupFailure: Error | null = null;
 let initialNavigation: (() => Promise<void>) | null = null;
@@ -509,6 +516,13 @@ const dependencies = Layer.mergeAll(
       ),
   }),
   Manager.layer,
+  Layer.succeed(ChallengeSolver, {
+    solve: (act) =>
+      Effect.suspend(() => {
+        const attempt = ++challengeAttempts;
+        return challengeAttempt?.(attempt, act) ?? Effect.succeed(false);
+      }).pipe(Effect.map((solved) => ({ solved }))),
+  }),
   // Fork: credential fills may ask for a secret; these cases never do.
   Layer.succeed(
     SecretRequests.SecretRequests,
@@ -659,6 +673,8 @@ beforeEach(() => {
   contextGate = null;
   heldStill = null;
   contextStarted = null;
+  challengeAttempt = null;
+  challengeAttempts = 0;
   contextFailure = null;
   pageSetupFailure = null;
   initialNavigation = null;
@@ -1426,6 +1442,7 @@ it.live(
           reason: "antiBotChallenge",
         });
         expect(met.message).toContain("Do not retry");
+        expect(challengeAttempts, "only a Cloudflare challenge goes to the solver").toBe(0);
         const [session] = (yield* manager.list({ threadId: scope.thread.threadId })).sessions;
         expect(session?.siteHold).toMatchObject({ site: "shop.test", vendor: "datadome" });
         expect(session?.revealRequest?.force, "the tab is shown to the user").toBe(true);
@@ -2224,6 +2241,7 @@ it.live(
           }),
         );
         expect(blocked).toMatchObject({ reason: "antiBotBlocked" });
+        expect(challengeAttempts, "a block is nothing to solve").toBe(0);
 
         // Also prove the fresh preview_open path with a self-resolving Cloudflare JS challenge.
         let openAttempts = 0;
@@ -2286,6 +2304,7 @@ it.live(
           }),
         );
         expect(closedRefused).toMatchObject({ reason: "antiBotChallenge" });
+        expect(challengeAttempts, "the hold follows the last failed attempt").toBe(3);
         expect(
           (yield* manager.list({ threadId: scope.thread.threadId })).sessions.find(
             (each) => each.tabId === interactiveTabId,
@@ -2293,6 +2312,57 @@ it.live(
         ).toBe("interactive.test");
       }),
     ).pipe(Effect.provide(layer)),
+);
+
+it.live("a Cloudflare challenge the solver passes on its second attempt raises no hold", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const chromiumBrowser = yield* Effect.acquireRelease(
+        Effect.promise(() => chromium.launch({ headless: true })),
+        (launched) => Effect.promise(() => launched.close()),
+      );
+      const context = yield* Effect.promise(() => chromiumBrowser.newContext());
+      yield* Effect.promise(() =>
+        context.route("https://solve.test/**", (route) =>
+          route.fulfill(
+            route.request().url().endsWith("/passed")
+              ? { status: 200, contentType: "text/html", body: "<title>Passed</title>" }
+              : {
+                  status: 403,
+                  contentType: "text/html",
+                  headers: { "cf-mitigated": "challenge", server: "cloudflare" },
+                  body: `<title>Just a moment...</title><button onclick="location.href='/passed'">Verify</button>`,
+                },
+          ),
+        ),
+      );
+      realContextOverride = context;
+      challengeAttempt = (attempt, act) =>
+        attempt === 1
+          ? Effect.fail(
+              new ServerBrowserOperationError({
+                tag: "PreviewAutomationExecutionError",
+                message: "the solver broke",
+              }),
+            )
+          : act("click", { locator: "button" }).pipe(Effect.as(true));
+      const { broker, tabId } = yield* ready;
+      const manager = yield* Manager.PreviewManager;
+      // The navigation waits in the tab's queue while the attempts act on the page.
+      const passed = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "navigate",
+        input: { url: "https://solve.test/" },
+        tabId,
+        timeoutMs: 30_000,
+      });
+      expect(passed.title).toBe("Passed");
+      expect(challengeAttempts).toBe(2);
+      const [session] = (yield* manager.list({ threadId: scope.thread.threadId })).sessions;
+      expect(session?.siteHold).toBeUndefined();
+      yield* broker.invoke({ scope, operation: "evaluate", input: { expression: "1" }, tabId });
+    }),
+  ).pipe(Effect.provide(layer)),
 );
 
 it.live(

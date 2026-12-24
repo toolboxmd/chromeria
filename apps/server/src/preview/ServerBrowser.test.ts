@@ -43,6 +43,7 @@ import * as DesktopChannel from "./DesktopBrowserChannel.ts";
 import * as Manager from "./Manager.ts";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import { ChallengeSolver } from "./ChallengeSolver.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
 import { type ChromeIdentity, previewViewportSize } from "./ServerBrowserContexts.ts";
@@ -513,6 +514,7 @@ const dependencies = Layer.mergeAll(
       ),
   }),
   Manager.layer,
+  Layer.mock(ChallengeSolver)({}),
   // Fork: credential fills may ask for a secret; these cases never do.
   Layer.succeed(
     SecretRequests.SecretRequests,

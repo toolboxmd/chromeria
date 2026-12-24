@@ -243,6 +243,7 @@ import * as GitHubCredentials from "@t3tools/source-control-github/server/GitHub
 
 import { PreviewControlsToolkit } from "../mcp/toolkits/previewControls/tools.ts";
 import * as PreviewControlHandlers from "../mcp/toolkits/previewControls/handlers.ts";
+import { ChallengeSolver } from "../preview/ChallengeSolver.ts";
 import * as NativeBrowser from "../preview/ServerBrowser.ts";
 import * as CredentialVault from "../preview/CredentialVault.ts";
 import * as NativePreviewManager from "../preview/Manager.ts";
@@ -1446,6 +1447,7 @@ export const makeNode = Effect.fn("PeerWorkflow.makeNode")(
               }),
             ),
             Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
+            Layer.provide(Layer.mock(ChallengeSolver)({})),
             Layer.provideMerge(NativePreviewManager.layer),
             Layer.provide(NativeDesktopChannel.layer),
             Layer.provide(Layer.succeed(BrowserBroker.PreviewAutomationBroker, browser)),

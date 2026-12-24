@@ -51,6 +51,7 @@ import * as CredentialVault from "./CredentialVault.ts";
 import * as DesktopChannel from "./DesktopBrowserChannel.ts";
 import * as Manager from "./Manager.ts";
 import * as PreviewBrowser from "./PreviewBrowser.ts";
+import { ChallengeSolver } from "./ChallengeSolver.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
 import { settlementLayer } from "./BrowserSettlement.testkit.ts";
 import { ServerBrowserContexts } from "./ServerBrowserContexts.ts";
@@ -291,6 +292,7 @@ const dependencies = Layer.mergeAll(
     turn: () => Effect.void,
     viewerSize: () => Effect.void,
   }),
+  Layer.mock(ChallengeSolver)({}),
 ).pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-credential-login-" })),
   Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),

@@ -105,6 +105,9 @@ export const isSameSiteApiCheckResponse = (response: {
 
 export type ChallengeSettleOutcome = "clean" | "hold" | "cancelled";
 
+/** `refused` means nobody may act on the tab, such as while a person controls it. */
+export type ChallengeAttempt = "solved" | "failed" | "refused";
+
 /**
  * Site holds per browser scope (one cookie jar): one per site, kept in memory. A
  * restart forgets them, and the next challenge page creates the hold again.
@@ -112,9 +115,13 @@ export type ChallengeSettleOutcome = "clean" | "hold" | "cancelled";
 // A response still being read holds actions and releases back for at most this long; it is
 // still classified afterwards, and a late verdict still raises the hold.
 const FENCE_MS = 10_000;
-// Cloudflare's non-interactive JS challenge reloads to a clean page within seconds; give
-// it a bounded window before raising a hold so interactive checks still stop and hand off.
+// A passed check reloads to a clean page within seconds; give it a bounded window before
+// raising a hold so interactive checks still stop and hand off.
 const CHALLENGE_SETTLE_MS = 6_000;
+// 34 of 36 recorded Cloudflare challenges cleared within 9.6 s and the other two only after
+// two minutes, so a longer wait would only delay the solver.
+const SELF_RESOLVE_MS = 12_000;
+const SOLVE_ATTEMPTS = 3;
 
 export class SiteHolds {
   private readonly holds = new Map<string, Map<string, HeldSite>>();
@@ -148,6 +155,8 @@ export class SiteHolds {
     readonly tabId: string;
     readonly site: string;
     readonly finish: (outcome: ChallengeSettleOutcome) => void;
+    /** Set while the challenge may still be solved, so no caller's deadline ends it early. */
+    readonly passing?: Promise<ChallengeSettleOutcome>;
   }>();
 
   /**
@@ -170,6 +179,55 @@ export class SiteHolds {
     });
   }
 
+  /**
+   * Waits for a challenge to clear by itself, then runs up to three solver attempts. Only a
+   * clean document ends it as clean: an attempt that reports `solved` gets `challengeSettleMs`
+   * to show one. A challenge served again meanwhile joins the wait already running.
+   */
+  passChallenge(
+    tabId: string,
+    site: string,
+    attempt: (attempt: number, signal: AbortSignal) => Promise<ChallengeAttempt>,
+  ): Promise<ChallengeSettleOutcome> {
+    for (const entry of this.settling)
+      if (entry.tabId === tabId && entry.site === site && entry.passing) return entry.passing;
+    const { promise: passing, resolve } = Promise.withResolvers<ChallengeSettleOutcome>();
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (outcome: ChallengeSettleOutcome) => {
+      if (!this.settling.delete(entry)) return;
+      clearTimeout(timer);
+      abort.abort();
+      resolve(outcome);
+      this.notify();
+    };
+    const entry = { tabId, site, finish, passing };
+    this.settling.add(entry);
+    const wait = (ms: number) =>
+      new Promise<void>((done) => {
+        // oxlint-disable-next-line effecttsgo/global-timers -- Browser callbacks run outside the Effect runtime.
+        timer = setTimeout(done, ms);
+        timer.unref?.();
+      });
+    void (async () => {
+      await wait(SELF_RESOLVE_MS);
+      for (let count = 1; count <= SOLVE_ATTEMPTS; count++) {
+        const result = await attempt(count, abort.signal).catch(() => "failed" as const);
+        if (abort.signal.aborted) return;
+        if (result === "refused") break;
+        if (result === "solved") await wait(this.challengeSettleMs);
+      }
+      finish("hold");
+    })();
+    return passing;
+  }
+
+  /** Whether a tab's challenge is still waiting to clear or being solved. */
+  passingOn(tabId: string): boolean {
+    for (const entry of this.settling) if (entry.tabId === tabId && entry.passing) return true;
+    return false;
+  }
+
   /** Whether a tab has a confirmed challenge waiting to see if it self-resolves. */
   settlingOn(tabId: string): boolean {
     for (const entry of this.settling) if (entry.tabId === tabId) return true;
@@ -188,11 +246,14 @@ export class SiteHolds {
     return resolved;
   }
 
-  /** Escalates any pending challenge on `tabId` to a hold now (e.g. caller deadline expired). */
+  /**
+   * Escalates any pending challenge on `tabId` to a hold now (e.g. caller deadline expired),
+   * except one that may still be solved.
+   */
   escalatePending(tabId: string): boolean {
     let escalated = false;
     for (const entry of this.settling) {
-      if (entry.tabId === tabId) {
+      if (entry.tabId === tabId && !entry.passing) {
         entry.finish("hold");
         escalated = true;
       }

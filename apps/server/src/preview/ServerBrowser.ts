@@ -158,8 +158,10 @@ import {
   maySelfResolveChallenge,
   siteOf,
   SiteHolds,
+  type ChallengeAttempt,
   type HeldSite,
 } from "./SiteHold.ts";
+import { ChallengeSolver, type ChallengeAction } from "./ChallengeSolver.ts";
 import { livePacing, pageClass, SiteActionGate, type Point } from "./HumanInput.ts";
 import { installPdfDocumentNavigation, isPdfAssetUrl } from "./PdfDocumentNavigation.ts";
 import { rawAsset } from "../rawAsset.ts";
@@ -701,6 +703,9 @@ const READ_OPERATIONS: ReadonlySet<PreviewAutomationRequest["operation"]> = new 
 // How long a release waits for its tab's classification before deciding on what it has.
 const RELEASE_CLASSIFY_WAIT_MS = 3_000;
 
+// The broker's own default for one operation.
+const CHALLENGE_ACTION_TIMEOUT_MS = 15_000;
+
 const SITE_HOLD_OPERATIONS: ReadonlySet<PreviewAutomationRequest["operation"]> = new Set([
   "navigate",
   "readPage",
@@ -933,6 +938,7 @@ const make = Effect.gen(function* () {
   const agentTurns = yield* (yield* PreviewAgentActivity.PreviewAgentActivity).changes;
   const vault = yield* CredentialVault;
   const secrets = yield* SecretRequests.SecretRequests;
+  const challengeSolver = yield* ChallengeSolver;
   const protocolLogging = yield* protocolLoggingEnabled;
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
@@ -2092,7 +2098,12 @@ const make = Effect.gen(function* () {
                     ) {
                       return;
                     }
-                    const outcome = await siteHolds.waitForChallengeSettle(tab.tabId, site);
+                    const outcome =
+                      verdict.vendor === "cloudflare"
+                        ? await siteHolds.passChallenge(tab.tabId, site, (attempt, signal) =>
+                            solveChallenge(tab, site, attempt, signal),
+                          )
+                        : await siteHolds.waitForChallengeSettle(tab.tabId, site);
                     if (outcome !== "hold") return;
                   }
                   return raiseSiteHold(
@@ -4124,7 +4135,7 @@ const make = Effect.gen(function* () {
    */
   /**
    * `beforeSend` refuses an expired request; after an action has run, the wait only reports a
-   * hold and never turns the finished action into a failure.
+   * hold, or a Cloudflare challenge still being passed, and otherwise lets the action succeed.
    */
   const classifiedBy = async (
     tab: ServerTab,
@@ -4155,10 +4166,12 @@ const make = Effect.gen(function* () {
           const escalated = siteHoldOf(tab, url);
           if (escalated) throw siteHoldError(escalated);
         }
-        return;
+        if (!siteHolds.passingOn(tab.tabId)) return;
       }
+      // Not a control change: the broker would replace this message with advice to retake a snapshot.
       if (left <= 0)
-        throw new BrowserControlInterrupted({
+        throw new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
           message:
             "The site's answer is still being checked for an anti-bot check. Try again shortly.",
         });
@@ -4171,6 +4184,81 @@ const make = Effect.gen(function* () {
         }),
       ]).finally(() => clearTimeout(timer));
     }
+  };
+
+  /** One solver attempt on a challenged tab, only while the tab is its agent's to act on. */
+  const solveChallenge = async (
+    tab: ServerTab,
+    site: string,
+    attempt: number,
+    signal: AbortSignal,
+  ): Promise<ChallengeAttempt> => {
+    const agentSessionId = tab.control.agentId;
+    const mayAct = () =>
+      !signal.aborted &&
+      !tab.closing &&
+      tab.control.controller === null &&
+      siteOf(tab.page.url()) === site &&
+      siteHoldOf(tab) === undefined;
+    if (agentSessionId === null || !mayAct()) return "refused";
+    const act: ChallengeAction = <A>(
+      operation: PreviewAutomationRequest["operation"],
+      input: Record<string, unknown>,
+      timeoutMs = CHALLENGE_ACTION_TIMEOUT_MS,
+    ) => {
+      const deadlineMs = performance.now() + timeoutMs;
+      const expired = () => new DOMException("This browser request expired.", "TimeoutError");
+      const authorize = async () => {
+        await tab.authorize();
+        if (!mayAct() || tab.dialog) throw new BrowserControlInterrupted();
+        if (performance.now() >= deadlineMs) throw expired();
+      };
+      const request: PreviewAutomationRequest = {
+        requestId: `challenge-${NodeCrypto.randomUUID()}`,
+        threadId: tab.threadId,
+        tabId: PreviewTabId.make(tab.tabId),
+        tabIdExplicit: true,
+        agentSessionId,
+        operation,
+        input,
+        timeoutMs,
+        deadlineMs,
+      };
+      // The agent's own request waits in the tab's queue for this result, so an attempt runs
+      // beside the queue; the fence keeps other agent actions off the page meanwhile.
+      return Effect.tryPromise({
+        try: () =>
+          tab.control.observe(() =>
+            runTabOperation(tab, request, authorize, authorize, deadlineMs),
+          ),
+        catch: ServerBrowserPage.toOperationError,
+      }).pipe(
+        Effect.timeoutOrElse({
+          duration: timeoutMs,
+          orElse: () => Effect.fail(ServerBrowserPage.toOperationError(expired(), timeoutMs)),
+        }),
+        Effect.map((result) => maskFilled(result, filledIn(tab.threadId)) as A),
+      );
+    };
+    return runPromise(
+      challengeSolver.solve(act).pipe(
+        Effect.tap(({ solved, detail }) =>
+          Effect.logInfo("Challenge solver attempt ended", {
+            site,
+            attempt,
+            solved,
+            ...(detail === undefined ? {} : { cause: detail }),
+          }),
+        ),
+        Effect.map(({ solved }) => (solved ? "solved" : "failed")),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Challenge solver attempt failed", { site, attempt, cause }).pipe(
+            Effect.as("failed" as const),
+          ),
+        ),
+      ),
+      { signal },
+    );
   };
 
   const suspectCheck = (tab: ServerTab, url: string) => {
