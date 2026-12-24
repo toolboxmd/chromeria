@@ -10,21 +10,21 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { createPortal } from "react-dom";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
-
 import "~/index.css";
 import { OwnerWindowContext } from "~/lib/ownerWindow";
 import { render } from "../../../test/render";
-
 import { HtmlRenderDialog } from "../chat/HtmlRenderDialog";
+import { useOpenLink } from "~/browser/useOpenLink";
 import { BrowserDocumentFrame, HtmlRenderDocument } from "./BrowserDocumentFrame";
 import { PreviewPositionKey } from "./previewPosition";
+
+vi.mock(import("~/browser/useOpenLink"), () => ({ useOpenLink: vi.fn() }));
 
 const links = vi.hoisted(() => ({
   openLink: vi.fn(async () => undefined),
   openChangeRequestLink: vi.fn(() => false),
   openIssueLink: vi.fn(() => true),
 }));
-vi.mock("~/browser/useOpenLink", () => ({ useOpenLink: () => links.openLink }));
 vi.mock("~/lib/openPullRequestLink", () => ({
   useOpenChangeRequestLink: () => links.openChangeRequestLink,
 }));
@@ -161,6 +161,7 @@ describe("HtmlRenderDocument", () => {
   });
 
   it("reports the rounded-up height at each frame width and ignores other windows", async () => {
+    vi.mocked(useOpenLink).mockReturnValue(vi.fn().mockResolvedValue(undefined));
     using pageUrl = (() => {
       const page = injectHtmlRenderBootstrap(
         '<!doctype html><html style="width:250px;height:600.4px"><body></body></html>',
@@ -201,6 +202,7 @@ describe("HtmlRenderDocument", () => {
     const src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
     using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
     const threadRef = scopeThreadRef(EnvironmentId.make("local"), ThreadId.make("thread"));
+    vi.mocked(useOpenLink).mockReturnValue(links.openLink);
     await using screen = await render(
       <HtmlRenderDocument src={src} title="Links" threadRef={threadRef} />,
     );
@@ -438,6 +440,31 @@ describe("HtmlRenderDocument", () => {
       .element(page.getByRole("dialog").getByRole("img", { name: "Faded" }))
       .toBeVisible();
   });
+
+  it.each(["https://example.com/report", "https://github.com/toolboxmd/chromeria/issues/620"])(
+    "forwards the complete native link request to the general opener without an Issue-capable environment: %s",
+    async (url) => {
+      const openLink = vi.fn().mockResolvedValue(undefined);
+      vi.mocked(useOpenLink).mockReturnValue(openLink);
+      using _activation = vi
+        .spyOn(navigator, "userActivation", "get")
+        .mockReturnValue({ isActive: true, hasBeenActive: true });
+      await using screen = await render(<HtmlRenderDocument src="about:blank" title="Report" />);
+      const frame = screen.container.querySelector("iframe")!;
+      frame.focus();
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: frame.contentWindow,
+          data: { jsonrpc: "2.0", id: "link", method: "ui/open-link", params: { url } },
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(openLink).toHaveBeenCalledExactlyOnceWith(url, {
+          event: { id: "link", url, metaKey: false, ctrlKey: false },
+        }),
+      );
+    },
+  );
 });
 
 const scrollIntoViewPage = injectHtmlRenderBootstrap(`<!doctype html><html><head><style>
