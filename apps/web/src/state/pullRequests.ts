@@ -63,7 +63,7 @@ import {
 import {
   readPullRequestDetailSnapshot,
   writePullRequestDetailSnapshot,
-} from "../components/pullRequest/pullRequestDetail.logic";
+} from "../components/pullRequest/pullRequestDetailSnapshot";
 import { pullRequestChecksState } from "../components/pullRequest/pullRequestPresentation";
 import { useGuideRunStore } from "../components/pullRequest/guide/guideRunStore";
 import { formatEnvironmentQueryError } from "./query";
@@ -981,7 +981,7 @@ export function observeFailedPullRequestList(
 }
 
 // Use one derived atom for variable fan-out; unreachable environments must not hide other rows.
-function createMergedEnvironmentQuery<Input, A>(
+export function createMergedEnvironmentQuery<Input, A>(
   label: string,
   atomFor: (
     target: EnvironmentQueryTarget<Input>,
