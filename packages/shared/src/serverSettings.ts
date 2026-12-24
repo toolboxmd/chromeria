@@ -513,6 +513,8 @@ export function applyServerSettingsPatch(
     prismRoleOverridesPartial: partialPrismRoles,
     // Merged per instance below; an empty list clears the key instead of accumulating stale entries.
     prismInstanceFallbacks: prismInstanceFallbacksPatch,
+    // Merged per prefix below; `null` removals must not reach deepMerge.
+    prismLocalCapacity: prismLocalCapacityPatch,
     // Fork: replaced whole; a migration fills it only while unset.
     autoBalance: autoBalancePatch,
     migrateAutoBalance,
@@ -811,6 +813,14 @@ export function applyServerSettingsPatch(
           prismInstanceFallbacks: mergePrismInstanceFallbacks(
             current.prismInstanceFallbacks,
             prismInstanceFallbacksPatch,
+          ),
+        }
+      : {}),
+    ...(prismLocalCapacityPatch !== undefined
+      ? {
+          prismLocalCapacity: mergeSettingsEntries(
+            current.prismLocalCapacity,
+            prismLocalCapacityPatch,
           ),
         }
       : {}),

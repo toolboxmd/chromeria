@@ -1412,6 +1412,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/mcp/toolkits/project/handlers.testkit.ts",
     "packages/provider-core/src/server/failure.network-recovery.test.ts",
     "packages/provider-cursor/src/server/adapter.network-recovery.test.ts",
+    "apps/server/src/prism/LocalCapacity.test.ts",
+    "apps/server/src/prism/LocalCapacity.ts",
     "apps/server/src/prism/PrismService.test.ts",
     "apps/server/src/prism/PrismService.ts",
     "apps/server/src/workflows/WorkflowAgentThreads.test.ts",
