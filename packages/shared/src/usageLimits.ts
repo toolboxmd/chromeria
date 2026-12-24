@@ -191,18 +191,9 @@ export function aheadOfPaceUsageWindow(
 ): ServerProviderUsageWindow | undefined {
   const { windows, matching: ahead } = filterApplicableUsageWindows(provider, model, (window) => {
     if (!Number.isFinite(window.usedPercent)) return false;
-    const resetsAt = resetMillis(window);
-    if (
-      resetsAt === null ||
-      window.windowDurationMins === undefined ||
-      window.windowDurationMins <= 0
-    ) {
-      return false;
-    }
-    const length = window.windowDurationMins * MINUTE;
-    const elapsedPercent = ((length - (resetsAt - now)) / length) * 100;
-    if (elapsedPercent <= 0 || elapsedPercent >= 100) return false;
-    return window.usedPercent > elapsedPercent + marginPercent;
+    const elapsed = elapsedShare(window, now);
+    if (elapsed === null || elapsed <= 0 || elapsed >= 1) return false;
+    return window.usedPercent > elapsed * 100 + marginPercent;
   });
   if (model == null) return ahead[0];
   return selectUsageWindowForModel(provider, windows, ahead, model);

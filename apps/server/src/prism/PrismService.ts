@@ -500,10 +500,13 @@ const make = Effect.gen(function* () {
       const enablementProjectId = input.targetProjectId ?? input.projectId;
       const satisfiedCandidates = new Set<number>();
       const paceDeferredAttempts = new Set<string>();
-      // Pass 1 prefers Colors within pace; pass 2 falls back to ahead-of-pace non-exhausted Colors.
-      for (const allowAheadOfPace of [false, true]) {
+      const creditDeferredAttempts = new Set<string>();
+      // Pass 1 prefers within-pace Colors; pass 2 tries ahead-of-pace plan-quota Colors;
+      // pass 3 falls back to exhausted credit-funded Colors deferred behind pace-deferred plan quota.
+      for (const pass of ["onPace", "aheadOfPace", "credits"] as const) {
         if (started.length >= count) break;
-        if (allowAheadOfPace && paceDeferredAttempts.size === 0) break;
+        if (pass === "aheadOfPace" && paceDeferredAttempts.size === 0) continue;
+        if (pass === "credits" && creditDeferredAttempts.size === 0) break;
         for (const [candidateIndex, candidate] of candidates.entries()) {
           if (started.length >= count) break;
           if (satisfiedCandidates.has(candidateIndex)) continue;
@@ -524,7 +527,8 @@ const make = Effect.gen(function* () {
           ];
           for (const attemptInstanceId of attemptInstanceIds) {
             const attemptKey = `${candidateIndex}:${attemptInstanceId}`;
-            if (allowAheadOfPace && !paceDeferredAttempts.has(attemptKey)) continue;
+            if (pass === "aheadOfPace" && !paceDeferredAttempts.has(attemptKey)) continue;
+            if (pass === "credits" && !creditDeferredAttempts.has(attemptKey)) continue;
             const isFallback = attemptInstanceId !== candidate.instanceId;
             const exactSlugOnly = isFallback && primaryMatch !== undefined;
             const attempt = isFallback
@@ -604,9 +608,13 @@ const make = Effect.gen(function* () {
                 );
                 continue;
               }
+              if (pass !== "credits" && paceDeferredAttempts.size > 0) {
+                creditDeferredAttempts.add(attemptKey);
+                continue;
+              }
             }
             if (
-              !allowAheadOfPace &&
+              pass === "onPace" &&
               block === undefined &&
               isAheadOfPace(provider, now, attempt.model, exactSlugOnly)
             ) {
@@ -676,9 +684,13 @@ const make = Effect.gen(function* () {
                       );
                       continue;
                     }
+                    if (pass !== "credits" && paceDeferredAttempts.size > 0) {
+                      creditDeferredAttempts.add(attemptKey);
+                      continue;
+                    }
                   }
                   if (
-                    !allowAheadOfPace &&
+                    pass === "onPace" &&
                     scannedBlock === undefined &&
                     isAheadOfPace(provider, now, attempt.model, exactSlugOnly)
                   ) {
@@ -790,9 +802,13 @@ const make = Effect.gen(function* () {
                   );
                   continue;
                 }
+                if (pass !== "credits" && paceDeferredAttempts.size > 0) {
+                  creditDeferredAttempts.add(attemptKey);
+                  continue;
+                }
               }
               if (
-                !allowAheadOfPace &&
+                pass === "onPace" &&
                 refreshedBlock === undefined &&
                 isAheadOfPace(refreshedProvider, now, validated.model, exactSlugOnly)
               ) {
