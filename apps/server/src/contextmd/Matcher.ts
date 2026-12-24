@@ -11,6 +11,8 @@ const WHITESPACE_RUN = new RegExp(`[${WHITESPACE}]+`, "gu");
 const WHITESPACE_EDGE = new RegExp(`^[${WHITESPACE}]+|[${WHITESPACE}]+$`, "gu");
 const WORD_BREAK = new RegExp("[" + WHITESPACE + ";&|()<>`$\"'\\\\{}]+", "u");
 const PATH_FIELDS = ["file_path", "notebook_path", "path", "filePath", "target_file"] as const;
+const PATCH_FIELDS = ["patchText", "command", "patch", "input"] as const;
+const PATCH_TOOLS = new Set(["apply_patch", "applypatch", "patch", "patch_file", "patchfile"]);
 const WRITE_TOOLS = new Set([
   "edit",
   "write",
@@ -32,6 +34,7 @@ const WRITE_TOOLS = new Set([
   "patchfile",
   "apply_patch",
   "applypatch",
+  "search_replace",
   "replace_file_content",
   "multi_replace_file_content",
   "replace_in_file",
@@ -62,6 +65,7 @@ const SHELL_WRITE_COMMANDS = new Set([
   "ex",
   "sponge",
 ]);
+const SHELL_KEYWORDS = new Set(["then", "do", "else", "elif", "!"]);
 const SHELL_WRAPPERS: Readonly<Record<string, ReadonlySet<string>>> = {
   env: new Set(["-u", "-C", "-S"]),
   sudo: new Set(["-u", "-g", "-C", "-h", "-p", "-r", "-t"]),
@@ -69,11 +73,11 @@ const SHELL_WRAPPERS: Readonly<Record<string, ReadonlySet<string>>> = {
   exec: new Set(["-a"]),
   nohup: new Set(),
   time: new Set(),
+  timeout: new Set(["-k", "-s", "--kill-after", "--signal"]),
   xargs: new Set(["-I", "-L", "-n", "-P", "-d", "-E", "-s"]),
 };
 const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree"]);
 const GIT_WRITE_SUBCOMMANDS = new Set(["apply", "mv", "rm"]);
-const OUTPUT_REDIRECTION = /(?:\d+)?(>>|>\||<>|>&|>)[ \t]*([^\s;&|()]*)/gu;
 const PYTHON_WRITE_PATTERN =
   /\.write_(?:text|bytes)\b|\.write(?:lines)?\s*\(|\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['"][rbtU]*[wa+x][rbtUwa+x]*['"]|\.open\s*\(\s*(?:mode\s*=\s*)?['"][rbtU]*[wa+x][rbtUwa+x]*['"]|\b(?:os\.(?:unlink|remove|rename|replace|chmod|mkdir|makedirs|rmdir)|shutil\.(?:copy|copy2|copyfile|copytree|move|rmtree))|\.(?:unlink|rename|replace|touch)\s*\(/u;
 const NODE_WRITE_PATTERN =
@@ -87,81 +91,70 @@ const hasInPlaceFlag = (args: ReadonlyArray<string>, scriptFlags: ReadonlySet<st
       i += 1;
       continue;
     }
-    if (arg === "--in-place" || arg.startsWith("--in-place=") || /^-[A-Za-z]*i/u.test(arg))
+    if (arg === "--in-place" || arg.startsWith("--in-place=") || /^-[A-Za-z0-9]*i/u.test(arg))
       return true;
-    if (!arg.startsWith("-")) return false;
   }
   return false;
 };
 
-const hasShellWriteIntent = (command: string, visible: string): boolean => {
-  for (const m of visible.matchAll(OUTPUT_REDIRECTION)) {
-    const op = m[1]!;
-    const target = m[2] ?? "";
-    if (op === ">&" && (target === "-" || /^\d+$/u.test(target))) continue;
-    if (target === "/dev/null") continue;
+const segmentHasWriteIntent = (tokens: ReadonlyArray<string>, rawCommand: string): boolean => {
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (SHELL_KEYWORDS.has(tok) || /^[A-Za-z_][A-Za-z0-9_]*=/u.test(tok)) {
+      i += 1;
+      continue;
+    }
+    const name = basename(tok);
+    const valueFlags = SHELL_WRAPPERS[name];
+    if (valueFlags !== undefined) {
+      i += 1;
+      while (i < tokens.length && tokens[i]!.startsWith("-")) {
+        const flag = tokens[i]!;
+        i += 1;
+        if (flag === "--") break;
+        if (valueFlags.has(flag) && i < tokens.length) i += 1;
+      }
+      if (name === "timeout" && i < tokens.length) i += 1;
+      continue;
+    }
+    if (name === "uv" && tokens[i + 1] === "run") {
+      i += 2;
+      while (i < tokens.length && tokens[i]!.startsWith("-")) i += 1;
+      continue;
+    }
+    break;
+  }
+  const head = tokens[i];
+  if (head === undefined) return false;
+  const cmd = basename(head);
+  const args = tokens.slice(i + 1);
+  if (SHELL_WRITE_COMMANDS.has(cmd)) return true;
+  if (cmd === "sed" && hasInPlaceFlag(args, new Set(["-e", "-f"]))) return true;
+  if ((cmd === "perl" || cmd === "ruby") && hasInPlaceFlag(args, new Set(["-e", "-E"])))
     return true;
-  }
-  for (const segment of visible.split(/[;&|()\n]+/u)) {
-    const tokens = segment
-      .trim()
-      .split(/\s+/u)
-      .filter((t) => t !== "");
-    let i = 0;
-    while (i < tokens.length) {
-      const tok = tokens[i]!;
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(tok)) {
-        i += 1;
-        continue;
-      }
-      const name = basename(tok);
-      const valueFlags = SHELL_WRAPPERS[name];
-      if (valueFlags !== undefined) {
-        i += 1;
-        while (i < tokens.length && tokens[i]!.startsWith("-")) {
-          const flag = tokens[i]!;
-          i += 1;
-          if (flag === "--") break;
-          if (valueFlags.has(flag) && i < tokens.length) i += 1;
-        }
-        continue;
-      }
-      if (name === "uv" && tokens[i + 1] === "run") {
-        i += 2;
-        while (i < tokens.length && tokens[i]!.startsWith("-")) i += 1;
-        continue;
-      }
-      break;
+  if (cmd === "git") {
+    let j = 0;
+    while (j < args.length && args[j]!.startsWith("-")) {
+      const flag = args[j]!;
+      j += 1;
+      if (GIT_VALUE_FLAGS.has(flag) && j < args.length) j += 1;
     }
-    const head = tokens[i];
-    if (head === undefined) continue;
-    const cmd = basename(head);
-    const args = tokens.slice(i + 1);
-    if (SHELL_WRITE_COMMANDS.has(cmd)) return true;
-    if (cmd === "sed" && hasInPlaceFlag(args, new Set(["-e", "-f"]))) return true;
-    if ((cmd === "perl" || cmd === "ruby") && hasInPlaceFlag(args, new Set(["-e", "-E"])))
-      return true;
-    if (cmd === "git") {
-      let j = 0;
-      while (j < args.length && args[j]!.startsWith("-")) {
-        const flag = args[j]!;
-        j += 1;
-        if (GIT_VALUE_FLAGS.has(flag) && j < args.length) j += 1;
-      }
-      if (args[j] !== undefined && GIT_WRITE_SUBCOMMANDS.has(args[j]!)) return true;
-    }
-    if (/^python(?:3(?:\.\d+)?)?$/u.test(cmd) && PYTHON_WRITE_PATTERN.test(command)) return true;
-    if ((cmd === "node" || cmd === "bun" || cmd === "deno") && NODE_WRITE_PATTERN.test(command))
-      return true;
+    if (args[j] !== undefined && GIT_WRITE_SUBCOMMANDS.has(args[j]!)) return true;
   }
+  if (/^python(?:3(?:\.\d+)?)?$/u.test(cmd) && PYTHON_WRITE_PATTERN.test(rawCommand)) return true;
+  if ((cmd === "node" || cmd === "bun" || cmd === "deno") && NODE_WRITE_PATTERN.test(rawCommand))
+    return true;
   return false;
 };
 
 const applyPatchPaths = (toolInput: Record<string, unknown>): ReadonlyArray<string> => {
-  const patch = toolInput["patch"] ?? toolInput["input"];
-  if (typeof patch !== "string") return [];
+  const patch = PATCH_FIELDS.map((f) => toolInput[f]).find(
+    (v): v is string => typeof v === "string" && v !== "",
+  );
+  if (patch === undefined) return [];
   const out: string[] = [];
-  for (const m of patch.matchAll(/^\*\*\* (?:Add|Update|Delete|Move to) File: (.+)$/gmu)) {
+  for (const m of patch.matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gmu)) {
     const file = m[1]!.trim();
     if (file !== "" && !out.includes(file)) out.push(file);
   }
@@ -311,6 +304,7 @@ const shellWord = (text: string, start: number) => {
   let value = "";
   let plain = "";
   const runs: string[] = [];
+  const rawRuns: string[] = [];
   while (i < text.length) {
     const ch = text[i]!;
     if (quote === "" && SHELL_BREAK.test(ch)) break;
@@ -365,6 +359,8 @@ const shellWord = (text: string, start: number) => {
       value += raw;
       if (quote === "" && !expansion.command) plain += raw;
       runs.push(expansion.command ? visibleCommand(expansion.body) : substitutions(expansion.body));
+      if (expansion.command) rawRuns.push(expansion.body);
+      else rawRuns.push(...rawSubstitutions(expansion.body));
       i = expansion.end;
       continue;
     }
@@ -372,7 +368,138 @@ const shellWord = (text: string, start: number) => {
     if (quote === "") plain += ch;
     i += 1;
   }
-  return { value, plain, quoted, runs: runs.join(" ; "), end: i };
+  return { value, plain, quoted, runs: runs.join(" ; "), rawRuns, end: i };
+};
+
+const rawSubstitutions = (text: string): ReadonlyArray<string> => {
+  const out: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    const expansion = expansionAt(text, i);
+    if (expansion === null) {
+      i += 1;
+      continue;
+    }
+    if (expansion.command) out.push(expansion.body);
+    else out.push(...rawSubstitutions(expansion.body));
+    i = expansion.end;
+  }
+  return out;
+};
+
+/** Detect shell write intent using the same lexer as `visibleCommand`, keeping quotes distinct from operators. */
+const hasShellWriteIntent = (command: string, rawCommand = command): boolean => {
+  const text = command;
+  let i = 0;
+  let shell: "none" | "options" | "script" = "none";
+  let pendingRedir: string | null = null;
+  const segment: string[] = [];
+  const heredocs: Array<{ word: string; expands: boolean; stripTabs: boolean }> = [];
+  const flushRedir = (target: string | null) => {
+    if (pendingRedir === null) return false;
+    const op = pendingRedir;
+    pendingRedir = null;
+    if (op === ">&" && target !== null && (target === "-" || /^\d+$/u.test(target))) return false;
+    if (target === "/dev/null") return false;
+    return true;
+  };
+  const flushSegment = () => {
+    if (segment.length === 0) return false;
+    const hit = segmentHasWriteIntent(segment, rawCommand);
+    segment.length = 0;
+    return hit;
+  };
+  while (i < text.length) {
+    const ch = text[i]!;
+    const redirection = REDIRECTION.exec(text.slice(i));
+    const operator = redirection === null ? i : i + redirection[0].length - redirection[1]!.length;
+    const opening = redirection?.[1] === "<<" ? HEREDOC_START.exec(text.slice(operator)) : null;
+    if (opening !== null) {
+      heredocs.push({
+        word: opening[3]!,
+        expands: opening[2] === "",
+        stripTabs: opening[1] === "-",
+      });
+      i = operator + opening[0].length;
+      continue;
+    }
+    if (ch === "\n" && heredocs.length > 0) {
+      if (flushRedir(null) || flushSegment()) return true;
+      shell = "none";
+      let j = i + 1;
+      for (const { word, expands, stripTabs } of heredocs) {
+        const end = new RegExp(
+          `(^|\\n)${stripTabs ? "\\t*" : ""}${escape(word)}(?=\\n|$)`,
+          "u",
+        ).exec(text.slice(j));
+        const stop = end === null ? text.length : j + end.index + end[0].length;
+        if (expands) {
+          const body = text.slice(j, end === null ? text.length : j + end.index);
+          for (const sub of rawSubstitutions(body)) {
+            if (hasShellWriteIntent(sub, sub)) return true;
+          }
+        }
+        j = stop;
+      }
+      heredocs.length = 0;
+      i = j;
+      continue;
+    }
+    if (HAS_WHITESPACE.test(ch)) {
+      if (ch === "\n") {
+        if (flushRedir(null) || flushSegment()) return true;
+        shell = "none";
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "&" && text[i + 1] === ">") {
+      i += 1;
+      continue;
+    }
+    if (/[;&|()]/u.test(ch)) {
+      if (flushRedir(null) || flushSegment()) return true;
+      shell = "none";
+      i += 1;
+      continue;
+    }
+    if (redirection !== null) {
+      if (flushRedir(null)) return true;
+      const op = redirection[1]!;
+      if (op === ">" || op === ">>" || op === ">|" || op === "<>" || op === ">&") {
+        pendingRedir = op;
+      }
+      i += redirection[0].length;
+      continue;
+    }
+    const word = shellWord(text, i);
+    for (const sub of word.rawRuns) {
+      if (hasShellWriteIntent(sub, sub)) return true;
+    }
+    if (pendingRedir !== null) {
+      if (flushRedir(word.value)) return true;
+      i = word.end;
+      continue;
+    }
+    if (shell === "script") {
+      shell = "none";
+      if (hasShellWriteIntent(word.value, word.value)) return true;
+      i = word.end;
+      continue;
+    }
+    if ((!word.quoted || !HAS_WHITESPACE.test(word.value)) && SHELLS.has(basename(word.value))) {
+      shell = "options";
+    } else if (shell === "options" && /^-[A-Za-z]*c[A-Za-z]*$/u.test(word.value)) {
+      shell = "script";
+    }
+    segment.push(word.value);
+    i = word.end;
+  }
+  return flushRedir(null) || flushSegment();
 };
 
 /**
@@ -497,11 +624,10 @@ export const extract = (
   if (shellTools.includes(tool)) {
     const command = toolInput["command"] ?? toolInput["cmd"];
     if (typeof command !== "string") throw new Unsupported(`${tool}: no command`);
-    const visible = visibleCommand(command);
     return {
-      words: words(visible),
+      words: words(visibleCommand(command)),
       paths: shellPaths(words(command)),
-      isWrite: hasShellWriteIntent(command, visible),
+      isWrite: hasShellWriteIntent(command),
       error: signature,
     };
   }
@@ -512,7 +638,7 @@ export const extract = (
   const paths =
     fieldPaths.length > 0
       ? fieldPaths
-      : normalizedTool === "apply_patch" || normalizedTool === "applypatch"
+      : PATCH_TOOLS.has(normalizedTool)
         ? applyPatchPaths(toolInput)
         : [];
   if (paths.length === 0 && signature === null) {
