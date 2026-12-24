@@ -2007,6 +2007,7 @@ it.live("a challenge its header decides holds the site while its body never fini
           operation: "navigate",
           input: { url: "http://shop.test/", readiness: "domContentLoaded", timeoutMs: 8_000 },
           tabId,
+          timeoutMs: 30_000,
         }),
       );
       expect(met).toMatchObject({ reason: "antiBotChallenge" });
@@ -2147,6 +2148,7 @@ it.live("clearing a hold on a page still showing its check clears it", () =>
           operation: "navigate",
           input: { url: "https://shop.test/" },
           tabId,
+          timeoutMs: 30_000,
         }),
       );
       // A page stuck in a dialog cannot answer; the person's override needs nothing from it.
@@ -2301,6 +2303,7 @@ it.live(
             operation: "close",
             input: {},
             tabId: interactiveTabId,
+            timeoutMs: 30_000,
           }),
         );
         expect(closedRefused).toMatchObject({ reason: "antiBotChallenge" });

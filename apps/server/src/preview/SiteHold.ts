@@ -118,9 +118,9 @@ const FENCE_MS = 10_000;
 // A passed check reloads to a clean page within seconds; give it a bounded window before
 // raising a hold so interactive checks still stop and hand off.
 const CHALLENGE_SETTLE_MS = 6_000;
-// 34 of 36 recorded Cloudflare challenges cleared within 9.6 s and the other two only after
-// two minutes, so a longer wait would only delay the solver.
-const SELF_RESOLVE_MS = 12_000;
+// 34 of 36 recorded Cloudflare challenges cleared within 9.6 s. The other two took over two
+// minutes, so ones like them still go to the solver, and to a hold if it fails.
+const SELF_RESOLVE_MS = 15_000;
 const SOLVE_ATTEMPTS = 3;
 
 export class SiteHolds {

@@ -392,7 +392,7 @@ describe("SiteHolds challenge settle", () => {
       const attempt = vi.fn((count: number) => outcomes[count - 1]!());
       const pending = holds.passChallenge("tab-a", "shop.test", attempt);
       // The site challenges the tab again after the second attempt; the budget stays one.
-      await vi.advanceTimersByTimeAsync(12_000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(attempt).toHaveBeenCalledTimes(2);
       expect(holds.passChallenge("tab-a", "shop.test", attempt)).toBe(pending);
       expect(holds.passingOn("tab-a")).toBe(true);
@@ -416,7 +416,7 @@ describe("SiteHolds challenge settle", () => {
       });
       const refused = vi.fn(async () => "refused" as const);
       const controlled = holds.passChallenge("tab-b", "shop.test", refused);
-      await vi.advanceTimersByTimeAsync(12_000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(running?.aborted).toBe(false);
       holds.noteCleanDocument("tab-a", "shop.test");
       expect(running?.aborted).toBe(true);
