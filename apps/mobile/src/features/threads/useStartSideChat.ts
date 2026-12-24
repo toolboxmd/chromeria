@@ -18,6 +18,7 @@ import {
 } from "@t3tools/client-runtime/unconfirmed-side-chat-fork";
 import { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { purposeSelectionOf } from "@t3tools/contracts/executionPurpose";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as SecureStore from "expo-secure-store";
@@ -26,7 +27,7 @@ import { useMessages, msg, useGT } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { uuidv4 } from "../../lib/uuid";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { environmentServerConfigsAtom } from "../../state/server";
+import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { armAgentAwarenessLiveActivityForLocalWork } from "../agent-awareness/remoteRegistration";
@@ -204,6 +205,19 @@ export function useStartSideChat() {
       input: {
         commandId: turnId,
         threadId: targetThreadId,
+        ...(appAtomRegistry
+          .get(serverEnvironment.configValueAtom(source.environmentId))
+          ?.environment.capabilities.executionPurposeVersions?.includes(1)
+          ? {
+              purposeIntent: {
+                version: 1 as const,
+                intent: {
+                  type: "selection" as const,
+                  expectedRevision: purposeSelectionOf(sideChat).revision,
+                },
+              },
+            }
+          : {}),
         message: { messageId, role: "user", ...content },
         modelSelection: settings.modelSelection,
         titleSeed,
