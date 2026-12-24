@@ -39,6 +39,7 @@ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderL
 import { usageProbeTime } from "@t3tools/provider-core/server/usageLimits";
 import * as ModelManifest from "./ModelManifest.ts";
 import { applyProviderCompatibility } from "./providerCompatibility.ts";
+import { withBareSupport } from "./providerBareSupport.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { refreshPathFromLoginShell, refreshWindowsPath } from "../os-jank.ts";
@@ -537,13 +538,14 @@ const snapshotInstanceKey = (provider: ServerProvider): ProviderInstanceId => {
 };
 
 // Rebuilt instances have new PubSubs; capture their fresh closures instead of a closed source.
-const buildSnapshotSource = (instance: ProviderInstance): ProviderSnapshotSource => ({
-  instanceId: instance.instanceId,
-  driverKind: instance.driverKind,
-  getSnapshot: instance.snapshot.getSnapshot,
-  refresh: instance.snapshot.refresh,
-  streamChanges: instance.snapshot.streamChanges,
-});
+const buildSnapshotSource = (instance: ProviderInstance): ProviderSnapshotSource =>
+  withBareSupport(instance, {
+    instanceId: instance.instanceId,
+    driverKind: instance.driverKind,
+    getSnapshot: instance.snapshot.getSnapshot,
+    refresh: instance.snapshot.refresh,
+    streamChanges: instance.snapshot.streamChanges,
+  });
 
 export const layer = Layer.effect(
   ProviderRegistry,
@@ -755,7 +757,9 @@ export const layer = Layer.effect(
     const readInstanceSnapshot = (instance: ProviderInstance) =>
       Effect.suspend(() => {
         const source = nextSnapshotSource(instance);
-        return instance.snapshot.getSnapshot.pipe(Effect.map((provider) => ({ provider, source })));
+        return buildSnapshotSource(instance).getSnapshot.pipe(
+          Effect.map((provider) => ({ provider, source })),
+        );
       });
 
     const upsertProviders = Effect.fn("upsertProviders")(function* (
