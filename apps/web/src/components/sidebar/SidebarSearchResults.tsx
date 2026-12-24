@@ -34,7 +34,8 @@ export const activeSearchResultIndex = (
   return isRecent ? index : Math.max(0, index);
 };
 
-export const searchResultElementId = (index: number) => `sidebar-thread-search-result-${index}`;
+export const searchResultElementId = (index: number, prefix = "sidebar-thread-search-result") =>
+  `${prefix}-${index}`;
 
 const scrollRecentSearchIntoView = (node: HTMLElement | null) => {
   node?.scrollIntoView({ block: "nearest" });

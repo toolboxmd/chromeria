@@ -13,7 +13,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { EnvironmentThread } from "@t3tools/client-runtime/state/shell";
 import * as Atom from "effect/reactivity/Atom";
 import { T, useGT, useMessages } from "gt-react-native";
-import { useState } from "react";
+import { use, useState } from "react";
 import { Pressable, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -24,6 +24,7 @@ import { SubagentRow } from "./SubagentRow";
 import { WorkLogBlock } from "./work-log-layout";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
 import { withTokenStarts } from "../../lib/highlights";
+import { feedRowClassName, PromachosChatContext } from "../promachos/PromachosBubbles";
 
 const FOLDED_SCRIPT_LINES = 10;
 
@@ -128,7 +129,7 @@ export function ThreadWorkflowOpening(props: {
   };
   return (
     <WorkLogBlock>
-      <View className="mb-5 gap-3">
+      <View className={feedRowClassName(use(PromachosChatContext), "mb-5", "gap-3")}>
         <View className="flex-row items-start gap-2">
           <View className="min-w-0 flex-1 gap-0.5">
             <Text className="font-t3-medium text-2xs text-foreground-muted">

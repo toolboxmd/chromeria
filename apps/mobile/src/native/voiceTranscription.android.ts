@@ -62,18 +62,39 @@ export async function getLocalVoiceTranscriber(): Promise<VoiceTranscriber | nul
         ...(module.LiveVoiceRecorder && startLive
           ? {
               start: (uri: string, { signal }: { signal: AbortSignal }) =>
-                runOperation(module, signal, "transcription-failed", (id) =>
+                runTranscriptionOperation(module, signal, (id) =>
                   startLive(id, uri, prepared.locale, prepared.mode),
                 ),
             }
           : {}),
         transcribe: (uri, { signal }) =>
-          runOperation(module, signal, "transcription-failed", (id) =>
+          runTranscriptionOperation(module, signal, (id) =>
             module.transcribe(id, uri, prepared.locale, prepared.mode),
           ),
       };
     },
   };
+}
+
+async function runTranscriptionOperation(
+  module: GoogleTranscriptionModule,
+  signal: AbortSignal,
+  operation: (id: number) => Promise<string>,
+): Promise<string> {
+  try {
+    return await runOperation(module, signal, "transcription-failed", operation);
+  } catch (error) {
+    const cause =
+      typeof error === "object" && error !== null && "cause" in error ? error.cause : error;
+    const code =
+      typeof cause === "object" && cause !== null && "code" in cause ? cause.code : undefined;
+    if (code === "no-speech") {
+      // Fork: Android ML Kit emits `no-speech` for silence; return empty string so
+      // VoiceInputController reports `errorCode: "no-speech"` like iOS and cloud transcribers.
+      return "";
+    }
+    throw error;
+  }
 }
 
 async function runOperation<T>(

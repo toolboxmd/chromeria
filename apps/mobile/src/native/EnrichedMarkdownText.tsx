@@ -1,7 +1,7 @@
 import { decodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import { nativeMarkdown } from "../lib/nativeMarkdownStream";
 import { useGT } from "gt-react-native";
-import { isValidElement, useMemo, useState, type ReactElement, type ReactNode } from "react";
+import { isValidElement, use, useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { Platform, Share, StyleSheet, useWindowDimensions, View } from "react-native";
 import {
   EnrichedMarkdownText,
@@ -26,6 +26,7 @@ import { useRetryingImageSource } from "./useRetryingImageSource";
 import * as Dialog from "../components/ui/Dialog";
 import { attachComposerContextClipboard } from "../lib/composerContextClipboard";
 import { notifyClipboardWriteStart } from "../lib/clipboardWriteObserver";
+import { CopyConfirmationContext, confirmNativeCodeBlockCopy } from "../lib/copyConfirmation";
 import { writeCopiedSelectionComposerContext } from "./selectionCopyComposerContext";
 import { copyTextWithHaptic } from "../lib/copyTextWithHaptic";
 import type { HighlightScheme } from "../lib/highlights";
@@ -228,6 +229,7 @@ function codeBlockElement(
 export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
   const { renderImage, resolveImageSource, fileEmbedLabel } = props;
   const gt = useGT();
+  const notifyCopied = use(CopyConfirmationContext);
   const { themeAppearance, mathRenderingEnabled } = useAppearancePreferences();
   const mathEnabled = mathRenderingEnabled && !props.userMessage;
   // The library fills in {n}, {content} and {speech} itself when VoiceOver or TalkBack speaks.
@@ -371,7 +373,8 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
   };
   const { fontScale } = useWindowDimensions();
   const baseMarkdownStyle = useMemo(() => {
-    const style = enrichedStyle(props.textStyle, themeAppearance === "dark", fontScale);
+    const codeScheme = props.textStyle.bubble?.codeScheme ?? themeAppearance;
+    const style = enrichedStyle(props.textStyle, codeScheme === "dark", fontScale);
     return {
       ...style,
       paragraph: props.textAlign
@@ -402,7 +405,7 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
         props.textStyle,
         baseMarkdownStyle,
         mathEnabled,
-        themeAppearance,
+        props.textStyle.bubble?.codeScheme ?? themeAppearance,
         accessibilityLabels,
         selectionMenuConfig,
       ),
@@ -484,7 +487,8 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
               : undefined
           }
           copyLinksAs={contextClipboardFragment ? "markdown" : undefined}
-          onCopyPress={notifyClipboardWriteStart}
+          // Fork: confirm native code block copies with haptic feedback and the thread toast (toolboxmd/chromeria#1495).
+          onCopyPress={() => confirmNativeCodeBlockCopy(notifyCopied)}
           onSelectionCopy={onSelectionCopy}
           selectionMenuConfig={selectionMenuConfig}
           selectionColor={props.textStyle.selectionColor}

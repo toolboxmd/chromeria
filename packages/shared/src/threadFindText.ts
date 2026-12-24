@@ -1,4 +1,5 @@
 import { shouldPreserveAssistantLineBreaks } from "./assistantInsights.ts";
+import { presentAssistantReply } from "./noReply.ts";
 import { THREAD_FIND_BLOCK_TAGS } from "./threadFindBlockTags.ts";
 import {
   matchInlineSkills,
@@ -417,12 +418,14 @@ export function searchableMessageSegments(
     });
   }
   if (message.role !== "assistant") return null;
-  const text =
-    !message.streaming && message.text.trim().length === 0 ? "(empty response)" : message.text;
-  return markdownThreadFindText(blankCodexQuestionFences(text), {
+  const presented = presentAssistantReply(message.text, {
+    streaming: message.streaming,
+  });
+  if (presented.kind !== "text") return [];
+  return markdownThreadFindText(blankCodexQuestionFences(presented.text), {
     cwd,
     skills,
-    lineBreaks: shouldPreserveAssistantLineBreaks(message.text),
+    lineBreaks: shouldPreserveAssistantLineBreaks(presented.text),
     renderInsights: true,
     theme,
     windowsDrivePaths,
