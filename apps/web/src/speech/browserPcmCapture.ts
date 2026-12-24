@@ -25,6 +25,20 @@ type PreparedBrowserTranscription = PreparedVoiceTranscription & {
   readonly streaming?: VoiceStreamingSession & { readonly feed: (pcm: Float32Array) => void };
 };
 
+// lib.dom does not type AudioContext sink selection yet.
+const withoutOutputDevice: AudioContextOptions & { readonly sinkId: { readonly type: "none" } } = {
+  sinkId: { type: "none" },
+};
+
+/** Capture plays nothing, and opening an output device can stall macOS startup by over 400 ms. */
+function createCaptureContext(): AudioContext {
+  try {
+    return new AudioContext(withoutOutputDevice);
+  } catch {
+    return new AudioContext();
+  }
+}
+
 export function createBrowserPcmCapture(
   input: {
     readonly getMicrophoneId: () => string | Promise<string>;
@@ -36,32 +50,43 @@ export function createBrowserPcmCapture(
     canStream: () => boolean,
     /** Settles once audio flows, or once it never will; `canStream` tells which. */
     recording: Promise<void>,
+    /** The live stream failed; the kept audio is transcribed as a recording instead. */
+    loseStream: () => void,
   ) => Promise<PreparedBrowserTranscription>,
 ) {
   let stream: MediaStream | undefined;
   let recordingUri: string | null = null;
   let chunks: Float32Array<ArrayBuffer>[] = [];
+  /** Outlives a recording, suspended and with its worklet loaded, so the next one starts faster. */
   let audioContext: AudioContext | undefined;
+  let source: MediaStreamAudioSourceNode | undefined;
   let worklet: AudioWorkletNode | undefined;
   let signal: AbortSignal | undefined;
   let stopAcceptingAudio: (() => void) | undefined;
   let feed: ((pcm: Float32Array) => void) | undefined;
   let recordingStarted: (() => void) | undefined;
+  let stateListener: AbortController | undefined;
   let muteTimeout: ReturnType<typeof setTimeout> | undefined;
   let stopped:
     | { readonly resolve: () => void; readonly reject: (error: Error) => void }
     | undefined;
 
   const cleanupCapture = () => {
+    stateListener?.abort();
+    stateListener = undefined;
     clearTimeout(muteTimeout);
     muteTimeout = undefined;
+    source?.disconnect();
+    source = undefined;
     worklet?.disconnect();
+    // A disconnected processor keeps running in a reused context until it is told to stop.
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- AudioWorklet MessagePorts do not accept a target origin
+    worklet?.port.postMessage("stop");
     worklet?.port.close();
     worklet = undefined;
     stream?.getTracks().forEach((track) => track.stop());
     stream = undefined;
-    void audioContext?.close();
-    audioContext = undefined;
+    void audioContext?.suspend().catch(() => {});
     stopped?.resolve();
     stopped = undefined;
     chunks = [];
@@ -71,6 +96,12 @@ export function createBrowserPcmCapture(
     recordingStarted?.();
     recordingStarted = undefined;
     input.onLevel(0);
+  };
+
+  const dispose = () => {
+    cleanupCapture();
+    void audioContext?.close().catch(() => {});
+    audioContext = undefined;
   };
 
   const recorder: VoiceRecorder = {
@@ -84,30 +115,36 @@ export function createBrowserPcmCapture(
       if (recordingUri) URL.revokeObjectURL(recordingUri);
       recordingUri = null;
       chunks = [];
-      const microphoneId = await input.getMicrophoneId();
-      captureSignal.throwIfAborted();
-      const captured = await new Promise<MediaStream>((resolve, reject) => {
-        const onAbort = () => reject(captureSignal.reason);
-        const permission = requestMicrophone(microphoneId, captureSignal);
-        captureSignal.addEventListener("abort", onAbort, { once: true });
-        void permission.then(
-          (media) => {
-            captureSignal.removeEventListener("abort", onAbort);
-            if (captureSignal.aborted) media.getTracks().forEach((track) => track.stop());
-            else resolve(media);
-          },
-          (error: unknown) => {
-            captureSignal.removeEventListener("abort", onAbort);
-            reject(error);
-          },
-        );
-      });
-      if (captureSignal.aborted) {
-        captured.getTracks().forEach((track) => track.stop());
-        captureSignal.throwIfAborted();
-      }
-      stream = captured;
+      const opening = new AbortController();
+      const cancelled = Promise.withResolvers<never>();
+      void cancelled.promise.catch(() => {});
+      const onAbort = () => {
+        opening.abort(captureSignal.reason);
+        cancelled.reject(captureSignal.reason);
+      };
+      captureSignal.addEventListener("abort", onAbort, { once: true });
+      const openMicrophone = async () => {
+        const microphoneId = await input.getMicrophoneId();
+        opening.signal.throwIfAborted();
+        const media = await requestMicrophone(microphoneId, opening.signal);
+        if (opening.signal.aborted) {
+          media.getTracks().forEach((track) => track.stop());
+          opening.signal.throwIfAborted();
+        }
+        stream = media;
+        return media;
+      };
       try {
+        let loadingWorklet: Promise<void> | undefined;
+        if (!audioContext || audioContext.state === "closed") {
+          audioContext = createCaptureContext();
+          loadingWorklet = audioContext.audioWorklet.addModule(workletUrl);
+        }
+        const context = audioContext;
+        const [captured] = await Promise.race([
+          Promise.all([openMicrophone(), loadingWorklet]),
+          cancelled.promise,
+        ]);
         const onTrackSilenced = () => {
           clearTimeout(muteTimeout);
           muteTimeout = undefined;
@@ -132,10 +169,12 @@ export function createBrowserPcmCapture(
           if (track.readyState === "ended") onTrackSilenced();
           else if (track.muted) onTrackMuted();
         }
-        const context = new AudioContext();
-        audioContext = context;
-        await context.audioWorklet.addModule(workletUrl);
         captureSignal.throwIfAborted();
+        if (captured.getTracks().some((track) => track.readyState === "ended")) {
+          const error = translatableError(msg("The microphone disconnected."));
+          input.onError({ ...messageFromError(error), code: "microphone-disconnected" });
+          throw error;
+        }
         const node = new AudioWorkletNode(context, "t3-pcm-capture", { channelCount: 1 });
         worklet = node;
         node.port.onmessage = ({
@@ -150,30 +189,40 @@ export function createBrowserPcmCapture(
             input.onLevel(data);
             return;
           }
-          if (feed) feed(data);
-          else chunks.push(data);
+          // Kept while streaming too, so a dropped stream still leaves the take to send.
+          chunks.push(data);
+          feed?.(data);
         };
         node.onprocessorerror = () => {
           const error = translatableError(msg("Microphone processing failed."));
           stopped?.reject(error);
           input.onError({ ...messageFromError(error), code: "microphone-failed" });
         };
-        context.createMediaStreamSource(captured).connect(node);
+        source = context.createMediaStreamSource(captured);
+        source.connect(node);
         // The processor emits silence, keeping the graph active without microphone playback.
         node.connect(context.destination);
-        await context.resume();
+        await Promise.race([context.resume(), cancelled.promise]);
         captureSignal.throwIfAborted();
-        // Registered after resume so only a context that later leaves "running" is reported;
-        // the identity check skips the "closed" change from our own cleanup.
-        context.addEventListener("statechange", () => {
-          if (audioContext !== context || context.state === "running") return;
-          const error = translatableError(msg("Microphone processing failed."));
-          stopped?.reject(error);
-          input.onError({ ...messageFromError(error), code: "microphone-failed" });
-        });
+        // The reused context is suspended between recordings. Listen only for this take.
+        stateListener = new AbortController();
+        context.addEventListener(
+          "statechange",
+          () => {
+            if (audioContext !== context || context.state === "running") return;
+            const error = translatableError(msg("Microphone processing failed."));
+            stopped?.reject(error);
+            input.onError({ ...messageFromError(error), code: "microphone-failed" });
+          },
+          { signal: stateListener.signal },
+        );
       } catch (error) {
-        cleanupCapture();
+        opening.abort(error);
+        // Only a context that started a recording is known to work, so a failed start never keeps one.
+        dispose();
         throw error;
+      } finally {
+        captureSignal.removeEventListener("abort", onAbort);
       }
     },
     record: () => {
@@ -199,7 +248,7 @@ export function createBrowserPcmCapture(
       worklet.port.postMessage("stop");
       try {
         await pending;
-        if (!feed && chunks.length) {
+        if (chunks.length) {
           const blob = new Blob(chunks, { type: "application/octet-stream" });
           recordingUri = URL.createObjectURL(blob);
         }
@@ -213,6 +262,7 @@ export function createBrowserPcmCapture(
   return {
     recorder,
     cancelRecording: cleanupCapture,
+    dispose,
     deleteRecording: (uri: string) => {
       URL.revokeObjectURL(uri);
       if (recordingUri === uri) recordingUri = null;
@@ -229,16 +279,22 @@ export function createBrowserPcmCapture(
         recordingStarted = recording.resolve;
         options.signal.addEventListener("abort", () => recording.resolve(), { once: true });
         let streaming: VoiceStreamingSession | undefined;
+        let streamLost = false;
+        const loseStream = () => {
+          streamLost = true;
+          if (!streaming) return;
+          streaming = undefined;
+          feed = undefined;
+        };
         let destination: PreparedBrowserTranscription | undefined;
-        const pending = prepare(options, canStream, recording.promise)
+        const pending = prepare(options, canStream, recording.promise, loseStream)
           .then((prepared) => {
             options.signal.throwIfAborted();
             destination = prepared;
-            if (canStream() && prepared.streaming) {
+            if (canStream() && prepared.streaming && !streamLost) {
               streaming = prepared.streaming;
               feed = prepared.streaming.feed;
               for (const chunk of chunks) feed(chunk);
-              chunks = [];
             }
             return prepared;
           })
