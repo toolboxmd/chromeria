@@ -104,6 +104,14 @@ const DESCRIPTOR_PRESETS_BY_KIND: Partial<
       choices: EFFORT_CHOICES,
     },
   ],
+  [ProviderDriverKind.make("grok")]: [
+    {
+      id: "reasoningEffort",
+      label: msg({ context: "model option name" })`Reasoning`,
+      type: "select",
+      choices: EFFORT_CHOICES,
+    },
+  ],
   [ProviderDriverKind.make("pi")]: [
     {
       id: "thinking",
