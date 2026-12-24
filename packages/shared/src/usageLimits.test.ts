@@ -13,6 +13,7 @@ import {
   collectHttpQuotaSources,
   collectLimitAccounts,
   collectLimitPools,
+  aheadOfPaceUsageWindow,
   elapsedShare,
   exhaustedUsageWindow,
   paceOf,
@@ -151,6 +152,471 @@ describe("new thread model fallback", () => {
         now,
       ),
     ).toBeUndefined();
+  });
+
+  it("walks prismInstanceFallbacks before fallbackSelection and preserves model and options", () => {
+    const sub2Id = ProviderInstanceId.make("codex-2");
+    const sub3Id = ProviderInstanceId.make("codex-3");
+    const defaultWithOptions = {
+      ...selection,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    };
+    const sub2Exhausted = provider({
+      instanceId: sub2Id,
+      usageLimits: limited.usageLimits,
+      models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],
+    });
+    const sub3Available = provider({
+      instanceId: sub3Id,
+      models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],
+    });
+    const providerInstances = {
+      [sub2Id]: { driver: limited.driver, enabled: true, config: {} },
+      [sub3Id]: { driver: limited.driver, enabled: true, config: {} },
+      [fallback.instanceId]: { driver: available.driver, enabled: true, config: {} },
+    };
+    const result = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: defaultWithOptions,
+      providers: [limited, sub2Exhausted, sub3Available, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: {
+          [selection.instanceId]: [sub2Id],
+          [sub2Id]: [sub3Id],
+        },
+      },
+    });
+    expect(result.selection).toEqual({
+      ...defaultWithOptions,
+      instanceId: sub3Id,
+    });
+    expect(result.fallback?.provider.instanceId).toBe(selection.instanceId);
+
+    // Also works when fallbackSelection is null.
+    const noModelFallback = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: defaultWithOptions,
+      fallbackSelection: null,
+      providers: [limited, sub3Available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub3Id] },
+      },
+    });
+    expect(noModelFallback.selection).toEqual({
+      ...defaultWithOptions,
+      instanceId: sub3Id,
+    });
+
+    // Skips a fallback instance that does not advertise the default model and falls through to fallbackSelection.
+    const sub3WrongModel = provider({
+      instanceId: sub3Id,
+      models: [{ slug: "other-model", name: "Other", isCustom: false, capabilities: null }],
+    });
+    const fellThrough = resolveNewThreadModelSelection({
+      ...defaults,
+      providers: [limited, sub3WrongModel, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub3Id] },
+      },
+    });
+    expect(fellThrough.selection).toEqual(fallback);
+
+    // Skips a fallback instance with an empty model catalog so a later working fallback wins.
+    const sub2EmptyCatalog = provider({ instanceId: sub2Id, models: [] });
+    const skippedEmptyCatalog = resolveNewThreadModelSelection({
+      ...defaults,
+      providers: [limited, sub2EmptyCatalog, sub3Available, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(skippedEmptyCatalog.selection).toEqual({
+      ...selection,
+      instanceId: sub3Id,
+    });
+
+    // Rejects cross-driver fallback edges (direct and transitive) even when the model slug matches.
+    const crossDriverWithSameModel = provider({
+      instanceId: fallback.instanceId,
+      driver: available.driver,
+      models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],
+    });
+    const crossDriverSkipped = resolveNewThreadModelSelection({
+      ...defaults,
+      providers: [limited, crossDriverWithSameModel, sub3Available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: {
+          [selection.instanceId]: [fallback.instanceId],
+          [fallback.instanceId]: [sub3Id],
+        },
+      },
+    });
+    expect(crossDriverSkipped.selection).toEqual(fallback);
+
+    // Skips a backup whose option descriptors reject selection.options and preserves options for the next backup.
+    const sub2IncompatibleOptions = provider({
+      instanceId: sub2Id,
+      models: [
+        {
+          slug: selection.model,
+          name: "Sol",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning effort",
+                type: "select",
+                options: [{ id: "low", label: "Low" }],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const sub3CompatibleOptions = provider({
+      instanceId: sub3Id,
+      models: [
+        {
+          slug: selection.model,
+          name: "Sol",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning effort",
+                type: "select",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "high", label: "High" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const skippedIncompatibleOptions = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: defaultWithOptions,
+      providers: [limited, sub2IncompatibleOptions, sub3CompatibleOptions, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(skippedIncompatibleOptions.selection).toEqual({
+      ...defaultWithOptions,
+      instanceId: sub3Id,
+    });
+
+    // Resolves a primary per-instance alias to its concrete slug on backups.
+    const limitedWithAlias = provider({
+      usageLimits: limited.usageLimits,
+      models: [
+        {
+          slug: selection.model,
+          name: "Sol",
+          isCustom: false,
+          aliases: ["default-alias"],
+          capabilities: null,
+        },
+      ],
+    });
+    const sub2DifferentModelAlias = provider({
+      instanceId: sub2Id,
+      models: [
+        {
+          slug: "other-model",
+          name: "Other",
+          isCustom: false,
+          aliases: ["default-alias"],
+          capabilities: null,
+        },
+      ],
+    });
+    const aliasResolved = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: { instanceId: selection.instanceId, model: "default-alias" },
+      providers: [limitedWithAlias, sub2DifferentModelAlias, sub3Available, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(aliasResolved.selection).toEqual({
+      instanceId: sub3Id,
+      model: selection.model,
+    });
+
+    // Resolves primary alias before checking model-scoped exhaustedUsageWindow.
+    const modelScopedLimited = provider({
+      models: [
+        {
+          slug: "claude-fable-5-2",
+          name: "Fable",
+          isCustom: false,
+          aliases: ["fable"],
+          capabilities: null,
+        },
+      ],
+      usageLimits: {
+        checkedAt: limited.usageLimits!.checkedAt,
+        windows: [{ ...window, usedPercent: 100, modelIds: ["claude-fable-5-2"] }],
+      },
+    });
+    const backupWithFable = provider({
+      instanceId: sub3Id,
+      models: [{ slug: "claude-fable-5-2", name: "Fable", isCustom: false, capabilities: null }],
+    });
+    const matchedScopedWindow = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: { instanceId: selection.instanceId, model: "Fable" },
+      providers: [modelScopedLimited, backupWithFable, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub3Id] },
+      },
+    });
+    expect(matchedScopedWindow.selection).toEqual({
+      instanceId: sub3Id,
+      model: "claude-fable-5-2",
+    });
+
+    // Unrelated exhausted model-scoped window keeps the alias on primary when it still has headroom.
+    const unrelatedScopedLimited = provider({
+      ...modelScopedLimited,
+      usageLimits: {
+        checkedAt: limited.usageLimits!.checkedAt,
+        windows: [{ ...window, usedPercent: 100, modelIds: ["claude-other"] }],
+      },
+    });
+    const keptPrimary = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: { instanceId: selection.instanceId, model: "Fable" },
+      providers: [unrelatedScopedLimited, backupWithFable, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub3Id] },
+      },
+    });
+    expect(keptPrimary.selection).toEqual({
+      instanceId: selection.instanceId,
+      model: "Fable",
+    });
+
+    // Skips a backup with status "error" (e.g. failed CLI health check) in favor of the next healthy backup.
+    const sub2ErrorStatus = provider({
+      instanceId: sub2Id,
+      status: "error",
+      auth: { status: "unknown" },
+      models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],
+    });
+    const skippedErrorStatus = resolveNewThreadModelSelection({
+      ...defaults,
+      providers: [limited, sub2ErrorStatus, sub3Available, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(skippedErrorStatus.selection).toEqual({
+      ...selection,
+      instanceId: sub3Id,
+    });
+
+    // Resolves input.fallbackSelection.model alias before checking exhaustedUsageWindow so an
+    // exhausted model-scoped fallback cannot be reselected via an alias.
+    const exhaustedFallbackWithAlias = provider({
+      instanceId: fallback.instanceId,
+      driver: available.driver,
+      models: [
+        {
+          slug: "claude-fable-5-2",
+          name: "Fable",
+          isCustom: false,
+          aliases: ["fable"],
+          capabilities: null,
+        },
+      ],
+      usageLimits: {
+        checkedAt: limited.usageLimits!.checkedAt,
+        windows: [{ ...window, usedPercent: 100, modelIds: ["claude-fable-5-2"] }],
+      },
+    });
+    const rejectedAliasedFinalFallback = resolveNewThreadModelSelection({
+      ...defaults,
+      fallbackSelection: { instanceId: fallback.instanceId, model: "fable" },
+      providers: [limited, exhaustedFallbackWithAlias],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+      },
+    });
+    expect(rejectedAliasedFinalFallback).toEqual({ selection, fallback: null });
+
+    // Combined chain + final-alias case: A (model-scoped exhausted) -> [B] (also model-scoped
+    // exhausted) with final fallback B/fable returns A with fallback: null.
+    const exhaustedChainSub2 = provider({
+      instanceId: sub2Id,
+      models: [
+        {
+          slug: "claude-fable-5-2",
+          name: "Fable",
+          isCustom: false,
+          aliases: ["fable"],
+          capabilities: null,
+        },
+      ],
+      usageLimits: {
+        checkedAt: limited.usageLimits!.checkedAt,
+        windows: [{ ...window, usedPercent: 100, modelIds: ["claude-fable-5-2"] }],
+      },
+    });
+    const combinedExhausted = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: { instanceId: selection.instanceId, model: "Fable" },
+      fallbackSelection: { instanceId: sub2Id, model: "fable" },
+      providers: [modelScopedLimited, exhaustedChainSub2],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id] },
+      },
+    });
+    expect(combinedExhausted).toEqual({
+      selection: { instanceId: selection.instanceId, model: "Fable" },
+      fallback: null,
+    });
+
+    // Custom primary slug colliding with an earlier stock alias on primary or backup B
+    // must keep exact slug "fable" and NOT switch to B's stock model.
+    const customSlugPrimary = provider({
+      instanceId: selection.instanceId,
+      models: [
+        {
+          slug: "claude-fable-5-2",
+          name: "Fable",
+          isCustom: false,
+          aliases: ["fable"],
+          capabilities: null,
+        },
+        { slug: "fable", name: "Custom Fable", isCustom: true, capabilities: null },
+      ],
+      usageLimits: limited.usageLimits,
+    });
+    const stockAliasBackup = provider({
+      instanceId: sub2Id,
+      models: [
+        {
+          slug: "claude-fable-5-2",
+          name: "Fable",
+          isCustom: false,
+          aliases: ["fable"],
+          capabilities: null,
+        },
+      ],
+    });
+    const exactCustomSub3 = provider({
+      instanceId: sub3Id,
+      models: [{ slug: "fable", name: "Custom Fable", isCustom: true, capabilities: null }],
+    });
+    const skippedAliasCollision = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: { instanceId: selection.instanceId, model: "fable" },
+      providers: [customSlugPrimary, stockAliasBackup, exactCustomSub3],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(skippedAliasCollision.selection).toEqual({
+      instanceId: sub3Id,
+      model: "fable",
+    });
+
+    // Workspace-scoped catalogs in resolveNewThreadModelSelection:
+    // 1) B advertises the model only in the active workspace -> B wins.
+    const wsOnlySub2 = provider({
+      instanceId: sub2Id,
+      models: [{ slug: "other-model", name: "Other", isCustom: false, capabilities: null }],
+      workspaceSnapshots: [
+        {
+          cwd: "/repo/active",
+          checkedAt: limited.usageLimits!.checkedAt,
+          slashCommands: [],
+          skills: [],
+          models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],
+        },
+      ],
+    });
+    const wsActiveMatch = resolveNewThreadModelSelection({
+      ...defaults,
+      workspaceRoot: "/repo/active",
+      providers: [limited, wsOnlySub2, sub3Available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(wsActiveMatch.selection).toEqual({ ...selection, instanceId: sub2Id });
+
+    // 2) B advertises the model machine-wide, but active workspace catalog omits it -> B skipped, C wins.
+    const wsOmittedSub2 = provider({
+      instanceId: sub2Id,
+      models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],
+      workspaceSnapshots: [
+        {
+          cwd: "/repo/active",
+          checkedAt: limited.usageLimits!.checkedAt,
+          slashCommands: [],
+          skills: [],
+          models: [{ slug: "other-model", name: "Other", isCustom: false, capabilities: null }],
+        },
+      ],
+    });
+    const wsOmittedSkip = resolveNewThreadModelSelection({
+      ...defaults,
+      workspaceRoot: "/repo/active",
+      providers: [limited, wsOmittedSub2, sub3Available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(wsOmittedSkip.selection).toEqual({ ...selection, instanceId: sub3Id });
+
+    // 3) No workspace catalog for workspaceRoot -> falls back to machine catalog as before.
+    const wsMissingCatalog = resolveNewThreadModelSelection({
+      ...defaults,
+      workspaceRoot: "/repo/unlisted",
+      providers: [limited, wsOmittedSub2, sub3Available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(wsMissingCatalog.selection).toEqual({ ...selection, instanceId: sub2Id });
   });
   it.each([undefined])("treats an unknown reset as exhausted: %s", (resetsAt) => {
     expect(
@@ -1326,5 +1792,92 @@ describe("sameUsageLimitCommandCoverage", () => {
     ];
     expect(sameUsageLimitCommandCoverage(withCodex, withCodexLater)).toBe(true);
     expect(sameUsageLimitCommandCoverage(withCodex, [{ ...base, accounts: [] }])).toBe(false);
+  });
+});
+
+describe("aheadOfPaceUsageWindow", () => {
+  // 7-day window (10080 mins); at `now` = 2026-09-03T12:00:00Z, 50% elapsed means resetsAt = +84h (2026-09-07T00:00:00Z).
+  const halfElapsedWeekly = {
+    id: "secondary",
+    kind: "weekly" as const,
+    label: "Weekly",
+    windowDurationMins: 10_080,
+    resetsAt: "2026-09-07T00:00:00.000Z",
+  };
+
+  it.each([
+    ["ahead of pace (> elapsed + 15)", { ...halfElapsedWeekly, usedPercent: 66 }, true],
+    ["at exact threshold (elapsed + 15)", { ...halfElapsedWeekly, usedPercent: 65 }, false],
+    ["on pace", { ...halfElapsedWeekly, usedPercent: 40 }, false],
+    [
+      "missing windowDurationMins",
+      {
+        id: "secondary",
+        kind: "weekly" as const,
+        label: "Weekly",
+        usedPercent: 90,
+        resetsAt: "2026-09-07T00:00:00.000Z",
+      },
+      false,
+    ],
+    [
+      "missing resetsAt",
+      {
+        id: "secondary",
+        kind: "weekly" as const,
+        label: "Weekly",
+        usedPercent: 90,
+        windowDurationMins: 10_080,
+      },
+      false,
+    ],
+    [
+      "expired window (elapsed >= 100%)",
+      { ...halfElapsedWeekly, usedPercent: 90, resetsAt: "2026-09-03T12:00:00.000Z" },
+      false,
+    ],
+    [
+      "unstarted window (elapsed <= 0%)",
+      { ...halfElapsedWeekly, usedPercent: 90, resetsAt: "2026-09-10T12:00:00.000Z" },
+      false,
+    ],
+  ] as const)("classifies %s", (_label, candidateWindow, expectedMatch) => {
+    const p = provider({
+      usageLimits: { checkedAt: "2026-09-03T11:55:00.000Z", windows: [candidateWindow] },
+    });
+    expect(aheadOfPaceUsageWindow(p, now, "gpt-6.1-sol")).toEqual(
+      expectedMatch ? candidateWindow : undefined,
+    );
+  });
+
+  it("scopes Claude and Antigravity windows to their matching model pools", () => {
+    const claude = provider({
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [
+          { ...halfElapsedWeekly, id: "seven_day", usedPercent: 30 },
+          { ...halfElapsedWeekly, id: "seven_day_sonnet", usedPercent: 80 },
+          { ...halfElapsedWeekly, id: "monthly_spend", kind: "monthly", usedPercent: 95 },
+        ],
+      },
+    });
+    expect(aheadOfPaceUsageWindow(claude, now, "claude-opus-4-6")).toBeUndefined();
+    expect(aheadOfPaceUsageWindow(claude, now, "claude-sonnet-4-6")?.id).toBe("seven_day_sonnet");
+
+    const antigravity = provider({
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [
+          { ...halfElapsedWeekly, id: "gemini-weekly", usedPercent: 80 },
+          { ...halfElapsedWeekly, id: "3p-weekly", usedPercent: 20 },
+        ],
+      },
+    });
+    expect(aheadOfPaceUsageWindow(antigravity, now, "gemini-3-pro")?.id).toBe("gemini-weekly");
+    expect(aheadOfPaceUsageWindow(antigravity, now, "claude-sonnet-4-6")).toBeUndefined();
   });
 });
