@@ -4595,12 +4595,13 @@ sources and reasons.
 ```json
 {
   "id": "site-hold",
-  "purpose": "Stop agent actions on a site in one browser profile after an anti-bot check or block (a Cloudflare challenge only once it outlasts a wait and three captcha-solver attempts), show the tab to the user, and resume after a human passes it.",
+  "purpose": "Stop agent actions on a site in one browser profile after an anti-bot check or block (a challenge only once three captcha-solver attempts leave it standing, after a wait for Cloudflare and DataDome's device check), show the tab to the user, and resume after a human passes it.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/993",
     "https://github.com/toolboxmd/chromeria/issues/995",
     "https://github.com/toolboxmd/chromeria/issues/1183",
-    "https://github.com/toolboxmd/chromeria/issues/1526"
+    "https://github.com/toolboxmd/chromeria/issues/1526",
+    "https://github.com/toolboxmd/chromeria/issues/1548"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/pull/1003",
@@ -5078,7 +5079,7 @@ sources and reasons.
 ```json
 {
   "id": "captcha-solver-tool",
-  "purpose": "preview_solve_captcha lets browser agents clear captcha widgets in-page through a hidden vision solver op on ProviderTextGeneration; up to twelve passes let an image grid's tiles and its Verify fit one call, and the user stays the last resort when the widget stands.",
+  "purpose": "preview_solve_captcha lets browser agents clear captcha widgets in-page through a hidden vision solver op on ProviderTextGeneration; up to twelve passes let an image grid's tiles and its Verify fit one call, a held press and a hand-like drag between page points cover press-and-hold buttons and sliders, and the user stays the last resort when the widget stands.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/1340",
     "https://github.com/toolboxmd/chromeria/issues/1372",

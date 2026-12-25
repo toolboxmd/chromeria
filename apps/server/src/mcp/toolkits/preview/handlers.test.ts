@@ -385,6 +385,16 @@ it.each([
   const [drag] =
     captchaPlan({ present: true, kind: "drag", source: locator, target: locator }) ?? [];
   expect(drag?.input).toEqual({ source: expected, target: expected });
+  const [hold] = captchaPlan({ present: true, kind: "hold", locator }) ?? [];
+  expect(hold?.input).toEqual({ locator: expected, holdMs: 12_000 });
+});
+
+it("captchaPlan drags a handle by its pixels and drops a drag that names no end", () => {
+  expect(
+    captchaPlan({ present: true, kind: "drag", source: "#handle", toX: 290, toY: 122 }),
+  ).toEqual([{ operation: "drag", input: { source: "#handle", to: { x: 290, y: 122 } } }]);
+  expect(captchaPlan({ present: true, kind: "drag", x: 30, y: 120, toX: 290 })).toBeNull();
+  expect(captchaPlan({ present: true, kind: "hold" })).toBeNull();
 });
 
 it("captchaPlan keeps a grid's first tile, its remaining tiles and Verify in order", () => {
@@ -577,6 +587,8 @@ it.effect.each([
   ["false-solved", "captcha 4821"],
   ["not-solved", "captcha 4821"],
   ["act-fails", "captcha 4821"],
+  ["hold", "captcha 4821"],
+  ["slider-retry", "captcha 4821"],
 ] as const)(
   "preview_solve_captcha %s solves in-page or reveals the tab",
   ([scenario, secondText]) => {
@@ -620,6 +632,21 @@ it.effect.each([
                   return solverCalls === 1 ? plan : { present: false };
                 if (scenario === "grid") return GRID_ANSWERS[solverCalls - 1] ?? { present: false };
                 if (scenario === "late-solve") return solverCalls <= 12 ? plan : { present: false };
+                // HUMAN's button has no ref, so the model names its pixels.
+                if (scenario === "hold")
+                  return solverCalls === 1
+                    ? { present: true, kind: "hold", x: 40, y: 60 }
+                    : { present: false };
+                // A timed-out DataDome slider shows Retry; the fresh slider's handle is not in the tree.
+                if (scenario === "slider-retry")
+                  return (
+                    (
+                      [
+                        { present: true, kind: "click", x: 200, y: 300 },
+                        { present: true, kind: "drag", x: 30, y: 120, toX: 290, toY: 122 },
+                      ] satisfies ReadonlyArray<CaptchaAnswerGenerationResult>
+                    )[solverCalls - 1] ?? { present: false }
+                  );
                 return plan;
               }),
           }),
@@ -675,11 +702,12 @@ it.effect.each([
         let acts = 0;
         let statusCalls = 0;
         const stepTimeouts: Array<number | undefined> = [];
+        const actions: Array<{ readonly operation: string; readonly input: unknown }> = [];
         yield* Stream.runForEach(
           yield* broker.connect({
             clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
             environmentId: recordingScope.environmentId,
-            supportedOperations: ["snapshot", "type", "click", "status"],
+            supportedOperations: ["snapshot", "type", "click", "drag", "status"],
           }),
           (event) =>
             Effect.gen(function* () {
@@ -689,12 +717,18 @@ it.effect.each([
               }
               const request = event.request;
               if (request.operation === "status") statusCalls++;
+              if (request.operation !== "snapshot" && request.operation !== "status")
+                actions.push({ operation: request.operation, input: request.input });
               if (request.operation === "snapshot") {
                 if ((request.input as { readonly pixelsRequired?: boolean }).pixelsRequired)
                   snapshots++;
                 else treeReads++;
               }
-              if (request.operation === "type" || request.operation === "click") {
+              if (
+                request.operation === "type" ||
+                request.operation === "click" ||
+                request.operation === "drag"
+              ) {
                 acts++;
                 stepTimeouts.push(
                   (request.input as { readonly timeoutMs?: number } | undefined)?.timeoutMs,
@@ -747,7 +781,22 @@ it.effect.each([
         // With tabId supplied, solveCaptcha skips startup and per-action status round trips,
         // and caps each step timeout well below Playwright's 15 s default.
         expect(statusCalls).toBe(0);
-        expect(stepTimeouts.every((timeout) => timeout === 3_000)).toBe(true);
+        if (scenario === "hold") {
+          // The press stays down for the check to fill; its step outlasts the hold.
+          expect(result).toEqual({ solved: true, revealed: false, kind: "hold" });
+          expect(actions).toEqual([
+            { operation: "click", input: { x: 40, y: 60, holdMs: 12_000, timeoutMs: 15_000 } },
+          ]);
+        } else if (scenario === "slider-retry") {
+          expect(result).toEqual({ solved: true, revealed: false, kind: "drag" });
+          expect(actions).toEqual([
+            { operation: "click", input: { x: 200, y: 300, timeoutMs: 3_000 } },
+            {
+              operation: "drag",
+              input: { from: { x: 30, y: 120 }, to: { x: 290, y: 122 }, timeoutMs: 6_000 },
+            },
+          ]);
+        } else expect(stepTimeouts.every((timeout) => timeout === 3_000)).toBe(true);
         if (scenario === "solved") {
           expect(result).toMatchObject({ solved: true, revealed: false });
           expect(reveals).toBe(0);
@@ -779,7 +828,7 @@ it.effect.each([
           expect(reveals).toBe(1);
           expect(acts).toBe(12);
           expect(snapshots).toBe(13);
-        } else {
+        } else if (scenario === "act-fails") {
           // A failed action must say so, not report a widget that survived.
           expect(result).toMatchObject({ solved: false, revealed: true });
           expect(result.detail).toContain("did not land");

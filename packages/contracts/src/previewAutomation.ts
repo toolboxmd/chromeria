@@ -454,7 +454,21 @@ export const PreviewAutomationClickInput = Schema.Struct({
       description: "1 click, 2 double, 3 triple. Default 1.",
     }),
   ),
-}).check(singlePointerTarget);
+  holdMs: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 20_000 })).annotate({
+      description:
+        "Press and hold this long before releasing, for a press-and-hold check; a page navigation releases it early. Keep timeoutMs above it.",
+    }),
+  ),
+}).check(
+  singlePointerTarget,
+  Schema.makeFilter(
+    (input) =>
+      input.holdMs === undefined ||
+      (input.clickCount ?? 1) === 1 ||
+      "A held press is a single click.",
+  ),
+);
 export type PreviewAutomationClickInput = typeof PreviewAutomationClickInput.Type;
 
 export const PreviewAutomationHoverInput =
@@ -485,12 +499,27 @@ export const PreviewAutomationSelectResult = Schema.Struct({
 });
 export type PreviewAutomationSelectResult = typeof PreviewAutomationSelectResult.Type;
 
+const PagePoint = Schema.Struct({ x: Schema.Finite, y: Schema.Finite });
+
 export const PreviewAutomationDragInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
-  source: Locator,
-  target: Locator,
+  source: Schema.optional(Locator),
+  target: Schema.optional(Locator),
+  from: Schema.optional(PagePoint).annotate({
+    description: "Start point in page pixels, instead of source, such as a slider handle.",
+  }),
+  to: Schema.optional(PagePoint).annotate({
+    description: "End point in page pixels, instead of target.",
+  }),
   timeoutMs: OptionalTimeoutMs,
-});
+}).check(
+  Schema.makeFilter(
+    (input) =>
+      ((input.source === undefined) !== (input.from === undefined) &&
+        (input.target === undefined) !== (input.to === undefined)) ||
+      "Provide exactly one of source or from, and exactly one of target or to.",
+  ),
+);
 export type PreviewAutomationDragInput = typeof PreviewAutomationDragInput.Type;
 
 export const PreviewAutomationUploadInput = Schema.Struct({
@@ -614,11 +643,14 @@ export const PreviewAutomationActInput = Schema.Struct({
   y: Schema.optional(Schema.Finite),
   button: Schema.optional(Schema.Literals(["left", "right", "middle"])),
   clickCount: Schema.optional(Schema.Int),
+  holdMs: Schema.optional(Schema.Int),
   text: Schema.optional(Schema.String),
   clear: Schema.optional(Schema.Boolean),
   values: Schema.optional(Schema.Array(Schema.String)),
   source: Schema.optional(Locator),
   target: Schema.optional(Locator),
+  from: Schema.optional(PagePoint),
+  to: Schema.optional(PagePoint),
   paths: Schema.optional(Schema.Array(Schema.String)),
   key: Schema.optional(Schema.String),
   modifiers: PreviewAutomationPressInput.fields.modifiers,
@@ -714,7 +746,7 @@ export const PreviewAutomationSolveCaptchaResult = Schema.Struct({
     description: "True when the tab was revealed for the person because the solve failed.",
   }),
   kind: Schema.optional(
-    Schema.Literals(["type", "click", "drag", "press", "select"]).annotate({
+    Schema.Literals(["type", "click", "hold", "drag", "press", "select"]).annotate({
       description: "The action the solver completed.",
     }),
   ),

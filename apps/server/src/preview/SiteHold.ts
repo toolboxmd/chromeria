@@ -15,13 +15,23 @@ export interface MainDocument {
 }
 
 /**
- * Whether a main-frame document is a vendor's challenge or block page. Vendors serve
- * those as errors, so a 2xx page with an embedded widget is never one; only Cloudflare
- * labels its challenge in a header. Ordinary 403s carry no vendor marker.
+ * Whether a main-frame document is a vendor's challenge or block page. Most vendors serve
+ * those as errors, but HUMAN's press-and-hold page and Akamai's sec-cpt check also come as
+ * 200, so their full-page markers count at any status. Ordinary 403s carry no vendor marker.
  */
 export const classifyAntiBotPage = (page: MainDocument): AntiBotVerdict | undefined => {
   const { status, headers, html } = page;
   if (headers["cf-mitigated"] === "challenge") return { vendor: "cloudflare", kind: "challenge" };
+  // `_pxAppId` is on every HUMAN-protected page, so only the captcha itself counts. Below 400
+  // it must be the whole page that loads the captcha script, not a widget a form embeds.
+  if (
+    /px-captcha|captcha\.px-cdn\.net/.test(html) &&
+    (status >= 400 ||
+      (/id=["']?px-captcha/.test(html) && /captcha\/captcha\.js|captcha\.px-cdn\.net/.test(html)))
+  )
+    return { vendor: "human", kind: "challenge" };
+  if (/sec-if-cpt-container|sec-cpt-if|_sec\/cp_challenge/.test(html))
+    return { vendor: "akamai", kind: "challenge" };
   if (status < 400) return undefined;
   if (/captcha-delivery\.com/.test(html))
     // `'t':'bv'` is a ban. The device-check interstitial is the page that loads `i.js`.
@@ -29,15 +39,12 @@ export const classifyAntiBotPage = (page: MainDocument): AntiBotVerdict | undefi
       vendor: "datadome",
       kind: /['"]t['"]\s*:\s*['"]bv['"]/.test(html) ? "blocked" : "challenge",
     };
-  // `_pxAppId` is on every HUMAN-protected page, so only the captcha itself counts.
-  if (/px-captcha|captcha\.px-cdn\.net/.test(html)) return { vendor: "human", kind: "challenge" };
+  // Imperva injects `_Incapsula_Resource` into every page it protects, so it counts only on errors.
   if (/_Incapsula_Resource|Incapsula incident ID/.test(html))
     return {
       vendor: "imperva",
       kind: /Request unsuccessful\. Incapsula incident ID/.test(html) ? "blocked" : "challenge",
     };
-  if (/sec-if-cpt-container|sec-cpt-if|_sec\/cp_challenge/.test(html))
-    return { vendor: "akamai", kind: "challenge" };
   if (
     /^AkamaiGHost/.test(headers.server ?? "") &&
     /Access Denied/.test(html) &&
@@ -76,14 +83,19 @@ export interface HeldSite extends PreviewSiteHold {
 }
 
 /**
- * A challenge the browser can finish without a person. DataDome's device check is the
- * interstitial whose first document loads `i.js` (`ct.captcha-delivery.com/i.js` requests
- * `/interstitial/`). Its slider (`c.js`) and its ban do not.
+ * How long a challenge gets to clear by itself before the solver tries it. Cloudflare's often
+ * do; DataDome's device check is the interstitial whose first document loads `i.js`
+ * (`ct.captcha-delivery.com/i.js` requests `/interstitial/`). Its slider (`c.js`) never clears
+ * by itself, and other vendors' checks that do still end the tries with a clean document.
  */
-export const maySelfResolveChallenge = (verdict: AntiBotVerdict, html = ""): boolean =>
-  verdict.kind === "challenge" &&
-  (verdict.vendor === "cloudflare" ||
-    (verdict.vendor === "datadome" && /captcha-delivery\.com\/i\.js\b/.test(html)));
+export type SelfResolveWait = "long" | "short" | "none";
+
+export const selfResolveWaitOf = (verdict: AntiBotVerdict, html = ""): SelfResolveWait =>
+  verdict.vendor === "cloudflare"
+    ? "long"
+    : verdict.vendor === "datadome" && /captcha-delivery\.com\/i\.js\b/.test(html)
+      ? "short"
+      : "none";
 
 const API_RESOURCE_TYPES = new Set(["fetch", "xhr"]);
 
@@ -115,8 +127,8 @@ export type ChallengeAttempt = "solved" | "failed" | "refused";
 // A response still being read holds actions and releases back for at most this long; it is
 // still classified afterwards, and a late verdict still raises the hold.
 const FENCE_MS = 10_000;
-// A passed check reloads to a clean page within seconds; give it a bounded window before
-// raising a hold so interactive checks still stop and hand off.
+// A passed check reloads to a clean page within seconds, so a solve gets this long to show one;
+// DataDome's interstitial gets as long to clear before the solver tries it.
 const CHALLENGE_SETTLE_MS = 6_000;
 // 34 of 36 recorded Cloudflare challenges cleared within 9.6 s. The other two took over two
 // minutes, so ones like them still go to the solver, and to a hold if it fails.
@@ -155,29 +167,9 @@ export class SiteHolds {
     readonly tabId: string;
     readonly site: string;
     readonly finish: (outcome: ChallengeSettleOutcome) => void;
-    /** Set while the challenge may still be solved, so no caller's deadline ends it early. */
-    readonly passing?: Promise<ChallengeSettleOutcome>;
+    /** No caller's deadline ends it early: the challenge may still clear or be solved. */
+    readonly passing: Promise<ChallengeSettleOutcome>;
   }>();
-
-  /**
-   * Waits up to `challengeSettleMs` for a self-resolving challenge on `(tabId, site)` to
-   * commit a clean main-frame document before raising a Site hold.
-   */
-  waitForChallengeSettle(tabId: string, site: string): Promise<ChallengeSettleOutcome> {
-    return new Promise((resolve) => {
-      const finish = (outcome: ChallengeSettleOutcome) => {
-        if (!this.settling.delete(entry)) return;
-        clearTimeout(timer);
-        resolve(outcome);
-        this.notify();
-      };
-      const entry = { tabId, site, finish };
-      this.settling.add(entry);
-      // oxlint-disable-next-line effecttsgo/global-timers -- Browser callbacks run outside the Effect runtime.
-      const timer = setTimeout(() => finish("hold"), this.challengeSettleMs);
-      timer.unref?.();
-    });
-  }
 
   /**
    * Waits for a challenge to clear by itself, then runs up to three solver attempts. Only a
@@ -187,10 +179,11 @@ export class SiteHolds {
   passChallenge(
     tabId: string,
     site: string,
+    selfResolve: SelfResolveWait,
     attempt: (attempt: number, signal: AbortSignal) => Promise<ChallengeAttempt>,
   ): Promise<ChallengeSettleOutcome> {
     for (const entry of this.settling)
-      if (entry.tabId === tabId && entry.site === site && entry.passing) return entry.passing;
+      if (entry.tabId === tabId && entry.site === site) return entry.passing;
     const { promise: passing, resolve } = Promise.withResolvers<ChallengeSettleOutcome>();
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -210,7 +203,8 @@ export class SiteHolds {
         timer.unref?.();
       });
     void (async () => {
-      await wait(SELF_RESOLVE_MS);
+      const head = { long: SELF_RESOLVE_MS, short: this.challengeSettleMs, none: 0 }[selfResolve];
+      if (head > 0) await wait(head);
       for (let count = 1; count <= SOLVE_ATTEMPTS; count++) {
         const result = await attempt(count, abort.signal).catch(() => "failed" as const);
         if (abort.signal.aborted) return;
@@ -223,12 +217,6 @@ export class SiteHolds {
   }
 
   /** Whether a tab's challenge is still waiting to clear or being solved. */
-  passingOn(tabId: string): boolean {
-    for (const entry of this.settling) if (entry.tabId === tabId && entry.passing) return true;
-    return false;
-  }
-
-  /** Whether a tab has a confirmed challenge waiting to see if it self-resolves. */
   settlingOn(tabId: string): boolean {
     for (const entry of this.settling) if (entry.tabId === tabId) return true;
     return false;
@@ -244,21 +232,6 @@ export class SiteHolds {
       }
     }
     return resolved;
-  }
-
-  /**
-   * Escalates any pending challenge on `tabId` to a hold now (e.g. caller deadline expired),
-   * except one that may still be solved.
-   */
-  escalatePending(tabId: string): boolean {
-    let escalated = false;
-    for (const entry of this.settling) {
-      if (entry.tabId === tabId && !entry.passing) {
-        entry.finish("hold");
-        escalated = true;
-      }
-    }
-    return escalated;
   }
 
   /** Cancels pending challenge settles on `tabId` (optionally scoped to `site`). */

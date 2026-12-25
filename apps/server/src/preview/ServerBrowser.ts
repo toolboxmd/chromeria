@@ -155,7 +155,7 @@ import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
 import {
   classifyAntiBotPage,
   isSameSiteApiCheckResponse,
-  maySelfResolveChallenge,
+  selfResolveWaitOf,
   siteOf,
   SiteHolds,
   type ChallengeAttempt,
@@ -594,6 +594,10 @@ interface ServerTab {
     readonly status: number;
     readonly generation: number;
     navigated: boolean;
+    /** Its body carries no challenge, which some vendors serve as 200. */
+    classified: boolean;
+    /** It reached DOMContentLoaded and waits only for its body to be classified. */
+    loaded: boolean;
     committed: boolean;
   } | null;
   /** Where agent input last left the pointer, so the next move starts there. */
@@ -1965,14 +1969,17 @@ const make = Effect.gen(function* () {
         });
       });
       const commitCleanDocument = () => {
+        const clean = tab.cleanDocument;
         if (
-          tab.cleanDocument !== null &&
-          tab.cleanDocument.navigated &&
-          tab.cleanDocument.generation === tab.navigationGeneration &&
-          siteOf(page.url()) === tab.cleanDocument.site
+          clean !== null &&
+          clean.navigated &&
+          clean.generation === tab.navigationGeneration &&
+          siteOf(page.url()) === clean.site
         ) {
-          tab.cleanDocument.committed = true;
-          siteHolds.noteCleanDocument(tab.tabId, tab.cleanDocument.site);
+          clean.loaded = true;
+          if (!clean.classified) return;
+          clean.committed = true;
+          siteHolds.noteCleanDocument(tab.tabId, clean.site);
         }
       };
       page.on("domcontentloaded", commitCleanDocument);
@@ -2071,53 +2078,58 @@ const make = Effect.gen(function* () {
         ) {
           const challengeGeneration =
             navigationGenerations.get(response.request()) ?? tab.navigationGeneration;
+          const checkAnswer = (body: Promise<string>) => {
+            const classified = suspectCheck(tab, response.url());
+            const checked = body
+              .then(async (text) => {
+                const html = isDocument ? text : text.slice(0, 65_536);
+                const verdict = classifyAntiBotPage({ ...answer, html });
+                if (!verdict) return;
+                const site = siteOf(response.url());
+                if (
+                  site !== undefined &&
+                  (isDocument || verdict.vendor === "datadome") &&
+                  verdict.kind === "challenge" &&
+                  !tab.closing &&
+                  siteHolds.covering(siteHoldScope(tab), tab.threadId, site).length === 0
+                ) {
+                  if (
+                    tab.cleanDocument?.committed &&
+                    tab.cleanDocument.site === site &&
+                    tab.cleanDocument.generation > challengeGeneration
+                  ) {
+                    return;
+                  }
+                  const outcome = await siteHolds.passChallenge(
+                    tab.tabId,
+                    site,
+                    selfResolveWaitOf(verdict, html),
+                    (attempt, signal) => solveChallenge(tab, site, attempt, signal),
+                  );
+                  if (outcome !== "hold") return;
+                }
+                return raiseSiteHold(
+                  tab,
+                  verdict,
+                  response.url(),
+                  classified.at,
+                  answer.status,
+                  isDocument ? "document" : response.request().resourceType(),
+                );
+              })
+              .catch(Function.constVoid)
+              .finally(classified.done);
+            tab.siteHoldCheck = Promise.all([tab.siteHoldCheck, checked]).then(Function.constVoid);
+            return checked;
+          };
           if (answer.status >= 400 || answer.headers["cf-mitigated"] !== undefined) {
             if (isDocument) tab.cleanDocument = null;
-            const classified = suspectCheck(tab, response.url());
             // Cloudflare's header alone decides a challenge, so its body is not waited for.
-            const decided = answer.headers["cf-mitigated"] === "challenge";
-            tab.siteHoldCheck = Promise.all([
-              tab.siteHoldCheck,
-              (decided ? Promise.resolve("") : response.text().catch(() => ""))
-                .then(async (body) => {
-                  const html = isDocument ? body : body.slice(0, 65_536);
-                  const verdict = classifyAntiBotPage({ ...answer, html });
-                  if (!verdict) return;
-                  const site = siteOf(response.url());
-                  if (
-                    site !== undefined &&
-                    (isDocument || verdict.vendor === "datadome") &&
-                    maySelfResolveChallenge(verdict, html) &&
-                    !tab.closing &&
-                    siteHolds.covering(siteHoldScope(tab), tab.threadId, site).length === 0
-                  ) {
-                    if (
-                      tab.cleanDocument?.committed &&
-                      tab.cleanDocument.site === site &&
-                      tab.cleanDocument.generation > challengeGeneration
-                    ) {
-                      return;
-                    }
-                    const outcome =
-                      verdict.vendor === "cloudflare"
-                        ? await siteHolds.passChallenge(tab.tabId, site, (attempt, signal) =>
-                            solveChallenge(tab, site, attempt, signal),
-                          )
-                        : await siteHolds.waitForChallengeSettle(tab.tabId, site);
-                    if (outcome !== "hold") return;
-                  }
-                  return raiseSiteHold(
-                    tab,
-                    verdict,
-                    response.url(),
-                    classified.at,
-                    answer.status,
-                    isDocument ? "document" : response.request().resourceType(),
-                  );
-                })
-                .catch(Function.constVoid)
-                .finally(classified.done),
-            ]).then(Function.constVoid);
+            checkAnswer(
+              answer.headers["cf-mitigated"] === "challenge"
+                ? Promise.resolve("")
+                : response.text().catch(() => ""),
+            );
           } else if (
             isDocument &&
             answer.status >= 200 &&
@@ -2126,13 +2138,33 @@ const make = Effect.gen(function* () {
           ) {
             const site = siteOf(response.url());
             if (site !== undefined) {
-              tab.cleanDocument = {
+              const clean = {
                 site,
                 status: answer.status,
                 generation: challengeGeneration,
                 navigated: false,
+                classified: false,
+                loaded: false,
                 committed: false,
               };
+              tab.cleanDocument = clean;
+              // HUMAN and Akamai serve some challenge pages as 200; other documents stay unfenced.
+              const read = /html/i.test(answer.headers["content-type"] ?? "")
+                ? response.text().catch(() => "")
+                : Promise.resolve("");
+              tab.siteHoldCheck = Promise.all([
+                tab.siteHoldCheck,
+                read.then((html) => {
+                  if (tab.cleanDocument !== clean) return;
+                  if (classifyAntiBotPage({ ...answer, html }) === undefined) {
+                    clean.classified = true;
+                    if (clean.loaded) commitCleanDocument();
+                    return;
+                  }
+                  tab.cleanDocument = null;
+                  return checkAnswer(Promise.resolve(html));
+                }),
+              ]).then(Function.constVoid);
             }
           }
         }
@@ -4135,7 +4167,7 @@ const make = Effect.gen(function* () {
    */
   /**
    * `beforeSend` refuses an expired request; after an action has run, the wait only reports a
-   * hold, or a Cloudflare challenge still being passed, and otherwise lets the action succeed.
+   * hold, or a challenge still being passed, and otherwise lets the action succeed.
    */
   const classifiedBy = async (
     tab: ServerTab,
@@ -4154,20 +4186,7 @@ const make = Effect.gen(function* () {
           throw new DOMException("This browser request expired.", "TimeoutError");
         return;
       }
-      if (left <= 0 && !beforeSend) {
-        if (siteHolds.escalatePending(tab.tabId)) {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          await Promise.race([
-            tab.siteHoldCheck,
-            new Promise((resolve) => {
-              timer = setTimeout(resolve, 1_000);
-            }),
-          ]).finally(() => clearTimeout(timer));
-          const escalated = siteHoldOf(tab, url);
-          if (escalated) throw siteHoldError(escalated);
-        }
-        if (!siteHolds.passingOn(tab.tabId)) return;
-      }
+      if (left <= 0 && !beforeSend && !siteHolds.settlingOn(tab.tabId)) return;
       // Not a control change: the broker would replace this message with advice to retake a snapshot.
       if (left <= 0)
         throw new ServerBrowserPage.ServerBrowserOperationError({
@@ -5221,8 +5240,8 @@ const make = Effect.gen(function* () {
             authorize,
           ),
         );
-      case "drag":
-        return recordAction(tab, "drag", () =>
+      case "drag": {
+        const point = await recordAction(tab, "drag", () =>
           ServerBrowserPage.drag(
             tab.page,
             {
@@ -5231,8 +5250,12 @@ const make = Effect.gen(function* () {
             },
             pointerFor(tab, authorize),
             authorize,
+            humanInput(tab, deadlineMs),
           ),
         );
+        if (point !== undefined) tab.pointerAt = point;
+        return undefined;
+      }
       case "upload":
         return recordAction(tab, "upload", () =>
           uploadFiles(tab, input as PreviewAutomationUploadInput, authorize),

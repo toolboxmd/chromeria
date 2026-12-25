@@ -296,7 +296,9 @@ const PreviewSelectTool = browserTool(
 
 const PreviewDragTool = browserTool(
   Tool.make("preview_drag", {
-    description: "Drag one element onto another." + COMPUTER_USE_HINT,
+    description:
+      "Drag one element onto another, or between page points (`from`, `to`) for a handle the tree does not show, such as a slider." +
+      COMPUTER_USE_HINT,
     parameters: McpRouting.parameters(PreviewAutomationDragInput),
     success: PreviewActionResult,
     failure: PreviewToolFailure,
@@ -341,7 +343,7 @@ const PreviewFillCredentialTool = browserTool(
 const PreviewSolveCaptchaTool = browserTool(
   Tool.make("preview_solve_captcha", {
     description:
-      "Solve the captcha widget on this agent session's current tab, or the tab selected by tabId, without asking the user: a hidden solver reads the page and completes the widget in-page, repeating until it is gone, so a grid's tiles and Verify fit one call. Returns solved, or not-solved with the tab revealed. Call it when a captcha appears instead of asking the user; a vendor challenge page keeps the Site-hold handoff." +
+      "Solve the captcha widget on this agent session's current tab, or the tab selected by tabId, without asking the user: a hidden solver reads the page and completes the widget in-page, repeating until it is gone, so a grid's tiles and Verify fit one call. Returns solved, or not-solved with the tab revealed. Call it when a captcha appears instead of asking the user. A vendor's challenge page gets this solver automatically before it becomes a Site hold; a Site hold stays the user's." +
       COMPUTER_USE_HINT,
     parameters: McpRouting.parameters(PreviewAutomationSolveCaptchaInput),
     success: Schema.Struct({
@@ -368,7 +370,7 @@ const PreviewSaveSecretTool = browserTool(
 const PreviewActTool = browserTool(
   Tool.make("preview_act", {
     description:
-      "Act on the chosen tab. Target with `locator='aria-ref=<ref>'` from `preview_snapshot`; `x` and `y` go together. `timeoutMs` defaults to 15000. click: `button`, `clickCount` 1 to 3. type: literal `text`, `clear=true` replaces it. hover: shows menus or tooltips. select: `values` in one native <select>, by value or label; for a custom dropdown, click it open, then click the option. drag: `source` onto `target`. upload: absolute `paths` answer the file picker `preview_status` reports, [] cancels it, or a `locator` sets an <input type=file>. press: one `key`, such as 'Enter', with `modifiers`, to the focused element; click a field first to focus it. scroll: the tab, or one container with a locator; positive `deltaY` scrolls down, positive `deltaX` right." +
+      "Act on the chosen tab. Target with `locator='aria-ref=<ref>'` from `preview_snapshot`; `x` and `y` go together. `timeoutMs` defaults to 15000. click: `button`, `clickCount` 1 to 3, `holdMs` to press and hold. type: literal `text`, `clear=true` replaces it. hover: shows menus or tooltips. select: `values` in one native <select>, by value or label; for a custom dropdown, click it open, then click the option. drag: `source` onto `target`, or between `from` and `to` points, such as a slider handle the tree does not show. upload: absolute `paths` answer the file picker `preview_status` reports, [] cancels it, or a `locator` sets an <input type=file>. press: one `key`, such as 'Enter', with `modifiers`, to the focused element; click a field first to focus it. scroll: the tab, or one container with a locator; positive `deltaY` scrolls down, positive `deltaX` right." +
       COMPUTER_USE_HINT,
     parameters: PreviewAutomationActInput,
     success: Schema.Union([

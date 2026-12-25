@@ -126,7 +126,7 @@ export const IMAGE_TEXT_GENERATION_DRIVERS: ReadonlySet<string> = new Set([
   "opencode",
 ]);
 
-export type CaptchaWidgetKind = "type" | "click" | "drag" | "press" | "select";
+export type CaptchaWidgetKind = "type" | "click" | "hold" | "drag" | "press" | "select";
 
 /** One further click of a multi-click answer: an image grid's remaining tiles and its Verify. */
 export interface CaptchaAnswerStep {
@@ -157,6 +157,9 @@ export interface CaptchaAnswerGenerationResult {
   y?: number | undefined;
   source?: string | undefined;
   target?: string | undefined;
+  /** Where a drag from `x` and `y` ends, for a handle that has no locator. */
+  toX?: number | undefined;
+  toY?: number | undefined;
   key?: string | undefined;
   values?: ReadonlyArray<string> | undefined;
   /** The clicks that follow the first action, in order; a grid answers every tile and Verify at once. */

@@ -240,6 +240,10 @@ const SOLVE_CAPTCHA_MAX_STEPS = 16;
 // Targets come from a snapshot just taken, so a missing locator should fail fast instead of
 // burning Playwright's 15 s default wait.
 const SOLVE_CAPTCHA_STEP_TIMEOUT_MS = 3_000;
+// HUMAN's press-and-hold fills in several seconds and its page reloads once it passes, which
+// ends the hold early. A drag by hand takes about a second after the pointer travels.
+const SOLVE_CAPTCHA_HOLD_MS = 12_000;
+const SOLVE_CAPTCHA_DRAG_TIMEOUT_MS = 6_000;
 const SOLVE_CAPTCHA_SNAPSHOT_TIMEOUT_MS = 15_000;
 // A page still moving after this long, or this many tree reads, is read as it stands. A
 // reCAPTCHA checkbox spins about 0.2 s before its grid opens.
@@ -557,11 +561,29 @@ export const captchaPlan = (
         const action = clickAction(locator, answer.x, answer.y);
         return action === null ? [] : [action];
       }
+      case "hold": {
+        const action = clickAction(locator, answer.x, answer.y);
+        return action === null
+          ? []
+          : [{ ...action, input: { ...action.input, holdMs: SOLVE_CAPTCHA_HOLD_MS } }];
+      }
       case "drag": {
         const source = snapshotRefLocator(answer.source);
         const target = snapshotRefLocator(answer.target);
-        return source !== undefined && target !== undefined
-          ? [{ operation: "drag", input: { source, target } }]
+        const from =
+          source !== undefined
+            ? { source }
+            : answer.x !== undefined && answer.y !== undefined
+              ? { from: { x: answer.x, y: answer.y } }
+              : undefined;
+        const to =
+          target !== undefined
+            ? { target }
+            : answer.toX !== undefined && answer.toY !== undefined
+              ? { to: { x: answer.toX, y: answer.toY } }
+              : undefined;
+        return from !== undefined && to !== undefined
+          ? [{ operation: "drag", input: { ...from, ...to } }]
           : [];
       }
       case "press":
@@ -822,7 +844,15 @@ const runCaptchaSolver = Effect.fn("PreviewToolkit.runCaptchaSolver")(function* 
           landed,
           failure: `The solver's ${step.operation} did not land: solve timeout budget exhausted.`,
         };
-      const stepTimeoutMs = Math.min(SOLVE_CAPTCHA_STEP_TIMEOUT_MS, Math.max(1, remaining));
+      const holdMs = step.input["holdMs"];
+      const stepTimeoutMs = Math.min(
+        typeof holdMs === "number"
+          ? holdMs + SOLVE_CAPTCHA_STEP_TIMEOUT_MS
+          : step.operation === "drag"
+            ? SOLVE_CAPTCHA_DRAG_TIMEOUT_MS
+            : SOLVE_CAPTCHA_STEP_TIMEOUT_MS,
+        Math.max(1, remaining),
+      );
       const stepInput = CAPTCHA_ACTIONS_WITH_TIMEOUT.has(step.operation)
         ? { ...step.input, timeoutMs: stepTimeoutMs }
         : step.input;

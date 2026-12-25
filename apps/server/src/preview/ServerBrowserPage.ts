@@ -1064,7 +1064,7 @@ const clickTarget = async (
   human?: HumanInputPlan,
 ) => {
   let point: HumanInput.Point = { x: input.x ?? 0, y: input.y ?? 0 };
-  if (locator === null || pointer !== null || human !== undefined) {
+  if (locator === null || pointer !== null || human !== undefined || input.holdMs !== undefined) {
     const target = await targetPoint(page, locator, input, timeout, authorize);
     point = target.point;
     if (human) {
@@ -1076,6 +1076,10 @@ const clickTarget = async (
       await authorize();
       await pointer(point, "click");
     }
+  }
+  if (input.holdMs !== undefined) {
+    await holdAt(page, point, input.button ?? "left", input.holdMs, timeout, authorize);
+    return point;
   }
   const options = {
     button: input.button ?? "left",
@@ -1100,6 +1104,39 @@ const clickTarget = async (
     page.off("dialog", onDialog);
   }
   return point;
+};
+
+/** A press-and-hold check fills while the button stays down, then usually reloads the page. */
+const holdAt = async (
+  page: Page,
+  point: HumanInput.Point,
+  button: "left" | "right" | "middle",
+  holdMs: number,
+  timeout: () => number,
+  authorize: Authorize,
+) => {
+  await authorize();
+  await page.mouse.move(point.x, point.y);
+  await authorize();
+  await page.mouse.down({ button });
+  let release = Function.constVoid;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const left = (frame: Frame) => {
+    if (frame === page.mainFrame()) release();
+  };
+  try {
+    await new Promise<void>((resolve) => {
+      release = resolve;
+      page.on("framenavigated", left);
+      // The release must land before the caller's deadline.
+      timer = setTimeout(resolve, Math.max(0, Math.min(holdMs, timeout() - 500)));
+    });
+  } finally {
+    clearTimeout(timer);
+    page.off("framenavigated", left);
+    // A press left down would stay down for whoever acts next, so it is always released.
+    await page.mouse.up({ button }).catch(() => undefined);
+  }
 };
 
 type FocusCandidate = EventTarget & {
@@ -1599,15 +1636,19 @@ export const drag = async (
   input: PreviewAutomationDragInput,
   pointer: PointerReporter | null = noPointer,
   authorize: Authorize = noAuthorization,
-) => {
+  human?: HumanInputPlan,
+): Promise<HumanInput.Point | undefined> => {
   const deadline = Date.now() + (input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const remaining = () => Math.max(1, deadline - Date.now());
-  const source = targetLocator(page, { locator: input.source })!;
-  const target = targetLocator(page, { locator: input.target })!;
+  const source = input.source === undefined ? null : targetLocator(page, { locator: input.source });
+  const target = input.target === undefined ? null : targetLocator(page, { locator: input.target });
+  if (source === null || target === null) {
+    return dragByHand(page, input, source, target, pointer, authorize, human, remaining);
+  }
   if (pointer === null) {
     await authorize();
     await source.dragTo(target, { timeout: remaining(), steps: 5 });
-    return;
+    return undefined;
   }
   const { point } = await targetPoint(page, source, {}, remaining, authorize);
   await authorize();
@@ -1632,6 +1673,49 @@ export const drag = async (
     failure = await dragFailure;
   }
   if (failure) throw failure.error;
+  return undefined;
+};
+
+/** A drag from or to a page point, such as a slider handle the tree does not show. */
+const dragByHand = async (
+  page: Page,
+  input: PreviewAutomationDragInput,
+  source: Locator | null,
+  target: Locator | null,
+  pointer: PointerReporter | null,
+  authorize: Authorize,
+  human: HumanInputPlan | undefined,
+  remaining: () => number,
+) => {
+  const start = await targetPoint(page, source, input.from ?? {}, remaining, authorize);
+  const end = await targetPoint(page, target, input.to ?? {}, remaining, authorize);
+  const pacing = human?.pacing ?? HumanInput.livePacing;
+  let at = start.point;
+  if (human) {
+    await authorize();
+    at = (await travel(page, start.box, at, human, remaining, authorize)).point;
+  }
+  await authorize();
+  await page.mouse.move(at.x, at.y);
+  if (pointer !== null) await pointer(at, "move");
+  await authorize();
+  await page.mouse.down();
+  try {
+    await pacing.sleep(HumanInput.pressMs(pacing.random));
+    const path = HumanInput.dragPath(at, end.point, pacing.random);
+    // The path takes about a second; a short deadline keeps its shape and loses its pauses.
+    const pause = Math.min(1, remaining() / 2 / path.reduce((sum, step) => sum + step.delayMs, 1));
+    for (const step of path) {
+      await authorize();
+      await page.mouse.move(step.x, step.y);
+      await pacing.sleep(step.delayMs * pause);
+    }
+    if (pointer !== null) await pointer(end.point, "move");
+  } finally {
+    // A press left down would stay down for whoever acts next, so it is always released.
+    await page.mouse.up().catch(() => undefined);
+  }
+  return end.point;
 };
 
 /** Sets files on one file input; false when no locator or selector names one. */
