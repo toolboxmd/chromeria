@@ -1442,7 +1442,7 @@ it.live(
           reason: "antiBotChallenge",
         });
         expect(met.message).toContain("Do not retry");
-        expect(challengeAttempts, "only a Cloudflare challenge goes to the solver").toBe(0);
+        expect(challengeAttempts, "the solver tried the slider before the hold").toBe(3);
         const [session] = (yield* manager.list({ threadId: scope.thread.threadId })).sessions;
         expect(session?.siteHold).toMatchObject({ site: "shop.test", vendor: "datadome" });
         expect(session?.revealRequest?.force, "the tab is shown to the user").toBe(true);
@@ -1783,18 +1783,16 @@ it.live("a person taking the tab stops an action queued for its site", () =>
 );
 
 it.effect.each([
-  ["fetch", "ct.captcha-delivery.com/i.js", undefined],
-  ["xhr", "geo.captcha-delivery.com/c.js", "antiBotChallenge"],
-  ["fetch", "captcha-delivery.com 't':'bv'", "antiBotBlocked"],
-] as const)("DataDome API %s response with %s", ([resourceType, body, reason]) =>
+  ["fetch", "ct.captcha-delivery.com/i.js", "short"],
+  ["xhr", "geo.captcha-delivery.com/c.js", "none"],
+  ["fetch", "captcha-delivery.com 't':'bv'", undefined],
+] as const)("DataDome API %s response with %s", ([resourceType, body, selfResolve]) =>
   Effect.scoped(
     Effect.gen(function* () {
       const { broker, tabId } = yield* ready;
       const page = contexts[0]!.page;
       page.commit("https://shop.test/");
-      const settle = vi
-        .spyOn(SiteHolds.prototype, "waitForChallengeSettle")
-        .mockResolvedValue("clean");
+      const settle = vi.spyOn(SiteHolds.prototype, "passChallenge").mockResolvedValue("clean");
       yield* Effect.addFinalizer(() => Effect.sync(() => settle.mockRestore()));
       const { response } = pendingDocument(page, "https://shop.test/api");
       page.emit("response", {
@@ -1813,12 +1811,12 @@ it.effect.each([
         operation: "evaluate",
         input: { expression: "1" },
       });
-      if (reason) {
-        expect(yield* Effect.flip(action)).toMatchObject({ reason });
-        expect(settle).not.toHaveBeenCalled();
+      if (selfResolve === undefined) {
+        expect(yield* Effect.flip(action)).toMatchObject({ reason: "antiBotBlocked" });
+        expect(settle, "a ban is nothing to solve").not.toHaveBeenCalled();
       } else {
         yield* action;
-        expect(settle).toHaveBeenCalledWith(tabId, "shop.test");
+        expect(settle).toHaveBeenCalledWith(tabId, "shop.test", selfResolve, expect.any(Function));
       }
     }),
   ).pipe(Effect.provide(layer)),
@@ -2364,6 +2362,151 @@ it.live("a Cloudflare challenge the solver passes on its second attempt raises n
       const [session] = (yield* manager.list({ threadId: scope.thread.threadId })).sessions;
       expect(session?.siteHold).toBeUndefined();
       yield* broker.invoke({ scope, operation: "evaluate", input: { expression: "1" }, tabId });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+// The fixtures stand in for the real widgets: a button that passes only while held down, and a
+// slider that passes only for a pressed, many-step drag of uneven steps across its track.
+const HOLD_BUTTON = `<button style="position:fixed;left:0;top:0;width:200px;height:80px"
+  onmousedown="this.pass = setTimeout(() => (location.href = '/passed'), 1000)"
+  onmouseup="clearTimeout(this.pass)">Press and hold</button>`;
+const SLIDER = `<div id="track" style="position:fixed;left:0;top:0;width:320px;height:80px"></div>
+  <script>
+    const track = document.getElementById("track");
+    let moves = null;
+    track.onmousedown = (event) => (moves = [event.clientX]);
+    onmousemove = (event) => moves?.push(event.clientX);
+    onmouseup = () => {
+      const steps = new Set(moves.slice(1).map((x, i) => Math.round(x - moves[i])));
+      if (moves.length > 10 && steps.size > 3 && moves.at(-1) >= 250) location.href = "/passed";
+      moves = null;
+    };
+  </script>`;
+
+it.live.each([
+  [
+    // Walmart's /blocked route, where a challenged visitor lands, answers 200 with no ref to hold.
+    "a 200 HUMAN press-and-hold page",
+    200,
+    `<title>Robot or human?</title><div id="px-captcha"></div>
+     <script>var captchajs = "/px/PX1/captcha/captcha.js?a=c&m=0"</script>${HOLD_BUTTON}`,
+    (act: ChallengeAction) => act("click", { x: 100, y: 40, holdMs: 10_000, timeoutMs: 15_000 }),
+  ],
+  [
+    // leboncoin.fr serves the slider as a 403 `c.js` page whose handle is not in the page tree.
+    "a DataDome slider",
+    403,
+    `<title>leboncoin</title><script>var dd={'rt':'c','cid':'x','t':'fe','host':'geo.captcha-delivery.com'}</script>${SLIDER}`,
+    (act: ChallengeAction) =>
+      act("drag", { from: { x: 20, y: 40 }, to: { x: 290, y: 42 }, timeoutMs: 6_000 }),
+  ],
+] as const)("%s gets the solver before any hold", ([_name, status, body, solve]) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const chromiumBrowser = yield* Effect.acquireRelease(
+        Effect.promise(() => chromium.launch({ headless: true })),
+        (launched) => Effect.promise(() => launched.close()),
+      );
+      const context = yield* Effect.promise(() => chromiumBrowser.newContext());
+      yield* Effect.promise(() =>
+        context.route("https://solve.test/**", (route) =>
+          route.fulfill(
+            route.request().url().endsWith("/passed")
+              ? { status: 200, contentType: "text/html", body: "<title>Passed</title>" }
+              : { status, contentType: "text/html", body },
+          ),
+        ),
+      );
+      realContextOverride = context;
+      challengeAttempt = (_attempt, act) => solve(act).pipe(Effect.as(true));
+      const { broker, tabId } = yield* ready;
+      const manager = yield* Manager.PreviewManager;
+      yield* broker.invoke({
+        scope,
+        operation: "navigate",
+        input: { url: "https://solve.test/" },
+        tabId,
+        timeoutMs: 30_000,
+      });
+      const status_ = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "status",
+        input: {},
+        tabId,
+      });
+      expect(status_.title).toBe("Passed");
+      expect(challengeAttempts, "the first attempt passed it").toBe(1);
+      const [session] = (yield* manager.list({ threadId: scope.thread.threadId })).sessions;
+      expect(session?.siteHold).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.live("an Akamai check that clears itself while the solver tries it ends with no hold", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const chromiumBrowser = yield* Effect.acquireRelease(
+        Effect.promise(() => chromium.launch({ headless: true })),
+        (launched) => Effect.promise(() => launched.close()),
+      );
+      const context = yield* Effect.promise(() => chromiumBrowser.newContext());
+      const started = Promise.withResolvers<void>();
+      yield* Effect.promise(() =>
+        context.route("https://cpt.test/**", (route) =>
+          route.request().url().endsWith("/passed")
+            ? route.fulfill({
+                status: 200,
+                contentType: "text/html",
+                body: "<title>Passed</title>",
+              })
+            : route.fulfill({
+                status: 200,
+                contentType: "text/html",
+                // Akamai's sec-cpt page reloads itself once its timed check passes.
+                body: `<div id="sec-if-cpt-container"></div><script>
+                  addEventListener("message", () => (location.href = "/passed"));</script>`,
+              }),
+        ),
+      );
+      realContextOverride = context;
+      let interrupted = false;
+      challengeAttempt = () =>
+        Effect.sync(() => started.resolve()).pipe(
+          Effect.andThen(Effect.never),
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted = true;
+            }),
+          ),
+        );
+      const { broker, tabId } = yield* ready;
+      const manager = yield* Manager.PreviewManager;
+      const navigation = yield* broker
+        .invoke({
+          scope,
+          operation: "navigate",
+          input: { url: "https://cpt.test/" },
+          tabId,
+          timeoutMs: 30_000,
+        })
+        .pipe(Effect.forkScoped);
+      yield* Effect.promise(() => started.promise);
+      // The check clears only once an attempt is running, so the clean page ends the tries.
+      yield* Effect.promise(() => context.pages()[0]!.evaluate("postMessage('passed', '*')"));
+      yield* Fiber.join(navigation);
+      expect(challengeAttempts).toBe(1);
+      expect(interrupted, "the running attempt stops with the clean page").toBe(true);
+      const [session] = (yield* manager.list({ threadId: scope.thread.threadId })).sessions;
+      expect(session?.siteHold).toBeUndefined();
+      expect(
+        (yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "status",
+          input: {},
+          tabId,
+        })).title,
+      ).toBe("Passed");
     }),
   ).pipe(Effect.provide(layer)),
 );

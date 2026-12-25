@@ -95,6 +95,37 @@ export const pointerPath = (from: Point, to: Point, random: () => number): Point
   return path;
 };
 
+/**
+ * A hand dragging with the button down: 25 to 45 moves that speed up and slow down, uneven
+ * gaps between them, a slight wobble across the line, and a small overshoot taken back before
+ * the release, unlike the even straight steps a slider check is built to catch.
+ */
+export const dragPath = (
+  from: Point,
+  to: Point,
+  random: () => number,
+): Array<Point & { readonly delayMs: number }> => {
+  const steps = 25 + Math.floor(random() * 21);
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const distance = Math.hypot(dx, dy);
+  const normal = distance === 0 ? { x: 0, y: 0 } : { x: -dy / distance, y: dx / distance };
+  const overshoot = distance === 0 ? 0 : (2 + random() * 5) / distance;
+  const path: Array<Point & { readonly delayMs: number }> = [];
+  for (let step = 1; step <= steps; step++) {
+    const linear = step / steps;
+    const t = linear * linear * (3 - 2 * linear) * (1 + overshoot);
+    const wobble = (random() - 0.5) * 3;
+    path.push({
+      x: from.x + dx * t + normal.x * wobble,
+      y: from.y + dy * t + normal.y * wobble,
+      delayMs: 6 + Math.round(random() * 24),
+    });
+  }
+  path.push({ x: to.x, y: to.y, delayMs: 60 + Math.round(random() * 120) });
+  return path;
+};
+
 /** A point inside the middle of a box, not its exact center. */
 export const pointInBox = (
   box: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },

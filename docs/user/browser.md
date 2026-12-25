@@ -152,14 +152,14 @@ such as dev servers, keep instant input.
 
 ## Anti-bot checks
 
-When a site sends a DataDome device check, even while a page is already open,
-Chromeria waits briefly before asking you to step in. If the tab loads a new
-page on the same site without a check during that time, the agent can continue.
-DataDome sliders and blocks stop the agent immediately.
-
-When a page shows a Cloudflare check, Chromeria waits for it to clear, then lets
-the agent's captcha tool try up to three times. You are asked to step in only if
-all three fail, or if you take control of the tab first.
+When a site shows an anti-bot check, even while a page is already open,
+Chromeria lets the agent's captcha tool try it up to three times before asking
+you to step in. A Cloudflare check first gets time to clear by itself, and a
+DataDome device check a few seconds; a check that never clears by itself, such
+as a DataDome slider or a HUMAN press-and-hold button, goes to the tool at once.
+If the tab loads a clean page on the same site at any point, the agent
+continues. You are asked to step in only if all three tries fail, or if you
+take control of the tab first. Blocks stop the agent immediately.
 
 If an anti-bot check remains or a site blocks the agent (DataDome,
 Cloudflare, Akamai, HUMAN or Imperva), agents stop acting on that site in that

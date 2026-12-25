@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   classifyAntiBotPage,
   isSameSiteApiCheckResponse,
-  maySelfResolveChallenge,
+  selfResolveWaitOf,
   SiteHolds,
   siteOf,
 } from "./SiteHold.ts";
@@ -68,6 +68,27 @@ describe("classifyAntiBotPage", () => {
       { vendor: "akamai", kind: "challenge" },
     ],
     [
+      // An Akamai sec-cpt page answers 200 and reloads itself once its timed check passes.
+      "200 Akamai crypto challenge",
+      page(
+        200,
+        `<div id="sec-if-container"><iframe id="sec-cpt-if" provider="crypto" data-duration=5
+         src="/_sec/cp_challenge/ak-challenge-4-3.htm"></iframe></div>`,
+      ),
+      { vendor: "akamai", kind: "challenge" },
+    ],
+    [
+      // Walmart's /blocked route, where a challenged visitor lands, answers 200.
+      "200 HUMAN press-and-hold page",
+      page(
+        200,
+        `<title>Robot or human?</title><div id="px-captcha"></div>
+         <script>window._pxAppId = 'PXu6b0qd2S';
+         var captchajs = "/px/" + window._pxAppId + "/captcha/captcha.js?a=c&m=0&g=" + hc</script>`,
+      ),
+      { vendor: "human", kind: "challenge" },
+    ],
+    [
       "Akamai block",
       page(
         403,
@@ -100,6 +121,14 @@ describe("classifyAntiBotPage", () => {
          <div id="px-captcha"></div>`,
         { server: "cloudflare" },
       ),
+    ],
+    [
+      "a 200 page Imperva protects, which carries its script",
+      page(200, `<script src="/_Incapsula_Resource?SWJIYLWA=719d34d31c8e3a6e"></script>`),
+    ],
+    [
+      "a 200 DataDome slider markup",
+      page(200, `<iframe src="https://geo.captcha-delivery.com/captcha/?initialCid=x"></iframe>`),
     ],
     ["an ordinary 403", page(403, "<title>Access denied</title><p>Forbidden</p>")],
     [
@@ -277,27 +306,28 @@ const dataDomeCaptcha = `<script>var dd={'rt':'c','cid':'x','t':'fe'}</script>
 const dataDomeBan = `<script>var dd={'rt':'c','cid':'x','t':'bv'}</script>
   <script src="https://ct.captcha-delivery.com/c.js"></script>`;
 
-describe("maySelfResolveChallenge", () => {
-  it("waits for a Cloudflare challenge and a DataDome interstitial, and holds a captcha or a ban", () => {
-    expect(maySelfResolveChallenge({ vendor: "cloudflare", kind: "challenge" })).toBe(true);
-    expect(maySelfResolveChallenge({ vendor: "cloudflare", kind: "blocked" })).toBe(false);
+describe("selfResolveWaitOf", () => {
+  it("gives Cloudflare and DataDome's interstitial time to clear, and other challenges none", () => {
+    expect(selfResolveWaitOf({ vendor: "cloudflare", kind: "challenge" })).toBe("long");
     const interstitial = classifyAntiBotPage({
       status: 403,
       headers: {},
       html: dataDomeInterstitial,
     });
     expect(interstitial).toEqual({ vendor: "datadome", kind: "challenge" });
-    expect(maySelfResolveChallenge(interstitial!, dataDomeInterstitial)).toBe(true);
+    expect(selfResolveWaitOf(interstitial!, dataDomeInterstitial)).toBe("short");
+    // The slider never clears by itself: it times out to a Retry button.
     const captcha = classifyAntiBotPage({ status: 403, headers: {}, html: dataDomeCaptcha });
     expect(captcha).toEqual({ vendor: "datadome", kind: "challenge" });
-    expect(maySelfResolveChallenge(captcha!, dataDomeCaptcha)).toBe(false);
+    expect(selfResolveWaitOf(captcha!, dataDomeCaptcha)).toBe("none");
     const ban = classifyAntiBotPage({ status: 403, headers: {}, html: dataDomeBan });
-    expect(ban).toEqual({ vendor: "datadome", kind: "blocked" });
-    expect(maySelfResolveChallenge(ban!, dataDomeBan)).toBe(false);
-    expect(maySelfResolveChallenge({ vendor: "datadome", kind: "challenge" })).toBe(false);
-    expect(maySelfResolveChallenge({ vendor: "human", kind: "challenge" })).toBe(false);
-    expect(maySelfResolveChallenge({ vendor: "akamai", kind: "challenge" })).toBe(false);
-    expect(maySelfResolveChallenge({ vendor: "imperva", kind: "challenge" })).toBe(false);
+    expect(ban, "a ban is no challenge, so it never reaches the solver").toEqual({
+      vendor: "datadome",
+      kind: "blocked",
+    });
+    expect(selfResolveWaitOf({ vendor: "human", kind: "challenge" })).toBe("none");
+    expect(selfResolveWaitOf({ vendor: "akamai", kind: "challenge" })).toBe("none");
+    expect(selfResolveWaitOf({ vendor: "imperva", kind: "challenge" })).toBe("none");
   });
 });
 
@@ -333,7 +363,12 @@ describe("SiteHolds challenge settle", () => {
     vi.useFakeTimers();
     try {
       const holds = new SiteHolds(10_000, Date.now, 6_000);
-      const pending = holds.waitForChallengeSettle("tab-a", "trackersignup.org");
+      const pending = holds.passChallenge(
+        "tab-a",
+        "trackersignup.org",
+        "short",
+        async () => "failed",
+      );
       expect(holds.settlingOn("tab-a")).toBe(true);
       // A clean document on another site or tab does not settle this challenge.
       expect(holds.noteCleanDocument("tab-a", "other.test")).toBe(false);
@@ -347,27 +382,35 @@ describe("SiteHolds challenge settle", () => {
     }
   });
 
-  it("raises a hold when an interactive challenge does not resolve within the settle window", async () => {
-    vi.useFakeTimers();
-    try {
-      const holds = new SiteHolds(10_000, Date.now, 6_000);
-      const pending = holds.waitForChallengeSettle("tab-a", "shop.test");
-      expect(holds.settlingOn("tab-a")).toBe(true);
-      await vi.advanceTimersByTimeAsync(6_000);
-      await expect(pending).resolves.toBe("hold");
-      expect(holds.settlingOn("tab-a")).toBe(false);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+  it.each([
+    ["DataDome's interstitial", "short", 6_000],
+    ["a challenge that never clears by itself, such as a slider", "none", 0],
+  ] as const)(
+    "tries the solver on %s before any hold, after its own head start",
+    async (_name, selfResolve, headStart) => {
+      vi.useFakeTimers();
+      try {
+        const holds = new SiteHolds(10_000, Date.now, 6_000);
+        const attempt = vi.fn(async () => "failed" as const);
+        const pending = holds.passChallenge("tab-a", "shop.test", selfResolve, attempt);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(attempt).toHaveBeenCalledTimes(headStart === 0 ? 3 : 0);
+        await vi.advanceTimersByTimeAsync(headStart);
+        await expect(pending).resolves.toBe("hold");
+        expect(attempt).toHaveBeenCalledTimes(3);
+        expect(holds.settlingOn("tab-a")).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("leaves a challenge that clears after 8 s to the page, whatever a caller's deadline", async () => {
     vi.useFakeTimers();
     try {
       const holds = new SiteHolds();
       const attempt = vi.fn(async () => "failed" as const);
-      const pending = holds.passChallenge("tab-a", "shop.test", attempt);
-      expect(holds.escalatePending("tab-a"), "a deadline does not end it").toBe(false);
+      const pending = holds.passChallenge("tab-a", "shop.test", "long", attempt);
       await vi.advanceTimersByTimeAsync(8_000);
       expect(holds.classifyingOn("tab-a"), "other agent actions still wait").toBe(true);
       holds.noteCleanDocument("tab-a", "shop.test");
@@ -390,12 +433,12 @@ describe("SiteHolds challenge settle", () => {
         async () => "failed",
       ];
       const attempt = vi.fn((count: number) => outcomes[count - 1]!());
-      const pending = holds.passChallenge("tab-a", "shop.test", attempt);
+      const pending = holds.passChallenge("tab-a", "shop.test", "long", attempt);
       // The site challenges the tab again after the second attempt; the budget stays one.
       await vi.advanceTimersByTimeAsync(15_000);
       expect(attempt).toHaveBeenCalledTimes(2);
-      expect(holds.passChallenge("tab-a", "shop.test", attempt)).toBe(pending);
-      expect(holds.passingOn("tab-a")).toBe(true);
+      expect(holds.passChallenge("tab-a", "shop.test", "none", attempt)).toBe(pending);
+      expect(holds.settlingOn("tab-a")).toBe(true);
       await vi.advanceTimersByTimeAsync(6_000);
       await expect(pending).resolves.toBe("hold");
       expect(attempt).toHaveBeenCalledTimes(3);
@@ -410,12 +453,12 @@ describe("SiteHolds challenge settle", () => {
     try {
       const holds = new SiteHolds();
       let running: AbortSignal | undefined;
-      const cleared = holds.passChallenge("tab-a", "shop.test", (_count, signal) => {
+      const cleared = holds.passChallenge("tab-a", "shop.test", "long", (_count, signal) => {
         running = signal;
         return new Promise(() => {});
       });
       const refused = vi.fn(async () => "refused" as const);
-      const controlled = holds.passChallenge("tab-b", "shop.test", refused);
+      const controlled = holds.passChallenge("tab-b", "shop.test", "long", refused);
       await vi.advanceTimersByTimeAsync(15_000);
       expect(running?.aborted).toBe(false);
       holds.noteCleanDocument("tab-a", "shop.test");
@@ -428,24 +471,12 @@ describe("SiteHolds challenge settle", () => {
     }
   });
 
-  it("escalates immediately when a waiting operation hits its deadline", async () => {
-    vi.useFakeTimers();
-    try {
-      const holds = new SiteHolds(10_000, Date.now, 6_000);
-      const pending = holds.waitForChallengeSettle("tab-a", "shop.test");
-      expect(holds.escalatePending("tab-a")).toBe(true);
-      await expect(pending).resolves.toBe("hold");
-      expect(holds.settlingOn("tab-a")).toBe(false);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it("cancels pending settles when a hold is created (e.g. a block) or the tab closes", async () => {
     vi.useFakeTimers();
     try {
       const holds = new SiteHolds(10_000, Date.now, 6_000);
-      const blocked = holds.waitForChallengeSettle("tab-a", "shop.test");
+      const never = () => new Promise<"failed">(() => {});
+      const blocked = holds.passChallenge("tab-a", "shop.test", "short", never);
       holds.create("profile:default", {
         site: "shop.test",
         vendor: "cloudflare",
@@ -458,7 +489,7 @@ describe("SiteHolds challenge settle", () => {
       });
       await expect(blocked).resolves.toBe("cancelled");
 
-      const closed = holds.waitForChallengeSettle("tab-b", "shop.test");
+      const closed = holds.passChallenge("tab-b", "shop.test", "short", never);
       holds.cancelPending("tab-b");
       await expect(closed).resolves.toBe("cancelled");
     } finally {
@@ -473,7 +504,7 @@ describe("SiteHolds challenge settle", () => {
       const holds = new SiteHolds(10_000, () => now, 6_000);
       const received = holds.receive("profile:default", "thread-a", "shop.test", "tab-a");
       now = 5_000;
-      const pending = holds.waitForChallengeSettle("tab-a", "shop.test");
+      const pending = holds.passChallenge("tab-a", "shop.test", "short", async () => "failed");
       // The receive fence lapses at 10s, but the confirmed challenge is still settling until 11s.
       now = 10_001;
       expect(holds.classifyingOn("tab-a")).toBe(true);
