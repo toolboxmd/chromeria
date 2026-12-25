@@ -3460,6 +3460,7 @@ sources and reasons.
     "apps/server/src/webResearch/PublicHttp.ts",
     "apps/server/src/webResearch/PublicRender.test.ts",
     "apps/server/src/webResearch/PublicRender.ts",
+    "apps/server/src/preview/browserLauncher.ts",
     "apps/server/src/webResearch/ResearchHost.test.ts",
     "apps/server/src/webResearch/ResearchHost.ts",
     "apps/server/src/webResearch/WebResearch.ts",
@@ -3815,6 +3816,7 @@ sources and reasons.
     "apps/server/src/preview/ServerCookieMirror.integration.test.ts",
     "apps/server/src/preview/ServerCookieMirror.ts",
     "apps/server/src/preview/ServerCookieMirrorProfiles.ts",
+    "apps/server/src/preview/ServerCookieMirrorRemovals.ts",
     "apps/web/src/components/settings/ChromeCookieMirrorStatus.tsx",
     "apps/web/src/rpc/cookieMirrorConnection.test.ts",
     "apps/web/src/rpc/cookieMirrorConnection.ts",
@@ -5219,5 +5221,44 @@ sources and reasons.
   "upstreamFiles": ["scripts/build-cli-archive.ts"],
   "sharedFiles": [],
   "keywords": ["libatomic", "dpkg-query", "bundleLinuxLibatomic"]
+}
+```
+
+## host-resource-bounds
+
+```json
+{
+  "id": "host-resource-bounds",
+  "purpose": "Bound what idle and runaway background work takes from the host: swap and RAM limits on agent and browser scopes, at most four idle resumable sessions per provider driver, mirrored cookies that wait for a closed profile instead of launching Chrome, and two background Git fetches at a time with idle polls 15 minutes apart. Drop a part when upstream bounds the same resource.",
+  "issues": ["https://github.com/toolboxmd/chromeria/issues/1552"],
+  "prs": [
+    "https://github.com/toolboxmd/chromeria/compare/main...compute-wins/1552-agent-scope-acp-browser-vcs"
+  ],
+  "newFiles": [],
+  "upstreamFiles": [
+    "apps/server/src/process/agentScope.test.ts",
+    "apps/server/src/process/agentScope.ts",
+    "apps/server/src/vcs/VcsStatusBroadcaster.test.ts",
+    "apps/server/src/vcs/VcsStatusBroadcaster.ts",
+    "docs/user/background-service.md"
+  ],
+  "sharedFiles": [
+    "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
+    "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+    "apps/server/src/preview/ServerBrowser.ts",
+    "apps/server/src/preview/ServerBrowserContexts.ts",
+    "apps/server/src/preview/ServerCookieMirror.ts",
+    "apps/server/src/vcs/GitVcsDriver.ts",
+    "apps/server/src/vcs/GitVcsDriverCore.test.ts",
+    "apps/server/src/vcs/GitVcsDriverCore.ts",
+    "apps/server/src/webResearch/PublicRender.ts"
+  ],
+  "keywords": [
+    "MemorySwapMax",
+    "maxIdleSessionsPerDriver",
+    "BackgroundStatusFetch",
+    "openContextFor",
+    "1552"
+  ]
 }
 ```

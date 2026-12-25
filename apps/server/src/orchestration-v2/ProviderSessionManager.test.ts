@@ -16,6 +16,7 @@ import {
   NodeId,
   RunId,
   RunAttemptId,
+  RuntimeRequestId,
   ProviderTurnId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -2255,6 +2256,163 @@ it.effect.each([
         ),
       );
     }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 evicts only the least recently used idle sessions past the cap",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const unloads = yield* Queue.unbounded<string>();
+      const threadOf = (name: string) => ThreadId.make(`thread-idle-cap-${name}`);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const ids = new Map<string, ProviderSessionId>();
+        const open = Effect.fnUntraced(function* (name: string) {
+          const threadId = threadOf(name);
+          const now = yield* DateTime.now;
+          const providerSessionId = yield* idAllocator.allocate.providerSession({
+            providerInstanceId: modelSelection.instanceId,
+            threadId,
+          });
+          ids.set(name, providerSessionId);
+          yield* eventSink.write({
+            events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+          });
+          yield* Effect.scoped(
+            manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy }),
+          );
+          yield* TestClock.adjust("1 second");
+        });
+        const live = Effect.suspend(() =>
+          Effect.filter([...ids.keys()], (name) => manager.isLive(ids.get(name)!)),
+        );
+        const inUse = ["viewed", "asking", "running", "dev-server", "busy"];
+        yield* Effect.forEach(inUse, open);
+
+        yield* (yield* ThreadViewers.ThreadViewers).view(threadOf("viewed"));
+        const now = yield* DateTime.now;
+        const runId = idAllocator.derive.run({ threadId: threadOf("running"), ordinal: 1 });
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("event-idle-cap-request"),
+              type: "runtime-request.updated",
+              threadId: threadOf("asking"),
+              occurredAt: now,
+              payload: {
+                id: RuntimeRequestId.make("request-idle-cap"),
+                nodeId: NodeId.make("node-idle-cap"),
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: { type: "live", providerSessionId: ids.get("asking")! },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+            {
+              id: EventId.make("event-idle-cap-run"),
+              type: "run.created",
+              threadId: threadOf("running"),
+              runId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: makeRun(threadOf("running"), runId, now, { status: "running" }),
+            },
+          ],
+        });
+        const endTurn = yield* Deferred.make<void>();
+        const turnHeld = yield* Deferred.make<void>();
+        const turn = yield* manager
+          .holdForTurnStart(
+            {
+              providerSessionId: ids.get("busy")!,
+              providerThreadId: idAllocator.derive.providerThread({
+                driver: CODEX_DRIVER,
+                nativeThreadId: "busy",
+              }),
+              runOrdinal: 1,
+            },
+            Deferred.succeed(turnHeld, undefined).pipe(Effect.andThen(Deferred.await(endTurn))),
+          )
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(turnHeld);
+
+        // The sessions in use are the oldest, and none counts toward the cap.
+        yield* Effect.forEach(["one", "two", "three", "four"], open);
+        assert.equal(yield* Queue.size(unloads), 0);
+        yield* open("five");
+        yield* Queue.take(unloads);
+        assert.deepEqual(yield* live, [...inUse, "two", "three", "four", "five"]);
+
+        yield* manager.get(ids.get("two")!);
+        yield* TestClock.adjust("1 second");
+        yield* open("six");
+        yield* Queue.take(unloads);
+        assert.deepEqual(yield* live, [...inUse, "two", "four", "five", "six"]);
+
+        // A turn that ends adds an idle session without opening one.
+        yield* Deferred.succeed(endTurn, undefined);
+        yield* Fiber.join(turn);
+        yield* Queue.take(unloads);
+        assert.deepEqual(yield* live, [...inUse, "two", "five", "six"]);
+        assert.equal(yield* Queue.size(unloads), 0);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            unloads,
+            idleTimeoutMs: 60 * 60_000,
+            capabilities: ExclusiveCapabilities,
+            canResumeAfterRestart: true,
+            portDiscoveryLayer: PortScanner.layerTestWith({
+              hasAgentServerForThreads: (threadIds) =>
+                Effect.succeed(threadIds.has(threadOf("dev-server"))),
+            }),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect("ProviderSessionManagerV2 never evicts sessions their provider cannot resume", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      for (let index = 0; index < 6; index++) {
+        const threadId = ThreadId.make(`thread-idle-cap-unresumable-${index}`);
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        yield* Effect.scoped(
+          manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy }),
+        );
+        yield* TestClock.adjust("1 second");
+      }
+      assert.equal((yield* Ref.get(state)).closeCount, 0);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60 * 60_000,
+          capabilities: ExclusiveCapabilities,
+          canResumeAfterRestart: false,
+        }),
+      ),
+    );
+  }),
 );
 
 it.effect.each(["completed", "stalled"] as const)(

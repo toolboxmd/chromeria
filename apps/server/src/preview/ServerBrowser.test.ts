@@ -88,6 +88,7 @@ const fakeContextsLayer = Layer.succeed(ServerBrowser.ServerBrowserContextsProvi
     },
     // Fork: presentAsChrome is faked, and permissions go through the browser session.
     identity: {} as ChromeIdentity,
+    openContextFor: () => undefined,
     async reservedPage() {
       throw new Error("The fake contexts have no reserved page.");
     },

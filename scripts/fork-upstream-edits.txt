@@ -1178,3 +1178,10 @@ apps/server/src/environment/DirectEndpoints.test.ts
 
 # Web eager bundle splitting (#1508)
 apps/web/src/components/pullRequest/pullRequestDetail.logic.ts
+
+# Host resource bounds (#1552)
+apps/server/src/process/agentScope.test.ts
+apps/server/src/process/agentScope.ts
+apps/server/src/vcs/VcsStatusBroadcaster.test.ts
+apps/server/src/vcs/VcsStatusBroadcaster.ts
+docs/user/background-service.md

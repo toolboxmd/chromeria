@@ -75,6 +75,18 @@ stay. A machine running an older T3
 Code can't tell when a problem clears, so there only the timed choices are
 offered and a swipe hides the pill for an hour.
 
+Each agent's processes share a limit of 12 GiB of memory or 35% of the machine's, whichever is less,
+and 1 GiB of swap. A command that exceeds it is ended, and the agent goes on. All agents together
+use at most 4 GiB of swap, and each browser T3 Code runs gets 4 GiB of memory. To change a limit, set
+its variable in the server's environment to a size such as `20G`, or to `infinity`, then restart:
+
+| Variable                          | Limit                  |
+| --------------------------------- | ---------------------- |
+| `T3CODE_AGENT_SCOPE_MEMORY_MAX`   | Memory for one agent   |
+| `T3CODE_AGENT_SCOPE_SWAP_MAX`     | Swap for one agent     |
+| `T3CODE_AGENTS_SWAP_MAX`          | Swap for all agents    |
+| `T3CODE_BROWSER_SCOPE_MEMORY_MAX` | Memory for one browser |
+
 ## Troubleshooting
 
 Run `t3 service status` on the host to see the log path and health checks:

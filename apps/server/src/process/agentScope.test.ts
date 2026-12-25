@@ -51,12 +51,17 @@ const withFakeSystemd = <A, E>(
     leftovers = false,
     liveOwner = false,
     slow = false,
+    swapMax = true,
+    env = {},
   }: {
     readonly oomPolicy?: boolean;
     readonly leftovers?: boolean;
     readonly liveOwner?: boolean;
     /** Every systemd call takes a second on the test clock, which runs alongside `body`. */
     readonly slow?: boolean;
+    /** A user manager that rejects MemorySwapMax. */
+    readonly swapMax?: boolean;
+    readonly env?: NodeJS.ProcessEnv;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -87,6 +92,9 @@ const withFakeSystemd = <A, E>(
         Effect.sync(() => {
           calls.push(args);
           if (!oomPolicy && args.some((arg) => arg.startsWith("--property=OOMPolicy="))) {
+            return output("", 1);
+          }
+          if (!swapMax && args.some((arg) => arg.includes("MemorySwapMax="))) {
             return output("", 1);
           }
           const [, verb, unit = ""] = args;
@@ -122,6 +130,7 @@ const withFakeSystemd = <A, E>(
       Effect.provideService(HostProcess.Environment, {
         PATH: bin,
         XDG_RUNTIME_DIR: "/run/user/1",
+        ...env,
       }),
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
@@ -472,7 +481,9 @@ describe("AgentScope service", () => {
             .map((args) => args.slice(4));
         yield* launch;
         yield* launch;
-        expect(memoryLimits()).toEqual([[`MemoryHigh=${10 * GiB}`, `MemoryMax=${12 * GiB}`]]);
+        // Agents stall at MemoryHigh once the swap cap is used up, so MemoryMax has to act instead.
+        const started = ["MemoryHigh=infinity", `MemoryMax=${12 * GiB}`, "MemorySwapMax=4G"];
+        expect(memoryLimits()).toEqual([started]);
 
         // A VM balloon or `pct set --memory` grows RAM while the server keeps running.
         memory.total = 22 * GiB;
@@ -482,20 +493,109 @@ describe("AgentScope service", () => {
         failingVerbs.delete("set-property");
         yield* launch;
         yield* launch;
-        const grown = [`MemoryHigh=${16 * GiB}`, `MemoryMax=${18 * GiB}`];
-        expect(memoryLimits()).toEqual([
-          [`MemoryHigh=${10 * GiB}`, `MemoryMax=${12 * GiB}`],
-          grown,
-          grown,
-          grown,
-        ]);
-
-        // Without swap, MemoryHigh only throttles; MemoryMax must OOM-kill the runaway.
-        memory.swapKb = 0;
-        yield* launch;
-        expect(memoryLimits().at(-1)).toEqual(["MemoryHigh=infinity", `MemoryMax=${18 * GiB}`]);
+        const grown = ["MemoryHigh=infinity", `MemoryMax=${18 * GiB}`, "MemorySwapMax=4G"];
+        expect(memoryLimits()).toEqual([started, grown, grown, grown]);
       }),
     ),
+  );
+
+  it.effect.each([
+    { host: "without MemorySwapMax", swapMax: false, env: {}, swap: [] },
+    {
+      host: "with the cap turned off",
+      swapMax: true,
+      env: { T3CODE_AGENTS_SWAP_MAX: "infinity" },
+      swap: ["MemorySwapMax=infinity"],
+    },
+  ])("throttles agents only while swap is unbounded, on a host $host", ({ swapMax, env, swap }) =>
+    withFakeSystemd(
+      ({ scope, calls, memory }) =>
+        Effect.gen(function* () {
+          const launch = scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          const limits = () => calls.findLast((args) => args[3] === "app-t3code-agents.slice");
+          const agent = yield* launch;
+          expect(limits()?.slice(4)).toEqual([
+            `MemoryHigh=${10 * GiB}`,
+            `MemoryMax=${12 * GiB}`,
+            ...swap,
+          ]);
+          // A manager that takes no swap cap still gets OOM policy and RAM limits on its scopes.
+          expect(agent.args.some((arg) => arg.includes("MemorySwapMax="))).toBe(swapMax);
+          expect(agent.args).toContain("--property=OOMPolicy=continue");
+          expect(agent.args.some((arg) => arg.startsWith("--property=MemoryMax="))).toBe(true);
+
+          // Without swap, MemoryHigh only throttles; MemoryMax must OOM-kill the runaway.
+          memory.swapKb = 0;
+          yield* launch;
+          expect(limits()?.slice(4)).toEqual([
+            "MemoryHigh=infinity",
+            `MemoryMax=${12 * GiB}`,
+            ...swap,
+          ]);
+        }),
+      { swapMax, env },
+    ),
+  );
+
+  it.effect("caps each scope by what runs in it, leaving the user's terminals to the slice", () =>
+    Effect.gen(function* () {
+      const capsWith = (env: NodeJS.ProcessEnv, total: number) =>
+        withFakeSystemd(
+          ({ scope, memory }) =>
+            Effect.gen(function* () {
+              memory.total = total;
+              const caps = (input: Omit<Parameters<typeof scope.wrap>[0], "command" | "args">) =>
+                scope
+                  .wrap({ command: "agent", args: [], ...input })
+                  .pipe(
+                    Effect.map(({ args }) =>
+                      args.flatMap(
+                        (arg) => /^--property=((?:Memory|OOMPolicy).*)$/.exec(arg)?.[1] ?? [],
+                      ),
+                    ),
+                  );
+              return {
+                agent: yield* caps({ name: "claude", threadId: "a" }),
+                shared: yield* caps({
+                  name: "opencode-service",
+                  shared: true,
+                  survivesRestart: true,
+                }),
+                preview: yield* caps({ name: "preview-browser" }),
+                research: yield* caps({ name: "web-research-browser" }),
+                terminal: yield* caps({ name: "terminal", survivesRestart: true }),
+              };
+            }),
+          { env },
+        );
+      const agent = ["OOMPolicy=continue", "MemorySwapMax=1G", `MemoryMax=${12 * GiB}`];
+      const browser = ["OOMPolicy=continue", "MemorySwapMax=1G", `MemoryMax=${4 * GiB}`];
+      const terminal = ["OOMPolicy=stop", "MemorySwapMax=1G"];
+      expect(yield* capsWith({}, 64 * GiB)).toEqual({
+        agent,
+        shared: agent,
+        preview: browser,
+        research: browser,
+        terminal,
+      });
+      expect((yield* capsWith({}, 20 * GiB)).agent).toContain(`MemoryMax=${7 * GiB}`);
+
+      const overridden = yield* capsWith(
+        {
+          T3CODE_AGENT_SCOPE_MEMORY_MAX: "20G",
+          T3CODE_AGENT_SCOPE_SWAP_MAX: "512M",
+          // systemd-run would refuse every launch for this one.
+          T3CODE_BROWSER_SCOPE_MEMORY_MAX: "4 gigs",
+        },
+        64 * GiB,
+      );
+      expect(overridden.agent).toEqual([
+        "OOMPolicy=continue",
+        "MemorySwapMax=512M",
+        "MemoryMax=20G",
+      ]);
+      expect(overridden.preview).toContain(`MemoryMax=${4 * GiB}`);
+    }),
   );
 
   it.effect("stops agents a killed server left before startup completes", () =>

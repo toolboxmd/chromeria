@@ -39,15 +39,27 @@ export function ownedAgentSlice(stateDir: string): string {
 
 const GiB = 1024 ** 3;
 
+const BROWSER_SCOPE_NAMES: ReadonlySet<string> = new Set([
+  "preview-browser",
+  "web-research-browser",
+]);
+
+/** systemd rejects the whole launch for a malformed size, so only a well-formed override counts. */
+const memoryOverride = (value: string | undefined) =>
+  value !== undefined && /^(?:infinity|[1-9]\d*[KMGT]?)$/.test(value) ? value : undefined;
+
 /**
  * Agents leave about 6 GB free before throttling and 4 GB before an OOM kill (at
  * least half and three quarters of RAM go to agents) so the server and sshd keep
- * working. Without swap, MemoryHigh stalls every agent and never reaches the kill.
+ * working. Once swap is absent or its cap is used up, MemoryHigh stalls every agent
+ * and never reaches the kill.
  */
-function agentSliceMemoryLimits(totalBytes: number, hasSwap: boolean) {
+function agentSliceMemoryLimits(totalBytes: number, hasSwap: boolean, swapMax: string | undefined) {
+  const unboundedSwap = hasSwap && (swapMax === undefined || swapMax === "infinity");
   return {
-    high: hasSwap ? Math.max(totalBytes - 6 * GiB, Math.floor(totalBytes / 2)) : "infinity",
+    high: unboundedSwap ? Math.max(totalBytes - 6 * GiB, Math.floor(totalBytes / 2)) : "infinity",
     max: Math.max(totalBytes - 4 * GiB, Math.floor(totalBytes * 0.75)),
+    ...(swapMax === undefined ? {} : { swapMax }),
   };
 }
 
@@ -180,6 +192,11 @@ export const make = Effect.gen(function* () {
   const { stateDir } = yield* ServerConfig.ServerConfig;
   const { hasOtherLiveOwner } = yield* ProviderProcesses.ProviderProcesses;
   const totalMemoryBytes = yield* HostProcess.TotalMemoryBytes;
+  const sliceSwapMax = memoryOverride(hostEnvironment.T3CODE_AGENTS_SWAP_MAX) ?? "4G";
+  const scopeSwapMax = memoryOverride(hostEnvironment.T3CODE_AGENT_SCOPE_SWAP_MAX) ?? "1G";
+  const agentMemoryMax = memoryOverride(hostEnvironment.T3CODE_AGENT_SCOPE_MEMORY_MAX);
+  const browserMemoryMax =
+    memoryOverride(hostEnvironment.T3CODE_BROWSER_SCOPE_MEMORY_MAX) ?? `${4 * GiB}`;
   const ownedSlice = ownedAgentSlice(stateDir);
   const layerScope = yield* Effect.scope;
 
@@ -275,9 +292,15 @@ export const make = Effect.gen(function* () {
         "--",
         "true",
       ]).pipe(Effect.map((result) => result._tag === "Some" && result.value.code === 0));
-    // Scopes take OOMPolicy from systemd 253; older managers still get scopes.
-    const supportsOomPolicy = yield* probe([...SCOPE_OPTIONS, "--property=OOMPolicy=stop"]);
-    if (!supportsOomPolicy && !(yield* probe(SCOPE_OPTIONS))) {
+    // Scopes take OOMPolicy from systemd 253, and a manager may also reject MemorySwapMax.
+    // One probe covers current hosts; the rest find what an older one accepts.
+    const oomPolicyOption = "--property=OOMPolicy=stop";
+    const swapMaxOption = `--property=MemorySwapMax=${scopeSwapMax}`;
+    const supportsBoth = yield* probe([...SCOPE_OPTIONS, oomPolicyOption, swapMaxOption]);
+    const supportsOomPolicy = supportsBoth || (yield* probe([...SCOPE_OPTIONS, oomPolicyOption]));
+    const supportsSwapMax =
+      supportsBoth || (!supportsOomPolicy && (yield* probe([...SCOPE_OPTIONS, swapMaxOption])));
+    if (!supportsOomPolicy && !supportsSwapMax && !(yield* probe(SCOPE_OPTIONS))) {
       yield* Effect.logInfo("Agent scopes are off: no systemd user manager");
       return undefined;
     }
@@ -307,6 +330,7 @@ export const make = Effect.gen(function* () {
       Effect.map((text) => /^SwapTotal:\s*0 kB$/m.exec(text) === null),
       Effect.orElseSucceed(() => true),
     );
+    const appliedSliceSwapMax = supportsSwapMax ? sliceSwapMax : undefined;
     let appliedTotal: number | undefined;
     let appliedHasSwap: boolean | undefined;
     const memoryLimitsLock = yield* Semaphore.make(1);
@@ -315,10 +339,11 @@ export const make = Effect.gen(function* () {
         const total = totalMemoryBytes();
         const hasSwap = yield* readHasSwap;
         if (total === appliedTotal && hasSwap === appliedHasSwap) return;
-        const limits = agentSliceMemoryLimits(total, hasSwap);
+        const limits = agentSliceMemoryLimits(total, hasSwap, appliedSliceSwapMax);
         const applied = yield* setProperties(AGENT_SLICE, [
           `MemoryHigh=${limits.high}`,
           `MemoryMax=${limits.max}`,
+          ...(limits.swapMax === undefined ? [] : [`MemorySwapMax=${limits.swapMax}`]),
         ]);
         if (!applied) return;
         if (appliedTotal !== undefined) {
@@ -339,7 +364,7 @@ export const make = Effect.gen(function* () {
     );
     yield* Effect.logInfo("Agent scopes are on", {
       slice: AGENT_SLICE,
-      ...agentSliceMemoryLimits(totalMemoryBytes(), yield* readHasSwap),
+      ...agentSliceMemoryLimits(totalMemoryBytes(), yield* readHasSwap, appliedSliceSwapMax),
       oomPolicy: supportsOomPolicy,
     });
     return {
@@ -347,6 +372,7 @@ export const make = Effect.gen(function* () {
       systemctl,
       runtimeDir,
       supportsOomPolicy,
+      supportsSwapMax,
       applyMemoryLimits,
     };
   });
@@ -688,7 +714,13 @@ export const make = Effect.gen(function* () {
       if (scope === undefined) return agentScopeCommand({ command: resolved, args, shell });
       yield* scope.applyMemoryLimits;
       const unit = unitName(name, "scope");
-      // An agent outlives a tool's OOM kill. Terminals and preview browsers have no agent to spare.
+      const browser = BROWSER_SCOPE_NAMES.has(name);
+      // A terminal is the user's own shell, so only the slice limits its RAM.
+      const terminal = survivesRestart === true && shared !== true;
+      const memoryMax = browser
+        ? browserMemoryMax
+        : (agentMemoryMax ?? `${Math.min(12 * GiB, Math.floor(totalMemoryBytes() * 0.35))}`);
+      // An agent outlives a tool's OOM kill. Terminals have no agent to spare.
       const continuing = scope.supportsOomPolicy && (shared === true || threadId !== undefined);
       // A continuing shared scope cannot attribute a tool's OOM to one thread.
       // Clear the launch thread's previous scope instead.
@@ -705,8 +737,11 @@ export const make = Effect.gen(function* () {
         options: [
           ...SCOPE_OPTIONS,
           ...(scope.supportsOomPolicy
-            ? [`--property=OOMPolicy=${continuing ? "continue" : "stop"}`]
+            ? // A browser over its limit loses the heaviest page's renderer, not every tab.
+              [`--property=OOMPolicy=${continuing || browser ? "continue" : "stop"}`]
             : []),
+          ...(scope.supportsSwapMax ? [`--property=MemorySwapMax=${scopeSwapMax}`] : []),
+          ...(terminal ? [] : [`--property=MemoryMax=${memoryMax}`]),
           ...(owned ? [] : ["--collect"]),
         ],
       };

@@ -1,14 +1,17 @@
 // oxlint-disable effecttsgo/node-builtin-import -- an isolated local HTTP listener detects proxy escapes.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import { vi } from "vite-plus/test";
 
+import * as ServerConfig from "../config.ts";
 import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 import { ServerBrowserContexts } from "../preview/ServerBrowserContexts.ts";
 import * as PublicHttp from "./PublicHttp.ts";
@@ -33,6 +36,7 @@ const layer = (executable?: string) =>
         executable: Effect.die("Public research must never install a browser."),
       }),
     ),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-public-render-" })),
     Layer.provideMerge(NodeServices.layer),
   );
 const initial = (body: string, status = 200, headers: Record<string, string> = {}) => ({
@@ -56,6 +60,71 @@ it.effect(
       Effect.tap((error) => Effect.sync(() => expect(error.status).toBe("provider_error"))),
       Effect.provide(layer()),
     ),
+);
+
+it.live("runs two renders at a time, in a browser launched through its own agent scope", () =>
+  Effect.gen(function* () {
+    const twoEntered = yield* Deferred.make<void>();
+    const release = Promise.withResolvers<void>();
+    const wrapped: Array<string> = [];
+    const launched: Array<{ readonly path: string; readonly script: string }> = [];
+    let running = 0;
+    let entered = 0;
+    let most = 0;
+    yield* Effect.acquireRelease(
+      Effect.sync(() => [
+        vi
+          .spyOn(ServerBrowserContexts, "publicBrowser")
+          .mockImplementation(async ({ executable }) => {
+            launched.push({ path: executable, script: NodeFS.readFileSync(executable, "utf8") });
+            return { close: async () => {} } as Awaited<
+              ReturnType<typeof ServerBrowserContexts.publicBrowser>
+            >;
+          }),
+        vi.spyOn(ServerBrowserContexts, "publicContext").mockImplementation(async () => {
+          most = Math.max(most, ++running);
+          if (++entered === 2) Deferred.doneUnsafe(twoEntered, Effect.void);
+          await release.promise;
+          running--;
+          throw new Error("synthetic browser failure");
+        }),
+      ]),
+      (spies) => Effect.sync(() => spies.forEach((spy) => spy.mockRestore())),
+    );
+    yield* Effect.gen(function* () {
+      const renderer = yield* PublicRender.PublicRender;
+      const render = renderer
+        .render({
+          url: new URL("http://research.invalid/"),
+          initial: initial("<title>Just a moment...</title>", 403),
+          loadDocument: unusedDocument,
+          // A challenge launches a browser of its own, so it needs the limit most.
+          challenge: { send: () => Effect.die("The browser never opens.") },
+        })
+        .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      const renders = yield* Effect.all([render, render, render]);
+      yield* Deferred.await(twoEntered);
+      release.resolve();
+      for (const fiber of renders) expect((yield* Fiber.join(fiber)).status).toBe("provider_error");
+    }).pipe(
+      Effect.provide(layer("/test/chrome")),
+      Effect.provideService(AgentScope, {
+        ...AgentScope.defaultValue(),
+        wrap: ({ command, name }) =>
+          Effect.sync(() => {
+            wrapped.push(name);
+            return { command: "/bin/scoped", args: ["--", command] };
+          }),
+      }),
+    );
+    expect({ entered, most }).toEqual({ entered: 3, most: 2 });
+    expect(wrapped).toEqual(Array(3).fill("web-research-browser"));
+    expect(launched).toHaveLength(3);
+    for (const { path, script } of launched) {
+      expect(script).toContain("exec '/bin/scoped' '--' '/test/chrome'");
+      expect(NodeFS.existsSync(path)).toBe(false);
+    }
+  }).pipe(Effect.scoped),
 );
 
 it.live(

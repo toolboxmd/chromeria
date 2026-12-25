@@ -37,6 +37,7 @@ import {
   servePeer,
 } from "../peer/PeerLinks.testkit.ts";
 import { layerLoopbackServerTest } from "../testUtils/loopbackHttpServer.ts";
+import * as ServerConfig from "../config.ts";
 import * as Settings from "../serverSettings.ts";
 import * as PageCache from "./PageCache.ts";
 import * as PublicHttp from "./PublicHttp.ts";
@@ -391,6 +392,7 @@ it.effect(
             executable: Effect.die("Research must not install a browser."),
           }),
         ),
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-public-render-" })),
         Layer.provide(NodeServices.layer),
       );
       yield* Effect.gen(function* () {
