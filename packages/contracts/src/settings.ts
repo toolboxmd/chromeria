@@ -496,7 +496,7 @@ export const PrismLocalCapacityEntry = Schema.Struct({
       }
     }),
   ),
-  slots: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  maxRuns: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
 });
 export type PrismLocalCapacityEntry = typeof PrismLocalCapacityEntry.Type;
 

@@ -3555,14 +3555,23 @@ describe("PrismService instance fallbacks", () => {
           },
         };
 
-        const insertRun = (runId: string, status: string, model: string) =>
+        const insertRun = (
+          runId: string,
+          status: string,
+          model: string,
+          timestamps?: { readonly requestedAt?: string; readonly startedAt?: string },
+        ) =>
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
+            const payload = {
+              modelSelection: { model },
+              ...(timestamps?.startedAt !== undefined ? { startedAt: timestamps.startedAt } : {}),
+            };
             yield* sql`INSERT INTO orchestration_v2_projection_runs (
               run_id, thread_id, ordinal, provider, provider_instance_id, status, requested_at, completed_at, payload_json
             ) VALUES (
               ${runId}, ${`thread:${runId}`}, 1, 'opencode', ${opencodeId}, ${status},
-              ${nowIso}, NULL, ${JSON.stringify({ modelSelection: { model } })}
+              ${timestamps?.requestedAt ?? nowIso}, NULL, ${JSON.stringify(payload)}
             )`;
           });
 
@@ -3573,7 +3582,7 @@ describe("PrismService instance fallbacks", () => {
               readonly instanceId: ProviderInstanceId;
               readonly model: string;
             }>;
-            readonly slots?: number;
+            readonly maxRuns?: number;
             readonly probe: (url: string) => Effect.Effect<LocalCapacityProbeResult>;
             readonly withCodexCredits?: boolean;
           },
@@ -3588,7 +3597,10 @@ describe("PrismService instance fallbacks", () => {
             Settings.layerTest({
               prismRoles: { worker: { lanes: { medium: options.colors } } },
               prismLocalCapacity: {
-                omlx: { statusUrl: localStatusUrl, slots: options.slots ?? 2 },
+                omlx: {
+                  statusUrl: localStatusUrl,
+                  ...(options.maxRuns !== undefined ? { maxRuns: options.maxRuns } : {}),
+                },
               },
               ...(options.withCodexCredits ? { prismUseCredits: { [instanceId]: true } } : {}),
             }),
@@ -3617,14 +3629,15 @@ describe("PrismService instance fallbacks", () => {
           );
         };
 
-        // 1. Two parallel reserve:true calls stay local at slots:2; third defers to cloud Color 2.
-        //    Releasing lease after SQLite commit does NOT double-count; cancellation releases immediately.
+        const oldRunIso = "2026-12-24T21:59:30.000Z";
+
+        // 1. Parallel reserve:true burst admits first locally and defers second to cloud while lease is held.
+        //    Long-running agents (>15s old) still admit another local agent when GPU is free.
         yield* runScenario(
           {
             providers: [opencodeProvider],
             colors: [localColor, cloudOpenCodeColor],
-            slots: 2,
-            probe: () => Effect.succeed({ kind: "ok", activeRequests: 0 }),
+            probe: () => Effect.succeed({ kind: "free" }),
           },
           (service, state) =>
             Effect.gen(function* () {
@@ -3640,33 +3653,34 @@ describe("PrismService instance fallbacks", () => {
                 ],
                 { concurrency: "unbounded" },
               );
-              assert.deepStrictEqual(r1.modelSelection, localColor);
-              assert.deepStrictEqual(r2.modelSelection, localColor);
+              const models = [r1.modelSelection.model, r2.modelSelection.model].toSorted();
+              assert.deepStrictEqual(models, [localColor.model, cloudOpenCodeColor.model]);
 
-              const r3 = yield* service.resolve({ projectId, role: "worker", reserve: true });
-              assert.deepStrictEqual(r3.modelSelection, cloudOpenCodeColor);
-
-              // Commit r1 to SQLite and release r1's lease; r2 is cancelled before dispatch and releases.
-              yield* insertRun("run:1", "running", localColor.model);
               yield* r1.release;
               yield* r2.release;
               assert.strictEqual(state.leases.size, 0);
 
-              // Only 1 SQLite run active (no double-count), so next call still stays local.
-              const r4 = yield* service.resolve({ projectId, role: "worker", reserve: true });
-              assert.deepStrictEqual(r4.modelSelection, localColor);
-              yield* r4.release;
+              // Two long-running agents (>15s) waiting on tools still admit a 3rd local agent.
+              yield* insertRun("run:old-1", "running", localColor.model, {
+                requestedAt: oldRunIso,
+                startedAt: oldRunIso,
+              });
+              yield* insertRun("run:old-2", "running", localColor.model, {
+                requestedAt: oldRunIso,
+                startedAt: oldRunIso,
+              });
+              const r3 = yield* service.resolve({ projectId, role: "worker", reserve: true });
+              assert.deepStrictEqual(r3.modelSelection, localColor);
+              yield* r3.release;
             }),
         );
 
-        // 2. Live running Drafter holds its seat even when HTTP probe reports active_requests: 0;
-        //    queued and waiting rows do NOT consume seats.
+        // 2. Recent running (<15s) blocks local admission; queued and waiting rows do NOT.
         yield* runScenario(
           {
             providers: [opencodeProvider],
             colors: [localColor, cloudOpenCodeColor],
-            slots: 1,
-            probe: () => Effect.succeed({ kind: "ok", activeRequests: 0 }),
+            probe: () => Effect.succeed({ kind: "free" }),
           },
           (service) =>
             Effect.gen(function* () {
@@ -3675,19 +3689,21 @@ describe("PrismService instance fallbacks", () => {
               const whileOnlyQueued = yield* service.resolve({ projectId, role: "worker" });
               assert.deepStrictEqual(whileOnlyQueued.modelSelection, localColor);
 
-              yield* insertRun("run:live", "running", localColor.model);
-              const whileRunning = yield* service.resolve({ projectId, role: "worker" });
-              assert.deepStrictEqual(whileRunning.modelSelection, cloudOpenCodeColor);
+              yield* insertRun("run:recent", "running", localColor.model, {
+                requestedAt: nowIso,
+                startedAt: nowIso,
+              });
+              const whileRecentRunning = yield* service.resolve({ projectId, role: "worker" });
+              assert.deepStrictEqual(whileRecentRunning.modelSelection, cloudOpenCodeColor);
             }),
         );
 
-        // 3. External load (probe active_requests >= slots with 0 local SQLite runs) defers to cloud Color 2.
+        // 3. External GPU busyness defers to cloud Color 2 even with 0 local SQLite runs.
         yield* runScenario(
           {
             providers: [opencodeProvider],
             colors: [localColor, cloudOpenCodeColor],
-            slots: 2,
-            probe: () => Effect.succeed({ kind: "ok", activeRequests: 2 }),
+            probe: () => Effect.succeed({ kind: "busy" }),
           },
           (service) =>
             Effect.gen(function* () {
@@ -3701,7 +3717,6 @@ describe("PrismService instance fallbacks", () => {
           {
             providers: [opencodeProvider],
             colors: [localColor, cloudOpenCodeColor],
-            slots: 2,
             probe: () => Effect.succeed({ kind: "timeout" }),
           },
           (service) =>
@@ -3714,7 +3729,6 @@ describe("PrismService instance fallbacks", () => {
           {
             providers: [opencodeProvider],
             colors: [localColor],
-            slots: 2,
             probe: () => Effect.succeed({ kind: "timeout" }),
           },
           (service) =>
@@ -3730,7 +3744,6 @@ describe("PrismService instance fallbacks", () => {
           {
             providers: [opencodeProvider],
             colors: [localColor, cloudOpenCodeColor],
-            slots: 2,
             probe: () => Effect.succeed({ kind: "unreachable" }),
           },
           (service) =>
@@ -3743,7 +3756,6 @@ describe("PrismService instance fallbacks", () => {
           {
             providers: [opencodeProvider],
             colors: [localColor],
-            slots: 2,
             probe: () => Effect.succeed({ kind: "unreachable" }),
           },
           (service) =>
@@ -3755,13 +3767,55 @@ describe("PrismService instance fallbacks", () => {
             }),
         );
 
-        // 6. Busy local Color + credits-only Codex Color defers Codex credits and launches locally via localBusy pass.
+        // 6. Hitting maxRuns overflows to cloud when free, and still falls back locally on localBusy before paid Codex credits.
+        yield* runScenario(
+          {
+            providers: [opencodeProvider],
+            colors: [localColor, cloudOpenCodeColor],
+            maxRuns: 2,
+            probe: () => Effect.succeed({ kind: "free" }),
+          },
+          (service) =>
+            Effect.gen(function* () {
+              yield* insertRun("run:cap-1", "running", localColor.model, {
+                requestedAt: oldRunIso,
+                startedAt: oldRunIso,
+              });
+              yield* insertRun("run:cap-2", "running", localColor.model, {
+                requestedAt: oldRunIso,
+                startedAt: oldRunIso,
+              });
+              const resolved = yield* service.resolve({ projectId, role: "worker" });
+              assert.deepStrictEqual(resolved.modelSelection, cloudOpenCodeColor);
+            }),
+        );
         yield* runScenario(
           {
             providers: [opencodeProvider, codexExhausted],
             colors: [localColor, codexColor],
-            slots: 1,
-            probe: () => Effect.succeed({ kind: "ok", activeRequests: 1 }),
+            maxRuns: 2,
+            probe: () => Effect.succeed({ kind: "free" }),
+            withCodexCredits: true,
+          },
+          (service) =>
+            Effect.gen(function* () {
+              yield* insertRun("run:cap-credits-1", "running", localColor.model, {
+                requestedAt: oldRunIso,
+                startedAt: oldRunIso,
+              });
+              yield* insertRun("run:cap-credits-2", "running", localColor.model, {
+                requestedAt: oldRunIso,
+                startedAt: oldRunIso,
+              });
+              const resolved = yield* service.resolve({ projectId, role: "worker" });
+              assert.deepStrictEqual(resolved.modelSelection, localColor);
+            }),
+        );
+        yield* runScenario(
+          {
+            providers: [opencodeProvider, codexExhausted],
+            colors: [localColor, codexColor],
+            probe: () => Effect.succeed({ kind: "busy" }),
             withCodexCredits: true,
           },
           (service) =>

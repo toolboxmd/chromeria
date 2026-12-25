@@ -827,20 +827,20 @@ describe("resolveReviewGuideModelSelection", () => {
   it("merges and removes prismLocalCapacity entries by prefix", () => {
     const added = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       prismLocalCapacity: {
-        omlx: { statusUrl: "http://127.0.0.1:8000/api/status", slots: 2 },
-        "bestia-vllm": { statusUrl: "http://127.0.0.1:8001/metrics", slots: 4 },
+        omlx: { statusUrl: "http://127.0.0.1:8000/api/status" },
+        "bestia-vllm": { statusUrl: "http://127.0.0.1:8001/metrics", maxRuns: 4 },
       },
     });
     expect(added.prismLocalCapacity).toEqual({
-      omlx: { statusUrl: "http://127.0.0.1:8000/api/status", slots: 2 },
-      "bestia-vllm": { statusUrl: "http://127.0.0.1:8001/metrics", slots: 4 },
+      omlx: { statusUrl: "http://127.0.0.1:8000/api/status" },
+      "bestia-vllm": { statusUrl: "http://127.0.0.1:8001/metrics", maxRuns: 4 },
     });
 
     const removed = applyServerSettingsPatch(added, {
       prismLocalCapacity: { omlx: null },
     });
     expect(removed.prismLocalCapacity).toEqual({
-      "bestia-vllm": { statusUrl: "http://127.0.0.1:8001/metrics", slots: 4 },
+      "bestia-vllm": { statusUrl: "http://127.0.0.1:8001/metrics", maxRuns: 4 },
     });
   });
 });
