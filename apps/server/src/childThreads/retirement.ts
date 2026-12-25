@@ -1,3 +1,4 @@
+import { routineSpan } from "@t3tools/shared/observability";
 import type { CommandId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isOrchestrationV2WorkActive,
@@ -51,9 +52,9 @@ export function retirementState(
   };
 }
 
-const readRetirementChain = Effect.fn("childThreads.readRetirementChain")(function* (
-  threadId: ThreadId,
-) {
+const readRetirementChain = Effect.fn("childThreads.readRetirementChain", {
+  attributes: routineSpan,
+})(function* (threadId: ThreadId) {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const thread = yield* projections.getThread(threadId);
   const ancestors = new Map<ThreadId, RetirementThread>();
@@ -93,9 +94,9 @@ export function withoutParkedCompletions<
   };
 }
 
-export const readRetirementState = Effect.fn("childThreads.readRetirementState")(function* (
-  threadId: ThreadId,
-) {
+export const readRetirementState = Effect.fn("childThreads.readRetirementState", {
+  attributes: routineSpan,
+})(function* (threadId: ThreadId) {
   const { thread, ancestors } = yield* readRetirementChain(threadId);
   return retirementState(thread, ancestors);
 });

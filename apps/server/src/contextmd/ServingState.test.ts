@@ -2484,4 +2484,17 @@ describe("ServingState shown evidence", () => {
     assert.equal(h.fire({ ...turn, run: "resumed" }).status, 200);
     h.db.close();
   });
+
+  it("returns free pages to disk in bounded steps", () => {
+    const h = makeHarness();
+    h.db.exec("CREATE TABLE filler (body BLOB)");
+    h.db.exec("INSERT INTO filler VALUES (zeroblob(4 * 1024 * 1024)); DROP TABLE filler");
+    const free = () =>
+      (h.db.prepare("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count;
+    const before = free();
+    assert.isAbove(before, 1024);
+    h.state.pruneOld(h.now(), 14);
+    assert.equal(free(), before - 256);
+    h.db.close();
+  });
 });

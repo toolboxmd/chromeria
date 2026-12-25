@@ -194,7 +194,8 @@ export const layer = Layer.effectDiscard(
         ),
     );
 
-    const route = Effect.fn("wakes.route")(
+    // Runs for every stored event, so a span each would flood the trace.
+    const route = Effect.fnUntraced(
       function* (stored: OrchestrationV2StoredEvent) {
         const event = stored.event;
         if (settlesNothing(event)) return;
