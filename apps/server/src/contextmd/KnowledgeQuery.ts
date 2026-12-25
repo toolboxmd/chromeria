@@ -145,7 +145,6 @@ const itemTime = `CASE WHEN json_valid(payload_json) THEN
   CASE WHEN json_type(payload_json,'$.startedAt')='null' AND json_type(payload_json,'$.completedAt')='null'
     THEN NULL ELSE coalesce(json_extract(payload_json,'$.startedAt'),json_extract(payload_json,'$.completedAt'),0) END
   ELSE 0 END`;
-const registrationColumns = `ordinal,turn_item_id,run_id,node_id,provider_thread_id,provider_turn_id,type,${itemTime}`;
 const boundaryColumns = `json_extract(payload_json,'$.status') status,
   json_extract(payload_json,'$.startedAt') startedAt,
   json_extract(payload_json,'$.restartContinuationOfRunId') restartContinuationOfRunId`;
@@ -304,10 +303,13 @@ function prepareHistoryBlocks(db: NodeSqlite.DatabaseSync) {
 
 export function prepareKnowledgeQueryIndexes(db: NodeSqlite.DatabaseSync) {
   try {
+    // Covering copies of every item cost gigabytes. Registration reads one or a few rows, so seek them.
     db.exec(`
-    CREATE INDEX IF NOT EXISTS contextmd_tool_anchor ON ${items}(
-      thread_id,${toolId},${registrationColumns}) WHERE ${tools} AND json_valid(payload_json);
-    CREATE INDEX IF NOT EXISTS contextmd_arrival ON ${items}(thread_id,${registrationColumns});
+    DROP INDEX IF EXISTS contextmd_arrival;
+    DROP INDEX IF EXISTS contextmd_tool_anchor;
+    CREATE INDEX IF NOT EXISTS contextmd_tool_anchor_v2 ON ${items}(thread_id,${toolId})
+      WHERE ${tools} AND json_valid(payload_json);
+    CREATE INDEX IF NOT EXISTS ${items}_thread_ordinal_idx ON ${items}(thread_id,ordinal,turn_item_id);
     CREATE INDEX IF NOT EXISTS contextmd_attempt_native ON orchestration_events(
       stream_id,json_extract(payload_json,'$.id'),json_extract(payload_json,'$.nativeThreadId'))
       WHERE aggregate_kind='thread' AND ${changes} AND json_valid(payload_json);
@@ -673,11 +675,11 @@ const registrationItem = `SELECT ${identityColumns},type,ordinal,${itemTime} tim
 const visibleRun = `EXISTS (SELECT 1 FROM ${projection}runs r WHERE r.thread_id=i.thread_id
   AND r.run_id=i.run_id AND r.ordinal>=?)`;
 const matchingTool = `thread_id=? AND ${tools} AND json_valid(payload_json) AND ${toolId}=?`;
-const anchors = `${registrationItem} INDEXED BY contextmd_tool_anchor
+const anchors = `${registrationItem} INDEXED BY contextmd_tool_anchor_v2
   WHERE ${matchingTool}
   AND (run_id IS NULL OR ${visibleRun})
   AND NOT EXISTS (${verifiedTurn} AND a.attempt_id<>?)`;
-const arrivals = `${registrationItem} INDEXED BY contextmd_arrival
+const arrivals = `${registrationItem} INDEXED BY ${items}_thread_ordinal_idx
   WHERE thread_id=? AND ${visibleRun}
     AND (EXISTS (${verifiedTurn} AND ${nativeSession}=?)
       OR (provider_turn_id IS NULL AND type='user_message' AND EXISTS (
@@ -707,9 +709,9 @@ function hasRegistrationIndexes(db: NodeSqlite.DatabaseSync) {
   const indexed = !!statement(
     db,
     `SELECT count(*) FROM sqlite_schema WHERE name IN (
-    'contextmd_attempt_native','contextmd_tool_anchor','contextmd_root_owner','idx_orch_events_stream_sequence','contextmd_turn_attempt',
+    'contextmd_attempt_native','contextmd_tool_anchor_v2','contextmd_root_owner','idx_orch_events_stream_sequence','contextmd_turn_attempt',
     'contextmd_run_start','contextmd_start_id','contextmd_boundary','orchestration_v2_projection_run_attempts_native_idx',
-    'contextmd_arrival','contextmd_attempt_owner','contextmd_turn_owner'
+    '${items}_thread_ordinal_idx','contextmd_attempt_owner','contextmd_turn_owner'
   ) HAVING count(*)=12 AND EXISTS (${historySchema})`,
   ).get();
   if (indexed && reading.has(db)) indexedSchema.set(db, schema);

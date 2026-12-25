@@ -1,3 +1,4 @@
+import { routineSpan } from "@t3tools/shared/observability";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -35,7 +36,9 @@ const make = Effect.gen(function* () {
   yield* sql`CREATE INDEX IF NOT EXISTS fork_prism_recovery_open
     ON fork_prism_recovery(thread_id, source_run_id)
     WHERE state NOT IN ('closed','cancelled')`;
-  const get = Effect.fn("RecoveryStore.get")(function* (threadId: ThreadId) {
+  const get = Effect.fn("RecoveryStore.get", { attributes: routineSpan })(function* (
+    threadId: ThreadId,
+  ) {
     const rows = yield* sql<{
       payload_json: string;
     }>`SELECT payload_json FROM fork_prism_recovery WHERE thread_id = ${threadId}`;

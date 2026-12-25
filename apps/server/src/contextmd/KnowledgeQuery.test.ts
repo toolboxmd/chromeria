@@ -596,6 +596,25 @@ describe("W4 hook snapshots", () => {
     expect(q.build(after)).toEqual({ query_status: "ok", query: "prompt\n\nlate" });
   });
 
+  it("drops the wide registration indexes an earlier build left in the database", () => {
+    using f = setup();
+    f.db.exec(`CREATE INDEX contextmd_arrival ON ${items}(thread_id,ordinal,type);
+      CREATE INDEX contextmd_tool_anchor ON ${items}(thread_id,type)`);
+    f.add("prompt", 1);
+    f.add("anchor", 2, "command_execution");
+    prepareKnowledgeQueryIndexes(f.db);
+    expect(
+      f.db
+        .prepare(
+          `SELECT name FROM sqlite_schema WHERE name GLOB 'contextmd_arrival*' OR name GLOB 'contextmd_tool_anchor*'`,
+        )
+        .all(),
+    ).toEqual([{ name: "contextmd_tool_anchor_v2" }]);
+    const snap = f.q.capture(tool);
+    expect(snap).toMatchObject({ cutoff_source: "tool_item", c: { ref: "anchor" } });
+    expect(snap).toHaveProperty("history");
+  });
+
   it("finds the active anchor past 17 scheduled fresh runs", () => {
     using f = setup();
     scheduledRuns(f, 17);

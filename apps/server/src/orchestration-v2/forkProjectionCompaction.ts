@@ -1,4 +1,5 @@
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Arr from "effect/Array";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -16,6 +17,36 @@ type CompactionCursor = {
   item?: { ordinal: number; turn_item_id: string };
 };
 const INCREMENTAL_VACUUM_MAX_PAGES = 2000;
+
+// A settled thread keeps its updated_at until something changes it, so a pass that finished the
+// thread at that value has nothing left to do there. Doctor ignores the marks and visits every thread.
+const ensureSettledPasses = (sql: SqlClient.SqlClient) => sql`
+  CREATE TABLE IF NOT EXISTS fork_settled_passes (
+    pass TEXT NOT NULL, thread_id TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY (pass, thread_id)
+  ) WITHOUT ROWID`;
+
+type SettledPass = "tool-output" | "leaf-nodes";
+type SettledThread = { readonly thread_id: string; readonly updated_at: string };
+
+const unfinished = (sql: SqlClient.SqlClient, pass: SettledPass, offline: boolean) =>
+  offline
+    ? sql`1`
+    : sql`NOT EXISTS (
+        SELECT 1 FROM fork_settled_passes AS done
+        WHERE done.pass = ${pass}
+          AND done.thread_id = orchestration_v2_projection_threads.thread_id
+          AND done.updated_at = orchestration_v2_projection_threads.updated_at
+      )`;
+
+const markFinished = (
+  sql: SqlClient.SqlClient,
+  pass: SettledPass,
+  threads: Arr.NonEmptyReadonlyArray<SettledThread>,
+) => sql`
+  INSERT OR REPLACE INTO fork_settled_passes ${sql.insert(
+    Arr.map(threads, ({ thread_id, updated_at }) => ({ pass, thread_id, updated_at })),
+  )}`;
 
 const utf8CodePointBytes = (cp: number): number =>
   cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
@@ -113,6 +144,7 @@ export const compactSettledToolOutputs = Effect.fnUntraced(function* (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1), thread_id TEXT NOT NULL,
     ordinal INTEGER, turn_item_id TEXT
   )`;
+  yield* ensureSettledPasses(sql);
   // Doctor must also visit items that settled behind the background cursor.
   const [saved] = options.offline
     ? []
@@ -129,7 +161,9 @@ export const compactSettledToolOutputs = Effect.fnUntraced(function* (
   }
   let total = 0;
   do {
-    total += yield* compactPass(sql, now, betweenPages, cursor);
+    const finished: SettledThread[] = [];
+    total += yield* compactPass(sql, now, betweenPages, cursor, finished, options.offline === true);
+    if (Arr.isReadonlyArrayNonEmpty(finished)) yield* markFinished(sql, "tool-output", finished);
     if (cursor.threadId === undefined) {
       yield* sql`DELETE FROM fork_tool_output_cursor`;
       break;
@@ -146,6 +180,8 @@ const compactPass = Effect.fnUntraced(function* (
   now: DateTime.Utc,
   betweenPages: Effect.Effect<void>,
   cursor: CompactionCursor,
+  finished: SettledThread[],
+  offline: boolean,
 ): Effect.fn.Return<number, SqlError.SqlError> {
   const cutoffIso = DateTime.formatIso(
     DateTime.makeUnsafe(
@@ -154,16 +190,18 @@ const compactPass = Effect.fnUntraced(function* (
   );
   let compacted = 0;
   let scanned = 0;
-  const threads = yield* sql<{ thread_id: string }>`
-    SELECT thread_id FROM orchestration_v2_projection_threads
+  const threads = yield* sql<SettledThread>`
+    SELECT thread_id, updated_at FROM orchestration_v2_projection_threads
     WHERE thread_id >= ${cursor.threadId ?? ""}
       AND deleted_at IS NULL AND updated_at < ${cutoffIso}
+      AND ${unfinished(sql, "tool-output", offline)}
       AND json_valid(payload_json) AND json_type(payload_json, '$.settledAt') = 'text'
       AND json_extract(payload_json, '$.settledAt') < ${cutoffIso}
     ORDER BY thread_id LIMIT ${COMPACT_MAX_THREADS_PER_PASS + 1}
   `.pipe(NodeSqliteClient.readOnly);
 
-  for (const { thread_id: id } of threads.slice(0, COMPACT_MAX_THREADS_PER_PASS)) {
+  for (const thread of threads.slice(0, COMPACT_MAX_THREADS_PER_PASS)) {
+    const id = thread.thread_id;
     if (cursor.threadId !== id) delete cursor.item;
     cursor.threadId = id;
     while (scanned < COMPACT_MAX_ITEMS_PER_PASS) {
@@ -213,6 +251,7 @@ const compactPass = Effect.fnUntraced(function* (
       yield* betweenPages;
       if (rows.length < limit) break;
     }
+    finished.push(thread);
   }
   delete cursor.item;
   const more = threads[COMPACT_MAX_THREADS_PER_PASS];
@@ -342,6 +381,7 @@ export const pruneSettledLeafNodes = Effect.fn("ProjectionMaintenance.pruneSettl
     yield* sql`CREATE TABLE IF NOT EXISTS fork_node_cursor (
       singleton INTEGER PRIMARY KEY CHECK(singleton = 1), thread_id TEXT NOT NULL, after_rowid INTEGER
     )`;
+    yield* ensureSettledPasses(sql);
     const [saved] = offline
       ? []
       : yield* sql<{ thread_id: string; after_rowid: number | null }>`
@@ -351,9 +391,10 @@ export const pruneSettledLeafNodes = Effect.fn("ProjectionMaintenance.pruneSettl
     let after: number | null = saved ? saved.after_rowid : 0;
     let total = 0;
     for (;;) {
-      const [next] = yield* sql<{ thread_id: string }>`
-        SELECT thread_id FROM orchestration_v2_projection_threads
-        WHERE thread_id ${after === null ? sql`>` : sql`>=`} ${thread} AND ${settled}
+      const [next] = yield* sql<SettledThread>`
+        SELECT thread_id, updated_at FROM orchestration_v2_projection_threads
+        WHERE thread_id ${after === null ? sql`>` : sql`>=`} ${thread}
+          AND ${unfinished(sql, "leaf-nodes", offline)} AND ${settled}
         ORDER BY thread_id LIMIT 1
       `.pipe(NodeSqliteClient.readOnly);
       if (!next) break;
@@ -372,7 +413,10 @@ export const pruneSettledLeafNodes = Effect.fn("ProjectionMaintenance.pruneSettl
             WHERE thread_id = ${thread} AND run_id IS NULL AND rowid > ${after}
             ORDER BY id LIMIT ${COMPACT_BATCH_SIZE}
           `;
-          if (rows.length === 0) return { last: null, count: 0 };
+          if (rows.length === 0) {
+            yield* markFinished(sql, "leaf-nodes", [next]);
+            return { last: null, count: 0 };
+          }
           const ids = rows.map((row) => row.id);
           const deleted = yield* sql`
             DELETE FROM orchestration_v2_projection_nodes AS node
@@ -385,6 +429,7 @@ export const pruneSettledLeafNodes = Effect.fn("ProjectionMaintenance.pruneSettl
           `;
           const last = rows.length === COMPACT_BATCH_SIZE ? ids.at(-1)! : null;
           yield* sql`INSERT OR REPLACE INTO fork_node_cursor VALUES (1, ${thread}, ${last})`;
+          if (last === null) yield* markFinished(sql, "leaf-nodes", [next]);
           return { last, count: deleted.length };
         }),
       );

@@ -1,3 +1,4 @@
+import * as NodeSqlite from "node:sqlite";
 import { makePersistenceLayers } from "../../testkit/PersistenceLayers.ts";
 import {
   EventId,
@@ -15,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
+import { prepareKnowledgeQueryIndexes } from "../contextmd/KnowledgeQuery.ts";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -41,6 +43,7 @@ import { THREAD_HISTORY_INLINE_WORK_ITEM_LIMIT } from "./threadHistoryPaging.ts"
 import * as Sqlite from "../persistence/Sqlite.ts";
 import {
   compactSettledToolOutputs,
+  pruneSettledLeafNodes,
   runBoundedIncrementalVacuum,
   SETTLED_TOOL_OUTPUT_MAX_BYTES,
 } from "./forkProjectionCompaction.ts";
@@ -661,4 +664,79 @@ it.effect("resumes pruning after reopening SQLite and doctor drains both sides o
       );
     }).pipe(Effect.provide(db));
   }).pipe(Effect.provide(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
+it.effect("revisits a finished settled thread only after it changes or for doctor", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const settledAt = DateTime.formatIso(old);
+    yield* sql`INSERT INTO orchestration_v2_projection_threads
+      (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('t','p','title','codex','full-access','default',${settledAt},${settledAt},${JSON.stringify({ settledAt })})`;
+    const addWork = (id: string) =>
+      Effect.all([
+        sql`INSERT INTO orchestration_v2_projection_turn_items
+          (thread_id,turn_item_id,run_id,ordinal,type,status,updated_at,inline_work_output,payload_json)
+          VALUES ('t',${id},'run',1,'command_execution','completed',${settledAt},0,
+            ${JSON.stringify({ type: "command_execution", output: makeLargeOutput(id) })})`,
+        sql`INSERT INTO orchestration_v2_projection_nodes
+          (node_id,thread_id,run_id,root_node_id,kind,status,payload_json)
+          VALUES (${id},'t','run','root','tool_call','completed','{}')`,
+      ]);
+    const pass = (offline = false) =>
+      Effect.all([
+        compactSettledToolOutputs(sql, nowForPruning, Effect.void, { offline, drain: true }),
+        pruneSettledLeafNodes(sql, nowForPruning, Effect.void, offline),
+      ]);
+
+    yield* addWork("first");
+    assert.deepEqual(yield* pass(), [1, 1]);
+    yield* addWork("second");
+    assert.deepEqual(yield* pass(), [0, 0], "an unchanged updated_at is not read again");
+    yield* sql`UPDATE orchestration_v2_projection_threads SET updated_at='2026-11-02T00:00:00.000Z'`;
+    assert.deepEqual(yield* pass(), [1, 1]);
+    yield* addWork("third");
+    assert.deepEqual(yield* pass(true), [1, 1]);
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect.each([{ offline: false }, { offline: true }])(
+  "purging a deleted thread removes its packed ContextMD history (offline=$offline)",
+  ({ offline }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-history-" });
+      const dbPath = path.join(dir, "statev2.sqlite");
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+        yield* Effect.sync(() => {
+          using db = new NodeSqlite.DatabaseSync(dbPath);
+          prepareKnowledgeQueryIndexes(db);
+        });
+        for (const [id, deletedAt] of [
+          ["live", null],
+          ["gone", "2026-11-01"],
+        ] as const) {
+          yield* sql`INSERT INTO orchestration_v2_projection_threads
+            (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,deleted_at,payload_json)
+            VALUES (${id},'p','title','codex','full-access','default','2026-11-01','2026-11-01',${deletedAt},'{}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+            (thread_id,turn_item_id,run_id,ordinal,type,status,updated_at,payload_json)
+            VALUES (${id},${id},'run',1,'user_message','completed','2026-11-01','{"text":"hi"}')`;
+        }
+        const history = sql<{ thread_id: string }>`
+          SELECT thread_id FROM contextmd_history_blocks
+          UNION SELECT thread_id FROM contextmd_history_rev ORDER BY thread_id`;
+        assert.deepEqual(yield* history, [{ thread_id: "gone" }, { thread_id: "live" }]);
+        if (offline) yield* maintenance.pruneEventStore(Effect.void, { offline });
+        else yield* maintenance.purgeDeletedThread(ThreadId.make("gone"));
+        assert.deepEqual(yield* history, [{ thread_id: "live" }]);
+      }).pipe(
+        Effect.provide(
+          ProjectionMaintenance.layer.pipe(Layer.provideMerge(Sqlite.layerFromPath(dbPath))),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

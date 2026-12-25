@@ -445,6 +445,8 @@ export class ServingState {
   private lastOwnersJson: string | null = null;
   constructor(db: NodeSqlite.DatabaseSync) {
     this.db = db;
+    // Takes effect only while the file is empty. `t3 doctor --fix` converts an existing file.
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL");
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA synchronous = NORMAL");
     db.exec("PRAGMA temp_store = MEMORY");
@@ -468,6 +470,7 @@ export class ServingState {
       ON reads(pending_tool_use_id, read_at) WHERE pending_tool_use_id IS NOT NULL`);
     db.exec(`CREATE INDEX IF NOT EXISTS claims_pending_deny
       ON claims(harness, session) WHERE kind = 'deny' AND settled = 1 AND evidence = 'projection' AND checked IS NULL`);
+    db.exec("CREATE INDEX IF NOT EXISTS claims_candidate ON claims(candidate_id)");
     db.exec(`CREATE INDEX IF NOT EXISTS moments_received_at
       ON moments(received_at)`);
     // pruneOld runs on the event loop; without these it scans deliveries once per old moment.
@@ -605,7 +608,7 @@ export class ServingState {
    */
   pruneOld(now: number, retentionDays = 14, batchLimit = 2000): number {
     const cutoff = now - retentionDays * 86_400;
-    return this.tx(() => {
+    const pruned = this.tx(() => {
       let deleted = 0;
       for (const sql of Object.values(PRUNE_OLD_SQL)) {
         deleted += Number(this.run(sql, cutoff, batchLimit).changes);
@@ -615,6 +618,16 @@ export class ServingState {
       );
       return deleted;
     });
+    this.returnFreePages();
+    return pruned;
+  }
+
+  /** Bounded, because it runs on the event loop: 256 pages is 1 MiB. */
+  private returnFreePages() {
+    const { auto_vacuum } = this.get<{ auto_vacuum: number }>("PRAGMA auto_vacuum")!;
+    if (auto_vacuum !== 2) return;
+    const { freelist_count } = this.get<{ freelist_count: number }>("PRAGMA freelist_count")!;
+    if (freelist_count > 0) this.db.exec("PRAGMA incremental_vacuum(256)");
   }
 
   /** Whether this machine last saw Cue's connect fail and has not had a health document since. */

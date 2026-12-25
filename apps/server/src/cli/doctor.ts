@@ -11,6 +11,7 @@ import * as Prompt from "effect/cli/Prompt";
 
 import * as BootService from "../cloud/bootService.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServingDatabase from "../contextmd/DatabaseCompaction.ts";
 import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
@@ -113,6 +114,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
       );
     }
   }
+  const serving = yield* ServingDatabase.inspectServingDatabase(databasePath);
   const pruneLeavesOnly =
     options.fix &&
     status.hasNodePruningWork &&
@@ -143,6 +145,16 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
                 status.reclaimableBytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES,
             },
           ]),
+    ...(serving === null
+      ? []
+      : [
+          {
+            id: "serving" as const,
+            title: "Reclaim ContextMD database space",
+            description: `Returns ${formatBytes(serving.reclaimableBytes)} of ${formatBytes(serving.databaseBytes)} to disk and turns on automatic shrinking.\n  Pauses the background service, if installed, while it runs and may need temporary disk space.`,
+            recommended: true,
+          },
+        ]),
     ...(status.legacyDatabaseBytes === null ||
     legacyRecords === null ||
     legacyRecords.projects > 0 ||
@@ -197,40 +209,46 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
     );
     return;
   }
-  if (selected.includes("database")) {
-    // Check free space before pausing the background service or pruning the event store.
-    yield* DatabaseMaintenance.checkReclaimSpace(
-      databasePath,
-      Math.max(0, status.databaseBytes - status.reclaimableBytes),
-    );
+  const reclaimMain = selected.includes("database");
+  if (reclaimMain || selected.includes("serving")) {
+    if (reclaimMain) {
+      // Check free space before pausing the background service or pruning the event store.
+      yield* DatabaseMaintenance.checkReclaimSpace(
+        databasePath,
+        Math.max(0, status.databaseBytes - status.reclaimableBytes),
+      );
+    }
     const service = yield* BootService.BootService;
     yield* Console.log("\nReclaiming database space. Each step is shown as it starts.");
     const startedAt = yield* Clock.monotonicTimeNanos;
-    const reportStep = (step: DatabaseMaintenance.DatabaseCompactStep) =>
-      Clock.monotonicTimeNanos.pipe(
-        Effect.flatMap((now) =>
-          Console.log(`  [${formatElapsed(now - startedAt)}] ${COMPACT_STEP_LABELS[step]}`),
-        ),
-      );
+    const elapsed = Clock.monotonicTimeNanos.pipe(
+      Effect.map((now) => formatElapsed(now - startedAt)),
+    );
+    const reclaim = Effect.gen(function* () {
+      if (reclaimMain) {
+        const result = yield* maintenance.compact(
+          databasePath,
+          { ...status, pruneLeavesOnly },
+          (step) =>
+            elapsed.pipe(
+              Effect.flatMap((time) => Console.log(`  [${time}] ${COMPACT_STEP_LABELS[step]}`)),
+            ),
+        );
+        yield* Console.log(
+          `Done in ${yield* elapsed}: ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}, ${result.deletedEventCount} superseded ${result.deletedEventCount === 1 ? "event" : "events"} removed.${result.prunedNodeCount ? ` Pruned ${result.prunedNodeCount} execution records.` : ""}`,
+        );
+      }
+      if (selected.includes("serving")) {
+        yield* Console.log(`  [${yield* elapsed}] Rewriting the ContextMD database`);
+        const result = yield* ServingDatabase.compactServingDatabase(databasePath);
+        yield* Console.log(
+          `ContextMD database: ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}.`,
+        );
+      }
+    });
     // Report the repair before restarting, which can fail independently.
     yield* service
-      .withStopped(
-        lockServerHome(paths).pipe(
-          Effect.andThen(
-            maintenance.compact(databasePath, { ...status, pruneLeavesOnly }, reportStep),
-          ),
-          Effect.tap((result) =>
-            Clock.monotonicTimeNanos.pipe(
-              Effect.flatMap((now) =>
-                Console.log(
-                  `Done in ${formatElapsed(now - startedAt)}: ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}, ${result.deletedEventCount} superseded ${result.deletedEventCount === 1 ? "event" : "events"} removed.${result.prunedNodeCount ? ` Pruned ${result.prunedNodeCount} execution records.` : ""}`,
-                ),
-              ),
-            ),
-          ),
-          Effect.scoped,
-        ),
-      )
+      .withStopped(lockServerHome(paths).pipe(Effect.andThen(reclaim), Effect.scoped))
       .pipe(interruptOnHangup);
   }
   if (selected.includes("legacy")) {

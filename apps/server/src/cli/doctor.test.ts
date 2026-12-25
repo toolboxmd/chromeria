@@ -366,3 +366,43 @@ it.effect("doctor --fix prunes old leaves even when the database has no space to
     }).pipe(Effect.provide(db));
   }).pipe(Effect.provide(Layer.mergeAll(layerHost, NetService.layer))),
 );
+
+it.effect(
+  "doctor --fix shrinks the ContextMD database when the main one has nothing to repair",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-doctor-contextmd-" });
+      const stateDir = path.join(baseDir, "userdata");
+      yield* fs.makeDirectory(stateDir);
+      yield* Effect.flatMap(SqlClient.SqlClient, (sql) => sql`VACUUM`).pipe(
+        Effect.provide(Sqlite.layerFromPath(path.join(stateDir, "chromeria-v2.sqlite"))),
+      );
+      const contextmd = path.join(stateDir, "contextmd.sqlite");
+      const db = NodeSqliteClient.layer({ filename: contextmd });
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE kept (value TEXT)`;
+        yield* sql`INSERT INTO kept VALUES ('keep')`;
+        yield* sql`CREATE TABLE discarded (value BLOB)`;
+        yield* sql`INSERT INTO discarded VALUES (zeroblob(4194304))`;
+        yield* sql`DROP TABLE discarded`;
+        assert.deepEqual(yield* sql`PRAGMA auto_vacuum`, [{ auto_vacuum: 0 }]);
+      }).pipe(Effect.provide(db));
+      const fix = Command.runWith(doctorCommand, { version: "0.0.0" })([
+        "--base-dir",
+        baseDir,
+        "--fix",
+      ]);
+      yield* fix;
+      assert.isBelow(Number((yield* fs.stat(contextmd)).size), 1024 * 1024);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        assert.deepEqual(yield* sql`PRAGMA auto_vacuum`, [{ auto_vacuum: 2 }]);
+        assert.deepEqual(yield* sql`SELECT value FROM kept`, [{ value: "keep" }]);
+      }).pipe(Effect.provide(db));
+      yield* fix;
+      assert.include((yield* TestConsole.logLines).join("\n"), "Nothing to repair.");
+    }).pipe(Effect.provide(Layer.mergeAll(layerHost, NetService.layer, TestConsole.layer))),
+);
