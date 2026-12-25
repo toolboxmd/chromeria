@@ -121,6 +121,8 @@ const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 // A runtime that cannot restore its session comes back as a summary of the thread, so it stays longer.
 const NO_RESUME_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_IDLE_PIN_MS = 4 * 60 * 60 * 1000;
+/** An idle provider process holds over a gigabyte in some providers, however long its timeout is. */
+const DEFAULT_MAX_IDLE_SESSIONS_PER_DRIVER = 4;
 const RELEASE_SCOPE_CLOSE_TIMEOUT_MS = 30 * 1000;
 /** Past adapters' own 10 s stop fallbacks, so they settle first when the provider answers at all. */
 export const PROVIDER_INTERRUPT_TIMEOUT_MS = 15 * 1000;
@@ -436,6 +438,8 @@ interface LiveSessionEntry {
   readonly superseded: Deferred.Deferred<void> | undefined;
   readonly busyTurns: ReadonlySet<string>;
   readonly idleFiber: Fiber.Fiber<unknown, unknown> | null;
+  /** When the session was last used, which orders idle sessions for the per-driver cap. */
+  readonly lastActivityMs: number;
   readonly pinnedSinceMs: number | null;
   /** Keyed by native thread: a fresh session leaves the replaced one to unload on its own timer. */
   readonly idleThreadUnloads: ReadonlyMap<ProviderThreadId, IdleThreadUnload>;
@@ -468,6 +472,7 @@ type ProviderSessionEventSignal =
 export interface ProviderSessionManagerV2LayerOptions {
   readonly idleTimeoutMs?: number;
   readonly maxIdlePinMs?: number;
+  readonly maxIdleSessionsPerDriver?: number;
 }
 
 function releaseStatusFor(
@@ -823,6 +828,9 @@ export const layerWithOptions = (
         const loaded = entry.loadedProviderThreadKeyByThread.get(pending.threadId);
         return loaded !== undefined && isLoadKeyFor(loaded, pending.providerThread);
       };
+      const canResumeSession = (runtime: ProviderAdapter.ProviderAdapterSessionRuntime) =>
+        runtime.canResumeAfterRestart ??
+        runtime.providerSession.capabilities.turns.supportsNativeResume === true;
       const checkWhenIdle = Effect.fnUntraced(function* (
         runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
         check: Effect.Effect<void | "retry">,
@@ -830,9 +838,7 @@ export const layerWithOptions = (
         requestIdleRelease?: Deferred.Deferred<void>,
       ) {
         const override = options.idleTimeoutMs ?? runtime.idleTimeoutMs;
-        const canResume =
-          runtime.canResumeAfterRestart ??
-          runtime.providerSession.capabilities.turns.supportsNativeResume === true;
+        const canResume = canResumeSession(runtime);
         const timeout = Math.max(
           1,
           override ?? (canResume ? DEFAULT_IDLE_TIMEOUT_MS : NO_RESUME_IDLE_TIMEOUT_MS),
@@ -2274,6 +2280,54 @@ export const layerWithOptions = (
           Effect.uninterruptible,
         );
 
+      const pendingIdleWork = Effect.fnUntraced(function* (entry: LiveSessionEntry) {
+        const hasPendingRuntimeWork =
+          entry.runtime.hasPendingBackgroundWork === undefined
+            ? false
+            : yield* entry.runtime.hasPendingBackgroundWork.pipe(
+                Effect.catchCause(() => Effect.succeed(false)),
+              );
+        const runtimeProcessBound =
+          hasPendingRuntimeWork && entry.runtime.backgroundTasksEndWithProcess === true;
+        // Closing a session stops its agent scope and descendant tracker, which would kill a
+        // dev server the agent started while its thread is still active.
+        const hasListeningAgentServer = runtimeProcessBound
+          ? false
+          : yield* hasListeningAgentServerFor(
+              entry.attachedThreadIds,
+              entry.runtime.providerSessionId,
+            );
+        const holdsSkillHooks =
+          entry.runtime.holdsSkillHooks !== undefined && (yield* entry.runtime.holdsSkillHooks);
+        const hasPendingWork =
+          hasPendingRuntimeWork ||
+          hasListeningAgentServer ||
+          holdsSkillHooks ||
+          // Releasing the session drops its background copies, while preparing and once ready.
+          (yield* Ref.get(entry.preparingCompactions)) > 0 ||
+          (yield* Ref.get(entry.readyCompactions)).size > 0 ||
+          // Closing now would skip the archive of a child whose parent has not taken its result.
+          Option.isSome(
+            yield* Effect.findFirst(entry.idleThreadUnloads.values(), ({ threadId }) =>
+              delegatedChildArchive(threadId).pipe(
+                Effect.map((child) => child === "awaiting_delivery"),
+              ),
+            ),
+          ) ||
+          // agy resumed in a new process tells the agent that a restart stopped its subagents.
+          // Runtimes without their own idle time still close, so waiting parents free memory.
+          (entry.runtime.idleTimeoutMs !== undefined &&
+            Option.isSome(
+              yield* Effect.findFirst(entry.attachedThreadIds, (threadId) =>
+                readDelegatedTaskWait(threadId).pipe(
+                  Effect.map(({ waiting }) => waiting),
+                  Effect.orElseSucceed(() => false),
+                ),
+              ),
+            ));
+        return { hasPendingWork, runtimeProcessBound, hasListeningAgentServer, holdsSkillHooks };
+      });
+
       const releaseIfStillIdle = Effect.fn("ProviderSessionManager.releaseIfStillIdle")(
         function* (input: {
           readonly providerSessionId: ProviderSessionId;
@@ -2291,47 +2345,8 @@ export const layerWithOptions = (
           }
           // Capture runtime identity before yielding; replacements can reuse the session id.
           const probedRuntime = entry.runtime;
-          const hasPendingRuntimeWork =
-            probedRuntime.hasPendingBackgroundWork === undefined
-              ? false
-              : yield* probedRuntime.hasPendingBackgroundWork.pipe(
-                  Effect.catchCause(() => Effect.succeed(false)),
-                );
-          const runtimeProcessBound =
-            hasPendingRuntimeWork && probedRuntime.backgroundTasksEndWithProcess === true;
-          // Closing a session stops its agent scope and descendant tracker, which would kill a
-          // dev server the agent started while its thread is still active.
-          const hasListeningAgentServer = runtimeProcessBound
-            ? false
-            : yield* hasListeningAgentServerFor(entry.attachedThreadIds, input.providerSessionId);
-          const holdsSkillHooks =
-            probedRuntime.holdsSkillHooks !== undefined && (yield* probedRuntime.holdsSkillHooks);
-          const hasPendingWork =
-            hasPendingRuntimeWork ||
-            hasListeningAgentServer ||
-            holdsSkillHooks ||
-            // Releasing the session drops its background copies, while preparing and once ready.
-            (yield* Ref.get(entry.preparingCompactions)) > 0 ||
-            (yield* Ref.get(entry.readyCompactions)).size > 0 ||
-            // Closing now would skip the archive of a child whose parent has not taken its result.
-            Option.isSome(
-              yield* Effect.findFirst(entry.idleThreadUnloads.values(), ({ threadId }) =>
-                delegatedChildArchive(threadId).pipe(
-                  Effect.map((child) => child === "awaiting_delivery"),
-                ),
-              ),
-            ) ||
-            // agy resumed in a new process tells the agent that a restart stopped its subagents.
-            // Runtimes without their own idle time still close, so waiting parents free memory.
-            (probedRuntime.idleTimeoutMs !== undefined &&
-              Option.isSome(
-                yield* Effect.findFirst(entry.attachedThreadIds, (threadId) =>
-                  readDelegatedTaskWait(threadId).pipe(
-                    Effect.map(({ waiting }) => waiting),
-                    Effect.orElseSucceed(() => false),
-                  ),
-                ),
-              ));
+          const { hasPendingWork, runtimeProcessBound, hasListeningAgentServer, holdsSkillHooks } =
+            yield* pendingIdleWork(entry);
           if (hasPendingWork) {
             const now = yield* Clock.currentTimeMillis;
             const pinnedSinceMs = entry.pinnedSinceMs ?? now;
@@ -2398,6 +2413,69 @@ export const layerWithOptions = (
         },
       );
 
+      const maxIdleSessionsPerDriver = Math.max(
+        1,
+        options.maxIdleSessionsPerDriver ?? DEFAULT_MAX_IDLE_SESSIONS_PER_DRIVER,
+      );
+
+      // Only sessions nobody is using, watching or waiting on, which come back by native resume.
+      const isEvictable = Effect.fnUntraced(function* (entry: LiveSessionEntry) {
+        if (
+          entry.busyTurns.size > 0 ||
+          entry.idleFiber === null ||
+          entry.openScopes.size > 0 ||
+          !canResumeSession(entry.runtime) ||
+          [...entry.attachedThreadIds].some(threadViewers.isViewed)
+        ) {
+          return false;
+        }
+        if ((yield* pendingIdleWork(entry)).hasPendingWork) return false;
+        return yield* Effect.forEach([...entry.attachedThreadIds], (threadId) =>
+          projectionStore.getThreadRecords(threadId, ["runs", "runtimeRequests"], {
+            runStatuses: WORKING_RUN_STATUSES,
+            runtimeRequestStatuses: ["pending"],
+          }),
+        ).pipe(
+          Effect.map((threads) =>
+            threads.every((thread) => thread.runs.length + thread.runtimeRequests.length === 0),
+          ),
+          // An unreadable thread may still be working; never evict it unseen.
+          Effect.orElseSucceed(() => false),
+        );
+      });
+
+      const evictIdleSessions = Effect.fn("ProviderSessionManager.evictIdleSessions")(function* (
+        driver: ProviderDriverKind,
+      ) {
+        const ofDriver = [...(yield* Ref.get(sessions)).values()].filter(
+          (entry) => entry.runtime.driver === driver,
+        );
+        if (ofDriver.length <= maxIdleSessionsPerDriver) return;
+        const idle = (yield* Effect.filter(ofDriver, isEvictable)).toSorted(
+          (a, b) => a.lastActivityMs - b.lastActivityMs,
+        );
+        yield* Effect.forEach(
+          idle.slice(0, Math.max(0, idle.length - maxIdleSessionsPerDriver)),
+          Effect.fnUntraced(function* (entry) {
+            // Each release can take seconds, so a later session may have come into use meanwhile.
+            if (entry.idleFiber === null || !(yield* isEvictable(entry))) return;
+            const { providerSessionId } = entry.runtime;
+            yield* Effect.logInfo("orchestration-v2.driver-session.idle-evicted", {
+              providerSessionId,
+              driver,
+              idleSessions: idle.length,
+            });
+            // Activity since then replaced the idle fiber, which makes this release a no-op.
+            yield* releaseIfStillIdle({ providerSessionId, idleFiber: entry.idleFiber });
+          }),
+          { discard: true },
+        );
+      });
+
+      // A release can take as long as its process needs to exit, so no open or turn end waits for it.
+      const scheduleIdleEviction = (driver: ProviderDriverKind) =>
+        evictIdleSessions(driver).pipe(Effect.forkIn(layerScope), Effect.asVoid);
+
       // An open connection dies when its network is gone, or when a tunnel (an interface without a
       // hardware address) takes over or ends. It usually lives on between two network cards.
       // A sandbox can forbid the list, and then no connection counts as dead.
@@ -2458,6 +2536,7 @@ export const layerWithOptions = (
         // A pending update can skip the timer. Register the checking fiber before it can release.
         yield* Effect.gen(function* () {
           const idleFiber = yield* Effect.fiber;
+          const lastActivityMs = yield* Clock.currentTimeMillis;
           const previous = yield* Ref.modify(sessions, (latest) => {
             const latestEntry = latest.get(key);
             if (latestEntry?.runtime !== entry.runtime || latestEntry.busyTurns.size > 0) {
@@ -2467,6 +2546,7 @@ export const layerWithOptions = (
             updated.set(key, {
               ...latestEntry,
               idleFiber,
+              lastActivityMs,
               ...(options?.providerActivity === true ? { pinnedSinceMs: null } : {}),
             });
             return [latestEntry.idleFiber, updated] as const;
@@ -2773,6 +2853,7 @@ export const layerWithOptions = (
             if (!matched) return;
             yield* scheduleIdleReleaseInternal(providerSessionId);
             yield* scheduleThreadUnload(providerSessionId, providerThreadId);
+            yield* scheduleIdleEviction(runtime.driver);
           }),
         );
 
@@ -4543,6 +4624,7 @@ export const layerWithOptions = (
                 superseded,
                 busyTurns: new Set(),
                 idleFiber: null,
+                lastActivityMs: 0,
                 pinnedSinceMs: null,
                 idleThreadUnloads: new Map(),
                 internetAddressByThread: new Map(),
@@ -4609,6 +4691,7 @@ export const layerWithOptions = (
               if (runtime.releaseOnNetworkChange)
                 entry.internetAddressByThread.set(input.threadId, yield* internetAddress);
               yield* holdOpen(entry);
+              yield* scheduleIdleEviction(runtime.driver);
               return exposedRuntime;
             }),
           ),

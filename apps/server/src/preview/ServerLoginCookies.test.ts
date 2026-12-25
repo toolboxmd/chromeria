@@ -70,6 +70,7 @@ const harness = (initial: ReadonlyArray<Stored> = []) => {
   } as unknown as BrowserContext;
   const contexts = {
     contextFor: vi.fn(async () => context),
+    openContextFor: vi.fn(async () => context),
     reservedPage: vi.fn(async () => page),
   } as unknown as ServerBrowserContexts & { contextFor: ReturnType<typeof vi.fn> };
   const profiles: LoginProfiles = {

@@ -160,6 +160,29 @@ describe("ServerBrowserContexts", () => {
     }
   });
 
+  it("looks a profile up without launching it, and prepares a launch before handing it out", async () => {
+    const human = makeContext();
+    launches.persistent.mockResolvedValue(human as unknown as BrowserContext);
+    const prepared = Promise.withResolvers<void>();
+    const onProfileOpen = vi.fn(() => prepared.promise);
+    const pool = new ServerBrowserContexts({ ...options(), onProfileOpen });
+    expect(pool.openContextFor("default")).toBe(undefined);
+    expect(launches.persistent).not.toHaveBeenCalled();
+
+    let handedOut = false;
+    const opening = pool.contextFor("default").then((context) => {
+      handedOut = true;
+      return context;
+    });
+    await vi.waitFor(() => expect(onProfileOpen).toHaveBeenCalledWith("default", human));
+    expect(handedOut).toBe(false);
+    prepared.resolve();
+    expect(await pool.openContextFor("default")).toBe(await opening);
+    await human.close();
+    expect(pool.openContextFor("default")).toBe(undefined);
+    await pool.close();
+  });
+
   it("leaves workers running when a tab opens before the stop is sent", async () => {
     vi.useFakeTimers();
     try {

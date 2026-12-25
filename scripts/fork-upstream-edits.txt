@@ -1216,3 +1216,10 @@ apps/desktop/src/preview/WebviewPreferences.test.ts
 apps/desktop/src/preview/WebviewPreferences.ts
 apps/desktop/src/window/DesktopWindow.test.ts
 apps/desktop/src/window/DesktopWindow.ts
+
+# Host resource bounds (#1552)
+apps/server/src/process/agentScope.test.ts
+apps/server/src/process/agentScope.ts
+apps/server/src/vcs/VcsStatusBroadcaster.test.ts
+apps/server/src/vcs/VcsStatusBroadcaster.ts
+docs/user/background-service.md

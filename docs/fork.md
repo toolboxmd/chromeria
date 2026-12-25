@@ -106,8 +106,10 @@ automatic session does not grant cookie mirroring. Use an explicitly scoped dire
 pairing for the same environment to enable mirroring.
 
 Mirroring runs only while the desktop app runs. Desktop retains value-free managed
-identities and removal metadata; the server retains a profile catalog. Cookie values
-remain in browser profiles and process memory. Failures have fixed
+identities and removal metadata; the server retains a profile catalog and the identities of
+removals it accepted for a closed profile. A closed profile gets its mirrored cookies when it next
+opens, so mirroring never launches Chrome. Cookie values remain in browser profiles and process
+memory. Failures have fixed
 diagnostic codes. Settings > Integrations > Browser reports each observed
 device-bound site as `device-bound, not mirrored`. Chrome's DBSC store supplies
 site identities only; the mirror never reads its credential protobufs or binding
