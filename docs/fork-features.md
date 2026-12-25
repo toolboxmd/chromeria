@@ -2239,6 +2239,7 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/issues/311",
     "https://github.com/toolboxmd/chromeria/issues/1472",
     "https://github.com/toolboxmd/chromeria/issues/1474",
+    "https://github.com/toolboxmd/chromeria/issues/1551",
     "https://github.com/toolboxmd/contextmd/issues/34",
     "https://github.com/toolboxmd/contextmd/issues/82"
   ],
@@ -2254,6 +2255,7 @@ sources and reasons.
     "apps/server/src/contextmd/ContextmdRoute.ts",
     "apps/server/src/contextmd/ContextmdServing.ts",
     "apps/server/src/contextmd/ContextmdServing.test.ts",
+    "apps/server/src/contextmd/DatabaseCompaction.ts",
     "apps/server/src/contextmd/Embedder.canaries.generated.ts",
     "apps/server/src/contextmd/Embedder.canaries.ts",
     "apps/server/src/contextmd/Embedder.test.ts",

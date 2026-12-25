@@ -328,11 +328,11 @@ const make = Effect.gen(function* () {
         Effect.flatMap((now) => record(state.beginAttempt(identity, now))),
       ),
     ),
-    observe: Effect.fn("StreamClock.observe")((input, attemptId) =>
-      Clock.currentTimeMillis.pipe(
-        Effect.flatMap((now) => record(state.observe(input, now, attemptId))),
-      ),
-    ),
+    // Runs for every provider event, so a span each would flood the trace.
+    observe: Effect.fnUntraced(function* (input, attemptId) {
+      const now = yield* Clock.currentTimeMillis;
+      yield* record(state.observe(input, now, attemptId));
+    }),
     endAttempt: Effect.fn("StreamClock.endAttempt")((threadId, runId, attemptId) =>
       Clock.currentTimeMillis.pipe(
         Effect.flatMap((now) => record(state.endAttempt(threadId, runId, attemptId, now))),
