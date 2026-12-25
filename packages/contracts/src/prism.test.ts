@@ -402,8 +402,8 @@ describe("resolveFallbackInstanceChain", () => {
 
   it("validates and round-trips prismLocalCapacity in ServerSettings", () => {
     const valid = {
-      omlx: { statusUrl: "http://127.0.0.1:8000/api/status", slots: 2 },
-      "bestia-vllm": { statusUrl: "https://vllm.example/metrics", slots: 4 },
+      omlx: { statusUrl: "http://127.0.0.1:8000/api/status" },
+      "bestia-vllm": { statusUrl: "https://vllm.example/metrics", maxRuns: 4 },
     };
     const stored = decodeServerSettings({ prismLocalCapacity: valid });
     expect(stored.prismLocalCapacity).toEqual(valid);
@@ -412,23 +412,32 @@ describe("resolveFallbackInstanceChain", () => {
 
     expect(() =>
       decodeServerSettings({
-        prismLocalCapacity: { omlx: { statusUrl: "file:///etc/passwd", slots: 1 } },
+        prismLocalCapacity: { omlx: { statusUrl: "file:///etc/passwd" } },
       }),
     ).toThrow();
     expect(() =>
       decodeServerSettings({
-        prismLocalCapacity: { omlx: { statusUrl: "not-a-url", slots: 1 } },
-      }),
-    ).toThrow();
-    expect(() =>
-      decodeServerSettings({
-        prismLocalCapacity: { omlx: { statusUrl: "http://127.0.0.1:8000/api/status", slots: 0 } },
+        prismLocalCapacity: { omlx: { statusUrl: "not-a-url" } },
       }),
     ).toThrow();
     expect(() =>
       decodeServerSettings({
         prismLocalCapacity: {
-          omlx: { statusUrl: "http://127.0.0.1:8000/api/status", slots: 1.5 },
+          omlx: { statusUrl: "http://127.0.0.1:8000/api/status", maxRuns: 0 },
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettings({
+        prismLocalCapacity: {
+          omlx: { statusUrl: "http://127.0.0.1:8000/api/status", maxRuns: -1 },
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettings({
+        prismLocalCapacity: {
+          omlx: { statusUrl: "http://127.0.0.1:8000/api/status", maxRuns: 1.5 },
         },
       }),
     ).toThrow();
