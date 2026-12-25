@@ -98,6 +98,7 @@ const order = [
   "plain-text-copy",
   "preview-stream-quality",
   "cli-archive-libatomic",
+  "host-resource-bounds",
   "fork-maintenance",
 ];
 

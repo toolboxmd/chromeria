@@ -82,7 +82,7 @@ import type {
   PreviewLoginExportResult,
   PreviewLoginImportResult,
 } from "@t3tools/contracts/previewLoginImport";
-import { AgentScope, agentScopeLauncherScript } from "@t3tools/shared/AgentScope";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { appLinkUrl } from "@t3tools/shared/appLinks";
@@ -135,6 +135,8 @@ import type { PreviewFrameDelivery } from "./PreviewFrameWindow.ts";
 import * as PreviewBrowser from "./PreviewBrowser.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import { ServerCookieMirrorProfiles } from "./ServerCookieMirrorProfiles.ts";
+import { ServerCookieMirrorRemovals } from "./ServerCookieMirrorRemovals.ts";
+import { writeBrowserLauncher } from "./browserLauncher.ts";
 import { ServerCookieMirror } from "./ServerCookieMirror.ts";
 import { ServerLoginCookies } from "./ServerLoginCookies.ts";
 import {
@@ -169,6 +171,7 @@ import { rawAsset } from "../rawAsset.ts";
 type ServerBrowserContextsLike = Pick<
   ServerBrowserContexts,
   | "contextFor"
+  | "openContextFor"
   | "scratchPage"
   | "connectDesktopPage"
   | "clearProfile"
@@ -1056,16 +1059,14 @@ const make = Effect.gen(function* () {
     },
     executable: () => runPromise(previewBrowser.executable),
     // An agent scope keeps Chrome out of the server's memory protection and OOM score.
-    launcher: async (executable) => {
-      const launch = await runPromise(
-        agentScope.wrap({ command: executable, args: [], name: "preview-browser" }),
-      );
-      if (launch.command === executable) return undefined;
-      await NodeFSP.mkdir(launchersDir, { recursive: true });
-      const launcher = NodePath.join(launchersDir, NodeCrypto.randomUUID());
-      await NodeFSP.writeFile(launcher, agentScopeLauncherScript(launch), { mode: 0o700 });
-      return { path: launcher, release: () => NodeFSP.rm(launcher, { force: true }) };
-    },
+    launcher: async (executable) =>
+      writeBrowserLauncher(
+        executable,
+        await runPromise(
+          agentScope.wrap({ command: executable, args: [], name: "preview-browser" }),
+        ),
+        launchersDir,
+      ),
     // An unsupported host never launches: its executable fails first.
     version: PreviewBrowser.previewBrowserRelease(host.platform, host.arch)?.version ?? "",
     host,
@@ -1080,6 +1081,18 @@ const make = Effect.gen(function* () {
             : "",
         }),
       ),
+    onProfileOpen: async (profileId, context) => {
+      try {
+        if (await cookieMirror.flush(profileId, context)) mirroredContexts.set(context, profileId);
+      } catch {
+        // The tab still opens; the next batch or launch delivers them. The cause may quote cookies.
+        runFork(
+          Effect.logWarning("Could not deliver mirrored cookies to an opening browser profile.", {
+            profileId,
+          }),
+        );
+      }
+    },
     onContextClose: (context) => {
       const profileId = mirroredContexts.get(context);
       if (profileId !== undefined) runFork(PubSub.publish(mirrorResets, profileId));
@@ -1088,7 +1101,20 @@ const make = Effect.gen(function* () {
       }
     },
   });
-  const cookieMirror = new ServerCookieMirror(contexts);
+  const removals = new ServerCookieMirrorRemovals(
+    NodePath.join(config.stateDir, "server-browser", "mirrored-removals.json"),
+  );
+  const undelivered = yield* Effect.tryPromise({
+    try: () => removals.read(),
+    catch: () => new CookieMirrorError({ reason: "unavailable" }),
+  }).pipe(
+    Effect.catch(() =>
+      Effect.logWarning(
+        "Undelivered cookie removals unavailable; mirrored sign-outs may be lost.",
+      ).pipe(Effect.as([])),
+    ),
+  );
+  const cookieMirror = new ServerCookieMirror(contexts, removals, undelivered);
 
   // A transferred popup can outlive its opener in the same isolated context.
   const closeUnusedContext = async (tab: ServerTab) => {
@@ -6646,7 +6672,10 @@ const make = Effect.gen(function* () {
 
   const clearProfile = (profileId: string) =>
     Effect.tryPromise({
-      try: () => contexts.clearProfile(profileId),
+      try: async () => {
+        await cookieMirror.discard(profileId);
+        await contexts.clearProfile(profileId);
+      },
       catch: (cause) => new PreviewClearProfileError({ profileId, cause }),
     });
 
@@ -6696,7 +6725,7 @@ const make = Effect.gen(function* () {
             throw new Error("Mirrored profile catalog unavailable.");
           if (batch.mutations.length > 0) {
             const context = await cookieMirror.apply(batch);
-            mirroredContexts.set(context, batch.profile.id);
+            if (context) mirroredContexts.set(context, batch.profile.id);
           }
           await catalog.put(batch.profile);
           mirroredProfiles.set(batch.profile.id, batch.profile);

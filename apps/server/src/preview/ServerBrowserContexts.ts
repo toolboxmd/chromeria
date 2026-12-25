@@ -187,6 +187,8 @@ interface Options {
   readonly idleProfileCloseMs?: number;
   readonly isProfileIdle?: (profileId: string, context: BrowserContext) => boolean;
   readonly onContextClose?: (context: BrowserContext) => void;
+  /** Runs on each persistent profile launch, before `contextFor` hands the context to anyone. */
+  readonly onProfileOpen?: (profileId: string, context: BrowserContext) => Promise<void>;
   readonly browserType?: Pick<BrowserType, "launch" | "launchPersistentContext">;
   readonly fs?: Pick<typeof NodeFSP, "mkdir" | "rm">;
 }
@@ -686,6 +688,11 @@ export class ServerBrowserContexts {
     await browser.close().catch(Function.constVoid);
   }
 
+  /** The profile's open or opening context. Never launches a browser or postpones its idle close. */
+  openContextFor(profileId: string): Promise<BrowserContext> | undefined {
+    return this.closing ? undefined : this.contexts.get(JSON.stringify([profileId, null]));
+  }
+
   contextFor(profileId: string, isolationKey?: string): Promise<BrowserContext> {
     if (this.closing) return Promise.reject(new Error("The preview browser is closed."));
     const key = JSON.stringify([profileId, isolationKey ?? null]);
@@ -782,6 +789,7 @@ export class ServerBrowserContexts {
       this.profileMeta.set(context, { key: JSON.stringify([profileId, null]), profileId });
       this.armProfileTrim(context);
       this.armProfileClose(context);
+      await this.options.onProfileOpen?.(profileId, context);
       return context;
     } catch (error) {
       this.endingContexts.add(context);

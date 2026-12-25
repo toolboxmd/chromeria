@@ -1606,6 +1606,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     phase: "queued" | "running" | "claimed";
     claimed: Deferred.Deferred<void>;
     finished: Deferred.Deferred<boolean>;
+    /** Whether the fetch still waits for one of the polls' slots, or was asked for since. */
+    turn: "background" | "requested" | "taken";
+    readonly requested: Deferred.Deferred<void>;
   };
   const statusFetches = new Map<
     string,
@@ -1615,6 +1618,23 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
   >();
   const statusFetchProcesses = yield* Semaphore.make(4);
+  const backgroundStatusFetches = yield* Semaphore.make(2);
+  /** Takes a fetch someone now waits for out of the polls' queue. */
+  const requestStatusFetch = (state: StatusFetchState | undefined) =>
+    Effect.suspend(() => {
+      if (state?.turn !== "background") return Effect.void;
+      state.turn = "requested";
+      return Deferred.succeed(state.requested, undefined);
+    });
+  const awaitBackgroundTurn = <A, E, R>(state: StatusFetchState, fetch: Effect.Effect<A, E, R>) =>
+    Effect.raceFirst(
+      Effect.suspend(() => {
+        if (state.turn === "requested") return Effect.never;
+        state.turn = "taken";
+        return fetch;
+      }).pipe(backgroundStatusFetches.withPermits(1)),
+      Deferred.await(state.requested).pipe(Effect.andThen(fetch)),
+    );
   const remoteHeadRefreshedAt = new Map<string, number>();
   const fetchedObjectsRepackNotBefore = new Map<string, number>();
   const fetchedObjectsRepacks = yield* Semaphore.make(1);
@@ -3033,13 +3053,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const key = `${gitCommonDir}\0${remoteName}`;
     const failure = statusRemoteRefreshFailures.get(key);
     if (failure && (yield* Clock.currentTimeMillis) < failure.retryAt) return;
+    const background = yield* GitVcsDriver.BackgroundStatusFetch;
     const fiber = yield* Effect.uninterruptible(
       Effect.gen(function* () {
         const pending = statusFetches.get(key);
         if (pending) return pending.fiber;
         const claimed = yield* Deferred.make<void>();
         const finished = yield* Deferred.make<boolean>();
-        const state: StatusFetchState = { phase: "queued", claimed, finished };
+        const state: StatusFetchState = {
+          phase: "queued",
+          claimed,
+          finished,
+          turn: background ? "background" : "taken",
+          requested: yield* Deferred.make<void>(),
+        };
         // Frequent poll deadlines and disconnected clients must not interrupt a
         // healthy writer. A separate safety limit prevents a hung transport from
         // occupying its worker slot indefinitely.
@@ -3062,7 +3089,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               yield* restore(fetch);
               return true;
             }),
-          ).pipe(statusFetchProcesses.withPermits(1)),
+          ).pipe(statusFetchProcesses.withPermits(1), (run) =>
+            background ? awaitBackgroundTurn(state, run) : run,
+          ),
           Deferred.await(claimed).pipe(Effect.as(false)),
         ).pipe(
           Effect.flatMap((completed) =>
@@ -3617,6 +3646,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // Empty means no upstream; `.` means the upstream is a local branch.
     if (remoteName.length === 0 || remoteName === ".") return remoteName;
     const gitCommonDir = yield* resolveGitCommonDir(cwd);
+    if (!(yield* GitVcsDriver.BackgroundStatusFetch)) {
+      yield* requestStatusFetch(statusFetches.get(`${gitCommonDir}\0${remoteName}`)?.state);
+    }
     yield* Cache.get(
       statusRemoteRefreshCache,
       new StatusRemoteRefreshCacheKey({ gitCommonDir, remoteName }),

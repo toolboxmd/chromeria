@@ -1,3 +1,5 @@
+// oxlint-disable effecttsgo/node-builtin-import -- the launcher path feeds Playwright's Promise API.
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -5,9 +7,13 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as RcRef from "effect/RcRef";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as NodePath from "node:path";
 import type { BrowserContext, Page, Route } from "playwright-core";
 
+import * as ServerConfig from "../config.ts";
 import { publicProxy } from "../htmlRender/publicProxy.ts";
+import { writeBrowserLauncher } from "../preview/browserLauncher.ts";
 import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 import { ServerBrowserContexts } from "../preview/ServerBrowserContexts.ts";
 import { CHALLENGE_TITLE } from "./extract.ts";
@@ -91,6 +97,7 @@ export class PublicRender extends Context.Service<
   }
 >()("t3/webResearch/PublicRender") {}
 
+const MAX_CONCURRENT_RENDERS = 2;
 const MAX_DOM_CHARS = 4 * 1024 * 1024;
 const FORWARD_DROPPED = new Set([
   "host",
@@ -394,41 +401,65 @@ const renderBrowser = async (context: BrowserContext, input: RenderInput, signal
 const make = Effect.gen(function* () {
   const previewBrowser = yield* PreviewBrowser.PreviewBrowser;
   const env = yield* HostProcess.Environment;
+  const agentScope = yield* AgentScope;
+  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const launchersDir = NodePath.join(stateDir, "server-browser", "launchers");
+  const renders = yield* Semaphore.make(MAX_CONCURRENT_RENDERS);
   const launch = Effect.gen(function* () {
     const executable = yield* previewBrowser.installed;
     if (Option.isNone(executable)) return yield* providerError(undefined);
     const { port: proxyPort } = yield* publicProxy.pipe(Effect.mapError(providerError));
+    // An agent scope keeps Chrome out of the server's own cgroup.
+    const wrapped = yield* agentScope.wrap({
+      command: executable.value,
+      args: [],
+      name: "web-research-browser",
+    });
     return yield* Effect.acquireRelease(
       Effect.tryPromise({
-        try: () =>
-          ServerBrowserContexts.publicBrowser({ executable: executable.value, proxyPort, env }),
+        try: async () => {
+          const launcher = await writeBrowserLauncher(executable.value, wrapped, launchersDir);
+          try {
+            return await ServerBrowserContexts.publicBrowser({
+              executable: launcher?.path ?? executable.value,
+              proxyPort,
+              env,
+            });
+          } finally {
+            await launcher?.release().catch(() => {});
+          }
+        },
         catch: providerError,
       }),
       (browser) => Effect.promise(() => browser.close().catch(() => {})),
     );
   });
   const pool = yield* RcRef.make({ acquire: launch, idleTimeToLive: "30 seconds" });
-  const render = Effect.fn("PublicRender.render")(function* (input: RenderInput) {
-    // Playwright callbacks leave the current fiber. Keep the caller's clock and
-    // service context when they enter the reader again through document I/O.
-    const services = yield* Effect.context<never>();
-    const documentInput = {
-      ...input,
-      loadDocument: (url: URL) => input.loadDocument(url).pipe(Effect.provideContext(services)),
-    };
-    const browser = yield* input.challenge ? launch : RcRef.get(pool);
-    const context = yield* Effect.acquireRelease(
-      Effect.tryPromise({
-        try: () => ServerBrowserContexts.publicContext(browser),
-        catch: providerError,
-      }).pipe(Effect.tapError(() => (input.challenge ? Effect.void : RcRef.invalidate(pool)))),
-      (context) => Effect.promise(() => context.close().catch(() => {})),
-    );
-    return yield* Effect.tryPromise({
-      try: (signal) => renderBrowser(context, documentInput, signal),
-      catch: (cause) => (isRenderError(cause) ? cause : providerError(cause)),
-    });
-  }, Effect.scoped);
+  const render = Effect.fn("PublicRender.render")(
+    function* (input: RenderInput) {
+      // Playwright callbacks leave the current fiber. Keep the caller's clock and
+      // service context when they enter the reader again through document I/O.
+      const services = yield* Effect.context<never>();
+      const documentInput = {
+        ...input,
+        loadDocument: (url: URL) => input.loadDocument(url).pipe(Effect.provideContext(services)),
+      };
+      const browser = yield* input.challenge ? launch : RcRef.get(pool);
+      const context = yield* Effect.acquireRelease(
+        Effect.tryPromise({
+          try: () => ServerBrowserContexts.publicContext(browser),
+          catch: providerError,
+        }).pipe(Effect.tapError(() => (input.challenge ? Effect.void : RcRef.invalidate(pool)))),
+        (context) => Effect.promise(() => context.close().catch(() => {})),
+      );
+      return yield* Effect.tryPromise({
+        try: (signal) => renderBrowser(context, documentInput, signal),
+        catch: (cause) => (isRenderError(cause) ? cause : providerError(cause)),
+      });
+    },
+    Effect.scoped,
+    renders.withPermits(1),
+  );
   return PublicRender.of({ render });
 });
 

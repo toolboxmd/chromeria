@@ -400,6 +400,14 @@ export const AwaitStatusFetch = Context.Reference<boolean>("t3/vcs/AwaitStatusFe
 });
 
 /**
+ * Set by status polls, whose fetches share two slots. Fetches anything else asks for, such as an
+ * explicit refresh, never wait behind them.
+ */
+export const BackgroundStatusFetch = Context.Reference<boolean>("t3/vcs/BackgroundStatusFetch", {
+  defaultValue: () => false,
+});
+
+/**
  * The hooks Git would run for a push from a checkout, and a digest of what the named files hold.
  * What those files go on to run is not part of it.
  */

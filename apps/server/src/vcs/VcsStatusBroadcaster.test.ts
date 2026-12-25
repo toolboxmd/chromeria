@@ -1223,6 +1223,10 @@ describe("VcsStatusBroadcaster", () => {
       // the wait: 1, 2, 4, then 8 intervals.
       const idle = [true, true, false, true, false, false, false, true];
       assert.deepStrictEqual(yield* pollsOverTicks(16), [...idle, ...Array(7).fill(false), true]);
+      // Then 16, and from there every 30: fifteen minutes.
+      assert.deepStrictEqual(yield* pollsOverTicks(16), [...Array(15).fill(false), true]);
+      assert.deepStrictEqual(yield* pollsOverTicks(30), [...Array(29).fill(false), true]);
+      assert.deepStrictEqual(yield* pollsOverTicks(30), [...Array(29).fill(false), true]);
 
       state.currentLocalStatus = { ...baseLocalStatus, hasWorkingTreeChanges: true };
       yield* broadcaster.refreshLocalStatus("/repo");
