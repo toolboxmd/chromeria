@@ -47,7 +47,7 @@ flowchart TD
     PBI --> SHB
 
     BLM["Chrome login mirror"]
-    %% BLM: #520 #541 PR #530 PR #545
+    %% BLM: #520 #541 PR #530 PR #545 #1549
     T3C --> BLM --> T3R
     BLM --> PBI
     PLI["Peer login import"]

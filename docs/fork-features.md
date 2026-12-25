@@ -3816,6 +3816,7 @@ sources and reasons.
     "apps/server/src/preview/ServerCookieMirror.ts",
     "apps/server/src/preview/ServerCookieMirrorProfiles.ts",
     "apps/web/src/components/settings/ChromeCookieMirrorStatus.tsx",
+    "apps/web/src/rpc/cookieMirrorConnection.test.ts",
     "apps/web/src/rpc/cookieMirrorConnection.ts",
     "apps/web/src/rpc/cookieMirrorStatus.ts",
     "packages/contracts/src/browserCookieMirror.test.ts",
