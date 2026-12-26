@@ -10,18 +10,23 @@ export function materializeReplayTranscriptRuntimeInstructions(
   const harness =
     runtime.driver === "cursor"
       ? "Cursor"
-      : runtime.driver === "kiro"
-        ? "Kiro"
-        : runtime.driver === "acpRegistry"
-          ? "acpRegistry"
-          : runtime.driver === "fx"
-            ? "fx"
-            : undefined;
+      : runtime.driver === "grok"
+        ? "Grok"
+        : runtime.driver === "muse"
+          ? "Muse Code"
+          : runtime.driver === "kiro"
+            ? "Kiro"
+            : runtime.driver === "acpRegistry"
+              ? "acpRegistry"
+              : runtime.driver === "fx"
+                ? "fx"
+                : undefined;
   if (harness === undefined) return transcript;
   // The notes name the model and effort, so each prompt expects the ones its session runs with.
   const sessionModels = new Map<unknown, string>();
   // ACP sessions report effort as the current value of their thought-level config option.
   const sessionEfforts = new Map<unknown, string>();
+  const compactsThroughPrompt = runtime.driver === "grok";
   let lastRequestSessionId: unknown;
   // The runtime drops a config write's result when the agent pushed an update while it was in flight.
   let configUpdates = 0;
@@ -55,6 +60,7 @@ export function materializeReplayTranscriptRuntimeInstructions(
         readonly sessionId: unknown;
         /** The runtime notes the prompt carried, if any. */
         readonly notes: string | undefined;
+        readonly compact: boolean;
         readonly compactionsAtSend: number;
       }
     | undefined;
@@ -136,7 +142,9 @@ export function materializeReplayTranscriptRuntimeInstructions(
             openCompactions.delete(pendingPrompt.sessionId);
             markCompacted(pendingPrompt.sessionId);
           }
-          if (
+          if (delivered && pendingPrompt.compact) {
+            markCompacted(pendingPrompt.sessionId);
+          } else if (
             delivered &&
             pendingPrompt.notes !== undefined &&
             (compactionCounts.get(pendingPrompt.sessionId) ?? 0) === pendingPrompt.compactionsAtSend
@@ -214,6 +222,50 @@ export function materializeReplayTranscriptRuntimeInstructions(
       if (entry.type !== "expect_outbound") return entry;
       const frame = entry.frame;
       if (typeof frame !== "object" || frame === null) return entry;
+      if (
+        runtime.driver === "muse" &&
+        "method" in frame &&
+        frame.method === "turn/start" &&
+        "params" in frame &&
+        typeof frame.params === "object" &&
+        frame.params !== null &&
+        "input" in frame.params &&
+        Array.isArray(frame.params.input)
+      ) {
+        const [context, ...input] = frame.params.input;
+        if (
+          typeof context !== "object" ||
+          context === null ||
+          context.type !== "text" ||
+          typeof context.text !== "string" ||
+          !context.text.startsWith("<runtime_info>")
+        )
+          return entry;
+        const reasoningEffort =
+          "reasoningEffort" in frame.params && typeof frame.params.reasoningEffort === "string"
+            ? frame.params.reasoningEffort
+            : undefined;
+        return {
+          ...entry,
+          frame: {
+            ...frame,
+            params: {
+              ...frame.params,
+              input: [
+                {
+                  ...context,
+                  text: buildRuntimeInstructions({
+                    harness,
+                    model: runtime.model,
+                    reasoningEffort,
+                  }),
+                },
+                ...input,
+              ],
+            },
+          },
+        };
+      }
       if (runtime.driver === "cursor" && "type" in frame) {
         if (frame.type === "agent.close") {
           deliveredNotes.clear();
@@ -342,11 +394,14 @@ export function materializeReplayTranscriptRuntimeInstructions(
         const promptSessionId = "sessionId" in frame.params ? frame.params.sessionId : undefined;
         const prompt: ReadonlyArray<unknown> = frame.params.prompt;
         const firstText = promptPartText(prompt[0])?.trim();
-        // Like the adapter, native slash commands go out without instructions.
+        // Like the adapter, native slash commands go out without instructions. Where the agent
+        // compacts through the prompt, a successful `/compact` makes the next prompt resend them.
         if (firstText?.startsWith("/") === true) {
           pendingPrompt = {
             sessionId: promptSessionId,
             notes: undefined,
+            compact:
+              compactsThroughPrompt && prompt.length === 1 && /^\/compact(?:\s|$)/.test(firstText),
             compactionsAtSend: compactionCounts.get(promptSessionId) ?? 0,
           };
           return entry;
@@ -365,6 +420,7 @@ export function materializeReplayTranscriptRuntimeInstructions(
           sessionId: promptSessionId,
           // Recorders normalize the notes they keep, so a recorded block stands for this model's.
           notes: recordedNotes !== undefined || resend ? expected : undefined,
+          compact: false,
           compactionsAtSend: compactionCounts.get(promptSessionId) ?? 0,
         };
         if (!resend) return entry;
