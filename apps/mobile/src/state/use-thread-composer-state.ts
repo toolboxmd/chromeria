@@ -2,6 +2,7 @@ import { useComposerAttachmentActions } from "./use-composer-attachment-actions"
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import * as Effect from "effect/Effect";
 import * as Dialog from "../components/ui/Dialog";
+import { purposeSelectionOf } from "@t3tools/contracts/executionPurpose";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import {
   CommandId,
@@ -89,6 +90,14 @@ import { selectPendingAcknowledgedMessages } from "../features/threads/pending-t
 import { threadAllowsProviderSwitch } from "./thread-provider-switching";
 import { appAtomRegistry } from "./atom-registry";
 import type { SideChatMessage } from "../features/threads/useStartSideChat";
+import {
+  clearPromachosReplyIfStill,
+  pendingPromachosReply,
+  promachosReplyMessageText,
+  promachosReplySendable,
+  promachosReplyVisit,
+  restorePromachosReply,
+} from "../features/promachos/promachosReply";
 import {
   composerAttachmentUploadBlockReason,
   composerAttachmentUploadsAtom,
@@ -731,7 +740,23 @@ export function useThreadComposerState(input: {
     const draft = getComposerDraftSnapshot(threadKey);
     if (appAtomRegistry.get(composerContextImportsAtom)[threadKey]) return null;
     const thread = selectedThreadShell;
-    const text = trimMessageText(draft.text);
+    // Fork: a reply to a Promachos bubble sends its quote above the text (toolboxmd/chromeria#1206).
+    const body = trimMessageText(draft.text);
+    const reply = pendingPromachosReply(threadKey);
+    const replyVisit = promachosReplyVisit(threadKey);
+    const text = promachosReplyMessageText(reply, body);
+    // Checked while the draft and the reply are still there to shorten.
+    if (!promachosReplySendable(reply, body, { approvalRedirect: beforeDispatch !== undefined })) {
+      Dialog.alert(
+        resolve(msg("Quote is too long")),
+        resolve(
+          msg(
+            "This quote would make the message too long to send. Shorten the draft or select less text.",
+          ),
+        ),
+      );
+      return null;
+    }
     const attachments = draft.attachments;
     if (
       composerAttachmentUploadBlockReason(
@@ -782,12 +807,14 @@ export function useThreadComposerState(input: {
     }
 
     // A redirect's text answers its approval, so `/side` there is that text, not the command.
-    const sideChatCommand = beforeDispatch === undefined ? parseSideChatCommand(text) : null;
+    // Fork: read from the text as typed; the reply's quote goes with the side question.
+    const sideChatCommand = beforeDispatch === undefined ? parseSideChatCommand(body) : null;
     if (sideChatCommand) {
       if (sideChatUnavailableReason !== null) {
         Dialog.alert(resolve(msg("Side chat not started")), sideChatUnavailableReason);
       } else if (
         sideChatCommand.prompt.length === 0 &&
+        reply === null &&
         attachments.length === 0 &&
         (draft.context?.records.length ?? 0) === 0
       ) {
@@ -804,6 +831,7 @@ export function useThreadComposerState(input: {
         const fileHolds = attachments
           .filter(isFileBackedComposerAttachment)
           .map(retainComposerAttachmentFileForPreview);
+        const sideChatPrompt = promachosReplyMessageText(reply, sideChatCommand.prompt);
         const starting = settlePromise(async () => {
           const prepared = await Effect.runPromise(
             prepareTurnAttachments({
@@ -820,7 +848,7 @@ export function useThreadComposerState(input: {
             {
               ...serializeComposerMessageForServer(
                 restoreAttachmentOnlyBootstrapPrompt(
-                  sideChatCommand.prompt,
+                  sideChatPrompt,
                   prepared.attachments.length > 0,
                 ),
                 uploadedComposerContext(draft.context, attachments, prepared.attachments),
@@ -840,6 +868,7 @@ export function useThreadComposerState(input: {
         });
         // Only now: the side chat has joined the draft's uploads, so none of them starts over.
         clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
+        clearPromachosReplyIfStill(threadKey, reply);
         const started = await starting;
         if (AsyncResult.isSuccess(started) && started.value) {
           scheduleUnusedComposerAttachmentCleanup(attachments);
@@ -852,6 +881,7 @@ export function useThreadComposerState(input: {
             attachments: [],
           }).catch(() => undefined);
           appendComposerDraftAttachments(threadKey, attachments, { restore: true });
+          restorePromachosReply(threadKey, reply, replyVisit);
           if (AsyncResult.isFailure(started)) {
             const error = squashAtomCommandFailure(started);
             const m = await getMessages();
@@ -944,6 +974,8 @@ export function useThreadComposerState(input: {
       if (appAtomRegistry.get(composerContextImportsAtom)[threadKey]) return null;
       const current = getComposerDraftSnapshot(threadKey);
       if (
+        // Fork: a reply chosen or dismissed meanwhile is not the one this send read.
+        pendingPromachosReply(threadKey) !== reply ||
         current.text !== draft.text ||
         JSON.stringify(current.context) !== JSON.stringify(draft.context) ||
         JSON.stringify(current.modelSelection) !== JSON.stringify(draft.modelSelection) ||
@@ -955,6 +987,7 @@ export function useThreadComposerState(input: {
         return null;
       if (response === "responded") {
         clearComposerDraftContent(threadKey);
+        clearPromachosReplyIfStill(threadKey, reply);
         return null;
       }
     }
@@ -962,11 +995,16 @@ export function useThreadComposerState(input: {
     // Resolve at send time because outbox delivery may be delayed.
     // An approval redirect must steer the waiting turn instead of queueing behind it.
     const activeTurnDefault = beforeDispatch !== undefined ? "steer" : followUpBehavior;
-    const followUpAction = resolveComposerDispatchMode({
-      running: activeThreadBusy && canSteerActiveTurn,
-      alternateModifier: followUpOverride !== undefined && followUpOverride !== activeTurnDefault,
-      activeTurnDefault,
-    });
+    // A redirect belongs to the approval it answers; the armed session waits for the next message.
+    const freshContext = beforeDispatch === undefined && isFreshSessionPending(threadKey);
+    const followUpAction = freshContext
+      ? "queue"
+      : resolveComposerDispatchMode({
+          running: activeThreadBusy && canSteerActiveTurn,
+          alternateModifier:
+            followUpOverride !== undefined && followUpOverride !== activeTurnDefault,
+          activeTurnDefault,
+        });
     const setupRunning = [selectedThreadActivityRun?.status, selectedThreadRuntime?.status].some(
       (status) => status === "preparing" || status === "starting",
     );
@@ -976,8 +1014,6 @@ export function useThreadComposerState(input: {
         ? null
         : followUpAction;
 
-    // A redirect belongs to the approval it answers; the armed session waits for the next message.
-    const freshContext = beforeDispatch === undefined && isFreshSessionPending(threadKey);
     const metadata = makeQueuedMessageMetadata();
     // A fresh session drops the context a compaction would summarize. Only a send the notice
     // announced compacts, since the notice's minute clock can trail the exact deadline.
@@ -992,6 +1028,20 @@ export function useThreadComposerState(input: {
     onWillEnqueue?.();
     clearThreadComposerError(threadKey);
     const enqueuePromise = enqueueThreadOutboxMessage({
+      ...(serverConfig?.environment.capabilities.executionPurposeVersions?.includes(1) !== true
+        ? {}
+        : {
+            purposeIntent: {
+              version: 1,
+              intent:
+                followUpAction === "steer"
+                  ? { type: "target" }
+                  : {
+                      type: "selection",
+                      expectedRevision: purposeSelectionOf(selectedThreadShell).revision,
+                    },
+            },
+          }),
       environmentId: selectedThreadShell.environmentId,
       threadId: selectedThreadShell.id,
       messageId,
@@ -1011,6 +1061,7 @@ export function useThreadComposerState(input: {
       createdAt: metadata.createdAt,
     });
     clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
+    clearPromachosReplyIfStill(threadKey, reply);
     if (freshContext) setFreshSessionPending(threadKey, false);
     enqueuePromise.then(
       () => {
@@ -1025,10 +1076,11 @@ export function useThreadComposerState(input: {
       (error: unknown) => {
         // Restore with uncapped append; capped merge could drop attachments added during the failed write.
         void mergeComposerDraftContent(threadKey, {
-          text,
+          text: body,
           context: draft.context,
           attachments: [],
         });
+        restorePromachosReply(threadKey, reply, replyVisit);
         appendComposerDraftAttachments(threadKey, attachments, { restore: true });
         if (freshContext) setFreshSessionPending(threadKey, true);
         setThreadComposerError(
