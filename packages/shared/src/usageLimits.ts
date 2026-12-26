@@ -1,7 +1,12 @@
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import {
+  type ProviderOptionDescriptor,
+  type ProviderOptionSelection,
+  PROVIDER_DISPLAY_NAMES,
+} from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { resolveFallbackInstanceChain } from "@t3tools/contracts/prism";
+import { type ProviderInstanceId, isProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type {
   UsageLimitsReport,
   ProviderConsumeResetCreditInput,
@@ -54,25 +59,83 @@ export function windowLimitsModel(
   return model !== null && scopeToken(model).includes(window.id.slice(SCOPED_WINDOW_PREFIX.length));
 }
 
-export function exhaustedUsageWindow(
+const DEFAULT_PACE_SPILLOVER_MARGIN_PERCENT = 15;
+
+function filterApplicableUsageWindows(
   provider: ServerProvider | undefined,
-  now: number,
-  model?: string | null,
+  model: string | null | undefined,
+  predicate: (window: ServerProviderUsageWindow) => boolean,
 ) {
   const windows = planUsageWindows(provider?.driver, provider?.usageLimits?.windows ?? []);
   // Claude's monthly spend cap covers extra usage when the account has plan windows.
   const hasClaudePlanWindows =
     provider?.driver === "claudeAgent" &&
     windows.some((window) => window.id === "five_hour" || window.id === "seven_day");
-  const exhausted = windows.filter(
+  const matching = windows.filter(
     (window) =>
       !(hasClaudePlanWindows && window.id === "monthly_spend") &&
       window.overageAllowed !== true &&
-      (window.usedPercent ?? 0) >= 100 &&
+      predicate(window) &&
       (model == null || window.modelIds === undefined || window.modelIds.includes(model)) &&
       (model == null ||
         window.providerIds === undefined ||
-        window.providerIds.includes(model.split("/")[0] ?? "")) &&
+        window.providerIds.includes(model.split("/")[0] ?? "")),
+  );
+  return { windows, matching };
+}
+
+function selectUsageWindowForModel(
+  provider: ServerProvider | undefined,
+  windows: ReadonlyArray<ServerProviderUsageWindow>,
+  matching: ReadonlyArray<ServerProviderUsageWindow>,
+  model: string,
+): ServerProviderUsageWindow | undefined {
+  switch (provider?.driver) {
+    case "claudeAgent":
+      return matching.find((window) => windowLimitsModel(window, model));
+    case "cursor": {
+      if (
+        !windows.some(({ id }) => id === "apiPercentUsed") ||
+        !windows.some(({ id }) => id === "autoPercentUsed")
+      )
+        return matching.find(({ id }) => id === "totalPercentUsed");
+      const api = matching.find((window) => window.id === "apiPercentUsed");
+      const auto = matching.find((window) => window.id === "autoPercentUsed");
+      return /^(auto|default|grok|composer)/.test(model) ? auto && api : api;
+    }
+    case "antigravity": {
+      // `agy usage` meters Gemini and Claude/GPT ("3p-") models in separate buckets.
+      // A saved default is an alias of the model the instance advertises as its default.
+      const slug = provider.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
+      const family = slug.match(/^(gemini|claude|gpt)-/)?.[1];
+      return matching.find((window) => {
+        const pool = window.id.match(/^(gemini|3p)-/)?.[1];
+        return (
+          pool === undefined ||
+          family === undefined ||
+          (pool === "gemini") === (family === "gemini")
+        );
+      });
+    }
+    case "opencode":
+      return matching.find(
+        (window) => !window.id.startsWith("go_") || model.startsWith("opencode-go/"),
+      );
+    default:
+      return matching[0];
+  }
+}
+
+export function exhaustedUsageWindow(
+  provider: ServerProvider | undefined,
+  now: number,
+  model?: string | null,
+) {
+  const { windows, matching: exhausted } = filterApplicableUsageWindows(
+    provider,
+    model,
+    (window) =>
+      (window.usedPercent ?? 0) >= 100 &&
       (!window.resetsAt ||
         !Number.isFinite(Date.parse(window.resetsAt)) ||
         Date.parse(window.resetsAt) > now),
@@ -117,40 +180,47 @@ export function exhaustedUsageWindow(
         return limits[0];
     }
   }
-  switch (provider?.driver) {
-    case "claudeAgent":
-      return exhausted.find((window) => windowLimitsModel(window, model));
-    case "cursor": {
-      const api = exhausted.find((window) => window.id === "apiPercentUsed");
-      const auto = exhausted.find((window) => window.id === "autoPercentUsed");
-      const total =
-        !windows.some(({ id }) => id === "apiPercentUsed") ||
-        !windows.some(({ id }) => id === "autoPercentUsed")
-          ? exhausted.find((window) => window.id === "totalPercentUsed")
-          : undefined;
-      return total ?? (/^(auto|default|grok|composer)/.test(model) ? auto && api : api);
+  return selectUsageWindowForModel(provider, windows, exhausted, model);
+}
+
+/** Returns an active rolling usage window whose spend is ahead of elapsed time by more than `marginPercent`. */
+export function aheadOfPaceUsageWindow(
+  provider: ServerProvider | undefined,
+  now: number,
+  model?: string | null,
+  marginPercent = DEFAULT_PACE_SPILLOVER_MARGIN_PERCENT,
+): ServerProviderUsageWindow | undefined {
+  const { windows, matching: ahead } = filterApplicableUsageWindows(provider, model, (window) => {
+    if (!Number.isFinite(window.usedPercent)) return false;
+    const elapsed = elapsedShare(window, now);
+    if (elapsed === null || elapsed <= 0 || elapsed >= 1) return false;
+    return window.usedPercent > elapsed * 100 + marginPercent;
+  });
+  if (model == null) return ahead[0];
+  return selectUsageWindowForModel(provider, windows, ahead, model);
+}
+
+function selectionOptionsCompatible(
+  selections: ReadonlyArray<ProviderOptionSelection> | undefined,
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+): boolean {
+  if (!selections || selections.length === 0) return true;
+  const seen = new Set<string>();
+  for (const selection of selections) {
+    if (seen.has(selection.id)) return false;
+    seen.add(selection.id);
+    if (descriptors === undefined) continue;
+    const descriptor = descriptors.find((candidate) => candidate.id === selection.id);
+    if (descriptor === undefined) return false;
+    if (descriptor.type === "boolean" && typeof selection.value !== "boolean") return false;
+    if (
+      descriptor.type === "select" &&
+      !descriptor.options.some((choice) => choice.id === selection.value)
+    ) {
+      return false;
     }
-    case "antigravity": {
-      // `agy usage` meters Gemini and Claude/GPT ("3p-") models in separate buckets.
-      // A saved default is an alias of the model the instance advertises as its default.
-      const slug = provider.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
-      const family = slug.match(/^(gemini|claude|gpt)-/)?.[1];
-      return exhausted.find((window) => {
-        const pool = window.id.match(/^(gemini|3p)-/)?.[1];
-        return (
-          pool === undefined ||
-          family === undefined ||
-          (pool === "gemini") === (family === "gemini")
-        );
-      });
-    }
-    case "opencode":
-      return exhausted.find(
-        (window) => !window.id.startsWith("go_") || model.startsWith("opencode-go/"),
-      );
-    default:
-      return exhausted[0];
   }
+  return true;
 }
 
 export function resolveNewThreadModelSelection(input: {
@@ -161,34 +231,101 @@ export function resolveNewThreadModelSelection(input: {
   readonly now: number;
   readonly settings?: ServerSettings;
   readonly projectId?: ProjectId | null;
+  readonly workspaceRoot?: string | null | undefined;
 }) {
   const selection = input.explicitSelection ?? input.defaultSelection;
   const unchanged = { selection, fallback: null };
-  if (input.explicitSelection || !selection || !input.fallbackSelection) return unchanged;
-  const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
-  const window = exhaustedUsageWindow(provider, input.now, selection.model);
-  const fallback = input.providers.find(
-    (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
-  );
-  if (
-    !provider ||
-    !window ||
-    !fallback?.enabled ||
-    !fallback.installed ||
-    fallback.auth.status === "unauthenticated" ||
-    !isProviderAvailable(fallback) ||
-    exhaustedUsageWindow(fallback, input.now, input.fallbackSelection.model) ||
-    (input.settings &&
-      !resolveProjectProviderInstanceEnabled(
+  if (input.explicitSelection || !selection) return unchanged;
+  const withWorkspaceCatalog = (candidate: ServerProvider): ServerProvider => {
+    if (!input.workspaceRoot) return candidate;
+    const models = candidate.workspaceSnapshots?.find(
+      (snapshot) => snapshot.cwd === input.workspaceRoot,
+    )?.models;
+    return models === undefined ? candidate : { ...candidate, models };
+  };
+  const rawProvider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
+  if (!rawProvider) return unchanged;
+  const provider = withWorkspaceCatalog(rawProvider);
+  const findProviderModel = (
+    candidate: ServerProvider,
+    model: string,
+    options?: { readonly exactSlugOnly?: boolean },
+  ) => {
+    const exact = candidate.models.find((entry) => entry.slug === model);
+    if (exact || options?.exactSlugOnly) return exact;
+    const normalized = model.toLowerCase();
+    return candidate.models.find((entry) =>
+      entry.aliases?.some((alias) => alias.toLowerCase() === normalized),
+    );
+  };
+  const primaryMatch = findProviderModel(provider, selection.model);
+  const resolvedSourceModel = primaryMatch?.slug ?? selection.model;
+  const window = exhaustedUsageWindow(provider, input.now, resolvedSourceModel);
+  if (!window) return unchanged;
+  const canUseProvider = (
+    candidate: ServerProvider | undefined,
+    model: string,
+  ): candidate is ServerProvider =>
+    candidate !== undefined &&
+    candidate.enabled &&
+    candidate.installed &&
+    candidate.status !== "error" &&
+    candidate.status !== "disabled" &&
+    candidate.auth.status !== "unauthenticated" &&
+    isProviderAvailable(candidate) &&
+    !exhaustedUsageWindow(candidate, input.now, model) &&
+    (!input.settings ||
+      resolveProjectProviderInstanceEnabled(
         input.settings,
         input.projectId ?? null,
-        fallback.instanceId,
-      ))
-  )
+        candidate.instanceId,
+      ));
+  const driverForInstance = (instanceId: ProviderInstanceId) =>
+    input.providers.find((entry) => entry.instanceId === instanceId)?.driver ??
+    input.settings?.providerInstances[instanceId]?.driver ??
+    (isProviderDriverKind(instanceId) ? instanceId : undefined);
+  for (const fallbackInstanceId of resolveFallbackInstanceChain(
+    selection.instanceId,
+    input.settings?.prismInstanceFallbacks,
+    (targetId) => driverForInstance(targetId) === provider.driver,
+  )) {
+    const rawCandidate = input.providers.find((entry) => entry.instanceId === fallbackInstanceId);
+    if (!rawCandidate || rawCandidate.driver !== provider.driver) continue;
+    const candidate = withWorkspaceCatalog(rawCandidate);
+    const advertised = findProviderModel(candidate, resolvedSourceModel, {
+      exactSlugOnly: primaryMatch !== undefined,
+    });
+    if (!advertised) continue;
+    if (
+      !selectionOptionsCompatible(selection.options, advertised.capabilities?.optionDescriptors)
+    ) {
+      continue;
+    }
+    const model = advertised.slug;
+    if (!canUseProvider(candidate, model)) continue;
+    return {
+      selection: { ...selection, instanceId: fallbackInstanceId, model },
+      fallback: { provider: rawProvider, resetsAt: window.resetsAt ?? null },
+    };
+  }
+  if (!input.fallbackSelection) return unchanged;
+  const rawFallback = input.providers.find(
+    (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
+  );
+  const fallback = rawFallback ? withWorkspaceCatalog(rawFallback) : undefined;
+  if (
+    !fallback ||
+    !canUseProvider(
+      fallback,
+      findProviderModel(fallback, input.fallbackSelection.model)?.slug ??
+        input.fallbackSelection.model,
+    )
+  ) {
     return unchanged;
+  }
   return {
     selection: input.fallbackSelection,
-    fallback: { provider, resetsAt: window.resetsAt ?? null },
+    fallback: { provider: rawProvider, resetsAt: window.resetsAt ?? null },
   };
 }
 
