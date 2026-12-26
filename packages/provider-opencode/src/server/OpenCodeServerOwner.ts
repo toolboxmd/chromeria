@@ -22,6 +22,10 @@ interface OpenCodeServerOwnerState {
   >;
   borrowers: number;
   idleCloseFiber: Fiber.Fiber<void, never> | null;
+  starting: Fiber.Fiber<
+    OpenCodeRuntime.OpenCodeServerProcess,
+    OpenCodeRuntime.OpenCodeRuntimeError
+  > | null;
   closed: boolean;
 }
 
@@ -46,6 +50,7 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
   readonly serverPassword?: string;
   readonly environment?: NodeJS.ProcessEnv | Effect.Effect<NodeJS.ProcessEnv>;
   readonly verify?: (url: string) => Effect.Effect<string, OpenCodeRuntime.OpenCodeRuntimeError>;
+  readonly threadId?: string;
 }) {
   const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
   const ownerScope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
@@ -59,6 +64,7 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
     replaced: new Map(),
     borrowers: 0,
     idleCloseFiber: null,
+    starting: null,
     closed: false,
   };
 
@@ -99,15 +105,15 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
     );
   });
 
+  // A borrower that outlives the owner, such as a reconnect, must not start an unowned process.
+  const closedError = new OpenCodeRuntime.OpenCodeRuntimeError({
+    operation: "startOpenCodeServerProcess",
+    detail: "The OpenCode server was closed with its owner.",
+  });
+
   const acquireServer = mutex.withPermit(
     Effect.gen(function* () {
-      // A server started after the finalizer ran would outlive every scope that could close it.
-      if (state.closed) {
-        return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
-          operation: "startOpenCodeServerProcess",
-          detail: "The OpenCode server owner has already shut down.",
-        });
-      }
+      if (state.closed) return yield* closedError;
       yield* cancelIdleClose();
       if (state.server !== null) {
         // Read before `retired`, which Force stop can set during this wait.
@@ -127,6 +133,8 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
           yield* closeServer(state.server);
         }
       }
+      // Shutdown may have begun while the dead process was cleaned up.
+      if (state.closed) return yield* closedError;
 
       const environment = Effect.isEffect(input.environment)
         ? yield* input.environment
@@ -135,6 +143,7 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
         Effect.gen(function* () {
           // A child of the owner's scope, so a replaced server cannot outlive the owner.
           const serverScope = yield* Scope.fork(ownerScope);
+          // Startup holds the mutex until readiness, so closing interrupts it through this fiber.
           const started = yield* Effect.exit(
             restore(
               runtime
@@ -146,10 +155,23 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
                     : {}),
                   ...(environment ? { environment } : {}),
                   ...(input.verify ? { verify: input.verify } : {}),
+                  ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
                 })
-                .pipe(Effect.provideService(Scope.Scope, serverScope)),
+                .pipe(
+                  Effect.provideService(Scope.Scope, serverScope),
+                  Effect.forkChild,
+                  // Shutdown that began before this registration finds no startup to stop.
+                  Effect.tap((fiber) =>
+                    Effect.suspend(() => {
+                      state.starting = fiber;
+                      return state.closed ? Fiber.interrupt(fiber) : Effect.void;
+                    }),
+                  ),
+                  Effect.flatMap(Fiber.join),
+                ),
             ),
           );
+          state.starting = null;
           if (Exit.isFailure(started)) {
             yield* Scope.close(serverScope, Exit.void).pipe(Effect.ignore);
             return yield* Effect.failCause(started.cause);
@@ -207,13 +229,19 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
     );
 
   yield* Effect.addFinalizer(() =>
-    mutex.withPermit(
-      Effect.gen(function* () {
-        state.closed = true;
-        yield* cancelIdleClose();
-        state.borrowers = 0;
-        yield* closeServer();
-      }),
+    Effect.suspend(() => {
+      state.closed = true;
+      return state.starting === null ? Effect.void : Fiber.interrupt(state.starting);
+    }).pipe(
+      Effect.andThen(
+        mutex.withPermit(
+          Effect.gen(function* () {
+            yield* cancelIdleClose();
+            state.borrowers = 0;
+            yield* closeServer();
+          }),
+        ),
+      ),
     ),
   );
 
