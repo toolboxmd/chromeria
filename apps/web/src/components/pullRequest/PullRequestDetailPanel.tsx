@@ -1675,6 +1675,7 @@ export function PullRequestDetailPanel({
   const showsMergeNow =
     !queue &&
     canMergeSinglePullRequest &&
+    checksState === "passing" &&
     (primaryAction === "enable-auto-merge" || primaryAction === "auto-merge-armed") &&
     !detail?.unresolvedThreadsBlockMerge &&
     can("merge");
