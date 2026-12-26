@@ -1,5 +1,6 @@
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
 import type { RemoteEnvironmentRequestError } from "@t3tools/client-runtime/rpc";
+import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
 import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts/ipc";
 import { currentDesktopBootstrapToken } from "@t3tools/shared/desktopBootstrapToken";
 import * as Clock from "effect/Clock";
@@ -115,6 +116,7 @@ export const make = Effect.gen(function* () {
           return yield* bootstrapRemoteBearerSession({
             httpBaseUrl: config.httpBaseUrl.href,
             credential,
+            scopes: AuthStandardClientScopes,
             clientMetadata: {
               label: "T3 Code Desktop",
               deviceType: "desktop",
