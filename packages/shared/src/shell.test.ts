@@ -15,7 +15,6 @@ import * as TestClock from "effect/testing/TestClock";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
-
 import {
   applyShellEnvironment,
   pathSetupCommand,
@@ -104,7 +103,7 @@ describe("readEnvironmentFromLoginShell", () => {
       expect(probe).toHaveBeenCalledWith(
         "/bin/zsh",
         ["-ilc", expect.any(String)],
-        Duration.seconds(5),
+        Duration.seconds(12),
       );
     }),
   );
