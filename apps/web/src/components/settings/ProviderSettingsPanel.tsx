@@ -121,6 +121,7 @@ import { IntervalSecondsField } from "./IntervalSecondsField";
 import { ProviderInstanceDetail } from "./ProviderInstanceDetail";
 import { ProviderInstanceRow } from "./ProviderInstanceRow";
 import { useSecretSources } from "./SecretSourceInput";
+import { ProviderUpdateSettingsRows } from "./ProviderUpdateSettingsRows";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
 import { UsageProviderSettings } from "./UsageProviderSettings";
 import { ProviderSetupSection, useProviderProgramActions } from "./ProviderSetupSection";
@@ -818,11 +819,13 @@ export function EnvironmentProviderSettings({
         <SettingsRow
           {...searchableSetting("provider-auto-update")}
           settingKeys={["autoUpdateProviders"]}
-          description={gt`Install newer provider CLIs when no agent is working. Needs provider update checks; pinned or manually installed CLIs are left alone.`}
+          // Fork: updates run while agents work (toolboxmd/chromeria#638).
+          description={gt`Install newer provider CLI versions without a click. Needs provider update checks.`}
           control={
             <Switch
               checked={settings.autoUpdateProviders}
-              disabled={readOnly || !canManageProviders}
+              // Fork: updates need provider update checks, so the switch waits for them.
+              disabled={readOnly || !canManageProviders || !settings.enableProviderUpdateChecks}
               onCheckedChange={(checked) =>
                 updateSettings({ autoUpdateProviders: Boolean(checked) })
               }
@@ -901,6 +904,7 @@ export function EnvironmentProviderSettings({
           }
         />
         <CompactIdleThreadsRow />
+        <ProviderUpdateSettingsRows />
       </SettingsSection>
 
       {isAddInstanceDialogOpen && !readOnly ? (
