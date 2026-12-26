@@ -16,7 +16,7 @@ export const IssueDetailPanel = lazyPanel(async () => ({
 }));
 export const preloadIssueDetailPanel = IssueDetailPanel.preload;
 
-export const ThreadPullRequestsPanel = lazyPanel(async () => ({
+const ThreadPullRequestsPanel = lazyPanel(async () => ({
   default: (await import("../pullRequest/ThreadPullRequestsPanel")).ThreadPullRequestsPanel,
 }));
 export const preloadThreadPullRequestsPanel = ThreadPullRequestsPanel.preload;

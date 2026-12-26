@@ -1,7 +1,9 @@
+import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { IssueLinkedThread } from "@t3tools/contracts/issueLinks";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
-
 import { render } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
 import { useCommandPaletteStore } from "../commandPaletteStore";
@@ -9,7 +11,8 @@ import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
 import { removeLocalStorageItem } from "../hooks/useLocalStorage";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Project, Thread } from "../types";
-import { CommandPalette } from "./CommandPalette";
+import { LazyCommandPalette as CommandPalette } from "./LazyCommandPalette";
+import { Sheet, SheetPopup } from "./ui/sheet";
 import { filterCommandPaletteGroups } from "./CommandPalette.logic";
 
 const entities = vi.hoisted(() => ({
@@ -17,6 +20,14 @@ const entities = vi.hoisted(() => ({
   threads: [] as ReadonlyArray<Thread>,
   activeThread: undefined as Thread | undefined,
   handleNewThread: vi.fn(async () => undefined),
+  issueThreads: [] as ReadonlyArray<{
+    environmentId: EnvironmentId;
+    threads: ReadonlyArray<IssueLinkedThread>;
+  }>,
+  loadedRefs: [] as ReadonlyArray<ScopedThreadRef>,
+  hiddenKeys: new Set<string>(),
+  hiding: false,
+  delegatedUnderParent: new Set<string>() as ReadonlySet<string>,
   preloadThreadPullRequestsPanel: vi.fn(),
 }));
 vi.mock("./CommandPalette.logic", { spy: true });
@@ -56,6 +67,14 @@ vi.mock("../state/entities", async (original) => ({
   readVisibleThreadShells: () => entities.threads,
   useServerConfigs: () =>
     new Map([[EnvironmentId.make("local"), { environment: { capabilities: {} } }]]),
+  useThreadRefs: () => entities.loadedRefs,
+  useHiddenThreadKeys: () => entities.hiddenKeys,
+  useAnyEnvironmentHiding: () => entities.hiding,
+  useDelegatedUnderParent: () => entities.delegatedUnderParent,
+}));
+
+vi.mock("./issues/issuePaletteThreads", () => ({
+  usePaletteIssueThreads: () => entities.issueThreads,
 }));
 
 function setup(state: Partial<typeof entities> = {}) {
@@ -66,6 +85,11 @@ function setup(state: Partial<typeof entities> = {}) {
   entities.projects = state.projects ?? [];
   entities.threads = state.threads ?? [];
   entities.activeThread = state.activeThread;
+  entities.issueThreads = [];
+  entities.loadedRefs = [];
+  entities.hiddenKeys = new Set();
+  entities.hiding = false;
+  entities.delegatedUnderParent = state.delegatedUnderParent ?? new Set();
   entities.handleNewThread.mockClear();
   entities.preloadThreadPullRequestsPanel.mockClear();
 }
@@ -122,6 +146,8 @@ describe("CommandPalette open intents", () => {
     const parentId = ThreadId.make("parent");
     const delegatedId = ThreadId.make("delegated");
     setup({
+      // Fork: a delegated task the client lists under its parent opens from there.
+      delegatedUnderParent: new Set([threadKey({ environmentId, threadId: delegatedId })]),
       projects: [
         {
           id: projectId,
@@ -305,4 +331,94 @@ describe("CommandPalette open intents", () => {
     await userEvent.keyboard("{Enter}");
     await vi.waitFor(() => expect(screen.router?.state.location.pathname).toBe("/local/alpha-17"));
   });
+
+  it("keeps app-shell Sheets nested without a backdrop", async () => {
+    setup();
+    await using _screen = await render(
+      <CommandPalette>
+        <Sheet open>
+          <SheetPopup showCloseButton={false}>Sheet body</SheetPopup>
+        </Sheet>
+      </CommandPalette>,
+    );
+
+    await expect.element(page.getByRole("dialog")).toBeVisible();
+    expect(document.querySelectorAll('[data-slot="sheet-backdrop"]')).toHaveLength(0);
+  });
 });
+
+describe.each(["owner/repo#29", "https://github.com/owner/repo/issues/29", "#29"])(
+  "Issue-linked thread search for %s",
+  (query) => {
+    it.each([true, false])(
+      "keeps environment-qualified visibility when hiding is %s",
+      async (hiding) => {
+        setup();
+        const local = EnvironmentId.make("local");
+        const remote = EnvironmentId.make("remote");
+        const sharedId = ThreadId.make("shared");
+        const visibleId = ThreadId.make("visible");
+        const unloadedId = ThreadId.make("unloaded");
+        const elsewhereId = ThreadId.make("elsewhere");
+        const linkedThread = (id: ThreadId, title: string): IssueLinkedThread => ({
+          id,
+          projectId: ProjectId.make("project"),
+          title,
+          archivedAt: null,
+          sources: [],
+          pullRequests: [],
+        });
+        entities.hiding = hiding;
+        entities.hiddenKeys = new Set(hiding ? ["local\u0000shared"] : []);
+        entities.loadedRefs = [
+          { environmentId: local, threadId: sharedId },
+          { environmentId: local, threadId: visibleId },
+          { environmentId: remote, threadId: sharedId },
+          { environmentId: remote, threadId: elsewhereId },
+        ];
+        entities.issueThreads = [
+          {
+            environmentId: local,
+            threads: [
+              linkedThread(sharedId, "Private local linked thread"),
+              linkedThread(visibleId, "Visible local linked thread"),
+              linkedThread(unloadedId, "Unloaded local linked thread"),
+              linkedThread(elsewhereId, "Loaded only elsewhere local link"),
+            ],
+          },
+          {
+            environmentId: remote,
+            threads: [
+              linkedThread(sharedId, "Visible remote shared thread"),
+              linkedThread(elsewhereId, "Visible remote loaded elsewhere"),
+            ],
+          },
+        ];
+        await using screen = await render(<CommandPalette>{null}</CommandPalette>);
+        openCommandPalette({ query });
+        await expect
+          .element(page.getByRole("option", { name: /Visible local linked thread/ }))
+          .toBeVisible();
+        await expect
+          .element(page.getByRole("option", { name: /Visible remote shared thread/ }))
+          .toBeVisible();
+        await expect
+          .element(page.getByRole("option", { name: /Visible remote loaded elsewhere/ }))
+          .toBeVisible();
+        for (const title of [
+          "Private local linked thread",
+          "Unloaded local linked thread",
+          "Loaded only elsewhere local link",
+        ]) {
+          const row = page.getByRole("option", { name: new RegExp(title) });
+          if (hiding) await expect.element(row).not.toBeInTheDocument();
+          else await expect.element(row).toBeVisible();
+        }
+        await page.getByRole("option", { name: /Visible remote shared thread/ }).click();
+        await vi.waitFor(() =>
+          expect(screen.router?.state.location.pathname).toBe("/remote/shared"),
+        );
+      },
+    );
+  },
+);

@@ -1,5 +1,10 @@
 import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
+import { OUTBOUND_MESSAGE_WS_METHODS } from "@t3tools/contracts/outboundMessage";
+import { PROMACHOS_HOME_WS_METHODS } from "@t3tools/contracts/promachosHome";
+import { PROMACHOS_VOICE_WS_METHODS } from "@t3tools/contracts/promachosVoice";
 import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
+import { SCHEDULED_TASK_RUNS_WS_METHODS } from "@t3tools/contracts/scheduledTaskRuns";
+import { SPECTRUM_WS_METHODS } from "@t3tools/contracts/spectrumRpc";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -8,12 +13,24 @@ import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 
+import { ISSUE_RPC_AGGREGATES } from "../issues/issueRpcHandlers.ts";
 import { rpcRequestDuration, rpcRequestsTotal, withMetrics } from "./Metrics.ts";
 
 type WsRpcMethod = RpcGroup.Rpcs<typeof WsRpcGroup>["_tag"];
 
 // Trace queries and dashboards depend on these labels, including deviations from method prefixes.
 const RPC_AGGREGATES = {
+  [SPECTRUM_WS_METHODS.abandonReport]: "spectrum",
+  [SPECTRUM_WS_METHODS.stop]: "spectrum",
+  [OUTBOUND_MESSAGE_WS_METHODS.watch]: "promachos",
+  [OUTBOUND_MESSAGE_WS_METHODS.edit]: "promachos",
+  [OUTBOUND_MESSAGE_WS_METHODS.send]: "promachos",
+  [OUTBOUND_MESSAGE_WS_METHODS.discard]: "promachos",
+  [OUTBOUND_MESSAGE_WS_METHODS.chip]: "promachos",
+  [PROMACHOS_HOME_WS_METHODS.create]: "promachos",
+  [PROMACHOS_VOICE_WS_METHODS.startVoiceCall]: "promachos",
+  [PROMACHOS_VOICE_WS_METHODS.getVoiceCallTranscript]: "promachos",
+  [SCHEDULED_TASK_RUNS_WS_METHODS.list]: "scheduledTasks",
   [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: "orchestrationV2",
   [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: "orchestration",
   [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork]: "orchestration",
@@ -47,6 +64,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.serverUpdateProvider]: "server",
   [WS_METHODS.providerAuthStart]: "provider",
   [WS_METHODS.providerConsumeResetCredit]: "provider",
+  [WS_METHODS.providerClearRedeemedReset]: "provider",
   [WS_METHODS.providerAuthComplete]: "provider",
   [WS_METHODS.providerMcpSignInStart]: "provider",
   [WS_METHODS.providerMcpSignInComplete]: "provider",
@@ -76,6 +94,11 @@ const RPC_AGGREGATES = {
   [WS_METHODS.serverGetStorageCleanupReport]: "server",
   [WS_METHODS.serverGetDatabaseStorage]: "server",
   [WS_METHODS.serverReclaimDatabaseSpace]: "server",
+  [WS_METHODS.serverGetSettings]: "server",
+  [WS_METHODS.remoteTaskView]: "orchestration",
+  [WS_METHODS.remoteTaskRequest]: "orchestration",
+  [WS_METHODS.remoteTaskRequestRead]: "orchestration",
+  [WS_METHODS.remoteTaskStop]: "orchestration",
   [WS_METHODS.peerLinksList]: "peerLinks",
   [WS_METHODS.peerLinksNames]: "peerLinks",
   [WS_METHODS.peerLinksLink]: "peerLinks",
@@ -86,7 +109,6 @@ const RPC_AGGREGATES = {
   [WS_METHODS.peerLinksThreadItem]: "peerLinks",
   [WS_METHODS.peerLinksPairClient]: "peerLinks",
   [WS_METHODS.peerLinksPairLink]: "peerLinks",
-  [WS_METHODS.serverGetSettings]: "server",
   [WS_METHODS.threadHandoffOptions]: "threadHandoff",
   [WS_METHODS.threadHandoffStart]: "threadHandoff",
   [WS_METHODS.threadHandoffCancel]: "threadHandoff",
@@ -131,6 +153,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.workflowsGetDefinition]: "workflows",
   [WS_METHODS.workflowsSaveDefinition]: "workflows",
   [WS_METHODS.workflowsDeleteDefinition]: "workflows",
+  [WS_METHODS.scheduledTasksList]: "scheduledTasks",
   [WS_METHODS.scheduledTasksSubscribe]: "scheduledTasks",
   [WS_METHODS.homeWidgetsSubscribe]: "homeWidgets",
   [WS_METHODS.homeWidgetsDelete]: "homeWidgets",
@@ -272,6 +295,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.terminalClose]: "terminal",
   [WS_METHODS.subscribeTerminalMetadata]: "terminal",
   [WS_METHODS.previewOpen]: "preview",
+  [WS_METHODS.previewViewerOpen]: "preview",
+  [WS_METHODS.previewViewerClose]: "preview",
   [WS_METHODS.previewResize]: "preview",
   [WS_METHODS.previewAdjust]: "preview",
   [WS_METHODS.previewClose]: "preview",
@@ -289,6 +314,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.deviceSimlockIdentity]: "device",
   [WS_METHODS.deviceList]: "device",
   [WS_METHODS.deviceOpen]: "device",
+  [WS_METHODS.deviceViewerOpen]: "device",
+  [WS_METHODS.deviceViewerClose]: "device",
   [WS_METHODS.deviceClose]: "device",
   [WS_METHODS.deviceShutdown]: "device",
   [WS_METHODS.deviceDetail]: "device",
@@ -297,6 +324,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.subscribeServerConfig]: "server",
   [WS_METHODS.subscribeServerLifecycle]: "server",
   [WS_METHODS.subscribeAuthAccess]: "auth",
+  // Fork: GitHub Issues and their thread links (toolboxmd/t3code#27, #28).
+  ...ISSUE_RPC_AGGREGATES,
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 /** Every RPC method name. A method tag outside this set is not a name from the code. */
