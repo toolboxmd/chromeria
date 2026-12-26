@@ -516,6 +516,24 @@ describe("HtmlRender", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("refuses an oversized peer document before storing an attachment", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const render = yield* HtmlRender.HtmlRender;
+      const error = yield* render
+        .publishPrepared({
+          threadId: ThreadId.make("peer-page"),
+          html: "x".repeat(25 * 1024 * 1024 + 1),
+          title: "Large",
+          height: 300,
+        })
+        .pipe(Effect.flip);
+      expect(error._tag).toBe("HtmlRenderPageTooLargeError");
+      expect(yield* fileSystem.readDirectory(config.attachmentsDir)).toEqual([]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live("keeps every local file but the page itself out of the browser", (ctx) =>
     Effect.gen(function* () {
       const executable = (yield* HostProcess.Environment)[TEST_BROWSER_ENV];
@@ -553,7 +571,7 @@ describe("HtmlRender", () => {
         const htmlRender = yield* HtmlRender.HtmlRender;
         const preview = yield* htmlRender.preview({
           localImages: true,
-          html: `<script>
+          html: `<link rel="icon" href="data:,"><script>
             console.log("%c Loaded", "color: green; font-weight: bold");
             console.error("Invalid DOM property '%s'. Did you mean '%s'?%s", "class", "className", " at ul");
             console.log("%d of %i rows, %f%%", 3, 7.9, 42.5, "extra");

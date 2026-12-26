@@ -1,5 +1,12 @@
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import type * as SqlClient from "effect/sql/SqlClient";
+import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import * as Providers from "../provider/ProviderRegistry.ts";
+import * as Adapters from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import type * as Adapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
@@ -13,6 +20,7 @@ import * as Ref from "effect/Ref";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
@@ -21,12 +29,12 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as AuthHttp from "../auth/http.ts";
 import * as McpOAuth from "../auth/McpOAuth.ts";
 import * as McpOAuthHttp from "../auth/mcpOAuthHttp.ts";
-import type * as SqlClient from "effect/sql/SqlClient";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerHttp from "../http.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as PeerHttp from "./http.ts";
@@ -71,34 +79,85 @@ export const layerEnvironmentAuth = (prefix: string) =>
     Layer.fresh,
   );
 
+interface ServePeerOptions<RoutesE, RoutesR> {
+  readonly additionalRoutes?: Layer.Layer<never, RoutesE, RoutesR>;
+  readonly persisted?: boolean;
+  readonly settings?: ServerSettings.ServerSettingsService["Service"];
+  readonly serverConfig?: ServerConfig.ServerConfig["Service"];
+  readonly registry?: McpSessionRegistry.McpSessionRegistryShape;
+  readonly database?: Layer.Layer<SqlClient.SqlClient>;
+  readonly secretStore?: ServerSecretStore.ServerSecretStore["Service"];
+  readonly services?: Context.Context<PeerLinks.PeerLinks>;
+  readonly scopeForThread?: McpSessionRegistry.McpSessionRegistryShape["scopeForThread"];
+}
+
 /**
  * The environment a link points at, as it runs: its descriptor, MCP OAuth,
  * and `/mcp` with `tools` behind the real client authenticator, on a real
  * socket. The descriptor can be swapped, as when its address comes to answer
  * as another environment, and every bearer it receives is recorded.
  */
-export const servePeer = <E, R, E2 = never, R2 = never>(
+export const servePeer = <E, R, RoutesE = never, RoutesR = never>(
   initial: ExecutionEnvironmentDescriptor,
   tools: Layer.Layer<never, E, R>,
-  /** More of its HTTP routes, whose handlers get the same auth and settings. */
-  routes: Layer.Layer<never, E2, R2> = Layer.empty,
+  /** More of its HTTP routes, whose handlers get the same auth and settings, or fuller options. */
+  routesOrOptions?: Layer.Layer<never, RoutesE, RoutesR> | ServePeerOptions<RoutesE, RoutesR>,
 ) =>
   Effect.gen(function* () {
+    const isRoutes = (
+      value: typeof routesOrOptions,
+    ): value is Layer.Layer<never, RoutesE, RoutesR> => Layer.isLayer(value);
+    const options: ServePeerOptions<RoutesE, RoutesR> | undefined = isRoutes(routesOrOptions)
+      ? { additionalRoutes: routesOrOptions }
+      : routesOrOptions;
     const descriptor = yield* Ref.make(initial);
     const bearers = yield* Ref.make<ReadonlyArray<string>>([]);
     const probes = yield* Ref.make(0);
     const asleep = yield* Ref.make(false);
     const unanswered = yield* Queue.unbounded<void>();
     const wake = yield* Deferred.make<void>();
+    const savedPreviewTransport = yield* Ref.make<"supported" | "unsupported" | "unavailable">(
+      "supported",
+    );
     const layerEnvironment = Layer.succeed(ServerEnvironment.ServerEnvironment, {
       getEnvironmentId: Ref.get(descriptor).pipe(Effect.map((current) => current.environmentId)),
       getDescriptor: Ref.get(descriptor),
     });
-    const authContext = yield* Layer.build(layerEnvironmentAuth("t3-peer-link-peer-"));
+    const authContext = yield* EnvironmentAuth.layer.pipe(
+      Layer.provideMerge(ManagedPolicy.layerTest()),
+      Layer.provideMerge(
+        options?.settings === undefined
+          ? ServerSettings.layerTest()
+          : Layer.succeed(ServerSettings.ServerSettingsService, options.settings),
+      ),
+      Layer.provideMerge(
+        options?.database ??
+          (options?.persisted === true ? Sqlite.layerConfig : Sqlite.layerMemory),
+      ),
+      Layer.provideMerge(
+        options?.secretStore === undefined
+          ? ServerSecretStore.layer
+          : Layer.succeed(ServerSecretStore.ServerSecretStore, options.secretStore),
+      ),
+      Layer.provideMerge(ServerEnvironment.layerIdentity),
+      Layer.provideMerge(
+        options?.serverConfig === undefined
+          ? ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-link-peer-" })
+          : Layer.succeed(ServerConfig.ServerConfig, options.serverConfig),
+      ),
+      Layer.provideMerge(Layer.mergeAll(NodeCrypto.layer, NodeServices.layer)),
+      Layer.fresh,
+      Layer.build,
+    );
     const layerRecordBearers = HttpRouter.middleware(
       (httpEffect) =>
         Effect.gen(function* () {
           const request = yield* HttpServerRequest.HttpServerRequest;
+          if (request.url === "/mcp/peer-control/saved-preview") {
+            const transport = yield* Ref.get(savedPreviewTransport);
+            if (transport !== "supported")
+              return HttpServerResponse.empty({ status: transport === "unsupported" ? 404 : 503 });
+          }
           if (request.url.startsWith("/.well-known/t3/environment")) {
             yield* Ref.update(probes, (count) => count + 1);
             if (yield* Ref.get(asleep)) {
@@ -116,6 +175,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
       { global: true },
     );
     const layerRoutes = Layer.mergeAll(
+      options?.additionalRoutes ?? Layer.empty,
       HttpApiBuilder.layer(PeerTestApi).pipe(
         Layer.provide(
           McpOAuthHttp.layerWithLinkState(() => Effect.succeed({ linked: false })).pipe(
@@ -127,12 +187,21 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
         Layer.provide(AuthHttp.layerAuthenticatedAuth),
       ),
       McpHttpServer.layerMcpTransport(tools).pipe(
-        Layer.provide(McpSessionRegistryTestkit.layer),
+        Layer.provide(
+          options?.registry !== undefined
+            ? Layer.succeed(McpSessionRegistry.McpSessionRegistry, options.registry)
+            : options?.scopeForThread === undefined
+              ? McpSessionRegistryTestkit.layer
+              : Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+                  resolve: () => Effect.undefined,
+                  scopeForThread: options.scopeForThread,
+                }),
+        ),
         Layer.provide(McpOAuth.layerMcpClientAuthenticator),
       ),
-      routes,
     ).pipe(
       Layer.provide(layerRecordBearers),
+      Layer.provide(Layer.succeedContext(options?.services ?? Context.empty())),
       Layer.provide(layerEnvironment),
       Layer.provide(Layer.succeedContext(authContext)),
     );
@@ -140,6 +209,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
     // environment that links to it in the same test.
     yield* HttpRouter.serve(layerRoutes, { disableListenLog: true, disableLogger: true }).pipe(
       Layer.provide(Layer.succeedContext(authContext)),
+      Layer.provide(Layer.succeedContext(options?.services ?? Context.empty())),
       Layer.fresh,
       Layer.build,
     );
@@ -151,8 +221,15 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
     const auth = Context.get(authContext, EnvironmentAuth.EnvironmentAuth);
     return {
       url,
+      setSavedPreviewTransport: (mode: "supported" | "unsupported" | "unavailable") =>
+        Ref.set(savedPreviewTransport, mode),
       auth,
       settings: Context.get(authContext, ServerSettings.ServerSettingsService),
+      peerLinks:
+        options?.services === undefined
+          ? undefined
+          : Context.get(options.services, PeerLinks.PeerLinks),
+      baseDir: Context.get(authContext, ServerConfig.ServerConfig).baseDir,
       descriptor,
       bearers,
       /** How often its descriptor was asked for, as a probe of whether it answers. */
@@ -220,3 +297,42 @@ export const linkTo = (
         links.link({ url: peer.url, pairingCode: pairing.credential, access }),
       ),
     );
+
+/** Destination launch catalog, distinct from any source catalog. */
+export const layerLaunchCatalog = Layer.mergeAll(
+  Layer.mock(Adapters.ProviderAdapterRegistryV2)({
+    get: (instanceId) =>
+      instanceId !== "codex"
+        ? Effect.fail(new Adapters.ProviderAdapterRegistryLookupError({ instanceId }))
+        : Effect.succeed({
+            instanceId,
+            driver: ProviderDriverKind.make("codex"),
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: () => Effect.die("The isolated catalog never starts a provider process"),
+          } as Adapter.ProviderAdapter["Service"]),
+    list: () => Effect.succeed([ProviderInstanceId.make("codex")]),
+  }),
+  Layer.mock(Providers.ProviderRegistry)({
+    getProviders: Effect.succeed([
+      {
+        instanceId: ProviderInstanceId.make("codex"),
+        driver: ProviderDriverKind.make("codex"),
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-10-14T00:00:00Z",
+        skills: [],
+        slashCommands: [],
+        models: ["gpt-5", "gpt-5.4", "box-prism"].map((slug) => ({
+          slug,
+          name: slug,
+          isCustom: false,
+          capabilities: null,
+        })),
+      } satisfies ServerProvider,
+    ]),
+  }),
+);

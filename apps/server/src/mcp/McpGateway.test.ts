@@ -242,6 +242,7 @@ const registry = Layer.succeed(
     touch: () => Effect.void,
     revokeProviderSession: () => Effect.void,
     revokeThread: () => Effect.void,
+    scopeForThread: () => Effect.undefined,
     revokeAll: Effect.void,
   }),
 );
