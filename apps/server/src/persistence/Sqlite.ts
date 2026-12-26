@@ -1,5 +1,9 @@
 import * as Clock from "effect/Clock";
+import { ensureThreadRecoveryIndexes } from "./forkThreadRecoveryIndexes.ts";
+import { backfillNoReplyMarkers } from "./forkNoReplyBackfill.ts";
 import * as Context from "effect/Context";
+import { ensureScheduledTaskBareSchema } from "./forkScheduledTaskBareSchema.ts";
+import { ensureExecutionPurposeSchema } from "./forkExecutionPurposeSchema.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
@@ -18,6 +22,11 @@ import {
   runMigrations,
 } from "./Migrations.ts";
 import { missingDatabaseError } from "./databaseMigrationHead.ts";
+import { ensureScheduledTaskOriginsSchema } from "./forkScheduledTaskOriginsSchema.ts";
+import { ensureScheduledTaskRunsIndex } from "./forkScheduledTaskRunsSchema.ts";
+import { ensureOutboundMessages } from "../promachos/OutboundMessages.ts";
+import { ensureThreadPeopleSchema } from "./forkThreadPeopleSchema.ts";
+import { dropUnusedV1Projections } from "./forkV1Migrations.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
@@ -142,12 +151,22 @@ const makeLayerSetup = <E, R>(
           yield* sql`ANALYZE sqlite_schema;`;
         }
       }
+      yield* ensureThreadPeopleSchema;
+      yield* ensureOutboundMessages;
+      yield* ensureScheduledTaskOriginsSchema;
+      yield* ensureScheduledTaskBareSchema;
+      yield* ensureExecutionPurposeSchema;
+      yield* dropUnusedV1Projections;
+      yield* ensureThreadRecoveryIndexes;
+      yield* backfillNoReplyMarkers;
       lastSetup.durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startedAtMs);
       lastSetup.migrated = latest < BUILD_MIGRATION_HEAD;
     }).pipe(Effect.withSpan("Sqlite.setup")),
   );
 
-const layerSetup = makeLayerSetup(runMigrations());
+const layerSetup = makeLayerSetup(
+  runMigrations().pipe(Effect.andThen(ensureScheduledTaskRunsIndex)),
+);
 
 const makeLayerFromPath = <E, R>(
   makeSetup: (dbPath: string) => Layer.Layer<never, E, R>,

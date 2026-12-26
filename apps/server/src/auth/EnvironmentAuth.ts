@@ -1,7 +1,10 @@
+import { permanentPeerSessionTtl } from "../peer/permanentSession.ts";
 import {
+  type AuthMcpGrantLimits,
   AuthAccessTokenType,
   AuthAccessWriteScope,
   AuthMcpClientAccess,
+  AuthCookieMirrorWriteScope,
   AuthOrchestrationOperateScope,
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
@@ -31,6 +34,7 @@ import {
   EnvironmentAuthCredentialFailureReason,
   type EnvironmentAuthCredentialFailureReason as EnvironmentAuthCredentialFailureReasonType,
 } from "@t3tools/contracts/environmentHttp";
+import { PEOPLE } from "@t3tools/contracts/people";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
 import * as Context from "effect/Context";
@@ -51,6 +55,7 @@ import * as ServerConfig from "../config.ts";
 import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
+import * as SessionRenewal from "./SessionRenewal.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./ReusableDevAuth.ts";
 import { verifyRequestDpopProof } from "./dpop.ts";
@@ -63,6 +68,7 @@ import {
   PEER_LINK_PAIRING_SUBJECT_PREFIX,
 } from "../persistence/AuthPairingLinks.ts";
 import { requestUrl } from "../requestUrl.ts";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
 
 const DEFAULT_SESSION_SUBJECT = "cli-issued-session";
 export const INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT = "administrative-bootstrap";
@@ -110,6 +116,7 @@ export interface McpClientSession {
   readonly peerLink: boolean;
   /** When a peer link's session ends unless it is used again; the linking side keeps this. */
   readonly linkExpiresAt?: DateTime.Utc;
+  readonly limits?: AuthMcpGrantLimits;
 }
 
 /** What Connections calls a client session: its label, or its browser and system. */
@@ -119,6 +126,7 @@ export const clientSessionLabel = (client: AuthClientMetadata | undefined): stri
     "T3 Code client");
 
 export interface AuthenticatedSession {
+  readonly deviceType?: AuthClientMetadata["deviceType"];
   readonly sessionId: AuthSessionId;
   readonly subject: string;
   readonly method: ServerAuthSessionMethod;
@@ -514,6 +522,9 @@ export class ServerAuthForbiddenOperationError extends Schema.TaggedError<Server
 export class EnvironmentAuth extends Context.Service<
   EnvironmentAuth,
   {
+    readonly listRenewalEnrollments: SessionRenewal.SessionRenewal["Service"]["listEnrollments"];
+    readonly approveRenewalEnrollment: SessionRenewal.SessionRenewal["Service"]["approveEnrollment"];
+    readonly rejectRenewalEnrollment: SessionRenewal.SessionRenewal["Service"]["rejectEnrollment"];
     readonly getDescriptor: () => Effect.Effect<ServerAuthDescriptor>;
     readonly getSessionState: (
       request: HttpServerRequest.HttpServerRequest,
@@ -522,6 +533,7 @@ export class EnvironmentAuth extends Context.Service<
       credential: string,
       requestMetadata: AuthClientMetadata,
       previousSessionToken?: string,
+      renewalCommitment?: string,
     ) => Effect.Effect<
       {
         readonly response: AuthBrowserSessionResult;
@@ -541,6 +553,7 @@ export class EnvironmentAuth extends Context.Service<
           void,
           ServerAuthInvalidCredentialError | ServerAuthInternalError
         >;
+        readonly renewalCommitment?: string;
       },
     ) => Effect.Effect<
       AuthAccessTokenResult,
@@ -652,6 +665,10 @@ export class EnvironmentAuth extends Context.Service<
     readonly revokeClient: (
       sessionId: AuthSessionId,
     ) => Effect.Effect<boolean, ServerAuthInternalError>;
+    readonly setClientSessionPerson: (
+      sessionId: AuthSessionId,
+      person: string | null,
+    ) => Effect.Effect<boolean, ServerAuthForbiddenOperationError | ServerAuthInternalError>;
     readonly revokeClientSession: (
       currentSessionId: AuthSessionId,
       targetSessionId: AuthSessionId,
@@ -686,6 +703,9 @@ export class EnvironmentAuth extends Context.Service<
       readonly label: string;
       readonly access: AuthMcpClientAccess;
       readonly peerLink: boolean;
+      readonly permanent?: boolean;
+      readonly renewable?: { readonly clientId: string; readonly resource: string };
+      readonly limits?: AuthMcpGrantLimits;
       readonly client: AuthClientMetadata;
       /**
        * `otherSessionRevocationCount` read before the sign-in was approved. The session is
@@ -696,6 +716,7 @@ export class EnvironmentAuth extends Context.Service<
       {
         readonly sessionId: AuthSessionId;
         readonly token: string;
+        readonly refreshToken?: string;
         readonly expiresAt: DateTime.DateTime;
       },
       ServerAuthInvalidCredentialError | ServerAuthInternalError
@@ -730,6 +751,8 @@ const WebSocketUpgradeQuery = Schema.Struct({
 });
 const decodeWebSocketUpgradeQuery = Schema.decodeEffect(WebSocketUpgradeQuery);
 
+const isPerson = Schema.is(Schema.Literals(PEOPLE));
+
 const bySessionPriority = (left: AuthClientSession, right: AuthClientSession) => {
   const leftCanManage = left.scopes.includes(AuthAccessWriteScope);
   const rightCanManage = right.scopes.includes(AuthAccessWriteScope);
@@ -754,7 +777,9 @@ function toBootstrapExchangeError(
   });
 }
 
-const rejectMcpClientAudience = <S extends { readonly subject: string }>(session: S) =>
+export const rejectMcpClientAudience = <S extends { readonly subject: string }>(
+  session: S,
+): Effect.Effect<S, ServerAuthInvalidCredentialError> =>
   session.subject === MCP_CLIENT_SUBJECT
     ? Effect.fail(
         new ServerAuthInvalidCredentialError({
@@ -788,6 +813,31 @@ const toSessionVerificationError = (cause: SessionStore.SessionCredentialError) 
     cause,
   });
 };
+/** Bind an internal, repeatable effect check to the native ingress's real session. */
+export const nativeSessionAuthorization = Effect.fn("EnvironmentAuth.nativeSessionAuthorization")(
+  function* (session: AuthenticatedSession, requiredScope: AuthEnvironmentScope) {
+    const sessions = yield* AuthSessions.AuthSessionRepository;
+    return Effect.gen(function* () {
+      const current = yield* sessions
+        .getById({ sessionId: session.sessionId })
+        .pipe(
+          Effect.mapError((cause) => new ServerAuthSessionCredentialValidationError({ cause })),
+        );
+      const now = yield* DateTime.now;
+      if (
+        Option.isNone(current) ||
+        current.value.revokedAt !== null ||
+        DateTime.isLessThanOrEqualTo(current.value.expiresAt, now) ||
+        !current.value.scopes.includes(requiredScope) ||
+        !session.scopes.includes(requiredScope)
+      )
+        return yield* new ServerAuthInvalidCredentialError({
+          diagnostic: "The original native client no longer permits this operation.",
+        });
+      yield* rejectMcpClientAudience(current.value);
+    }).pipe(Effect.asVoid);
+  },
+);
 
 const mapSessionVerificationErrors = <A, R>(
   effect: Effect.Effect<A, SessionStore.SessionCredentialError, R>,
@@ -878,6 +928,7 @@ export const make = Effect.gen(function* () {
   const policy = yield* EnvironmentAuthPolicy.EnvironmentAuthPolicy;
   const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
   const sessions = yield* SessionStore.SessionStore;
+  const renewals = yield* SessionRenewal.SessionRenewal;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const digest = yield* Digest.Digest;
   const descriptor = yield* policy.getDescriptor();
@@ -906,6 +957,7 @@ export const make = Effect.gen(function* () {
       Effect.map((session) => ({
         sessionId: session.sessionId,
         subject: session.subject,
+        deviceType: session.client.deviceType,
         method: session.method,
         scopes: session.scopes,
         ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
@@ -990,16 +1042,22 @@ export const make = Effect.gen(function* () {
 
   const getSessionState: EnvironmentAuth["Service"]["getSessionState"] = (request) =>
     authenticateRequest(request).pipe(
-      Effect.map(
-        (session) =>
-          ({
-            authenticated: true,
-            auth: descriptor,
-            ...authScopeResponse(session.scopes),
-            sessionMethod: session.method,
-            sessionId: session.sessionId,
-            ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),
-          }) satisfies AuthSessionState,
+      Effect.flatMap((session) =>
+        sessions.getPerson(session.sessionId).pipe(
+          Effect.mapError((cause) => new ServerAuthSessionsListError({ cause })),
+          Effect.map(
+            (person) =>
+              ({
+                ...(person === null ? {} : { person }),
+                authenticated: true,
+                auth: descriptor,
+                ...authScopeResponse(session.scopes),
+                sessionMethod: session.method,
+                sessionId: session.sessionId,
+                ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),
+              }) satisfies AuthSessionState,
+          ),
+        ),
       ),
       Effect.catchIf(isServerAuthCredentialError, () =>
         Effect.succeed({
@@ -1035,7 +1093,7 @@ export const make = Effect.gen(function* () {
 
   const createBrowserSession: EnvironmentAuth["Service"]["createBrowserSession"] = Effect.fn(
     "EnvironmentAuth.createBrowserSession",
-  )(function* (credential, requestMetadata, previousSessionToken) {
+  )(function* (credential, requestMetadata, previousSessionToken, renewalCommitment) {
     if (devAuth?.matches(credential)) {
       return yield* sessions.verify(credential).pipe(
         mapSessionVerificationErrors,
@@ -1073,8 +1131,14 @@ export const make = Effect.gen(function* () {
       sessions
         .issue({
           method: "browser-session-cookie",
+          ...(renewalCommitment === undefined || grant.method !== "one-time-token"
+            ? {}
+            : { renewalCommitment }),
           subject: grant.subject,
-          scopes: grant.scopes,
+          scopes:
+            grant.method === "desktop-bootstrap"
+              ? grant.scopes.filter((scope) => scope !== AuthCookieMirrorWriteScope)
+              : grant.scopes,
           ...(previousSession?.method === "browser-session-cookie"
             ? { replaceSessionId: previousSession.sessionId }
             : {}),
@@ -1091,6 +1155,7 @@ export const make = Effect.gen(function* () {
         ...authScopeResponse(session.scopes),
         sessionMethod: session.method,
         expiresAt: DateTime.toUtc(session.expiresAt),
+        ...(session.renewAfter === undefined ? {} : { renewAfter: session.renewAfter }),
       } satisfies AuthBrowserSessionResult,
       sessionToken: session.token,
     } satisfies BootstrapExchangeResult;
@@ -1169,6 +1234,7 @@ export const make = Effect.gen(function* () {
               Math.floor((session.expiresAt.epochMilliseconds - now.epochMilliseconds) / 1000),
             ),
             scope: encodeOAuthScope(session.scopes),
+            ...(session.renewAfter === undefined ? {} : { renewAfter: session.renewAfter }),
           }) satisfies AuthAccessTokenResult,
       ),
     );
@@ -1214,7 +1280,9 @@ export const make = Effect.gen(function* () {
             Effect.gen(function* () {
               const grantedScopes =
                 requestedScopes === undefined
-                  ? grant.scopes
+                  ? grant.method === "desktop-bootstrap"
+                    ? grant.scopes.filter((scope) => scope !== AuthCookieMirrorWriteScope)
+                    : grant.scopes
                   : [...new Set(requestedScopes)].filter((scope) => grant.scopes.includes(scope));
               if (grantedScopes.length === 0) {
                 return yield* new ServerAuthScopeNotGrantedError({});
@@ -1231,7 +1299,17 @@ export const make = Effect.gen(function* () {
               const issue = sessions
                 .issue({
                   method: input?.proofKeyThumbprint ? "dpop-access-token" : "bearer-access-token",
-                  subject: grant.subject,
+                  subject:
+                    grant.method === "desktop-bootstrap" &&
+                    grantedScopes.length === 1 &&
+                    grantedScopes.includes(AuthCookieMirrorWriteScope)
+                      ? "desktop-cookie-mirror"
+                      : grant.subject,
+                  ...(input?.renewalCommitment === undefined ||
+                  input.proofKeyThumbprint ||
+                  grant.method !== "one-time-token"
+                    ? {}
+                    : { renewalCommitment: input.renewalCommitment }),
                   scopes: grantedScopes,
                   ...(input?.proofKeyThumbprint
                     ? {
@@ -1575,6 +1653,17 @@ export const make = Effect.gen(function* () {
       onSome: revokeConnectDevice,
     });
   });
+  const setClientSessionPerson: EnvironmentAuth["Service"]["setClientSessionPerson"] = (
+    sessionId,
+    person,
+  ) => {
+    if (person !== null && !isPerson(person)) {
+      return Effect.fail(new ServerAuthForbiddenOperationError({}));
+    }
+    return sessions
+      .setPerson(sessionId, person)
+      .pipe(Effect.mapError((cause) => new ServerAuthSessionsListError({ cause })));
+  };
 
   const revokeClientSession: EnvironmentAuth["Service"]["revokeClientSession"] = Effect.fn(
     "EnvironmentAuth.revokeClientSession",
@@ -1695,6 +1784,7 @@ export const make = Effect.gen(function* () {
           return {
             sessionId: session.sessionId,
             subject: session.subject,
+            deviceType: session.client.deviceType,
             method: session.method,
             scopes: session.scopes,
             ...(session.proofKeyThumbprint
@@ -1751,6 +1841,7 @@ export const make = Effect.gen(function* () {
               ? (session.runtimeModeCeiling ?? "approval-required")
               : "read-only",
             peerLink: session.peerLink === true,
+            ...(session.mcpLimits === undefined ? {} : { limits: session.mcpLimits }),
           } satisfies McpClientSession;
           if (session.peerLink !== true || session.expiresAt === undefined) return client;
           return {
@@ -1781,31 +1872,44 @@ export const make = Effect.gen(function* () {
     return yield* revokeSession(session.value.sessionId);
   });
 
-  const issueMcpClientSession: EnvironmentAuth["Service"]["issueMcpClientSession"] = (input) => {
+  const issueMcpClientSession: EnvironmentAuth["Service"]["issueMcpClientSession"] = Effect.fn(
+    "EnvironmentAuth.issueMcpClientSession",
+  )(function* (input) {
+    const ttl = input.permanent === true ? yield* permanentPeerSessionTtl : MCP_CLIENT_SESSION_TTL;
     const issue = sessions
       .issue({
         subject: MCP_CLIENT_SUBJECT,
         method: "bearer-access-token",
         scopes: mcpClientScopes(input.access),
-        ttl: MCP_CLIENT_SESSION_TTL,
+        ttl,
+        ...(input.renewable === undefined ? {} : { expiresAt: REUSABLE_DEV_SESSION_EXPIRES_AT }),
         ...(input.access === "read-only" ? {} : { runtimeModeCeiling: input.access }),
         peerLink: input.peerLink,
+        ...(input.limits === undefined ? {} : { mcpLimits: input.limits }),
         client: { ...input.client, label: input.label, deviceType: "bot" },
       })
       .pipe(
-        Effect.map((issued) => ({
-          sessionId: issued.sessionId,
-          token: issued.token,
-          expiresAt: issued.expiresAt,
-        })),
+        Effect.flatMap((issued) =>
+          input.renewable === undefined
+            ? Effect.succeed({
+                sessionId: issued.sessionId,
+                token: issued.token,
+                expiresAt: issued.expiresAt,
+              })
+            : sessions
+                .issueMcpOAuthTokens(
+                  issued.token,
+                  input.renewable.clientId,
+                  input.renewable.resource,
+                )
+                .pipe(Effect.map((tokens) => ({ sessionId: issued.sessionId, ...tokens }))),
+        ),
         Effect.mapError((cause) => new ServerAuthSessionTokenIssueError({ cause })),
       );
-    return (
-      input.approvedAtRevocationCount === undefined
-        ? issue
-        : issueUnlessOthersRevokedSince(input.approvedAtRevocationCount, issue)
-    ).pipe(Effect.withSpan("EnvironmentAuth.issueMcpClientSession"));
-  };
+    return yield* input.approvedAtRevocationCount === undefined
+      ? issue
+      : issueUnlessOthersRevokedSince(input.approvedAtRevocationCount, issue);
+  });
 
   const consumeMcpApprovalCode: EnvironmentAuth["Service"]["consumeMcpApprovalCode"] = (
     code,
@@ -1838,6 +1942,9 @@ export const make = Effect.gen(function* () {
   });
 
   return EnvironmentAuth.of({
+    listRenewalEnrollments: renewals.listEnrollments,
+    approveRenewalEnrollment: renewals.approveEnrollment,
+    rejectRenewalEnrollment: renewals.rejectEnrollment,
     getDescriptor: Effect.fn("EnvironmentAuth.getDescriptor")(function () {
       return Effect.succeed(descriptor);
     }),
@@ -1862,6 +1969,7 @@ export const make = Effect.gen(function* () {
     listClientSessions,
     revokeClient,
     revokeClientSession,
+    setClientSessionPerson,
     revokeOtherClientSessions,
     authenticateHttpRequest,
     authenticateWebSocketUpgrade,
