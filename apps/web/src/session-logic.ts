@@ -3,14 +3,15 @@ import { mSource, msg, plural, part } from "gt-react";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import type { AssetResource } from "@t3tools/contracts/assets";
 import type { RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2Checkpoint,
-  OrchestrationV2ExecutionNode,
-  OrchestrationV2PlanArtifact,
-  OrchestrationV2ProjectedTurnItem,
-  OrchestrationV2RunAttempt,
-  OrchestrationV2TurnItem,
-  OrchestrationV2RunStatus,
+import {
+  type OrchestrationV2Checkpoint,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2PlanArtifact,
+  type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2RunAttempt,
+  type OrchestrationV2TurnItem,
+  type OrchestrationV2RunStatus,
+  requestAnsweredByLabel,
 } from "@t3tools/contracts/orchestrationV2";
 import type {
   ToolActivitySurface,
@@ -32,6 +33,7 @@ import {
 import {
   contextCompactionLabel,
   providerErrorPresentation,
+  createTurnItemAttemptResolver,
   workEntryIndicatesToolFailure,
 } from "@t3tools/client-runtime/work-log/presentation";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
@@ -305,6 +307,8 @@ const STANDALONE_V2_ITEM_TYPES = new Set<OrchestrationV2ProjectedTurnItem["item"
   "feedback_request",
   "handoff_request",
   "link_request",
+  "outbound_message",
+  "inbound_message",
   "subagent",
 ]);
 
@@ -316,6 +320,8 @@ const PERSISTENT_RESOURCE_V2_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"
   "feedback_request",
   "handoff_request",
   "link_request",
+  "outbound_message",
+  "inbound_message",
 ]);
 
 export function timelineEntryIsPersistentResourceCard(entry: TimelineEntry): boolean {
@@ -518,7 +524,11 @@ function projectedWorkEntry(
     case "approval_request":
       return {
         ...common,
-        label: title ?? resolve(msg("Approval requested")),
+        label:
+          title ??
+          (item.answeredBy
+            ? requestAnsweredByLabel(item.answeredBy)
+            : resolve(msg("Approval requested"))),
         detail: item.prompt ?? item.requestKind,
         toolData: item,
       };
@@ -527,9 +537,11 @@ function projectedWorkEntry(
         ...common,
         label:
           title ??
-          (item.questionAnswer
-            ? resolve(msg("Answered questions"))
-            : resolve(msg("Input requested"))),
+          (item.answeredBy
+            ? requestAnsweredByLabel(item.answeredBy)
+            : item.questionAnswer
+              ? resolve(msg("Answered questions"))
+              : resolve(msg("Input requested"))),
         ...(item.questionAnswer ? { questionAnswer: item.questionAnswer } : {}),
         toolData: item,
       };
@@ -566,28 +578,8 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
 ): TimelineEntry[] {
   const committedMessageIds = new Set<string>();
   const entries: TimelineEntry[] = [];
-  const attemptByRootNodeId = new Map(
-    (input.attempts ?? []).map((attempt) => [attempt.rootNodeId, attempt] as const),
-  );
-  const nodeById = new Map((input.nodes ?? []).map((node) => [node.id, node] as const));
+  const resolveAttempt = createTurnItemAttemptResolver(input.attempts, input.nodes);
   const planById = new Map((input.plans ?? []).map((plan) => [plan.id, plan] as const));
-
-  const resolveAttempt = (item: OrchestrationV2TurnItem): TimelineAttempt | undefined => {
-    if (item.nodeId === null || item.runId === null) return undefined;
-    let nodeId: OrchestrationV2ExecutionNode["id"] | null = item.nodeId;
-    const visited = new Set<OrchestrationV2ExecutionNode["id"]>();
-    while (nodeId !== null && !visited.has(nodeId)) {
-      visited.add(nodeId);
-      const directAttempt = attemptByRootNodeId.get(nodeId);
-      if (directAttempt?.runId === item.runId) return directAttempt;
-      const node = nodeById.get(nodeId);
-      if (node === undefined) return undefined;
-      const rootAttempt = attemptByRootNodeId.get(node.rootNodeId);
-      if (rootAttempt?.runId === item.runId) return rootAttempt;
-      nodeId = node.parentNodeId;
-    }
-    return undefined;
-  };
 
   // An answer that started a later run stays a normal message at that run's position.
   const foldedAnswerRunIdByMessageId = new Map<string, OrchestrationV2TurnItem["runId"]>(

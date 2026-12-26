@@ -281,6 +281,22 @@ it("joins soft line breaks when an insight appears only inside a code block", ()
   ]);
 });
 
+it("excludes exact and streaming-prefix no-reply markers while keeping boundary markers unmodified in Code find", () => {
+  expect(
+    searchableMessageSegments({ role: "assistant", text: "[[no-reply]]", streaming: false }),
+  ).toEqual([]);
+  expect(
+    searchableMessageSegments({ role: "assistant", text: "[[no-re", streaming: true }),
+  ).toEqual([]);
+  expect(
+    searchableMessageSegments({
+      role: "assistant",
+      text: "[[no-reply]]\nDeploy finished.\n[[no-reply]]",
+      streaming: false,
+    }),
+  ).toEqual(["[[no-reply]] Deploy finished. [[no-reply]]"]);
+});
+
 it("matches plain-text paragraph and line-break splitting across user and assistant messages", () => {
   expect(searchableMessageSegments({ role: "user", text: "", streaming: false })).toEqual([]);
   expect(
@@ -407,4 +423,11 @@ it("keeps inline and prose drive paths as written on a host that cannot open the
   expect(searchableMessageSegments(message, "/work", [], undefined, true)).toEqual([
     "Open app.ts · C:/work · L42, a.md and app.ts · work/src.",
   ]);
+});
+
+it("indexes completed blank assistant replies as empty instead of '(empty response)'", () => {
+  expect(searchableMessageSegments({ role: "assistant", text: "", streaming: false })).toEqual([]);
+  expect(
+    searchableMessageSegments({ role: "assistant", text: " \n\t ", streaming: false }),
+  ).toEqual([]);
 });
