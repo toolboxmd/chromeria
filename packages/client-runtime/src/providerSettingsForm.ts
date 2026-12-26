@@ -118,6 +118,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
     "Where Codex keeps its settings, sign-in and sessions. Sets CODEX_HOME.",
     msg("Where Codex keeps its settings, sign-in and sessions. Sets CODEX_HOME."),
   ],
+  ["Path to the Grok CLI binary.", msg("Path to the Grok CLI binary.")],
   [
     "Where Claude keeps its settings, sign-in and sessions. Sets CLAUDE_CONFIG_DIR.",
     msg("Where Claude keeps its settings, sign-in and sessions. Sets CLAUDE_CONFIG_DIR."),

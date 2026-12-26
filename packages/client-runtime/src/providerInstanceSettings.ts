@@ -418,8 +418,8 @@ export function withProviderEnabled(
   };
 }
 
-/** A leftover `grok` instance always resolves as off, so its switch cannot turn it on. */
-export const isProviderSwitchFixed = (driver: string): boolean => driver === "grok";
+/** Fork: upstream fixes the `grok` switch off; here Grok runs over ACP, so every switch works. */
+export const isProviderSwitchFixed = (_driver: string): boolean => false;
 
 export function withProviderDisplayName(
   instance: ProviderInstanceConfig,
