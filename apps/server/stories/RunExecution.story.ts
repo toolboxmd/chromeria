@@ -752,6 +752,70 @@ describe("Regressions: Run Execution", () => {
     );
   });
 
+  it.effect("an item is stored once after the commit that held it failed", () => {
+    const parent = Thread.ref("failed-commit-parent");
+    const child = Thread.ref("failed-commit-child");
+    const command = { id: "failed-commit-command", command: "sleep 5" };
+    return story(
+      Story.runningTurn(parent, "start work and finish"),
+      Story.emit(Provider.nativeChild(parent, { child, status: "running" })),
+      Story.emit(Provider.commandItem(parent, command)),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.runs(parent, ["completed"]),
+      Story.failWrites(true, "commit"),
+      Story.emit(
+        Provider.noWait(Provider.commandItem(parent, { ...command, status: "completed" })),
+      ),
+      Story.failWrites(false),
+      Story.advance("30 seconds"),
+      Story.events(parent, (events) => {
+        const stored = events.flatMap((event) =>
+          event.type === "turn-item.updated" && event.payload.id === command.id
+            ? [event.payload.status]
+            : [],
+        );
+        assert.deepEqual(stored, ["running", "completed"]);
+      }),
+      Story.projection(parent, (p) => {
+        assert.deepEqual(
+          p.turnItems.filter((item) => item.id === command.id).map((item) => item.status),
+          ["completed"],
+        );
+      }),
+    );
+  });
+
+  it.effect("a waiting observer stores an item whose shared commit failed", () => {
+    const parent = Thread.ref("failed-shared-commit-parent");
+    const child = Thread.ref("failed-shared-commit-child");
+    const other = Thread.ref("failed-shared-commit-other");
+    const reply = { id: "failed-shared-commit-reply", text: "reply", streaming: false, child };
+    return story(
+      Story.runningTurn(parent, "spawn and finish"),
+      Story.emit(Provider.nativeChild(parent, { child, status: "running" })),
+      Story.emit(Provider.nativeChild(parent, { child: other, status: "running" })),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.emit(Provider.nativeChild(parent, { child, status: "completed" })),
+      // The first run still drains `other`, so both runs now observe `child`.
+      Story.when(Thread.send(parent, "go on")),
+      ...Story.turnStarts(parent, "go on"),
+      Story.runs(parent, ["completed", "running"]),
+      Story.failWrites(true, "commit"),
+      Story.emit(Provider.noWait(Provider.assistantSnapshot(parent, reply))),
+      Story.failWrites(false),
+      Story.advance("30 seconds"),
+      Story.events(child, (events) => {
+        assert.lengthOf(
+          events.filter(
+            (event) =>
+              event.type === "turn-item.updated" && event.payload.id === `item:${reply.id}`,
+          ),
+          1,
+        );
+      }),
+    );
+  });
+
   it.effect(
     "[#65778] a held write does not reopen a native child that Stop ended meanwhile",
     () => {
