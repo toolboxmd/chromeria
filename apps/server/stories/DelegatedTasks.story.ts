@@ -20,6 +20,27 @@ describe("Spec: Delegated Completion Delivery", () => {
 
   const taskReference = /^.*task_status .*"taskId":"node:delegated-task:[^"]+"}$/;
 
+  it.effect("[#1520] stores a quiet child reply without its marker", () => {
+    const parent = Thread.ref("quiet-child-parent");
+    const child = Thread.ref("quiet-child");
+    return story(
+      Story.runningTurn(parent, "delegate a check"),
+      Story.when(Thread.delegate(parent, "check quietly", { as: child, completionWake: "always" })),
+      Story.turnStarts(child),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.emit(Provider.assistantMessage(child, "[[no-reply]]")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.turnStarts(parent),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.projection(child, (p) => {
+        const reply = p.messages.find((message) => message.role === "assistant");
+        assert.equal(reply?.text, "");
+        // A delegated run hides its quiet reply; no person is owed a note.
+        assert.isUndefined(reply?.noReply);
+      }),
+    );
+  });
+
   it.effect("waits for an unread child steer before waking the parent", () => {
     const parent = Thread.ref("steer-parent");
     const child = Thread.ref("steer-child");
@@ -40,9 +61,10 @@ describe("Spec: Delegated Completion Delivery", () => {
       Story.emit(Provider.steerUpdated(child, { status: "pending" })),
       Story.emit(Provider.turnCompleted(child)),
       Story.turnStarts(child, "check the tests too"),
+      // Fork: a follow-up stays on the original task, so the parent has only its first wake.
       Story.projection(parent, (p) => {
-        assert.lengthOf(p.subagents, 2);
-        assert.isNull(p.subagents[1]?.result);
+        assert.lengthOf(p.subagents, 1);
+        assert.lengthOf(p.runs, 2);
       }),
       Story.emit(Provider.assistantMessage(child, "TESTS_REVIEWED")),
       Story.emit(Provider.turnCompleted(child)),
@@ -185,9 +207,8 @@ describe("Spec: Delegated Completion Delivery", () => {
         Story.when(Thread.delegate(parent, "tests", { remoteChild })),
 
         // Both follow-ups landed in one remote turn. The second caller claims its reply first.
+        // Fork: the reply's purpose differs from the running turn's, so it queues without a steer.
         Story.when(Thread.completeRemoteDelegated(parent, 1, answer, "BOTH_DONE")),
-        Story.call(Provider.steerTurn, { threadId: parent, delegatedCompletion: true }),
-        Story.fail(Provider.steerTurn, Provider.steerDeclined()),
         Story.when(Thread.completeRemoteDelegated(parent, 0, answer, "BOTH_DONE")),
         Story.when(Thread.interrupt(parent, { holdQueue: stop })),
         Story.turnInterrupts(parent),
@@ -415,10 +436,14 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
         Story.reconcile("startup"),
         Story.turnStarts(child, /build/),
         Story.projection(parent, (p) => {
-          assert.deepEqual(
-            p.subagents.map((task) => task.result),
-            ["READY", null, "NOTED"],
-          );
+          // Chromeria stores the first result and each later reply on the same task.
+          assert.lengthOf(p.subagents, 1);
+          assert.equal(p.subagents[0]?.result, "READY");
+          assert.equal(p.subagents[0]?.followUpResult, "NOTED");
+          // The parent's row shows the latest result.
+          const row = p.turnItems.find((item) => item.type === "subagent");
+          assert.equal(row?.type === "subagent" ? row.result : undefined, "NOTED");
+          assert.isFalse(p.messages.some((message) => message.text.includes("INTERIM")));
         }),
         Story.emit(Provider.assistantMessage(child, "FINAL")),
         Story.emit(Provider.turnCompleted(child)),

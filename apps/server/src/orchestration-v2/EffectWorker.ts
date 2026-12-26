@@ -3,6 +3,7 @@ import type {
   OrchestrationV2ProviderThread,
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
+import { executionPurposeOf } from "@t3tools/contracts/executionPurpose";
 import { causeErrorTag, errorTag } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -41,6 +42,7 @@ import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationServic
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
+import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
 
@@ -84,7 +86,10 @@ const cannotSettleRun = (cause: Cause.Cause<unknown>) =>
     Option.exists(
       (error) =>
         isOrchestrationEffectExecutionError(error) &&
-        ProviderTurnStartService.isProviderTurnStartRunStateMissingError(error.cause),
+        (ProviderTurnStartService.isProviderTurnStartRunStateMissingError(error.cause) ||
+          // A last restart attempt whose Stop failed already settled its run before start.
+          (error.effectType === "provider-turn.restart" &&
+            !ProviderTurnStartService.isProviderTurnStartError(error.cause))),
     ),
   );
 
@@ -212,7 +217,17 @@ export const layerExecutor: Layer.Layer<
               Effect.tapError(() =>
                 willRetry
                   ? Effect.void
-                  : threads.recoverDelegatedTask(effect.threadId, { sourceRunId }),
+                  : threads
+                      .recordRestartCutDecline(
+                        effect.threadId,
+                        sourceRunId,
+                        RESTART_CUT_REASONS.EFFECT_FAILED,
+                      )
+                      .pipe(
+                        Effect.andThen(
+                          threads.recoverDelegatedTask(effect.threadId, { sourceRunId }),
+                        ),
+                      ),
               ),
               Effect.mapError(
                 (cause) =>
@@ -303,6 +318,9 @@ export const layerExecutor: Layer.Layer<
               .interrupt({
                 threadId: effect.threadId,
                 providerSessionId: request.providerSessionId,
+                ...(request.replacementProviderSessionId === undefined
+                  ? {}
+                  : { replacementProviderSessionId: request.replacementProviderSessionId }),
                 providerThreadId: request.providerThreadId,
                 providerTurnId: request.providerTurnId,
                 ...(request.subagent === undefined
@@ -333,6 +351,7 @@ export const layerExecutor: Layer.Layer<
                 Effect.catchIf(
                   (cause) =>
                     request.subagent === undefined &&
+                    request.replacementProviderSessionId === undefined &&
                     isNonRetryableProviderTurnControlFailure(
                       request.type,
                       Cause.pretty(Cause.fail(cause)),
@@ -439,6 +458,15 @@ export const layerExecutor: Layer.Layer<
                     // orchestrator checks its Stop marker instead of treating this as a new send.
                     yield* threads
                       .dispatch({
+                        purposeSource: {
+                          version: 1,
+                          scope: executionPurposeOf(run).scope,
+                          provenance: {
+                            type: "source_run",
+                            threadId: effect.threadId,
+                            runId: run.id,
+                          },
+                        },
                         type: "message.dispatch",
                         commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
                         threadId: effect.threadId,
@@ -513,6 +541,9 @@ export const layerExecutor: Layer.Layer<
                 providerThreadId: request.providerThreadId,
                 providerTurnId: request.providerTurnId,
                 interruptedAttemptId: request.interruptedAttemptId,
+                ...(request.interruption === undefined
+                  ? {}
+                  : { interruption: request.interruption }),
                 ...(transition?.type === "replace"
                   ? { replacementProviderSessionId: transition.replacementProviderSessionId }
                   : {}),
@@ -536,17 +567,33 @@ export const layerExecutor: Layer.Layer<
                 if (Result.isFailure(released)) {
                   if (handoff === undefined) return yield* released.failure;
                   const run = yield* projectionStore.getRun(threadId, request.runId);
-                  return yield* failUnreleasedHandoff(threadId, run, released.failure, handoff);
+                  yield* failUnreleasedHandoff(threadId, run, released.failure, handoff);
+                  return false;
                 }
               }
-              // Failed interruption or detach must not report the old process stopped.
-              yield* startRun(effect, request.runId, willRetry, options?.launchSlot);
+              return true;
             }).pipe(
+              Effect.tapError((cause) =>
+                willRetry
+                  ? Effect.void
+                  : providerTurnStart.settleUnstartedRun({
+                      threadId,
+                      runId: request.runId,
+                      cause,
+                      reason: { type: "stop-unconfirmed" },
+                    }),
+              ),
+              Effect.flatMap((released) =>
+                // Failed interruption or detach must not report the old process stopped.
+                released
+                  ? startRun(effect, request.runId, willRetry, options?.launchSlot)
+                  : Effect.void,
+              ),
               Effect.mapError(
                 (cause) =>
                   new OrchestrationEffectExecutionError({
                     effectId: effect.id,
-                    effectType: effect.request.type,
+                    effectType: request.type,
                     cause,
                   }),
               ),
@@ -771,6 +818,7 @@ export const layerExecutor: Layer.Layer<
                 threadId: effect.threadId,
                 commandId: effect.commandId,
                 reason: effect.request.reason,
+                forkRetirementStop: effect.request.forkRetirementStop,
               })
               .pipe(
                 Effect.mapError(
@@ -862,6 +910,12 @@ export interface OrchestrationEffectWorkerOptions {
   readonly maxAttempts?: number;
 }
 
+/** Fork: attempts before an effect fails; replay tests lower it to reach the last-attempt path. */
+export class EffectWorkerMaxAttempts extends Context.Reference<number>(
+  "t3/orchestration-v2/EffectWorker/EffectWorkerMaxAttempts",
+  { defaultValue: () => 5 },
+) {}
+
 export const layerWithOptions = (
   options: OrchestrationEffectWorkerOptions = {},
 ): Layer.Layer<
@@ -875,7 +929,7 @@ export const layerWithOptions = (
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       const executor = yield* OrchestrationEffectExecutorV2;
       const workerId = options.workerId ?? `orchestration-v2:${process.pid}`;
-      const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
+      const maxAttempts = Math.max(1, options.maxAttempts ?? (yield* EffectWorkerMaxAttempts));
       const wasCancelled = (effectId: string) =>
         outbox.get(effectId).pipe(
           Effect.map(
@@ -1008,7 +1062,13 @@ export const layerWithOptions = (
               return true;
             }
             return false;
-          }).pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
+          }).pipe(
+            Effect.onError((cause) =>
+              requeueClaim(effect, cause).pipe(
+                Effect.ensuring(outbox.clearCancellation(effect.id)),
+              ),
+            ),
+          );
           if (cancelledBeforeExecution) return true;
 
           const slot =

@@ -194,6 +194,15 @@ describe("projectedSubagentsToRuntime workflow expansion", () => {
   );
 });
 
+describe("projectedSubagentsToRuntime results", () => {
+  it("shows a task's latest follow-up result over its first one", () => {
+    const [task] = projectedSubagentsToRuntime([
+      subagent({ status: "completed", result: "READY", followUpResult: "NOTED" }),
+    ]);
+    expect(task?.result).toBe("NOTED");
+  });
+});
+
 describe("deriveWorkflowGroups over a dynamic workflow", () => {
   it("groups members under their phases and counts the run", () => {
     const groups = groupsOf([

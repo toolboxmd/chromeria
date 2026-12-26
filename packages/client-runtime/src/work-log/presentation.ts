@@ -2,6 +2,8 @@ import type { AssetImageDimensions, AssetResource } from "@t3tools/contracts/ass
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isOrchestrationV2WorkActive,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2RunAttempt,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -44,6 +46,54 @@ import { t3ToolSentence } from "./t3ToolSentences.ts";
 import type { M } from "gt-i18n";
 
 export type WorkLogToolLifecycleStatus = RuntimeItemStatus | "stopped" | "idle";
+
+export function createTurnItemAttemptResolver(
+  attempts: ReadonlyArray<OrchestrationV2RunAttempt> = [],
+  nodes: ReadonlyArray<OrchestrationV2ExecutionNode> = [],
+) {
+  type NodeId = OrchestrationV2ExecutionNode["id"];
+  const index = () => {
+    const byRoot = new Map<NodeId, OrchestrationV2RunAttempt>();
+    const soleTerminal = new Map<
+      OrchestrationV2RunAttempt["runId"],
+      OrchestrationV2RunAttempt | undefined
+    >();
+    for (const attempt of attempts) {
+      byRoot.set(attempt.rootNodeId, attempt);
+      soleTerminal.set(
+        attempt.runId,
+        !soleTerminal.has(attempt.runId) &&
+          ["completed", "failed", "interrupted", "cancelled"].includes(attempt.status)
+          ? attempt
+          : undefined,
+      );
+    }
+    const byId = new Map<NodeId, OrchestrationV2ExecutionNode>();
+    for (const node of nodes) byId.set(node.id, node);
+    return { byRoot, byId, soleTerminal };
+  };
+  let lookup: ReturnType<typeof index> | undefined;
+  return (item: OrchestrationV2TurnItem): OrchestrationV2RunAttempt | undefined => {
+    if (attempts.length === 0 || item.nodeId === null || item.runId === null) return undefined;
+    const { byRoot, byId, soleTerminal } = (lookup ??= index());
+    let nodeId: NodeId | null = item.nodeId;
+    let visited: Set<NodeId> | undefined;
+    while (nodeId !== null && !visited?.has(nodeId)) {
+      const direct = byRoot.get(nodeId);
+      if (direct?.runId === item.runId) return direct;
+      const node = byId.get(nodeId);
+      // Compaction can remove the item's leaf, never an ancestor or an ambiguous attempt.
+      if (node === undefined)
+        return nodeId === item.nodeId ? soleTerminal.get(item.runId) : undefined;
+      const root = byRoot.get(node.rootNodeId);
+      if (root?.runId === item.runId) return root;
+      if (node.parentNodeId === null) return undefined;
+      (visited ??= new Set()).add(nodeId);
+      nodeId = node.parentNodeId;
+    }
+    return undefined;
+  };
+}
 
 export function toolItemForDisplay(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
@@ -977,9 +1027,11 @@ function summaryActionPriority(action: ToolGroupAction | T3McpToolSummaryAction)
     case "thread-update":
     case "queue-edit":
     case "queue-cancel":
+    case "queue-resume":
     case "queue-reorder":
     case "queue-steer":
     case "question-respond":
+    case "question-dismiss":
     case "worktree-handoff":
     case "project-create":
     case "project-update":

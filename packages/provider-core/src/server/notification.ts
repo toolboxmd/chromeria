@@ -221,7 +221,7 @@ function delegatedCompletionNotification(
     const title = reportLabel(task?.title?.trim() || task?.prompt);
     const named = title === undefined ? {} : { title };
     if (task?.childThreadId != null) return [{ threadId: task.childThreadId, ...named }];
-    if (task?.remoteChild === undefined) return [];
+    if (task?.remoteChild?.threadId === undefined) return [];
     const { environmentId, threadId } = task.remoteChild;
     return [{ environmentId, threadId, ...named }];
   });
