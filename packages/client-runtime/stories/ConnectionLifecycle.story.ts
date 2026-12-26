@@ -587,9 +587,10 @@ describe("Spec: Connection Lifecycle, Routing, Wakeups, and Registry", () => {
         Story.advance("10 seconds"),
         Story.Relay.refreshDiscovery(),
 
+        // Fork: the saved server stays bearer; the account's managed relay is learned as its last route.
         Connection.expectEntry(manualNoAdopt, {
           targetTag: "BearerConnectionTarget",
-          alternateRouteCount: 0,
+          alternateRouteCount: 1,
         }),
         Connection.expectEntry(relayWatch, { unsupported: true }),
 
