@@ -223,6 +223,7 @@ const makeService = (input: {
         ),
       ),
       generateReviewGuide: input.generate,
+      generateCaptchaAnswer: () => Effect.die("unused"),
     });
     const baseLayer = PullRequestReviewGuideService.layer.pipe(
       Layer.provide(
