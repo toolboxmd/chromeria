@@ -11,6 +11,11 @@ import {
 } from "@t3tools/client-runtime/worktree-setup";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import {
+  isPromachosNoticeEqual,
+  type PromachosNotice,
+} from "@t3tools/client-runtime/promachos/items";
+import { keepWarmPingRunIds, keepWarmPingsLabel } from "@t3tools/client-runtime/thread-idle-mode";
+import {
   isLiveSubagentTurnItem,
   countLiveSubagentTurnItems,
   createSubagentWakeMatcher,
@@ -19,6 +24,7 @@ import {
 import * as Equal from "effect/Equal";
 import { shallow } from "zustand/vanilla/shallow";
 import { claudeResumeCompactionAge } from "@t3tools/shared/claudeCompaction";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import {
   IDLE_COMPACTING_LABELS,
   IDLE_COMPACTION_TITLES,
@@ -640,6 +646,8 @@ type MessagesTimelineRowContent =
       createdAt: string | null;
       /** Replaces "Thinking" while the run has done nothing since launching children that still run. */
       label?: string;
+      /** Structured Promachos inline notice metadata (tone + optional child thread target). */
+      promachosNotice?: PromachosNotice;
       groupId?: string;
       expanded?: boolean;
     }
@@ -710,7 +718,6 @@ type MessagesTimelineRowContent =
       showAssistantMeta: boolean;
       /** The footer moved to an assistant-meta row below this run's trailing rows. */
       assistantMetaBelow?: boolean;
-      suppressEmptyResponse?: boolean;
       showAssistantCopyButton: boolean;
       assistantCopyStreaming: boolean;
       revertTurnCount?: number | undefined;
@@ -764,6 +771,13 @@ type MessagesTimelineRowContent =
       id: string;
       createdAt: string;
       widgetId: string;
+    }
+  | {
+      /** Consecutive keep-warm pings, folded with their replies into one gray line. */
+      kind: "keep-warm";
+      id: string;
+      createdAt: string;
+      label: string;
     }
   | {
       kind: "mcp-app";
@@ -1162,34 +1176,6 @@ function isBlankSettledReply(message: ChatMessage): boolean {
     (message.attachments?.length ?? 0) === 0 &&
     !/\S/.test(message.text)
   );
-}
-
-/** A settled empty reply says nothing once its run has a real one. */
-function withoutSupersededBlankReplies(
-  timelineEntries: ReadonlyArray<TimelineEntry>,
-): ReadonlyArray<TimelineEntry> {
-  const isBlank = (entry: TimelineEntry) =>
-    entry.kind === "message" && isBlankSettledReply(entry.message);
-  if (!timelineEntries.some(isBlank)) return timelineEntries;
-  const answeredRunIds = new Set<RunId>();
-  for (const entry of timelineEntries) {
-    if (
-      entry.kind === "message" &&
-      entry.message.role === "assistant" &&
-      entry.message.runId != null &&
-      !isBlank(entry)
-    ) {
-      answeredRunIds.add(entry.message.runId);
-    }
-  }
-  const kept = timelineEntries.filter(
-    (entry) =>
-      entry.kind !== "message" ||
-      entry.message.runId == null ||
-      !answeredRunIds.has(entry.message.runId) ||
-      !isBlank(entry),
-  );
-  return kept.length === timelineEntries.length ? timelineEntries : kept;
 }
 
 function timelineEntryToTurnFoldReplyEntry(entry: TimelineEntry): TurnFoldReplyEntry | null {
@@ -1826,7 +1812,12 @@ export function liveAnswerPreview(entries: ReadonlyArray<TimelineEntry>): string
     const entry = entries[index]!;
     const text =
       entry.kind === "message" && entry.message.role === "assistant"
-        ? entry.message.text
+        ? (() => {
+            const presented = presentAssistantReply(entry.message.text, {
+              streaming: entry.message.streaming,
+            });
+            return presented.kind === "text" ? presented.text : "";
+          })()
         : entry.kind === "work" && entry.entry.itemType === "reasoning"
           ? (entry.entry.detail ?? "")
           : "";
@@ -1872,7 +1863,7 @@ function timelineRowEntries(
   >,
 ) {
   const visibility = input.toolCallVisibility ?? "showAll";
-  const entries = withoutSupersededBlankReplies(input.timelineEntries);
+  const entries = input.timelineEntries;
   let shown = entries;
   if (visibility === "zen") {
     const answering = input.isWorking && input.latestRun?.turnEnded !== true;
@@ -1950,7 +1941,48 @@ function deriveTimelineTurnFolds(
   });
 }
 
+/** Keep-warm pings fold into one line per run of consecutive pings, placed where the first was. */
 export function deriveMessagesTimelineRows(
+  input: Parameters<typeof deriveConversationRows>[0],
+  resolve: MessageResolver = mSource,
+): MessagesTimelineRow[] {
+  const pingRunIds = keepWarmPingRunIds(
+    input.timelineEntries.flatMap((entry) => (entry.kind === "message" ? [entry.message] : [])),
+  );
+  if (pingRunIds.size === 0) return deriveConversationRows(input, resolve);
+  const groups: Array<{ id: string; createdAt: string; count: number }> = [];
+  const kept: TimelineEntry[] = [];
+  let open: (typeof groups)[number] | null = null;
+  for (const entry of input.timelineEntries) {
+    const runId = entry.kind === "message" ? entry.message.runId : timelineEntryRunId(entry);
+    if (runId == null || !pingRunIds.has(runId)) {
+      open = null;
+      kept.push(entry);
+      continue;
+    }
+    if (entry.kind !== "message" || entry.message.role !== "user") continue;
+    if (open === null) {
+      open = { id: `keep-warm:${entry.id}`, createdAt: entry.createdAt, count: 0 };
+      groups.push(open);
+    }
+    open.count += 1;
+  }
+  const rows = deriveConversationRows({ ...input, timelineEntries: kept }, resolve);
+  for (const group of groups.toReversed()) {
+    const index = rows.findIndex(
+      (row) => row.createdAt !== null && row.createdAt > group.createdAt,
+    );
+    rows.splice(index === -1 ? rows.length : index, 0, {
+      kind: "keep-warm",
+      id: group.id,
+      createdAt: group.createdAt,
+      label: keepWarmPingsLabel(group.count, resolve),
+    });
+  }
+  return rows;
+}
+
+function deriveConversationRows(
   input: {
     locale?: string;
     timelineEntries: ReadonlyArray<TimelineEntry>;
@@ -1994,12 +2026,6 @@ export function deriveMessagesTimelineRows(
     };
   }
   const timelineEntries = timelineRowEntries(input);
-  const embeddedResultRunIds = new Set<RunId>();
-  for (const entry of timelineEntries) {
-    if ((entry.kind === "html-render" || entry.kind === "mcp-app") && entry.runId !== null) {
-      embeddedResultRunIds.add(entry.runId);
-    }
-  }
   const isPendingApproval = (entry: WorkLogEntry) => {
     const item = entry.projectedItem?.item;
     return (
@@ -2864,10 +2890,6 @@ export function deriveMessagesTimelineRows(
         ? {}
         : { projectedItem: timelineEntry.projectedItem }),
       showAssistantMeta,
-      suppressEmptyResponse:
-        timelineEntry.message.role === "assistant" &&
-        timelineEntry.message.runId != null &&
-        embeddedResultRunIds.has(timelineEntry.message.runId),
       showAssistantCopyButton: showAssistantMeta,
       assistantCopyStreaming: timelineEntry.message.streaming || assistantResponseStillInProgress,
       revertTurnCount:
@@ -3375,7 +3397,8 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.createdAt === bt.createdAt &&
         a.groupId === bt.groupId &&
         a.expanded === bt.expanded &&
-        a.label === bt.label
+        a.label === bt.label &&
+        isPromachosNoticeEqual(a.promachosNotice, bt.promachosNotice)
       );
     }
     case "worktree-setup": {
@@ -3443,6 +3466,9 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       const bh = b as typeof a;
       return a.createdAt === bh.createdAt && htmlRenderReferencesEqual(a.htmlRender, bh.htmlRender);
     }
+
+    case "keep-warm":
+      return a.label === (b as typeof a).label;
 
     case "sent-message": {
       const bs = b as typeof a;
@@ -3516,7 +3542,6 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.projectedItem === bm.projectedItem &&
         a.showAssistantMeta === bm.showAssistantMeta &&
         a.assistantMetaBelow === bm.assistantMetaBelow &&
-        a.suppressEmptyResponse === bm.suppressEmptyResponse &&
         a.showAssistantCopyButton === bm.showAssistantCopyButton &&
         a.assistantCopyStreaming === bm.assistantCopyStreaming &&
         a.revertTurnCount === bm.revertTurnCount &&

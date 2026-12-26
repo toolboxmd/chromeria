@@ -53,7 +53,9 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import { cn } from "../../lib/utils";
 import { normalizeProviderAccentColor } from "../../providerInstances";
 import { useManagedPolicy } from "../../state/managedPolicy";
+import { ChromeriaFeatureMark } from "../ChromeriaFeatureMark";
 import { ManagedControl, ManagedNotice } from "../ManagedPolicy";
+import { WightLimitSetting } from "./WightLimitSetting";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -647,15 +649,13 @@ export function ProviderInstanceDetail({
             <SettingsRow
               title={gt`Not supported`}
               description={
-                (instance.driver === "grok" ? provider?.unavailableReason : undefined) ?? (
-                  <T>
-                    This provider uses{" "}
-                    <code className="text-foreground">
-                      <Var>{String(instance.driver)}</Var>
-                    </code>
-                    , which this version of T3 Code doesn't include. Its settings are kept.
-                  </T>
-                )
+                <T>
+                  This provider uses{" "}
+                  <code className="text-foreground">
+                    <Var>{String(instance.driver)}</Var>
+                  </code>
+                  , which this version of T3 Code doesn't include. Its settings are kept.
+                </T>
               }
             />
           ))}
@@ -687,6 +687,15 @@ export function ProviderInstanceDetail({
             />
           </div>
         </div>
+      </SettingsSection>
+
+      <SettingsSection title={gt`Wight mode`} titleAction={<ChromeriaFeatureMark />}>
+        <WightLimitSetting
+          value={instance.wightLimitPercent}
+          provider={provider}
+          disabled={readOnly}
+          onChange={(wightLimitPercent) => void onUpdate({ ...instance, wightLimitPercent })}
+        />
       </SettingsSection>
 
       <SettingsSection title={gt`Appearance`}>
