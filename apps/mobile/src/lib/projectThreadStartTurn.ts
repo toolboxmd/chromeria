@@ -1,6 +1,7 @@
 import { CommandId, MessageId, ThreadId, type ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
+import type { PurposeIntent } from "@t3tools/contracts/executionPurpose";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -29,12 +30,16 @@ export interface ProjectThreadStartTurnSpec {
   readonly modelSelection: ModelSelection;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
+  readonly purposeIntent?: PurposeIntent | undefined;
   readonly workspaceMode: "local" | "worktree";
   readonly branch: string | null;
   readonly worktreePath: string | null;
   readonly startFromOrigin: boolean;
   /** Tracked repositories a new worktree takes, by path; absent leaves the choice to the server. */
   readonly worktreeRepositories?: ReadonlyArray<string>;
+  /** Fork: start the thread bare (toolboxmd/chromeria#319). */
+  readonly bare?: boolean;
+  readonly prismRole?: "promachos";
   /** The group the new thread starts in. */
   readonly group?: ThreadGroup;
 }
@@ -60,9 +65,12 @@ export function buildProjectThreadStartTurnInput(
       attachments: spec.uploadedAttachments,
     },
     modelSelection: spec.modelSelection,
+    ...(spec.bare ? { bare: {} } : {}),
+    ...(spec.prismRole ? { prismRole: spec.prismRole } : {}),
     titleSeed: title,
     runtimeMode: spec.runtimeMode,
     interactionMode: spec.interactionMode,
+    ...(spec.purposeIntent === undefined ? {} : { purposeIntent: spec.purposeIntent }),
     bootstrap: {
       createThread: {
         projectId: spec.projectId,
