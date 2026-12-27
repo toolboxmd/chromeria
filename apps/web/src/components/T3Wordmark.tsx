@@ -1,11 +1,11 @@
 import type { SVGProps } from "react";
 
-import { T3_WORDMARK_PATH } from "./t3WordmarkPath";
-
+// Chromeria (toolboxmd fork): the product mark is the Chromeria obelisk icon,
+// served from apps/web/public. Callers size it by height like the T3 glyph.
 export function T3Wordmark(props: SVGProps<SVGSVGElement>) {
   return (
-    <svg {...props} viewBox="15.5309 37 94.3941 56.96" xmlns="http://www.w3.org/2000/svg">
-      <path d={T3_WORDMARK_PATH} fill="currentColor" />
+    <svg {...props} viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+      <image href="/chromeria-mark.png" width="64" height="64" />
     </svg>
   );
 }
