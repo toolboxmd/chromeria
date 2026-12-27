@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { EnvironmentId, NodeId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, MessageId, NodeId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import * as DateTime from "effect/DateTime";
@@ -178,6 +178,28 @@ describe("Spec: Thread Lifecycle (Settle and Archive)", () => {
         assert.isNull(shell.activityRunStatus);
         assert.isNull(shell.activityRunStartedAt);
       }),
+    );
+  });
+
+  it.effect("a keep-warm ping is never the last result and does not hide it", () => {
+    const t1 = Thread.ref("keep-warm-keeps-result");
+    const ping = (n: number) => [
+      Story.when(
+        Thread.send(t1, `ping ${n}`, { messageId: MessageId.make(`keep-warm:thread:${n}`) }),
+      ),
+      Story.turnStarts(t1, new RegExp(`ping ${n}`)),
+      Story.advance("1 minute"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.projection(t1, (p) => {
+        assert.deepEqual(threadShellFromProjection(p).lastResultAt, p.runs[0]?.completedAt);
+      }),
+    ];
+    return Story.make({ name: "lifecycle-keep-warm-keeps-result" })(
+      Story.runningTurn(t1, "report"),
+      Story.emit(Provider.assistantMessage(t1, "The disk is almost full.")),
+      Story.emit(Provider.turnCompleted(t1)),
+      ...ping(1),
+      ...ping(2),
     );
   });
 
