@@ -48,7 +48,6 @@ import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { backgroundWorkNotification } from "@t3tools/provider-core/server/notification";
@@ -86,10 +85,12 @@ import {
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
-import { isCursorSdkError } from "./sdk.ts";
+import { isCursorSdkError, loadCursorSdk } from "./sdk.ts";
+import { bareReceipt, namesT3Mcp } from "@t3tools/provider-core/server/bareLaunch";
+import { CursorProviderCapabilities } from "./capabilities.ts";
+
 export { cursorSdkModelSelection } from "./sdkModel.ts";
 
-import { CursorProviderCapabilities } from "./capabilities.ts";
 export { CursorProviderCapabilities };
 
 const CURSOR_DRIVER_KIND = CursorAgentSdk.CURSOR_PROVIDER;
@@ -264,6 +265,20 @@ export function makeCursorAgentOptions(input: {
 }): CursorAgentSdk.CursorAgentSdkOpenInput["options"] {
   const policy = cursorRuntimeAgentPolicy(input.runtimePolicy, input.platform);
   return {
+    ...(input.runtimePolicy.bare === undefined
+      ? {}
+      : {
+          tools: [
+            "shell",
+            "read",
+            "edit",
+            "grep",
+            "glob",
+            "ls",
+            "delete",
+            ...(namesT3Mcp(input.runtimePolicy.bare) ? ["mcp" as const] : []),
+          ],
+        }),
     model: cursorSdkModelSelection(input.modelSelection, input.models, input.sdkModels),
     name: `T3 Code ${input.threadId}`,
     mode: input.runtimePolicy.interactionMode === "plan" ? "plan" : "agent",
@@ -274,9 +289,13 @@ export function makeCursorAgentOptions(input: {
         ? {}
         : { dirs: [...input.runtimePolicy.workspace.extraRoots] }),
       autoReview: policy.autoReview,
-      settingSources: cursorLoadsProjectConfig(input.runtimePolicy, input.platform)
-        ? [...CURSOR_AGENT_SETTING_SOURCES]
-        : CURSOR_AGENT_SETTING_SOURCES.filter((source) => source !== "project"),
+      ...(input.runtimePolicy.bare === undefined
+        ? {
+            settingSources: cursorLoadsProjectConfig(input.runtimePolicy, input.platform)
+              ? [...CURSOR_AGENT_SETTING_SOURCES]
+              : CURSOR_AGENT_SETTING_SOURCES.filter((source) => source !== "project"),
+          }
+        : {}),
       sandboxOptions: {
         enabled: policy.sandboxEnabled,
       },
@@ -1127,6 +1146,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
   return ProviderAdapter.ProviderAdapter.of({
     instanceId: adapterOptions.instanceId,
     driver: CursorAgentSdk.CURSOR_PROVIDER,
+    bareSupport: Effect.succeed({ supported: true }),
     getCapabilities: Effect.fn("CursorAdapter.getCapabilities")(function () {
       return Effect.succeed(CursorProviderCapabilities);
     }),
@@ -3075,7 +3095,10 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
         const resolveCursorSkillText = Effect.fn("CursorAdapter.resolveCursorSkillText")(function* (
           rawText: string,
           cwd: string | undefined,
+          bare: boolean,
         ) {
+          // A bare session carries no local skills.
+          if (bare) return rawText;
           if (!hasCursorSkillMention(rawText) && cursorSlashSkillNames(rawText).size === 0)
             return rawText;
           const skillsByName = yield* Cache.get(cursorSkills, cwd);
@@ -3114,12 +3137,13 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
               text: yield* resolveCursorSkillText(
                 rawText,
                 turnInput.runtimePolicy.cwd ?? undefined,
+                turnInput.runtimePolicy.bare !== undefined,
               ),
               attachments: turnInput.message.attachments,
               resolveAttachmentPath: host.resolveAttachmentPath,
               resolveExtractedTextPath: host.resolveExtractedTextPath,
             }),
-            hasT3Mcp: mcpServers !== undefined,
+            hasT3Mcp: turnInput.runtimePolicy.bare === undefined && mcpServers !== undefined,
             hasDeviceTools,
             hasBrowserTools,
             orchestrationDelivered: delivered.orchestration,
@@ -3177,7 +3201,8 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             runtimePolicy: turnInput.runtimePolicy,
           });
           // Resend only on a new/compacted/rewound conversation or when the instructions change.
-          const sendRuntimeInstructions = delivered.runtime !== runtimeInstructions;
+          const sendRuntimeInstructions =
+            turnInput.runtimePolicy.bare === undefined && delivered.runtime !== runtimeInstructions;
           const text = sendRuntimeInstructions
             ? userText.length === 0
               ? runtimeInstructions
@@ -3263,9 +3288,12 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             let starting = true;
             // The message depends on which servers run, so a retry without blocked servers rebuilds it.
             const sendWithout = Effect.fnUntraced(function* (blocked: ReadonlySet<string>) {
-              const mcpServers = blocked.has(T3_MCP_SERVER)
-                ? undefined
-                : cursorMcpServers(mcpSession);
+              // Fork: a bare thread gets T3 MCP only when its tool list names it.
+              const bare = turnInput.runtimePolicy.bare;
+              const mcpServers =
+                blocked.has(T3_MCP_SERVER) || (bare !== undefined && !namesT3Mcp(bare))
+                  ? undefined
+                  : cursorMcpServers(mcpSession);
               const hasDeviceTools =
                 mcpServers !== undefined && mcpSession?.capabilities?.has("device") === true;
               const hasBrowserTools =
@@ -3596,6 +3624,33 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
         yield* Effect.addFinalizer(() => closeSession());
 
         const runtime: ProviderAdapter.ProviderAdapterSessionRuntime = {
+          ...(input.runtimePolicy.bare === undefined
+            ? {}
+            : {
+                getBareReceipt: (thread: OrchestrationV2ProviderThread) =>
+                  Effect.succeed(
+                    bareReceipt({
+                      driver: CursorAgentSdk.CURSOR_PROVIDER,
+                      bare: input.runtimePolicy.bare!,
+                      mode: input.runtimePolicy.runtimeMode,
+                      effective: `Cursor sandbox ${cursorRuntimeAgentPolicy(input.runtimePolicy, platform).sandboxEnabled ? "enabled" : "disabled"}, auto-review ${cursorRuntimeAgentPolicy(input.runtimePolicy, platform).autoReview}`,
+                      controls: [
+                        "positive tools on create/resume",
+                        "settingSources omitted",
+                        "no Chromeria suffix",
+                      ],
+                      retained: [
+                        "native harness prompt; replacement access is account-gated and unknown",
+                        "native user_info",
+                        "sandbox policy files",
+                      ],
+                      root: loadCursorSdk().getDefaultSdkStateRoot(
+                        input.runtimePolicy.cwd ?? host.paths.cwd,
+                      ),
+                      sessionId: thread.nativeThreadRef?.nativeId ?? null,
+                    }),
+                  ),
+              }),
           instanceId: adapterOptions.instanceId,
           driver: CursorAgentSdk.CURSOR_PROVIDER,
           providerSessionId: input.providerSessionId,
@@ -3746,6 +3801,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                 text: yield* resolveCursorSkillText(
                   turnInput.message.text,
                   context.input.runtimePolicy.cwd ?? undefined,
+                  context.input.runtimePolicy.bare !== undefined,
                 ),
                 attachments: turnInput.message.attachments,
                 resolveAttachmentPath: host.resolveAttachmentPath,
