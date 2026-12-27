@@ -1,4 +1,4 @@
-import { lazy, Suspense, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 
 import {
   dispatchCommandPalette,
@@ -8,16 +8,15 @@ import {
   useCommandPaletteStore,
 } from "../commandPaletteStore";
 import { ComposerHandleContext } from "../composerHandleContext";
+import { preloadChunk, trackRequiredChunkLoad } from "../lib/chunkReloadGuard";
 import type { ChatComposerHandle } from "./chat/ChatComposer";
 import { ThreadContextDragGhost } from "./chat/ThreadContextDragGhost";
 import type { CommandPaletteReturnContext } from "./CommandPalette.logic";
 import { CommandDialog } from "./ui/command";
 
-const LazyCommandPaletteDialog = lazy(() =>
-  import("./CommandPalette").then((module) => ({
-    default: module.CommandPaletteDialog,
-  })),
-);
+const loadCommandPaletteDialog = () =>
+  import("./CommandPalette").then((module) => ({ default: module.CommandPaletteDialog }));
+const LazyCommandPaletteDialog = lazy(() => trackRequiredChunkLoad(loadCommandPaletteDialog));
 
 export function CommandPalette({ children }: { children: ReactNode }) {
   useCommandPaletteMount();
@@ -31,6 +30,16 @@ export function CommandPalette({ children }: { children: ReactNode }) {
     dispatchCommandPalette({ _tag: "OpenChildSearch", mode, context });
   const composerHandleRef = useRef<ChatComposerHandle | null>(null);
   const submenuEscapeRef = useRef<(() => boolean) | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fork: warm the palette chunk once the main thread is idle so first Cmd+K does not drop keystrokes while loading.
+  useEffect(() => {
+    if (typeof window.requestIdleCallback === "function") {
+      const id = window.requestIdleCallback(() => preloadChunk(loadCommandPaletteDialog));
+      return () => window.cancelIdleCallback(id);
+    }
+    const timer = window.setTimeout(() => preloadChunk(loadCommandPaletteDialog), 2_000);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   return (
     <ComposerHandleContext value={composerHandleRef}>
