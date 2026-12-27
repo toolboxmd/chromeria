@@ -37,6 +37,10 @@ export interface SidebarThreadHeaderProps {
   searchResultKeys: ReadonlyArray<string>;
   searchHighlight: SearchHighlight;
   onClearSearch: () => void;
+  /** Fork: the Promachos list names its button "New conversation" and draws a plus. */
+  newThread?: { readonly label: string; readonly icon: ReactNode } | undefined;
+  /** Fork: both sidebars stay mounted, so the Promachos list names its results by its own ids. */
+  searchResultIdPrefix?: string | undefined;
 }
 
 export function SidebarThreadHeader({
@@ -56,11 +60,15 @@ export function SidebarThreadHeader({
   searchResultKeys,
   searchHighlight,
   onClearSearch,
+  newThread,
+  searchResultIdPrefix = "sidebar-thread-search-result",
 }: SidebarThreadHeaderProps) {
   const gt = useGT();
-  const newThreadLabel = newThreadShortcutLabel
-    ? gt`New thread (${{ shortcut: newThreadShortcutLabel }})`
-    : gt`New thread`;
+  const newThreadLabel =
+    newThread?.label ??
+    (newThreadShortcutLabel
+      ? gt`New thread (${{ shortcut: newThreadShortcutLabel }})`
+      : gt`New thread`);
 
   return (
     <div className="isolate flex items-center gap-1">
@@ -75,6 +83,7 @@ export function SidebarThreadHeader({
           isSearching={isSearching}
           resultKeys={searchResultKeys}
           highlight={searchHighlight}
+          resultIdPrefix={searchResultIdPrefix}
         />
         {isSearching ? (
           <Button
@@ -95,7 +104,7 @@ export function SidebarThreadHeader({
       <div className="flex shrink-0 items-center">
         {hasProjects ? projectScope : null}
         <SidebarHeaderIconButton
-          label={gt`New thread`}
+          label={newThread?.label ?? gt`New thread`}
           tooltip={
             showNewThreadInProjectHint ? (
               <span className="flex flex-col gap-0.5">
@@ -113,7 +122,7 @@ export function SidebarThreadHeader({
           disabled={newThreadDisabled}
           onClick={onNewThread}
         >
-          <SquarePenIcon />
+          {newThread?.icon ?? <SquarePenIcon />}
         </SidebarHeaderIconButton>
       </div>
     </div>
@@ -133,6 +142,7 @@ function SidebarSearchInput({
   isSearching: boolean;
   resultKeys: ReadonlyArray<string>;
   highlight: SearchHighlight;
+  resultIdPrefix: string;
 }) {
   const gt = useGT();
   const activeIndex = useStore(props.highlight, ({ key }) =>
@@ -154,9 +164,11 @@ function SidebarSearchInput({
       role="combobox"
       aria-autocomplete="list"
       aria-expanded={resultsVisible}
-      aria-controls={resultsVisible ? "sidebar-thread-search-results" : undefined}
+      aria-controls={resultsVisible ? `${props.resultIdPrefix}s` : undefined}
       aria-activedescendant={
-        resultsVisible && activeIndex >= 0 ? searchResultElementId(activeIndex) : undefined
+        resultsVisible && activeIndex >= 0
+          ? searchResultElementId(activeIndex, props.resultIdPrefix)
+          : undefined
       }
       className="min-w-0 flex-1"
     />

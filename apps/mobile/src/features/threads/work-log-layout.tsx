@@ -1,8 +1,10 @@
 import { AppText as Text } from "../../components/ui/AppText";
 import { cn } from "../../lib/cn";
 import type { ComponentProps, ReactNode } from "react";
+import { use } from "react";
 import { Pressable, View } from "react-native";
 import { THREAD_WORK_ROW_MIN_HEIGHT, type deriveThreadWorkLogSizing } from "../../lib/layout";
+import { PromachosChatContext } from "../promachos/PromachosBubbles";
 
 export function WorkLogBlock({
   children,
@@ -14,7 +16,13 @@ export function WorkLogBlock({
   continues?: boolean | undefined;
 }) {
   return (
-    <View className={continues || layout === "group-header" ? "-mx-1 px-1" : "-mx-1 mb-1 px-1"}>
+    <View
+      className={
+        continues || layout === "group-header" || use(PromachosChatContext)
+          ? "-mx-1 px-1"
+          : "-mx-1 mb-1 px-1"
+      }
+    >
       {children}
     </View>
   );

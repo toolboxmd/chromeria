@@ -1,7 +1,8 @@
 diff --git a/android/src/main/java/com/reactnativekeyboardcontroller/listeners/KeyboardAnimationCallback.kt b/android/src/main/java/com/reactnativekeyboardcontroller/listeners/KeyboardAnimationCallback.kt
+index 6eb3817789f89c684d4b5e1830b21a9cc4b2ba03..315bcd3d281a61620901e31660ca7c016fa49841 100644
 --- a/android/src/main/java/com/reactnativekeyboardcontroller/listeners/KeyboardAnimationCallback.kt
 +++ b/android/src/main/java/com/reactnativekeyboardcontroller/listeners/KeyboardAnimationCallback.kt
-@@ -66,6 +66,7 @@
+@@ -66,6 +66,7 @@ class KeyboardAnimationCallback(
    // state variables
    private var persistentKeyboardHeight = getCurrentKeyboardHeight()
    private var prevKeyboardHeight = getCurrentKeyboardHeight()
@@ -9,7 +10,7 @@ diff --git a/android/src/main/java/com/reactnativekeyboardcontroller/listeners/K
    private var isKeyboardVisible = false
    private var isTransitioning = false
    private var duration = 0
-@@ -176,7 +177,10 @@
+@@ -176,7 +177,10 @@ class KeyboardAnimationCallback(
      // always verify insets, because sometimes default lifecycle methods may not be invoked
      // (when we press "Share" on Android 16, when Modal closes keyboard, when permission Alert presented etc.)
      val newHeight = getCurrentKeyboardHeight(insets)
@@ -39,7 +40,7 @@ index cdbd63359be9c04fbb0cb30b3cbd1e399bb72d9a..41a72bcc5ebde85237e6aa6bd8240712
  
    @objc func unmount() {
 diff --git a/ios/observers/movement/observer/KeyboardMovementObserver+Listeners.swift b/ios/observers/movement/observer/KeyboardMovementObserver+Listeners.swift
-index 545a5b20f6caac289afdfd11cd7596d57de14122..fbdc9840113ee8caaac685d6f14d7d9f3c725c75 100644
+index 545a5b20f6caac289afdfd11cd7596d57de14122..8a576d9d04973af754e2d9d327fe96df2c8536be 100644
 --- a/ios/observers/movement/observer/KeyboardMovementObserver+Listeners.swift
 +++ b/ios/observers/movement/observer/KeyboardMovementObserver+Listeners.swift
 @@ -8,11 +8,17 @@
@@ -131,7 +132,7 @@ index ae97d611a7f727ebbb0e17eabbb3294e1cc76a2f..2ea1d2ddd3fac6ad418d97c700ab885f
    @objc public init(
      handler: @escaping (NSString, NSNumber, NSNumber, NSNumber, NSNumber) -> Void,
 diff --git a/lib/commonjs/components/KeyboardChatScrollView/index.js b/lib/commonjs/components/KeyboardChatScrollView/index.js
-index 0b78ff38d8f0a2360632df3d9988c0c32bd56b99..9600d6c8ac857a3f56753f49b5a52e3eb830eaba 100644
+index 0b78ff38d8f0a2360632df3d9988c0c32bd56b99..94b2cfa573be33478750d25f569f776953c10696 100644
 --- a/lib/commonjs/components/KeyboardChatScrollView/index.js
 +++ b/lib/commonjs/components/KeyboardChatScrollView/index.js
 @@ -28,9 +28,12 @@ const KeyboardChatScrollView = /*#__PURE__*/(0, _react.forwardRef)(({
@@ -230,10 +231,22 @@ index 4d33b3fe426070cf312fc493ce902b2c24d853ea..6a787d3054ba09e90c54b615ab302df5
  //# sourceMappingURL=helpers.js.map
 \ No newline at end of file
 diff --git a/lib/commonjs/components/KeyboardChatScrollView/useChatKeyboard/index.ios.js b/lib/commonjs/components/KeyboardChatScrollView/useChatKeyboard/index.ios.js
-index 8ac59042f670460fa822b1a36d971e4c0d5abe2f..480b60f7b55d7a4945bf163e5378311638c437fc 100644
+index 8ac59042f670460fa822b1a36d971e4c0d5abe2f..2aef78f196c7b8e8a566ff4b726887f311eca1ff 100644
 --- a/lib/commonjs/components/KeyboardChatScrollView/useChatKeyboard/index.ios.js
 +++ b/lib/commonjs/components/KeyboardChatScrollView/useChatKeyboard/index.ios.js
-@@ -32,7 +32,9 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -4,8 +4,11 @@ Object.defineProperty(exports, "__esModule", {
+   value: true
+ });
+ exports.useChatKeyboard = useChatKeyboard;
++var _react = require("react");
++var _reactNative = require("react-native");
+ var _reactNativeReanimated = require("react-native-reanimated");
+ var _hooks = require("../../../hooks");
++var _findNodeHandle = require("../../../utils/findNodeHandle");
+ var _useScrollState = _interopRequireDefault(require("../../hooks/useScrollState"));
+ var _helpers = require("./helpers");
+ function _interopRequireDefault(e) { return e && e.__esModule ? e : { default: e }; }
+@@ -32,7 +35,9 @@ function useChatKeyboard(scrollViewRef, options) {
      freeze,
      offset,
      blankSpace,
@@ -244,7 +257,34 @@ index 8ac59042f670460fa822b1a36d971e4c0d5abe2f..480b60f7b55d7a4945bf163e53783116
    } = options;
    const padding = (0, _reactNativeReanimated.useSharedValue)(0);
    const currentHeight = (0, _reactNativeReanimated.useSharedValue)(0);
-@@ -67,6 +69,9 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -46,9 +51,25 @@ function useChatKeyboard(scrollViewRef, options) {
+     layout,
+     size,
+     offset: scroll,
+-    onLayout,
++    onLayout: onScrollLayout,
+     onContentSizeChange
+   } = (0, _useScrollState.default)(scrollViewRef, options.initialContentOffsetY);
++  const {
++    input: focusedInput
++  } = (0, _hooks.useReanimatedFocusedInput)();
++  const {
++    height: windowHeight
++  } = (0, _reactNative.useWindowDimensions)();
++  const scrollViewTarget = (0, _reactNativeReanimated.useSharedValue)(null);
++  const syncScrollViewTarget = (0, _react.useCallback)(() => {
++    // eslint-disable-next-line react-compiler/react-compiler
++    scrollViewTarget.value = (0, _findNodeHandle.findNodeHandle)(scrollViewRef.current);
++  }, [scrollViewRef, scrollViewTarget]);
++  const onLayout = (0, _react.useCallback)(e => {
++    syncScrollViewTarget();
++    onScrollLayout(e);
++  }, [onScrollLayout, syncScrollViewTarget]);
++  (0, _react.useEffect)(syncScrollViewTarget, [syncScrollViewTarget]);
+   (0, _hooks.useKeyboardHandler)({
+     onStart: e => {
+       "worklet";
+@@ -67,6 +88,9 @@ function useChatKeyboard(scrollViewRef, options) {
          prevAbsorption.value = padding.value;
        }
        const effective = (0, _helpers.getEffectiveHeight)(e.height, targetKeyboardHeight.value, offset);
@@ -254,7 +294,7 @@ index 8ac59042f670460fa822b1a36d971e4c0d5abe2f..480b60f7b55d7a4945bf163e53783116
        const atEnd = (0, _helpers.isScrollAtEnd)(scroll.value, layout.value.height, size.value.height, inverted);
  
        // Scale minimum padding absorption by how much of it is visible.
-@@ -75,7 +80,7 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -75,7 +99,7 @@ function useChatKeyboard(scrollViewRef, options) {
        const visiblePadding = visibleFraction * blankSpace.value;
        const minimumPaddingAbsorbed = Math.max(0, visiblePadding - extraContentPadding.value);
        const scrollEffective = (0, _helpers.getScrollEffective)(effective, minimumPaddingAbsorbed);
@@ -263,7 +303,28 @@ index 8ac59042f670460fa822b1a36d971e4c0d5abe2f..480b60f7b55d7a4945bf163e53783116
  
        // `onInteractive` owns the native scroll offset. When its final
        // keyboardWillHide event arrives, consume the marker so this
-@@ -95,8 +100,8 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -87,6 +111,20 @@ function useChatKeyboard(scrollViewRef, options) {
+         return;
+       }
+ 
++      // An input inside this list only needs to clear the keyboard. Lifting
++      // the whole end pushed a field near the top of a tall row under the header.
++      const input = focusedInput.value;
++      if (!inverted && e.height > 0 && input !== null && input.parentScrollViewTarget === scrollViewTarget.value) {
++        const visibleBottom = windowHeight - e.height - extraContentPadding.value;
++        const overlap = input.layout.absoluteY + input.layout.height - visibleBottom;
++        const maxScroll = Math.max(size.value.height - layout.value.height + actualTotalPadding, -adjustedStartInsetCompensation);
++        padding.value = effective;
++        // Nothing to unwind on close: the list keeps its position like `never`.
++        prevAbsorption.value = effective;
++        contentOffsetY.value = Math.min(scroll.value + Math.max(0, overlap), maxScroll);
++        return;
++      }
++
+       // persistent mode: when keyboard shrinks, clamp to valid range
+       if (keyboardLiftBehavior === "persistent" && effective < padding.value) {
+         padding.value = effective;
+@@ -95,8 +133,8 @@ function useChatKeyboard(scrollViewRef, options) {
            const maxScroll = Math.max(size.value.height - layout.value.height, 0);
            contentOffsetY.value = Math.max(-actualTotalPadding, Math.min(scroll.value, maxScroll));
          } else {
@@ -274,7 +335,7 @@ index 8ac59042f670460fa822b1a36d971e4c0d5abe2f..480b60f7b55d7a4945bf163e53783116
          }
          return;
        }
-@@ -110,8 +115,8 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -110,8 +148,8 @@ function useChatKeyboard(scrollViewRef, options) {
            const maxScroll = Math.max(size.value.height - layout.value.height, 0);
            contentOffsetY.value = Math.max(-actualTotalPadding, Math.min(scroll.value, maxScroll));
          } else {
@@ -285,7 +346,7 @@ index 8ac59042f670460fa822b1a36d971e4c0d5abe2f..480b60f7b55d7a4945bf163e53783116
          }
          return;
        }
-@@ -137,17 +142,25 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -137,17 +175,25 @@ function useChatKeyboard(scrollViewRef, options) {
          contentOffsetY.value = scroll.value;
          return;
        }
@@ -316,7 +377,7 @@ index 8ac59042f670460fa822b1a36d971e4c0d5abe2f..480b60f7b55d7a4945bf163e53783116
      },
      onEnd: e => {
        "worklet";
-@@ -156,9 +169,10 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -156,9 +202,10 @@ function useChatKeyboard(scrollViewRef, options) {
          return;
        }
        const effective = (0, _helpers.getEffectiveHeight)(e.height, targetKeyboardHeight.value, offset);
@@ -324,7 +385,7 @@ index 8ac59042f670460fa822b1a36d971e4c0d5abe2f..480b60f7b55d7a4945bf163e53783116
        padding.value = effective;
      }
 -  }, [inverted, keyboardLiftBehavior, offset, extraContentPadding]);
-+  }, [inverted, keyboardLiftBehavior, offset, extraContentPadding, adjustedInsetCompensation, adjustedStartInsetCompensation]);
++  }, [inverted, keyboardLiftBehavior, offset, extraContentPadding, adjustedInsetCompensation, adjustedStartInsetCompensation, windowHeight]);
    return {
      padding,
      currentHeight,
@@ -431,7 +492,7 @@ index f27c5a095129cf60831088a73ce94d44f3ba52cd..3c2f7569510d0a56fd937b6e91a6adc0
    const keepFocus = (options === null || options === void 0 ? void 0 : options.keepFocus) ?? false;
    const animated = (options === null || options === void 0 ? void 0 : options.animated) ?? true;
 diff --git a/lib/module/components/KeyboardChatScrollView/index.js b/lib/module/components/KeyboardChatScrollView/index.js
-index e0c83918d9569e2ff541e45d31460121c73ec225..724c62e2892f75f6bb53844b84c1ade1bf87c7ec 100644
+index e0c83918d9569e2ff541e45d31460121c73ec225..e11a0d98f3d9c149184a692f6e69d0d43ef9b27d 100644
 --- a/lib/module/components/KeyboardChatScrollView/index.js
 +++ b/lib/module/components/KeyboardChatScrollView/index.js
 @@ -1,9 +1,9 @@
@@ -542,10 +603,20 @@ index 295e2219b560519b8d033968b5105d1da3e77315..2f7b87e6c68956f757db94a8197c1c61
  //# sourceMappingURL=helpers.js.map
 \ No newline at end of file
 diff --git a/lib/module/components/KeyboardChatScrollView/useChatKeyboard/index.ios.js b/lib/module/components/KeyboardChatScrollView/useChatKeyboard/index.ios.js
-index 6a941e83d1c4a9c5cc57be4881ffe7121cd2b9a6..753893680fd20f207491f0c2dbca49da185e4373 100644
+index 6a941e83d1c4a9c5cc57be4881ffe7121cd2b9a6..e1989fd34896f0c465e36fa8b8a681144540eeb9 100644
 --- a/lib/module/components/KeyboardChatScrollView/useChatKeyboard/index.ios.js
 +++ b/lib/module/components/KeyboardChatScrollView/useChatKeyboard/index.ios.js
-@@ -25,7 +25,9 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -1,5 +1,8 @@
++import { useCallback, useEffect } from "react";
++import { useWindowDimensions } from "react-native";
+ import { useSharedValue } from "react-native-reanimated";
+-import { useKeyboardHandler } from "../../../hooks";
++import { useKeyboardHandler, useReanimatedFocusedInput } from "../../../hooks";
++import { findNodeHandle } from "../../../utils/findNodeHandle";
+ import useScrollState from "../../hooks/useScrollState";
+ import { computeIOSContentOffset, getEffectiveHeight, getScrollEffective, getVisibleMinimumPaddingFraction, isScrollAtEnd, shouldShiftContent } from "./helpers";
+ /**
+@@ -25,7 +28,9 @@ function useChatKeyboard(scrollViewRef, options) {
      freeze,
      offset,
      blankSpace,
@@ -556,7 +627,34 @@ index 6a941e83d1c4a9c5cc57be4881ffe7121cd2b9a6..753893680fd20f207491f0c2dbca49da
    } = options;
    const padding = useSharedValue(0);
    const currentHeight = useSharedValue(0);
-@@ -60,6 +62,9 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -39,9 +44,25 @@ function useChatKeyboard(scrollViewRef, options) {
+     layout,
+     size,
+     offset: scroll,
+-    onLayout,
++    onLayout: onScrollLayout,
+     onContentSizeChange
+   } = useScrollState(scrollViewRef, options.initialContentOffsetY);
++  const {
++    input: focusedInput
++  } = useReanimatedFocusedInput();
++  const {
++    height: windowHeight
++  } = useWindowDimensions();
++  const scrollViewTarget = useSharedValue(null);
++  const syncScrollViewTarget = useCallback(() => {
++    // eslint-disable-next-line react-compiler/react-compiler
++    scrollViewTarget.value = findNodeHandle(scrollViewRef.current);
++  }, [scrollViewRef, scrollViewTarget]);
++  const onLayout = useCallback(e => {
++    syncScrollViewTarget();
++    onScrollLayout(e);
++  }, [onScrollLayout, syncScrollViewTarget]);
++  useEffect(syncScrollViewTarget, [syncScrollViewTarget]);
+   useKeyboardHandler({
+     onStart: e => {
+       "worklet";
+@@ -60,6 +81,9 @@ function useChatKeyboard(scrollViewRef, options) {
          prevAbsorption.value = padding.value;
        }
        const effective = getEffectiveHeight(e.height, targetKeyboardHeight.value, offset);
@@ -566,7 +664,7 @@ index 6a941e83d1c4a9c5cc57be4881ffe7121cd2b9a6..753893680fd20f207491f0c2dbca49da
        const atEnd = isScrollAtEnd(scroll.value, layout.value.height, size.value.height, inverted);
  
        // Scale minimum padding absorption by how much of it is visible.
-@@ -68,7 +73,7 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -68,7 +92,7 @@ function useChatKeyboard(scrollViewRef, options) {
        const visiblePadding = visibleFraction * blankSpace.value;
        const minimumPaddingAbsorbed = Math.max(0, visiblePadding - extraContentPadding.value);
        const scrollEffective = getScrollEffective(effective, minimumPaddingAbsorbed);
@@ -575,7 +673,28 @@ index 6a941e83d1c4a9c5cc57be4881ffe7121cd2b9a6..753893680fd20f207491f0c2dbca49da
  
        // `onInteractive` owns the native scroll offset. When its final
        // keyboardWillHide event arrives, consume the marker so this
-@@ -88,8 +93,8 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -80,6 +104,20 @@ function useChatKeyboard(scrollViewRef, options) {
+         return;
+       }
+ 
++      // An input inside this list only needs to clear the keyboard. Lifting
++      // the whole end pushed a field near the top of a tall row under the header.
++      const input = focusedInput.value;
++      if (!inverted && e.height > 0 && input !== null && input.parentScrollViewTarget === scrollViewTarget.value) {
++        const visibleBottom = windowHeight - e.height - extraContentPadding.value;
++        const overlap = input.layout.absoluteY + input.layout.height - visibleBottom;
++        const maxScroll = Math.max(size.value.height - layout.value.height + actualTotalPadding, -adjustedStartInsetCompensation);
++        padding.value = effective;
++        // Nothing to unwind on close: the list keeps its position like `never`.
++        prevAbsorption.value = effective;
++        contentOffsetY.value = Math.min(scroll.value + Math.max(0, overlap), maxScroll);
++        return;
++      }
++
+       // persistent mode: when keyboard shrinks, clamp to valid range
+       if (keyboardLiftBehavior === "persistent" && effective < padding.value) {
+         padding.value = effective;
+@@ -88,8 +126,8 @@ function useChatKeyboard(scrollViewRef, options) {
            const maxScroll = Math.max(size.value.height - layout.value.height, 0);
            contentOffsetY.value = Math.max(-actualTotalPadding, Math.min(scroll.value, maxScroll));
          } else {
@@ -586,7 +705,7 @@ index 6a941e83d1c4a9c5cc57be4881ffe7121cd2b9a6..753893680fd20f207491f0c2dbca49da
          }
          return;
        }
-@@ -103,8 +108,8 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -103,8 +141,8 @@ function useChatKeyboard(scrollViewRef, options) {
            const maxScroll = Math.max(size.value.height - layout.value.height, 0);
            contentOffsetY.value = Math.max(-actualTotalPadding, Math.min(scroll.value, maxScroll));
          } else {
@@ -597,7 +716,7 @@ index 6a941e83d1c4a9c5cc57be4881ffe7121cd2b9a6..753893680fd20f207491f0c2dbca49da
          }
          return;
        }
-@@ -130,17 +135,25 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -130,17 +168,25 @@ function useChatKeyboard(scrollViewRef, options) {
          contentOffsetY.value = scroll.value;
          return;
        }
@@ -628,7 +747,7 @@ index 6a941e83d1c4a9c5cc57be4881ffe7121cd2b9a6..753893680fd20f207491f0c2dbca49da
      },
      onEnd: e => {
        "worklet";
-@@ -149,9 +162,10 @@ function useChatKeyboard(scrollViewRef, options) {
+@@ -149,9 +195,10 @@ function useChatKeyboard(scrollViewRef, options) {
          return;
        }
        const effective = getEffectiveHeight(e.height, targetKeyboardHeight.value, offset);
@@ -636,7 +755,7 @@ index 6a941e83d1c4a9c5cc57be4881ffe7121cd2b9a6..753893680fd20f207491f0c2dbca49da
        padding.value = effective;
      }
 -  }, [inverted, keyboardLiftBehavior, offset, extraContentPadding]);
-+  }, [inverted, keyboardLiftBehavior, offset, extraContentPadding, adjustedInsetCompensation, adjustedStartInsetCompensation]);
++  }, [inverted, keyboardLiftBehavior, offset, extraContentPadding, adjustedInsetCompensation, adjustedStartInsetCompensation, windowHeight]);
    return {
      padding,
      currentHeight,
@@ -818,7 +937,7 @@ index 5c92b3850e21039eb7f11eb2944e2478c0ebab88..01d310135f5328f687087db09d9efb6a
 +declare function useFrozenPadding({ freeze, offset, padding, currentHeight, }: UseFrozenPaddingOptions): void;
  export { useFrozenPadding };
 diff --git a/src/components/KeyboardChatScrollView/index.tsx b/src/components/KeyboardChatScrollView/index.tsx
-index 935bc71dabad6cd5c82bab77f64b5b6e1e5dc9b6..5306506e791c64e6c64abc91499c8974ac318301 100644
+index 935bc71dabad6cd5c82bab77f64b5b6e1e5dc9b6..c17cdd5df18e3b62713179a7c438da42e028e70a 100644
 --- a/src/components/KeyboardChatScrollView/index.tsx
 +++ b/src/components/KeyboardChatScrollView/index.tsx
 @@ -1,9 +1,13 @@
@@ -975,10 +1094,24 @@ index 37eacd10857cd70c51b3468c4b466e4959d0a415..3d77ab27c614f44b64da8270823942cb
 +  );
  };
 diff --git a/src/components/KeyboardChatScrollView/useChatKeyboard/index.ios.ts b/src/components/KeyboardChatScrollView/useChatKeyboard/index.ios.ts
-index f67fc0d1706bc7ab9169da533514a961799a5551..a599edb77c094574c57adcb217d8404e3cb63d7d 100644
+index f67fc0d1706bc7ab9169da533514a961799a5551..aaa7b1de344072c1d0fcb386ac530d764d02ece8 100644
 --- a/src/components/KeyboardChatScrollView/useChatKeyboard/index.ios.ts
 +++ b/src/components/KeyboardChatScrollView/useChatKeyboard/index.ios.ts
-@@ -43,6 +43,8 @@ function useChatKeyboard(
+@@ -1,6 +1,12 @@
++import { useCallback, useEffect } from "react";
++import { useWindowDimensions } from "react-native";
+ import { useSharedValue } from "react-native-reanimated";
+ 
+-import { useKeyboardHandler } from "../../../hooks";
++import {
++  useKeyboardHandler,
++  useReanimatedFocusedInput,
++} from "../../../hooks";
++import { findNodeHandle } from "../../../utils/findNodeHandle";
+ import useScrollState from "../../hooks/useScrollState";
+ 
+ import {
+@@ -43,6 +49,8 @@ function useChatKeyboard(
      offset,
      blankSpace,
      extraContentPadding,
@@ -987,7 +1120,34 @@ index f67fc0d1706bc7ab9169da533514a961799a5551..a599edb77c094574c57adcb217d8404e
    } = options;
  
    const padding = useSharedValue(0);
-@@ -90,6 +92,10 @@ function useChatKeyboard(
+@@ -58,9 +66,25 @@ function useChatKeyboard(
+     layout,
+     size,
+     offset: scroll,
+-    onLayout,
++    onLayout: onScrollLayout,
+     onContentSizeChange,
+   } = useScrollState(scrollViewRef, options.initialContentOffsetY);
++  const { input: focusedInput } = useReanimatedFocusedInput();
++  const { height: windowHeight } = useWindowDimensions();
++  const scrollViewTarget = useSharedValue<number | null>(null);
++  const syncScrollViewTarget = useCallback(() => {
++    // eslint-disable-next-line react-compiler/react-compiler
++    scrollViewTarget.value = findNodeHandle(scrollViewRef.current);
++  }, [scrollViewRef, scrollViewTarget]);
++  const onLayout = useCallback(
++    (e: Parameters<typeof onScrollLayout>[0]) => {
++      syncScrollViewTarget();
++      onScrollLayout(e);
++    },
++    [onScrollLayout, syncScrollViewTarget],
++  );
++
++  useEffect(syncScrollViewTarget, [syncScrollViewTarget]);
+ 
+   useKeyboardHandler(
+     {
+@@ -90,6 +114,10 @@ function useChatKeyboard(
            offset,
          );
  
@@ -998,7 +1158,7 @@ index f67fc0d1706bc7ab9169da533514a961799a5551..a599edb77c094574c57adcb217d8404e
          const atEnd = isScrollAtEnd(
            scroll.value,
            layout.value.height,
-@@ -115,10 +121,12 @@ function useChatKeyboard(
+@@ -115,10 +143,12 @@ function useChatKeyboard(
            effective,
            minimumPaddingAbsorbed,
          );
@@ -1015,7 +1175,44 @@ index f67fc0d1706bc7ab9169da533514a961799a5551..a599edb77c094574c57adcb217d8404e
  
          // `onInteractive` owns the native scroll offset. When its final
          // keyboardWillHide event arrives, consume the marker so this
-@@ -152,11 +160,11 @@ function useChatKeyboard(
+@@ -131,6 +161,36 @@ function useChatKeyboard(
+           return;
+         }
+ 
++        // An input inside this list only needs to clear the keyboard. Lifting
++        // the whole end pushed a field near the top of a tall row under the header.
++        const input = focusedInput.value;
++
++        if (
++          !inverted &&
++          e.height > 0 &&
++          input !== null &&
++          input.parentScrollViewTarget === scrollViewTarget.value
++        ) {
++          const visibleBottom =
++            windowHeight - e.height - extraContentPadding.value;
++          const overlap =
++            input.layout.absoluteY + input.layout.height - visibleBottom;
++          const maxScroll = Math.max(
++            size.value.height - layout.value.height + actualTotalPadding,
++            -adjustedStartInsetCompensation,
++          );
++
++          padding.value = effective;
++          // Nothing to unwind on close: the list keeps its position like `never`.
++          prevAbsorption.value = effective;
++          contentOffsetY.value = Math.min(
++            scroll.value + Math.max(0, overlap),
++            maxScroll,
++          );
++
++          return;
++        }
++
+         // persistent mode: when keyboard shrinks, clamp to valid range
+         if (
+           keyboardLiftBehavior === "persistent" &&
+@@ -152,11 +212,11 @@ function useChatKeyboard(
            } else {
              const maxScroll = Math.max(
                size.value.height - layout.value.height + actualTotalPadding,
@@ -1029,7 +1226,7 @@ index f67fc0d1706bc7ab9169da533514a961799a5551..a599edb77c094574c57adcb217d8404e
                Math.min(scroll.value, maxScroll),
              );
            }
-@@ -187,11 +195,11 @@ function useChatKeyboard(
+@@ -187,11 +247,11 @@ function useChatKeyboard(
            } else {
              const maxScroll = Math.max(
                size.value.height - layout.value.height + actualTotalPadding,
@@ -1043,7 +1240,7 @@ index f67fc0d1706bc7ab9169da533514a961799a5551..a599edb77c094574c57adcb217d8404e
                Math.min(scroll.value, maxScroll),
              );
            }
-@@ -241,17 +249,36 @@ function useChatKeyboard(
+@@ -241,17 +301,36 @@ function useChatKeyboard(
            layout.value.height,
            inverted,
            actualTotalPadding,
@@ -1084,7 +1281,7 @@ index f67fc0d1706bc7ab9169da533514a961799a5551..a599edb77c094574c57adcb217d8404e
        },
        onEnd: (e) => {
          "worklet";
-@@ -266,10 +293,18 @@ function useChatKeyboard(
+@@ -266,10 +345,19 @@ function useChatKeyboard(
            offset,
          );
  
@@ -1100,6 +1297,7 @@ index f67fc0d1706bc7ab9169da533514a961799a5551..a599edb77c094574c57adcb217d8404e
 +      extraContentPadding,
 +      adjustedInsetCompensation,
 +      adjustedStartInsetCompensation,
++      windowHeight,
 +    ],
    );
  
