@@ -15,7 +15,6 @@ import {
   deriveThreadStructureRuntime,
 } from "@t3tools/client-runtime/state/thread-execution";
 import * as Atom from "effect/reactivity/Atom";
-
 import { scopedThreadKey } from "../lib/scopedEntities";
 import { useProject, useQuietThreadShell } from "./entities";
 import { environmentThreadDetails } from "./threads";
@@ -31,6 +30,7 @@ import {
   useSavedRemoteConnection,
 } from "./use-remote-environment-registry";
 import { useThreadOutboxMessages } from "./use-thread-outbox";
+
 type ThreadSelectionRouteParams = {
   readonly environmentId?: string | string[];
   readonly threadId?: string | string[];
@@ -70,6 +70,7 @@ function threadDetailToShell(projection: ThreadStructure | null) {
     projection.runtimeRequests.find((request) => request.status === "pending") ?? null;
   const latestRunRecord = projection.runs.at(-1);
   return {
+    purposeSelection: thread.purposeSelection,
     id: thread.id,
     projectId: thread.projectId,
     title: thread.title,
@@ -116,6 +117,10 @@ function threadDetailToShell(projection: ThreadStructure | null) {
     snoozedUntil: thread.snoozedUntil ?? null,
     snoozedAt: thread.snoozedAt ?? null,
     deletedAt: thread.deletedAt,
+    // Fork (toolboxmd/chromeria#176): Stop reaches a running Spectrum before the shell lands.
+    ...(thread.forkSpectrumRunning === undefined
+      ? {}
+      : { forkSpectrumRunning: thread.forkSpectrumRunning }),
   } satisfies Parameters<typeof presentThreadShell>[1];
 }
 
