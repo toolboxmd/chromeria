@@ -358,7 +358,7 @@ const run = Effect.fn("Story.run")(function* (
         const threadId = resolve(step.threadId);
         touched.add(threadId);
         const stored = yield* eventSink
-          .stream({ threadId, throughSequence: Number.MAX_SAFE_INTEGER })
+          .stream({ threadId, afterSequence: 0, throughSequence: Number.MAX_SAFE_INTEGER })
           .pipe(Stream.runCollect, Effect.orDie);
         const events = stored.map(({ event }) => event);
         return yield* Effect.try({
@@ -433,7 +433,11 @@ const run = Effect.fn("Story.run")(function* (
         if (step.failing) {
           // The page cap is clamped to the current size, so the trigger's blob cannot fit.
           yield* sql`CREATE TABLE story_disk (bytes BLOB)`.pipe(Effect.orDie);
-          yield* sql`CREATE TRIGGER story_fail_writes BEFORE INSERT ON orchestration_events
+          // A shared provider commit writes this row last, after every event in it was stored.
+          const table = sql(
+            step.at === "commit" ? "orchestration_v2_projection_metadata" : "orchestration_events",
+          );
+          yield* sql`CREATE TRIGGER story_fail_writes BEFORE INSERT ON ${table}
             BEGIN INSERT INTO story_disk VALUES (zeroblob(16777216)); END`.pipe(Effect.orDie);
           yield* sql`PRAGMA max_page_count = 1`.pipe(Effect.orDie);
         } else {

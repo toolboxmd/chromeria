@@ -807,6 +807,7 @@ describe("EventSinkV2 batching and isolation", () => {
       const failedIndex = failure === "after-write" ? 0 : streams - 1;
       const jobError = { _tag: "InvalidUpdate" } as const;
       const writes: number[] = [];
+      const undone: number[] = [];
       const tracer = Tracer.make({
         span(options) {
           const span = new Tracer.NativeSpan(options);
@@ -861,6 +862,7 @@ describe("EventSinkV2 batching and isolation", () => {
               (raw) =>
                 raw.type === "message.updated"
                   ? Effect.gen(function* () {
+                      yield* EventSink.onProviderBatchRollback(() => void undone.push(index));
                       if (failure === "after-write" && index !== failedIndex) {
                         assert.isTrue(yield* projections.isNodeStored(node.payload));
                       }
@@ -914,6 +916,7 @@ describe("EventSinkV2 batching and isolation", () => {
         yield* Effect.forEach(inputs, Queue.end, { discard: true });
         const exits = yield* Effect.forEach(consumers, Fiber.join);
 
+        assert.deepEqual(undone, rollback ? [failedIndex] : []);
         if (rollback) {
           const exit = exits[failedIndex]!;
           assert.isTrue(Exit.isFailure(exit));
@@ -1294,7 +1297,8 @@ it.layer(layerTest)("EventSinkV2 streaming, guards, and atomicity", (it) => {
       );
 
       const pull = yield* Stream.toPull(
-        sink.stream({ threadId: thread.id, eventType: "run.updated" }),
+        // Fork: stored-event replay names its cursor.
+        sink.stream({ threadId: thread.id, eventType: "run.updated", afterSequence: 0 }),
       );
       assert.deepEqual(
         (yield* pull).map((stored) => stored.sequence),
