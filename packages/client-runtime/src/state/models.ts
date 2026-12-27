@@ -24,7 +24,6 @@ import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullReque
 import * as DateTime from "effect/DateTime";
 import { mSource, msg, type Msg } from "gt-i18n";
 import type { M } from "gt-i18n";
-
 import { formatSubagentDisplayTitle } from "./subagentDisplay.ts";
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 
@@ -204,6 +203,9 @@ function threadRunStatusIsActive(status: ThreadRuntimeSummary["status"]): boolea
 }
 
 export interface EnvironmentThreadShell {
+  readonly purposeSelection?:
+    | import("@t3tools/contracts/executionPurpose").PurposeSelection
+    | undefined;
   readonly environmentId: EnvironmentId;
   /** Set only while `threadFollowsConnection`, so a phase change leaves idle rows as they are. */
   readonly connectionPhase?: EnvironmentConnectionPhase | undefined;
@@ -256,6 +258,7 @@ export interface EnvironmentThreadShell {
   readonly unsettledAt: string | null;
   readonly snoozedUntil: string | null;
   readonly snoozedAt: string | null;
+  readonly transportRecovery?: import("@t3tools/contracts/orchestrationV2").OrchestrationV2AppThread["transportRecovery"];
   readonly limitRecovery?:
     | import("@t3tools/contracts/orchestrationV2").OrchestrationV2LimitRecovery
     | null;
@@ -347,6 +350,23 @@ export function scopeProject(
 
 export type PendingSubagentRequest = "approval" | "user_input";
 
+export function isThreadVisibleInNavigation(
+  thread: Pick<EnvironmentThreadShell, "lineage" | "delegatedFrom"> & {
+    readonly archivedAt:
+      | OrchestrationV2ThreadShell["archivedAt"]
+      | EnvironmentThreadShell["archivedAt"];
+  },
+  searchQuery = "",
+): boolean {
+  return (
+    thread.archivedAt === null &&
+    thread.lineage.relationshipToParent !== "subagent" &&
+    (thread.delegatedFrom == null ||
+      thread.lineage.relationshipToParent === "fork" ||
+      searchQuery.trim().length > 0)
+  );
+}
+
 export function presentThreadShell(
   environmentId: EnvironmentId,
   thread: OrchestrationV2ThreadShell,
@@ -400,6 +420,7 @@ export function presentThreadShell(
     interactionMode: thread.interactionMode,
     branch: thread.branch,
     worktreePath: thread.worktreePath,
+    purposeSelection: thread.purposeSelection,
     pullRequests,
     linkedPullRequest: thread.linkedPullRequest ?? null,
     branchPullRequest:
@@ -449,6 +470,7 @@ export function presentThreadShell(
     snoozedUntil: nullableIso(thread.snoozedUntil ?? null),
     snoozedAt: nullableIso(thread.snoozedAt ?? null),
     limitRecovery: thread.limitRecovery ?? null,
+    transportRecovery: thread.transportRecovery ?? null,
     pinnedAt: nullableIso(thread.pinnedAt ?? null),
     autoSettleDisabledAt: nullableIso(thread.autoSettleDisabledAt ?? null),
     pinOrderKey: thread.pinOrderKey ?? null,

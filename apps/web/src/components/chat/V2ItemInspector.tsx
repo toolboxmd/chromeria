@@ -1,7 +1,8 @@
 import { T, Var, useGT, useMessages } from "gt-react";
 import { providerErrorPresentation } from "@t3tools/client-runtime/work-log/presentation";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { useSubagentOpen } from "./useSubagentOpen";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   OrchestrationV2ProjectedTurnItem,
@@ -19,6 +20,8 @@ import {
   turnItemOutputText,
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { useAtomValue } from "@effect/atom-react";
 import { ExternalLinkIcon } from "lucide-react";
 import { memo, type ReactNode, Suspense, use } from "react";
 
@@ -30,6 +33,7 @@ import { useRenderedAppearance } from "../../hooks/useTheme";
 import { cn } from "../../lib/utils";
 import { useDiffThemeName } from "../../lib/diffRendering";
 import { getSyntaxHighlighterPromise } from "../../lib/syntaxHighlighting";
+import { environmentThreadDetails } from "../../state/threads";
 import { useTurnItemDetail } from "../../state/queries";
 import { Button } from "../ui/button";
 import ChatMarkdown from "../ChatMarkdown";
@@ -59,6 +63,7 @@ interface V2ItemInspectorProps {
   readonly cwd?: string | undefined;
   readonly workspaceRoot?: string | undefined;
   readonly onOpenToolDiff?: ((target: ToolCallDiffTarget) => void) | undefined;
+  readonly onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
   readonly source?: TurnItemSource | undefined;
   readonly rowLabel?: string | undefined;
@@ -366,6 +371,34 @@ function ToolCallBody(
   );
 }
 
+/** Opens a subagent item's thread, following the live record over the projected item. */
+function SubagentOpenButton(props: {
+  readonly environmentId: EnvironmentId;
+  readonly parentThreadId: ThreadId;
+  readonly item: Extract<OrchestrationV2ProjectedTurnItem["item"], { type: "subagent" }>;
+  readonly onOpenThread: V2ItemInspectorProps["onOpenThread"];
+}) {
+  const agent = useAtomValue(
+    environmentThreadDetails.threadAtom(scopeThreadRef(props.environmentId, props.parentThreadId)),
+    (thread) =>
+      thread?.projection.subagents.find((agent) => agent.id === props.item.subagentId) ?? null,
+  );
+  const navigation = useSubagentOpen(
+    scopeThreadRef(props.environmentId, props.parentThreadId),
+    agent ?? { ...props.item, id: props.item.subagentId },
+    props.onOpenThread,
+  );
+  if (!navigation.canOpen) return null;
+  return (
+    <>
+      {navigation.viewer}
+      <Button size="xs" variant="outline" onClick={navigation.open}>
+        <T>Open subagent thread</T>
+      </Button>
+    </>
+  );
+}
+
 export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspectorProps) {
   const gt = useGT();
   const m = useMessages();
@@ -567,6 +600,14 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
               ),
             )
             .join("\n\n")}
+        />
+      ) : null}
+      {item.type === "subagent" ? (
+        <SubagentOpenButton
+          environmentId={props.environmentId}
+          parentThreadId={props.projectedItem.sourceThreadId}
+          item={item}
+          onOpenThread={props.onOpenThread}
         />
       ) : null}
       {item.type === "notification" ? (

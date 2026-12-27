@@ -15,9 +15,9 @@ import {
   type ThreadSearchSubject,
 } from "@t3tools/shared/paletteSearch";
 import {
-  filterSearchableThreads,
   insertLead,
   threadSearchSubject,
+  filterPaletteThreads,
 } from "@t3tools/client-runtime/state/thread-search";
 import type { CommandPaletteLinkedThreads } from "../commandPaletteBus";
 import type { DraftId } from "../composerDraftStore";
@@ -486,6 +486,8 @@ export type BuildThreadActionItemsThread = Pick<
     updatedAt: string;
   };
 
+const NO_DELEGATED_UNDER_PARENT: ReadonlySet<string> = new Set();
+
 export function buildThreadActionItems<TThread extends BuildThreadActionItemsThread>(
   input: {
     threads: ReadonlyArray<TThread>;
@@ -498,11 +500,17 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
     runThread: (thread: TThread) => Promise<void>;
     /** Makes the environment searchable; pass it only with two or more environments. */
     environmentLabelOf?: (thread: TThread) => string | null;
+    /** Tasks linked environments run for a listed thread; they open from under that thread. */
+    delegatedUnderParent?: ReadonlySet<string>;
   },
   resolve: MessageResolver = mSource,
 ): CommandPaletteActionItem[] {
   // Callers order these: recents by last use, search results by rank.
-  const visibleThreads = filterSearchableThreads(input.threads);
+  // Fork: remote children stay searchable; tasks shown under a listed parent open from there.
+  const visibleThreads = filterPaletteThreads(
+    input.threads,
+    input.delegatedUnderParent ?? NO_DELEGATED_UNDER_PARENT,
+  );
 
   return visibleThreads.map((thread) => {
     const project = input.projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
