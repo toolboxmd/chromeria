@@ -1583,11 +1583,12 @@ Child creation paths are owned by child-threads and shared with thread-people.
 ```json
 {
   "id": "run-groups",
-  "purpose": "Let one delegate_task call run several Colors of a read-only Prism role (Researcher, Designer, Roast, Reviewer, Judge) as one Run group: one command commits every member that can start, members share the caller's checkout, and the parent wakes once after every member is terminal. task_status and task_cancel take the groupId or a member; Run 1 keeps the single-task result. A group sent to a linked environment takes its Colors from there, runs in that project's checkout, and behaves as a local group except where the network forces it (#751).",
+  "purpose": "Let one delegate_task call run several Colors of a read-only Prism role (Researcher, Designer, Roast, Reviewer, Judge) as one Run group: one command commits every member that can start, members share the caller's checkout, and the parent wakes once after every member is terminal. task_status and task_cancel take the groupId or a member; Run 1 keeps the single-task result. A group sent to a linked environment takes its Colors from there, runs in that project's checkout, and behaves as a local group except where the network forces it (#751). A wake sends exactly the results its reservation names (#1566): a member the parent already read drops out of a queued wake, and a newer result the queued wake cannot take in (any task's, when the wake holds a group) waits for its own wake while the queued one keeps the earlier result.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/402",
     "https://github.com/toolboxmd/chromeria/issues/511",
-    "https://github.com/toolboxmd/chromeria/issues/751"
+    "https://github.com/toolboxmd/chromeria/issues/751",
+    "https://github.com/toolboxmd/chromeria/issues/1566"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/512"],
   "newFiles": [
@@ -1601,6 +1602,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/mcp/toolkits/orchestrator/handlers.ts",
     "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
     "apps/server/src/orchestration-v2/EffectOutbox.ts",
+    "apps/server/src/orchestration-v2/DelegatedCompletionDelivery.test.ts",
     "apps/server/src/orchestration-v2/EventSink.ts",
     "apps/server/src/orchestration-v2/Orchestrator.ts",
     "apps/server/src/orchestration-v2/ThreadManagementService.ts",

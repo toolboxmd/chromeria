@@ -1048,6 +1048,9 @@ export const OrchestrationV2DelegatedCompletionDelivery = Schema.Struct({
         taskId: NodeId,
         runId: RunId,
         purpose: ExecutionPurpose,
+        // Fork: the result a queued wake still sends for this task after a newer one replaced it
+        // on the task. The newer one waits for its own wake.
+        reservedResult: Schema.optional(Schema.NullOr(Schema.String)),
       }),
     ),
   ),
