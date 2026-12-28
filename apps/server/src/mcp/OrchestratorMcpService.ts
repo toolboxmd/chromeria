@@ -2736,11 +2736,14 @@ const make = Effect.gen(function* () {
   /** A claimed result is with the provider once the wake that holds it left the queue. */
   const resultReachedProvider = Effect.fn("OrchestratorMcpService.resultReachedProvider")(
     function* (parentThreadId: ThreadId, task: OrchestrationV2Subagent) {
-      if (task.completionDelivery?.state === "delivered") return true;
-      if (task.completionDelivery?.state !== "claimed" || task.runId === null) return false;
       const { runs: spawning } = yield* loadThreadRecords(parentThreadId, ["runs"], {
-        runIds: [task.runId],
+        runIds: task.runId === null ? [] : [task.runId],
       });
+      // The provider can accept the wake during this read, which drops its reservation. The state
+      // is read after the reservation, so it shows that.
+      const [current = task] = yield* loadTasks(parentThreadId, [task.id]);
+      const state = current.completionDelivery?.state;
+      if (state !== "claimed") return state !== "pending";
       const wakeMessageId = spawning.find((run) => run.id === task.runId)?.delegatedCompletion
         ?.delivery?.messageId;
       if (wakeMessageId === undefined) return false;

@@ -918,6 +918,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
     { newest: 2, delivery: "claimed", latest: 2, acknowledged: true },
     { newest: 2, delivery: "claimed", wake: "queued", latest: 2, acknowledged: true },
     { newest: 2, delivery: "claimed", wake: "running", latest: 3, acknowledged: false },
+    // The provider accepts the wake while task_status reads.
+    { newest: 2, delivery: "claimed", wake: "accepted", latest: 3, acknowledged: false },
     // The provider has this result and may still read or drop it, so its wake keeps it.
     { newest: 2, delivery: "delivered", latest: 3, acknowledged: false },
     { newest: 2, delivery: "acknowledged", latest: 3, acknowledged: false },
@@ -927,7 +929,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
   ] as ReadonlyArray<{
     readonly newest: number;
     readonly delivery: "pending" | "claimed" | "delivered" | "acknowledged";
-    readonly wake?: "queued" | "running";
+    readonly wake?: "queued" | "running" | "accepted";
     readonly latest: number;
     readonly acknowledged: boolean;
   }>)(
@@ -969,8 +971,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                     id: wakeRunId,
                     threadId: parentThreadId,
                     ordinal: 2,
-                    status: wake,
-                    startedAt: wake === "running" ? at(3) : null,
+                    status: wake === "queued" ? "queued" : "running",
+                    startedAt: wake === "queued" ? null : at(3),
                     completedAt: null,
                   }),
                 ]),
@@ -1055,6 +1057,19 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
             consumedAt: at(ordinal),
           })),
         });
+        const acceptedProjection = {
+          ...parentProjection,
+          runs: parentProjection.runs.map((run) =>
+            run.delegatedCompletion === undefined
+              ? run
+              : { ...run, delegatedCompletion: { ...run.delegatedCompletion, delivery: null } },
+          ),
+          subagents: parentProjection.subagents.map((task) => ({
+            ...task,
+            completionDelivery: { state: "delivered" as const, observedByRunId: null },
+          })),
+        };
+        let taskReads = 0;
         const acknowledgements = yield* Ref.make(0);
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -1089,9 +1104,13 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                 ThreadManagementService.ThreadManagementService.of({
                   ...real,
                   getThreadRecords: (threadId) =>
-                    Effect.succeed(
-                      threadId === parentThreadId ? parentProjection : childProjection,
-                    ),
+                    Effect.sync(() => {
+                      if (threadId !== parentThreadId) return childProjection;
+                      taskReads += 1;
+                      return wake === "accepted" && taskReads > 1
+                        ? acceptedProjection
+                        : parentProjection;
+                    }),
                   readRestartCutView: () => Effect.undefined,
                   delegatedTaskResultPending: () => Effect.succeed(false),
                   recoveredQuestionPending: () => Effect.succeed(false),
