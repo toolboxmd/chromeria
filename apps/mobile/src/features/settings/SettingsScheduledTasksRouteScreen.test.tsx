@@ -2,6 +2,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId, ProjectId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -70,10 +71,13 @@ vi.mock("./components/SettingsEnvironmentFilterHeader", () => ({
   useSettingsEnvironmentMenu: () => null,
 }));
 vi.mock("./components/ScheduledTaskPromptField", () => ({ ScheduledTaskPromptField: () => null }));
+vi.mock("../threads/ExecutionPurposePicker", () => ({ ExecutionPurposePicker: () => null }));
+vi.mock("./spectrumReportAction", () => ({ useAbandonReport: () => ({}) }));
 vi.mock("../layout/workspace/useSelectWorkspaceDetail", () => ({
   useSelectWorkspaceDetail: () => vi.fn(),
 }));
 vi.mock("../../state/threads", () => ({ threadFamilies: {} }));
+vi.mock("./ScheduledTaskRuns", () => ({ ScheduledTaskRuns: () => null }));
 vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: vi.fn() }));
 vi.mock("../voice-input/useVoiceInputController", () => ({
   useVoiceInputController: () => ({ blocksSubmission: false }),
@@ -137,10 +141,12 @@ vi.mock("../../state/session", () => ({
 }));
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
-    scheduledTasksLive: () => ({}),
-    upsertScheduledTask: { permissionAtom: () => Atom.make(true) },
+    scheduledTasksLive: ({ environmentId }: { environmentId: string }) =>
+      Atom.make(AsyncResult.success({ tasks: environmentId === "environment" ? mocks.tasks : [] })),
+    upsertScheduledTask: { permissionAtom: (id: string) => Atom.make(id !== "read-only") },
   },
 }));
+vi.mock("../../state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
 vi.mock("../../state/query", () => ({
   useEnvironmentQuery: () => ({ data: { tasks: mocks.tasks, threads: [] } }),
 }));
@@ -150,6 +156,8 @@ vi.mock("../../state/queries", () => ({
 }));
 
 import { appAtomRegistry } from "../../state/atom-registry";
+import { ScheduledTaskList } from "./scheduledTaskFork";
+import type { EnvironmentPresentation } from "../../state/environments";
 import { editDraft } from "./scheduledTaskDraft";
 import {
   scheduledTaskEditorSessionAtom,
@@ -199,7 +207,12 @@ beforeEach(() => {
   startScheduledTaskEditor({
     environmentId: EnvironmentId.make("environment"),
     environmentLabel: "Environment",
-    draft: { ...draft, schedule: { ...draft.schedule, intervalMinutes: "60" } },
+    // The fork asks a legacy task for its purpose before saving; this task chose unscoped work.
+    draft: {
+      ...draft,
+      purposeScope: { type: "unscoped", reason: "deliberate" },
+      schedule: { ...draft.schedule, intervalMinutes: "60" },
+    },
   });
   act(() =>
     root.render(
@@ -292,3 +305,35 @@ describe("scheduled task batched edits", () => {
     }
   });
 });
+
+it.each([false, true])(
+  "offers examples only on empty writable machines (filter applied: %s)",
+  (filtered) => {
+    const environments = ["environment", "target", "read-only", "another"].map(
+      (id) =>
+        ({
+          environmentId: EnvironmentId.make(id),
+          label: id,
+          displayUrl: null,
+        }) as EnvironmentPresentation,
+    );
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={appAtomRegistry}>
+          <ScheduledTaskList
+            environments={environments}
+            disconnected={[]}
+            now={0}
+            projectIds={() => (filtered ? [] : null)}
+            projectName={() => undefined}
+            renderRow={() => null}
+            renderTemplates={(environment) => <button>{environment.label}</button>}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(
+      Array.from(container.querySelectorAll("button"), (button) => button.textContent),
+    ).toEqual(["target", "another"]);
+  },
+);
