@@ -1122,25 +1122,43 @@ function latestTerminalResultRun(
     );
 }
 
-/** The finished follow-up a later stopped one would hide from the parent, which has not read it. */
-function stoppedAfterUnreadResult(
-  child: Pick<OrchestrationV2ThreadProjection, "runs">,
+/**
+ * A finished follow-up that a later stopped one hides from `task_status`: `owed` while its wake
+ * still brings it, `dropped` when a Stop took that wake away.
+ */
+function resultBehindStoppedFollowUp(
+  child: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "contextTransfers">,
   task: OrchestrationV2Subagent,
   latest: OrchestrationV2Run | undefined,
-  firstResultRunId: RunId | undefined,
-): OrchestrationV2Run | undefined {
-  const state = task.completionDelivery?.state;
-  if (
-    task.result === null ||
-    (latest?.status !== "interrupted" && latest?.status !== "cancelled") ||
-    (state !== "pending" && state !== "claimed" && state !== "delivered")
-  )
+  parentThreadId: ThreadId,
+): "owed" | "dropped" | undefined {
+  if (task.result === null || (latest?.status !== "interrupted" && latest?.status !== "cancelled"))
     return undefined;
-  const newest = child.runs.find((run) => run.id === task.completionSource?.runId);
-  return newest !== undefined && newest.id !== firstResultRunId && newest.ordinal < latest.ordinal
-    ? newest
-    : undefined;
+  const transfers = delegatedResultTransfers(
+    child,
+    task.id,
+    child.contextTransfers,
+    parentThreadId,
+  );
+  // The answer always carries the task's first result.
+  const first = taskResultTransfer(parentThreadId, child, task);
+  const earlier = child.runs.filter(
+    (run) =>
+      run.ordinal < latest.ordinal &&
+      transfers.some((transfer) => transfer !== first && transfer.sourcePoint.runId === run.id),
+  );
+  const delivery = task.completionDelivery;
+  if (delivery === undefined || delivery.state === "acknowledged") return undefined;
+  if (delivery.state === "disposed")
+    return delivery.disposedBy === "stop" &&
+      earlier.some((run) => run.status === "completed" || run.status === "failed")
+      ? "dropped"
+      : undefined;
+  return earlier.some((run) => run.id === task.completionSource?.runId) ? "owed" : undefined;
 }
+
+const droppedResultNext = (childThreadId: ThreadId) =>
+  `A follow-up finished before the stopped one, and no completion will wake you for it. Read its result in thread ${childThreadId} with t3_thread_read.`;
 
 function canExposeTaskRunResult(run: OrchestrationV2Run | undefined): run is OrchestrationV2Run {
   return (
@@ -2733,31 +2751,6 @@ const make = Effect.gen(function* () {
     );
   });
 
-  /** A claimed result is with the provider once the wake that holds it left the queue. */
-  const resultReachedProvider = Effect.fn("OrchestratorMcpService.resultReachedProvider")(
-    function* (parentThreadId: ThreadId, task: OrchestrationV2Subagent) {
-      const { runs: spawning } = yield* loadThreadRecords(parentThreadId, ["runs"], {
-        runIds: task.runId === null ? [] : [task.runId],
-      });
-      // The provider can accept the wake during this read, which drops its reservation. The state
-      // is read after the reservation, so it shows that.
-      const [current = task] = yield* loadTasks(parentThreadId, [task.id]);
-      const state = current.completionDelivery?.state;
-      if (state !== "claimed") return state !== "pending";
-      const wakeMessageId = spawning.find((run) => run.id === task.runId)?.delegatedCompletion
-        ?.delivery?.messageId;
-      if (wakeMessageId === undefined) return false;
-      const { messages } = yield* loadThreadRecords(parentThreadId, ["messages"], {
-        messageIds: [wakeMessageId],
-      });
-      const wakeRunId = messages.find((message) => message.id === wakeMessageId)?.runId;
-      if (wakeRunId == null) return false;
-      const { runs } = yield* loadThreadRecords(parentThreadId, ["runs"], { runIds: [wakeRunId] });
-      const wake = runs.find((run) => run.id === wakeRunId);
-      return wake !== undefined && wake.status !== "queued";
-    },
-  );
-
   const readTask = Effect.fn("OrchestratorMcpService.readTask")(function* (
     scope: McpThreadInvocationScope,
     taskId: NodeId,
@@ -2825,27 +2818,17 @@ const make = Effect.gen(function* () {
       (yield* threadManagement
         .recoveredQuestionPending(task.childThreadId, taskResultRun, childControls.runtimeRequests)
         .pipe(Effect.mapError(threadManagementFailure)));
-    const latestTerminalRun = latestTerminalResultRun(
+    const terminalRun = latestTerminalResultRun(
       childControls,
       childRun,
       heldForRestart ? taskResultRun : undefined,
     );
-    // Fork: a stopped follow-up can end after a finished one the parent has not read. A result
-    // that still waits for its wake is returned here. One the provider already has stays owed,
-    // unless the caller just showed it from the child's transcript.
-    const hiddenResultRun = stoppedAfterUnreadResult(
+    const hiddenResult = resultBehindStoppedFollowUp(
       childControls,
       task,
-      latestTerminalRun,
-      taskResultTransfer(scope.thread.threadId, childControls, task)?.sourcePoint.runId,
+      terminalRun,
+      scope.thread.threadId,
     );
-    const providerHasResult =
-      hiddenResultRun !== undefined && (yield* resultReachedProvider(scope.thread.threadId, task));
-    const leavesResultOwed =
-      providerHasResult && acknowledgementOperation !== "thread-read-acknowledge";
-    const terminalRun = providerHasResult
-      ? latestTerminalRun
-      : (hiddenResultRun ?? latestTerminalRun);
     const workState =
       task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
     const runStatus = taskStatusForRun(taskResultRun ?? childRun);
@@ -3017,14 +3000,18 @@ const make = Effect.gen(function* () {
       waitTimedOut,
     } satisfies OrchestratorMcpDelegateTaskResult;
     const response: OrchestratorMcpDelegateTaskResult =
-      endsTaskWait(result) ||
-      task.completionDelivery?.state === "disposed" ||
-      !followupWakesParent(childControls, task)
-        ? result
-        : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
+      hiddenResult === "dropped"
+        ? { ...result, next: droppedResultNext(task.childThreadId) }
+        : endsTaskWait(result) ||
+            task.completionDelivery?.state === "disposed" ||
+            !followupWakesParent(childControls, task)
+          ? result
+          : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
     if (
       acknowledgeTerminal &&
-      !leavesResultOwed &&
+      // Fork: this answer shows the stop, not the finished result before it, which its wake still
+      // brings. A thread read gets here only after it showed that result.
+      (hiddenResult !== "owed" || acknowledgementOperation === "thread-read-acknowledge") &&
       isTerminalTaskStatus(status) &&
       task.completionDelivery?.state !== "acknowledged" &&
       task.completionDelivery?.state !== "disposed"

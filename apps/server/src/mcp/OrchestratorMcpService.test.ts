@@ -914,27 +914,60 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
 
   // Run 1 gave the task's result, follow-up run 2 finished, and someone stopped follow-up run 3.
   it.effect.each([
-    { newest: 2, delivery: "pending", latest: 2, acknowledged: true },
-    { newest: 2, delivery: "claimed", latest: 2, acknowledged: true },
-    { newest: 2, delivery: "claimed", wake: "queued", latest: 2, acknowledged: true },
-    { newest: 2, delivery: "claimed", wake: "running", latest: 3, acknowledged: false },
-    // The provider accepts the wake while task_status reads.
-    { newest: 2, delivery: "claimed", wake: "accepted", latest: 3, acknowledged: false },
-    // The provider has this result and may still read or drop it, so its wake keeps it.
-    { newest: 2, delivery: "delivered", latest: 3, acknowledged: false },
-    { newest: 2, delivery: "acknowledged", latest: 3, acknowledged: false },
+    // task_status shows the stop, and the wake that owes result 2 still brings it.
+    { result: "waits for a wake", newest: 2, delivery: { state: "pending" } },
+    { result: "is in a wake", newest: 2, delivery: { state: "claimed" } },
+    { result: "is with the provider", newest: 2, delivery: { state: "delivered" } },
+    // A run that ended interrupted without a Stop owes its result too.
+    {
+      result: "ended by an interruption",
+      newest: 2,
+      delivery: { state: "claimed" },
+      interrupted: true,
+    },
+    {
+      result: "is with the provider while another follow-up finishes",
+      newest: 2,
+      delivery: { state: "delivered" },
+      finishesDuringRead: true,
+    },
+    { result: "was read", newest: 2, delivery: { state: "acknowledged" } },
+    // No wake is left, so the answer names the thread that holds it.
+    {
+      result: "was dropped when the parent was stopped",
+      newest: 2,
+      delivery: { state: "disposed", disposedBy: "stop" },
+      points: true,
+    },
+    {
+      result: "left its queued wake with the stopped follow-up",
+      newest: 2,
+      recorded: 3,
+      delivery: { state: "disposed", disposedBy: "stop" },
+      points: true,
+    },
+    { result: "was given up by a cancel", newest: 2, delivery: { state: "disposed" } },
     // The answer always carries the task's first result.
-    { newest: 1, delivery: "pending", latest: 3, acknowledged: true },
-    { newest: 1, delivery: "delivered", latest: 3, acknowledged: true },
+    { result: "is the first and waits", newest: 1, delivery: { state: "pending" }, reads: true },
+    {
+      result: "is the first, dropped by a stop",
+      newest: 1,
+      delivery: { state: "disposed", disposedBy: "stop" },
+    },
   ] as ReadonlyArray<{
+    readonly result: string;
     readonly newest: number;
-    readonly delivery: "pending" | "claimed" | "delivered" | "acknowledged";
-    readonly wake?: "queued" | "running" | "accepted";
-    readonly latest: number;
-    readonly acknowledged: boolean;
+    readonly recorded?: number;
+    readonly delivery:
+      | { readonly state: "pending" | "claimed" | "delivered" | "acknowledged" }
+      | { readonly state: "disposed"; readonly disposedBy?: "stop" };
+    readonly finishesDuringRead?: boolean;
+    readonly interrupted?: boolean;
+    readonly points?: boolean;
+    readonly reads?: boolean;
   }>)(
-    "reads a stopped follow-up behind result $newest that is $delivery (wake: $wake)",
-    ({ newest, delivery, wake, latest, acknowledged }) =>
+    "shows a stopped follow-up when the finished result before it $result",
+    ({ newest, recorded = newest, delivery, finishesDuringRead, interrupted, points, reads }) =>
       Effect.gen(function* () {
         const parentThreadId = ThreadId.make("thread:mcp-stopped-parent");
         const childThreadId = ThreadId.make("thread:mcp-stopped-child");
@@ -944,53 +977,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
         // With result 1 the newest, run 2 is the stopped one and there is no run 3.
         const stopped = newest + 1;
         const ordinals = Array.from({ length: stopped }, (_, index) => index + 1);
-        const parentRunId = RunId.make("run:mcp-stopped-parent");
-        const wakeRunId = RunId.make("run:mcp-stopped-wake");
-        const wakeMessageId = MessageId.make("message:mcp-stopped-wake");
         const parentProjection = makeThreadProjection(parentThreadId, {
-          runs: [
-            {
-              ...makeRun({
-                id: parentRunId,
-                threadId: parentThreadId,
-                ordinal: 1,
-                status: "completed",
-                startedAt: at(1),
-                completedAt: at(1),
-              }),
-              delegatedCompletion: {
-                disposition: "open",
-                nextGeneration: 2,
-                delivery: { generation: 1, messageId: wakeMessageId, taskIds: [taskId] },
-              },
-            },
-            ...(wake === undefined
-              ? []
-              : [
-                  makeRun({
-                    id: wakeRunId,
-                    threadId: parentThreadId,
-                    ordinal: 2,
-                    status: wake === "queued" ? "queued" : "running",
-                    startedAt: wake === "queued" ? null : at(3),
-                    completedAt: null,
-                  }),
-                ]),
-          ],
-          messages:
-            wake === undefined
-              ? []
-              : [
-                  makeMessage({
-                    id: wakeMessageId,
-                    threadId: parentThreadId,
-                    runId: wakeRunId,
-                    role: "user",
-                    text: "RESULT 2",
-                    createdAt: at(2),
-                    updatedAt: at(2),
-                  }),
-                ],
           subagents: [
             {
               ...makeSubagent({
@@ -1000,17 +987,16 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                 model: "gpt-5.6-terra",
                 status: "completed",
               }),
-              runId: parentRunId,
               result: "RESULT 1",
               completionSource: {
-                runId: runId(newest),
+                runId: runId(recorded),
                 purpose: {
                   version: 1,
                   scope: { type: "unscoped", reason: "deliberate" },
                   provenance: { type: "declared" },
                 },
               },
-              completionDelivery: { state: delivery, observedByRunId: null },
+              completionDelivery: { ...delivery, observedByRunId: null },
             },
           ],
         });
@@ -1021,7 +1007,10 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
               id: runId(ordinal),
               threadId: childThreadId,
               ordinal,
-              status: ordinal === stopped ? "interrupted" : "completed",
+              status:
+                ordinal === stopped || (interrupted === true && ordinal === newest)
+                  ? "interrupted"
+                  : "completed",
               delegatedTaskId: taskId,
               startedAt: DateTime.makeUnsafe(`2026-12-28T10:0${ordinal}:00Z`),
               completedAt: at(ordinal),
@@ -1057,16 +1046,13 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
             consumedAt: at(ordinal),
           })),
         });
-        const acceptedProjection = {
+        // Run 4 is recorded on the task, with a wake of its own, once the read has begun.
+        const newerResult = {
           ...parentProjection,
-          runs: parentProjection.runs.map((run) =>
-            run.delegatedCompletion === undefined
-              ? run
-              : { ...run, delegatedCompletion: { ...run.delegatedCompletion, delivery: null } },
-          ),
           subagents: parentProjection.subagents.map((task) => ({
             ...task,
-            completionDelivery: { state: "delivered" as const, observedByRunId: null },
+            completionSource: { ...task.completionSource!, runId: runId(4) },
+            completionDelivery: { state: "claimed" as const, observedByRunId: null },
           })),
         };
         let taskReads = 0;
@@ -1089,14 +1075,11 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
             taskId,
           );
           assert.equal(status.summary, "RESULT 1");
-          const returned = Math.min(latest, stopped);
-          assert.equal(status.latestTerminalRunId, runId(returned));
-          assert.equal(
-            status.latestTerminalStatus,
-            returned === stopped ? "interrupted" : "completed",
-          );
-          if (returned !== stopped) assert.equal(status.latestTerminalSummary, "RESULT 2");
-          assert.equal(yield* Ref.get(acknowledgements), acknowledged ? 1 : 0);
+          assert.equal(status.latestTerminalRunId, runId(stopped));
+          assert.equal(status.latestTerminalStatus, "interrupted");
+          assert.notInclude(status.latestTerminalSummary ?? "", "RESULT 2");
+          assert.equal(status.next?.includes(childThreadId) ?? false, points === true);
+          assert.equal(yield* Ref.get(acknowledgements), reads === true ? 1 : 0);
         }).pipe(
           Effect.provide(
             layerOrchestratorMcp({
@@ -1107,8 +1090,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                     Effect.sync(() => {
                       if (threadId !== parentThreadId) return childProjection;
                       taskReads += 1;
-                      return wake === "accepted" && taskReads > 1
-                        ? acceptedProjection
+                      return finishesDuringRead === true && taskReads > 1
+                        ? newerResult
                         : parentProjection;
                     }),
                   readRestartCutView: () => Effect.undefined,
