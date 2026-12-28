@@ -12483,6 +12483,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       worktreePath: target,
       force: input.force === true,
       allowUntracked: input.allowUntracked === true,
+      ...(input.beforeDelete !== undefined ? { beforeDelete: input.beforeDelete } : {}),
       execute,
       run: (args, cwd) =>
         executeGitWithStableDiagnostics("GitVcsDriver.removeWorktree", cwd, args, {
