@@ -120,6 +120,8 @@ it.effect("waits longer between passes that reach the page limit, until one does
         }
         return freed;
       });
+      // Fork: the first compaction writes its own cursor tables, which would take free pages.
+      yield* freedEachMinute(1);
       yield* leaveFreePages;
       const free = yield* freePages;
       const rest = free - 3 * 1024;
