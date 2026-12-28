@@ -12,6 +12,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Scope from "effect/Scope";
 
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
@@ -217,6 +218,10 @@ describe.skipIf(observedPlatforms.length === 0)("OpenCode server startup", () =>
         ),
       );
 
+      // Keep the spawner's own cleanup outside the server scope so it cannot mask
+      // a missed group signal when the process handle cannot stop the server.
+      const owner = yield* Effect.scope;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const serverScope = yield* Scope.make();
       const server = yield* OpenCodeRuntime.OpenCodeRuntime.pipe(
         Effect.flatMap((runtime) =>
@@ -229,6 +234,17 @@ describe.skipIf(observedPlatforms.length === 0)("OpenCode server startup", () =>
         ),
         Effect.provideService(Scope.Scope, serverScope),
         Effect.provide(layerRuntime),
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) =>
+            spawner.spawn(command).pipe(
+              Effect.provideService(Scope.Scope, owner),
+              Effect.map((child) =>
+                ChildProcessSpawner.makeHandle({ ...child, kill: () => Effect.void }),
+              ),
+            ),
+          ),
+        ),
       );
       const pgid = yield* Deferred.await(tracked);
       yield* Effect.addFinalizer(() => killGroup(pgid));
