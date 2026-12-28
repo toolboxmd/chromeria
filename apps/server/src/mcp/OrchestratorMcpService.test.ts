@@ -933,6 +933,20 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
       delivery: { state: "delivered" },
       finishesDuringRead: true,
     },
+    // Moving a queued follow-up ahead keeps its ordinal, so the stopped run can have a lower one.
+    {
+      result: "ran first after a queue reorder",
+      newest: 2,
+      delivery: { state: "delivered" },
+      reordered: true,
+    },
+    {
+      result: "ran first after a queue reorder and lost its wake",
+      newest: 2,
+      delivery: { state: "disposed", disposedBy: "stop" },
+      reordered: true,
+      points: true,
+    },
     { result: "was read", newest: 2, delivery: { state: "acknowledged" } },
     {
       result: "was read from its wake",
@@ -1010,6 +1024,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
     readonly finishesDuringRead?: boolean;
     readonly interrupted?: boolean;
     readonly stops?: number;
+    readonly reordered?: boolean;
     /** What became of the wake the provider accepted. */
     readonly wake?: "completed" | "cancelled";
     readonly restart?: "scheduled" | "continued";
@@ -1024,6 +1039,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
       finishesDuringRead,
       interrupted,
       stops = 1,
+      reordered,
       wake,
       restart,
       points,
@@ -1128,7 +1144,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
             makeRun({
               id: runId(ordinal),
               threadId: childThreadId,
-              ordinal,
+              ordinal: reordered === true && ordinal > 1 ? 5 - ordinal : ordinal,
               status:
                 ordinal > newest || (interrupted === true && ordinal === newest)
                   ? "interrupted"
@@ -1239,6 +1255,113 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
           ),
         );
       }),
+  );
+
+  // A follow-up's own delegated work can still run after its turn, which defers recording it.
+  it.effect("does not mark result 2 when the answer already shows an unrecorded result 3", () =>
+    Effect.gen(function* () {
+      const parentThreadId = ThreadId.make("thread:mcp-unrecorded-parent");
+      const childThreadId = ThreadId.make("thread:mcp-unrecorded-child");
+      const taskId = NodeId.make("node:mcp-unrecorded-task");
+      const runId = (ordinal: number) => RunId.make(`run:mcp-unrecorded-${ordinal}`);
+      const at = (ordinal: number) => DateTime.makeUnsafe(`2026-12-28T10:0${ordinal}:30Z`);
+      const parentProjection = makeThreadProjection(parentThreadId, {
+        subagents: [
+          {
+            ...makeSubagent({
+              id: taskId,
+              threadId: parentThreadId,
+              childThreadId,
+              model: "gpt-5.6-terra",
+              status: "completed",
+            }),
+            result: "RESULT 1",
+            completionSource: {
+              runId: runId(2),
+              purpose: {
+                version: 1,
+                scope: { type: "unscoped", reason: "deliberate" },
+                provenance: { type: "declared" },
+              },
+            },
+            completionDelivery: { state: "delivered", observedByRunId: null },
+          },
+        ],
+      });
+      const childProjection = makeThreadProjection(childThreadId, {
+        thread: { title: "Child task" },
+        runs: [1, 2, 3].map((ordinal) =>
+          makeRun({
+            id: runId(ordinal),
+            threadId: childThreadId,
+            ordinal,
+            status: "completed",
+            delegatedTaskId: taskId,
+            startedAt: at(ordinal),
+            completedAt: at(ordinal),
+          }),
+        ),
+        messages: [1, 2, 3].map((ordinal) =>
+          makeMessage({
+            id: MessageId.make(`message:mcp-unrecorded-${ordinal}`),
+            threadId: childThreadId,
+            runId: runId(ordinal),
+            role: "assistant",
+            text: `RESULT ${ordinal}`,
+            createdAt: at(ordinal),
+            updatedAt: at(ordinal),
+          }),
+        ),
+        contextTransfers: [1, 2].map((ordinal) =>
+          makeContextTransfer({
+            id: ContextTransferId.make(`transfer:mcp-unrecorded-${ordinal}`),
+            sourceThreadId: childThreadId,
+            targetThreadId: parentThreadId,
+            sourcePoint: { threadId: childThreadId, runId: runId(ordinal) },
+          }),
+        ),
+      });
+      const acknowledgements = yield* Ref.make(0);
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const status = yield* service.taskStatus(
+          {
+            environmentId: EnvironmentId.make("environment:mcp-unrecorded"),
+            requestNamespace: "provider-session:mcp-unrecorded",
+            thread: {
+              threadId: parentThreadId,
+              providerSessionId: "provider-session:mcp-unrecorded",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          },
+          taskId,
+        );
+        assert.equal(status.summary, "RESULT 1");
+        assert.equal(status.latestTerminalSummary, "RESULT 3");
+        assert.equal(yield* Ref.get(acknowledgements), 0);
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorMcp({
+            wrapThreads: (real) =>
+              ThreadManagementService.ThreadManagementService.of({
+                ...real,
+                getThreadRecords: (threadId) =>
+                  Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
+                readRestartCutView: () => Effect.undefined,
+                delegatedTaskResultPending: () => Effect.succeed(false),
+                recoveredQuestionPending: () => Effect.succeed(false),
+                dispatch: () =>
+                  Ref.update(acknowledgements, (count) => count + 1).pipe(
+                    Effect.as(emptyDispatchResult),
+                  ),
+              }),
+          }),
+        ),
+      );
+    }),
   );
 
   it.effect("takes a silent run's report only from the same task's earlier runs", () =>
