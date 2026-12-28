@@ -7,6 +7,7 @@ import type {
   AuthCreatePairingCredentialInput,
   AuthRevokeClientSessionInput,
   AuthRevokePairingLinkInput,
+  AuthSetClientSessionPersonInput,
 } from "@t3tools/contracts/auth";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
@@ -16,7 +17,6 @@ import * as Stream from "effect/Stream";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
-
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { ManagedRelayDpopSigner } from "../relay/managedRelay.ts";
 import { subscribe } from "../rpc/client.ts";
@@ -121,6 +121,17 @@ export function createAuthEnvironmentAtoms<R, E>(
         ),
       )
       .pipe(Atom.map((result) => AsyncResult.getOrElse(result, () => null))),
+    setClientPerson: createEnvironmentCommand(runtime, {
+      label: "environment-data:server:auth-set-client-person",
+      execute: (input: AuthSetClientSessionPersonInput) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "auth",
+          method: "POST",
+          url: (urls) => urls.setClientPerson(),
+          timeoutMs: ACCESS_REQUEST_TIMEOUT_MS,
+          request: ({ client, headers }) => client.setClientPerson({ headers, payload: input }),
+        }),
+    }),
     createPairingCredential: createEnvironmentCommand(runtime, {
       label: "environment-data:server:auth-create-pairing-credential",
       execute: (input: AuthCreatePairingCredentialInput) =>
