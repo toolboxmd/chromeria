@@ -1,12 +1,14 @@
 import { msg, useGT, useMessages } from "gt-react-native";
-import { useState } from "react";
+import { use, useState } from "react";
 import { Pressable, ScrollView, Text } from "react-native";
 import type { MarkdownStyle } from "react-native-enriched-markdown";
 
+import * as Dialog from "../components/ui/Dialog";
 import { Menu } from "../components/ui/Menu";
 import { CopyTextButton } from "../features/threads/CopyTextButton";
 import { useMarkdownCodeHighlight } from "../features/threads/markdownCodeHighlightState";
-import { copyTextWithHaptic } from "../lib/copyTextWithHaptic";
+import { CopyConfirmationContext, runMessageCopy } from "../lib/copyConfirmation";
+import { tryCopyTextWithHaptic } from "../lib/copyTextWithHaptic";
 import { type HighlightScheme, withTokenStarts } from "../lib/highlights";
 import { themeColorWithAlpha } from "../lib/mobileTheme";
 import { CodeBlockFrame, CodeBlockHeaderButton } from "./CodeBlockFrame";
@@ -55,6 +57,7 @@ export function HighlightedCodeBlock(props: {
   const { code, codeStyle, textStyle } = props;
   const gt = useGT();
   const resolve = useMessages();
+  const notifyCopied = use(CopyConfirmationContext);
   const [wrapped, setWrapped] = useState(false);
   const lines = useMarkdownCodeHighlight({
     code,
@@ -95,9 +98,15 @@ export function HighlightedCodeBlock(props: {
       actions={CODE_MENU_ACTIONS.map((action) => ({ ...action, title: resolve(action.title) }))}
       style={{ flexGrow: 1 }}
       onPressAction={({ nativeEvent }) => {
-        copyTextWithHaptic(
-          nativeEvent.event === "copy-markdown" ? fencedCodeMarkdown(code, props.fence) : code,
-        );
+        const value =
+          nativeEvent.event === "copy-markdown" ? fencedCodeMarkdown(code, props.fence) : code;
+        // Fork: show the thread "Copied" toast after copying from fallback code blocks (toolboxmd/chromeria#1495).
+        void runMessageCopy({
+          text: value,
+          tryCopy: tryCopyTextWithHaptic,
+          onCopied: () => notifyCopied?.(),
+          onFailed: () => Dialog.alert(gt`Could not copy`, gt`Try again.`),
+        });
       }}
     >
       <Pressable style={{ padding: codeStyle.padding }}>{text}</Pressable>
@@ -119,6 +128,12 @@ export function HighlightedCodeBlock(props: {
           <CopyTextButton
             accessibilityLabel={gt`Copy code`}
             text={code}
+            onCopy={async () => {
+              if (!(await tryCopyTextWithHaptic(code))) {
+                throw new Error("Copy failed");
+              }
+              notifyCopied?.();
+            }}
             buttonSize={18}
             iconSize={14}
             tintColor={themeColorWithAlpha(textStyle.codeColor, 0.6)}
