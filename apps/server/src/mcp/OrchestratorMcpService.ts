@@ -1114,8 +1114,8 @@ function latestTerminalResultRun(
 }
 
 /**
- * What an answer may mark as read. It carries the task's first result and its latest ended run,
- * so a result between them, such as one a later stopped follow-up hides, is not marked.
+ * The newest result an answer carries: the task's first one or its latest ended run. A result
+ * between them, such as one a later stopped follow-up hides, is not named, so it stays owed.
  */
 function answeredResult(
   child: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "contextTransfers">,
@@ -1136,9 +1136,8 @@ function answeredResult(
   if (newest === undefined) return { resultRunId: firstRunId };
   // A purged child has no runs left to show, and its parent must still settle.
   const purged = !child.runs.some((run) => run.id === newest);
-  return purged || newest === firstRunId || newest === latest?.id
-    ? { resultRunId: newest }
-    : undefined;
+  if (purged || newest === latest?.id) return { resultRunId: newest };
+  return firstRunId === undefined ? undefined : { resultRunId: firstRunId };
 }
 
 const droppedResultNext = (childThreadId: ThreadId) =>

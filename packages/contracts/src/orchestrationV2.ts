@@ -4643,8 +4643,8 @@ export const OrchestrationV2Command = Schema.Union([
     parentThreadId: ThreadId,
     taskId: NodeId,
     observedByRunId: Schema.NullOr(RunId),
-    // Fork: the run whose result was read. A task with a newer result ignores the command;
-    // absent, it acknowledges whatever the task holds.
+    // Fork: the run whose result was read. A newer result of the task stays unread; absent, the
+    // command acknowledges whatever the task holds.
     resultRunId: Schema.optional(RunId),
   }),
   Schema.Struct({

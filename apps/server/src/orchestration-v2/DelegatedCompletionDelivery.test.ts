@@ -7053,6 +7053,7 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
         threadId,
         runId,
         childId: child.taskId,
+        firstRunId: child.childRunId,
         followUpRunId: RunId.make(`run:${name}:2`),
         read,
         text: read.pipe(
@@ -7092,13 +7093,15 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
                 result: `RESULT ${id}`,
               });
           }),
-        acknowledge: (taskId: NodeId) =>
+        /** A `resultRunId` names the result that was read. */
+        acknowledge: (taskId: NodeId, resultRunId?: RunId) =>
           orchestrator.dispatch({
             type: "delegated_task.completion-delivery.acknowledge",
             commandId: CommandId.make(`command:${name}:acknowledge:${taskId}`),
             parentThreadId: threadId,
             taskId,
             observedByRunId: runId,
+            ...(resultRunId === undefined ? {} : { resultRunId }),
           }),
         followUp: (kind: "same scope" | "other scope" | "stopped") =>
           Effect.gen(function* () {
@@ -7169,6 +7172,7 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
             yield* whileReserved;
             wake = yield* queueWake;
           }),
+        settledAfter: settled,
         cancelWake: settled(
           Effect.suspend(() =>
             orchestrator.dispatch({
@@ -7276,6 +7280,47 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
         const { stateOf, next } = yield* wake.completeWake;
         assert.equal(stateOf(wake.childId), "delivered");
         assert.isNull(next);
+      }),
+  );
+
+  // task_status always shows the first result, also when a newer one waits for its own wake.
+  it.effect.each([
+    { wake: "queued with another member", sibling: true, started: true },
+    { wake: "queued alone", sibling: false, started: true },
+    { wake: "reserved with another member", sibling: true, started: false },
+    { wake: "reserved alone", sibling: false, started: false },
+  ] as const)(
+    "reading a result takes it out of its wake, $wake, and keeps the newer one",
+    ({ sibling, started }) =>
+      Effect.gen(function* () {
+        const name = `read-reserved-${sibling}-${started}`;
+        const other = NodeId.make(`node:${name}-other`);
+        const wake = yield* queueChildWake(name, NodeId.make(`group:${name}`));
+        if (sibling) yield* wake.finish([{ id: other }]);
+        yield* wake.followUp("same scope");
+        const read = wake.acknowledge(wake.childId, wake.firstRunId);
+        if (started && !sibling) {
+          // The emptied wake is cancelled, and the newer result gets the next one.
+          const { next } = yield* wake.settledAfter(read);
+          assert.deepEqual(next?.taskIds, [wake.childId]);
+          assert.equal(next?.purposeCauses?.[0]?.runId, wake.followUpRunId);
+          return;
+        }
+        if (started) yield* read;
+        else yield* wake.retryWake(read);
+        const text = yield* wake.text;
+        assert.notInclude(text, "CHILD FIRST");
+        if (sibling) assert.include(text, `RESULT ${other}`);
+        const { stateOf, next } = yield* wake.completeWake;
+        if (sibling) {
+          assert.equal(stateOf(other), "delivered");
+          assert.deepEqual(next?.taskIds, [wake.childId]);
+          assert.equal(next?.purposeCauses?.[0]?.runId, wake.followUpRunId);
+        } else {
+          // The wake had not started, so it carried the newer result itself.
+          assert.equal(stateOf(wake.childId), "delivered");
+          assert.isNull(next);
+        }
       }),
   );
 
