@@ -51,12 +51,16 @@
     "./server/textGenerationUtils": "./src/server/textGenerationUtils.ts",
     "./server/threadTitleContext": "./src/server/threadTitleContext.ts",
     "./server/usage": "./src/server/usage.ts",
-    "./server/usageLimits": "./src/server/usageLimits.ts"
+    "./server/usageLimits": "./src/server/usageLimits.ts",
+    "./server/toolPolicy": "./src/server/toolPolicy.ts",
+    "./server/bareLaunch": "./src/server/bareLaunch.ts",
+    "./server/BareProviderRuntime": "./src/server/BareProviderRuntime.ts"
   },
   "dependencies": {
     "@t3tools/contracts": "workspace:*",
     "@t3tools/shared": "workspace:*",
-    "effect": "catalog:"
+    "effect": "catalog:",
+    "jsonc-parser": "3.3.1"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:",
