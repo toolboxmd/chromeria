@@ -6243,34 +6243,48 @@ const make = Effect.gen(function* () {
       const readPastEnd = (input.textOffset ?? 0) > 0 && items.every((item) => !item.text);
       if (parent !== undefined && scope.thread !== undefined && tasks.length > 0 && !readPastEnd) {
         for (const task of tasks) {
-          const transfer = newestResultTransfer(target, task, parent.thread.id);
-          if (transfer === undefined) continue;
-          const run =
-            transfer.sourcePoint.runId === undefined
-              ? delegatedTaskRun(target, task)
-              : target.runs.find((run) => run.id === transfer.sourcePoint.runId);
-          if (run === undefined || !isTerminalTaskStatus(taskStatusForRun(run))) continue;
-          const resultRunIds = restartResultRunIds(target.runs, [run.id]);
-          // Fork: one task holds every follow-up, so the page may show another run than the result's.
-          if (!resultRunIds.some((id) => returnedRunIds.has(id))) continue;
-          const resultRecords = yield* threadManagement
-            .getThreadRecords(target.thread.id, ["messages", "turnItems"], {
-              messageRoles: ["assistant"],
-              messageRunIds: resultRunIds,
-              turnItemRunIds: resultRunIds,
-              turnItemTypes: SUBAGENT_RESULT_TURN_ITEM_TYPES,
-            })
-            .pipe(Effect.mapError(threadManagementFailure));
-          if (
-            pageIncludesTerminalTaskResult({
-              items,
-              run,
-              target: { ...target, ...resultRecords },
-            })
-          ) {
-            yield* readTask(scope as McpThreadInvocationScope, task.id, false, true, {
-              resultRunId: transfer.sourcePoint.runId,
-            });
+          const newest = newestResultTransfer(target, task, parent.thread.id);
+          // While a newer result waits, a wake can still hold an older one that this page showed.
+          const older =
+            task.completionDelivery?.state === "pending"
+              ? delegatedResultTransfers(
+                  target,
+                  task.id,
+                  target.contextTransfers,
+                  parent.thread.id,
+                ).filter(
+                  (candidate) => candidate !== newest && candidate.sourcePoint.runId !== undefined,
+                )
+              : [];
+          for (const transfer of newest === undefined ? older : [newest, ...older]) {
+            const run =
+              transfer.sourcePoint.runId === undefined
+                ? delegatedTaskRun(target, task)
+                : target.runs.find((run) => run.id === transfer.sourcePoint.runId);
+            if (run === undefined || !isTerminalTaskStatus(taskStatusForRun(run))) continue;
+            const resultRunIds = restartResultRunIds(target.runs, [run.id]);
+            // Fork: one task holds every follow-up, so the page may show another run than the result's.
+            if (!resultRunIds.some((id) => returnedRunIds.has(id))) continue;
+            const resultRecords = yield* threadManagement
+              .getThreadRecords(target.thread.id, ["messages", "turnItems"], {
+                messageRoles: ["assistant"],
+                messageRunIds: resultRunIds,
+                turnItemRunIds: resultRunIds,
+                turnItemTypes: SUBAGENT_RESULT_TURN_ITEM_TYPES,
+              })
+              .pipe(Effect.mapError(threadManagementFailure));
+            if (
+              pageIncludesTerminalTaskResult({
+                items,
+                run,
+                target: { ...target, ...resultRecords },
+              })
+            ) {
+              yield* readTask(scope as McpThreadInvocationScope, task.id, false, true, {
+                resultRunId: transfer.sourcePoint.runId,
+              });
+              if (transfer === newest) break;
+            }
           }
         }
       }
