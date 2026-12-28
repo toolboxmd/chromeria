@@ -5583,25 +5583,36 @@ it.effect.each([
     kept: [0],
     ending: "restart",
   },
+  ...(["restart", "turn end"] as const).flatMap(
+    (ending) =>
+      [
+        {
+          case: "quiet peer follow-up",
+          wakes: [1],
+          change: "peer follow-up",
+          owed: [0],
+          kept: [],
+          ending,
+        },
+        // Stop drops the follow-up's own result, not the finished one the parent never read.
+        {
+          case: "stopped follow-up",
+          wakes: [1],
+          change: "stopped follow-up",
+          owed: [0],
+          kept: [],
+          ending,
+        },
+      ] as const,
+  ),
   {
-    case: "stopped follow-up",
+    case: "stopped follow-up after reading",
     wakes: [1],
     change: "stopped follow-up",
     owed: [],
     kept: [0],
     ending: "restart",
   },
-  ...(["restart", "turn end"] as const).map(
-    (ending) =>
-      ({
-        case: "quiet peer follow-up",
-        wakes: [1],
-        change: "peer follow-up",
-        owed: [0],
-        kept: [],
-        ending,
-      }) as const,
-  ),
   {
     case: "quiet peer follow-up after reading",
     wakes: [1],
@@ -5610,7 +5621,6 @@ it.effect.each([
     kept: [0],
     ending: "restart",
   },
-  { case: "two wakes", wakes: [1, 1], change: "none", owed: [0, 1], kept: [], ending: "restart" },
   { case: "Run group", wakes: [2], change: "group", owed: [], kept: [0, 1], ending: "restart" },
   {
     case: "linked-environment task",
@@ -5620,6 +5630,7 @@ it.effect.each([
     kept: [0],
     ending: "restart",
   },
+  { case: "two wakes", wakes: [1, 1], change: "none", owed: [0, 1], kept: [], ending: "restart" },
   {
     case: "all results unread",
     wakes: [1],
@@ -5651,6 +5662,7 @@ it.effect.each([
       Effect.gen(function* () {
         const name = `accepted-wake-${label.replaceAll(" ", "-")}-${ending.replaceAll(/[ ,]+/g, "-")}`;
         const continues = ending === "restart";
+        const wakeRead = label.endsWith("after reading");
         const scheduled = continues || ending === "restart, continuation declined";
         const { events, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
           name,
@@ -5683,7 +5695,8 @@ it.effect.each([
             driver,
             providerInstanceId: instanceId,
             providerThreadId: null,
-            childThreadId: change === "peer follow-up" ? childThreadId : null,
+            childThreadId:
+              change === "peer follow-up" || change === "stopped follow-up" ? childThreadId : null,
             nativeTaskRef: null,
             prompt: "Do background work",
             title: `Background ${id}`,
@@ -5814,12 +5827,9 @@ it.effect.each([
               },
             ]);
           }
-          // A stopped follow-up replaces the result and keeps the task's delivery state.
-          if (change === "stopped follow-up") {
-            yield* write("stopped-follow-up", [{ ...accepted, completionSource: replaced }]);
-          }
-          // Another agent's follow-up to the finished child ends; the parent never joined it.
-          if (change === "peer follow-up") {
+          // Another agent's follow-up to the finished child ends, or a person stops one.
+          if (change === "peer follow-up" || change === "stopped follow-up") {
+            const stopped = change === "stopped follow-up";
             const now = yield* DateTime.now;
             const taskId = taskIds[0]!;
             const childRun = (result: string, ordinal: number) =>
@@ -5830,6 +5840,7 @@ it.effect.each([
                   ordinal,
                   delegatedTaskId: taskId,
                   userMessageId: MessageId.make(`message:${name}:${result}`),
+                  ...(stopped && result === "peer" ? { status: "interrupted" as const } : {}),
                 }),
               );
             const childMessage = (result: string, role: "user" | "assistant", text: string) => ({
@@ -5853,7 +5864,9 @@ it.effect.each([
                   ? {}
                   : {
                       senderThreadId:
-                        result === "peer" ? ThreadId.make(`thread:${name}:peer`) : threadId,
+                        result === "peer" && !stopped
+                          ? ThreadId.make(`thread:${name}:peer`)
+                          : threadId,
                     }),
                 createdAt: now,
                 updatedAt: now,
@@ -5902,15 +5915,47 @@ it.effect.each([
                 childMessage("peer", "user", "Check this too"),
                 childMessage("peer", "assistant", "done for the peer"),
                 childRun("peer", 2),
+                ...(stopped
+                  ? [
+                      {
+                        id: EventId.make(`event:${name}:stop`),
+                        type: "turn-item.updated" as const,
+                        threadId: childThreadId,
+                        runId: sourceRunId(taskId, "peer"),
+                        occurredAt: now,
+                        payload: {
+                          id: TurnItemId.make(`turn-item:${name}:stop`),
+                          type: "run_interrupt_request" as const,
+                          threadId: childThreadId,
+                          runId: sourceRunId(taskId, "peer"),
+                          nodeId: null,
+                          providerThreadId: null,
+                          providerTurnId: null,
+                          nativeItemRef: null,
+                          parentItemId: null,
+                          ordinal: 1,
+                          status: "completed" as const,
+                          title: "Interrupt requested",
+                          message: "Stop the follow-up.",
+                          startedAt: now,
+                          completedAt: now,
+                          updatedAt: now,
+                        },
+                      },
+                    ]
+                  : []),
               ],
             });
             yield* orchestrator.recoverDelegatedTask(childThreadId, {
               sourceRunId: sourceRunId(taskId, "peer"),
             });
             const followedUp = (yield* read).subagents.find((row) => row.id === taskId)!;
-            // Recorded, but no wake of its own.
-            assert.equal(followedUp.followUpResult, "done for the peer");
-            assert.equal(followedUp.completionSource?.runId, sourceRunId(taskId, "peer"));
+            // Recorded, but no wake of its own. A stopped one is no result.
+            assert.equal(followedUp.followUpResult, stopped ? undefined : "done for the peer");
+            assert.equal(
+              followedUp.completionSource?.runId,
+              sourceRunId(taskId, stopped ? "first" : "peer"),
+            );
             assert.equal(followedUp.completionDelivery?.state, "delivered");
           }
           const turn = (yield* read).providerTurns[0]!;
@@ -5927,7 +5972,7 @@ it.effect.each([
               threadId,
               runId: parent.id,
               messageId,
-              status: label === "quiet peer follow-up after reading" ? "completed" : "pending",
+              status: wakeRead ? "completed" : "pending",
             });
           }
           yield* Queue.offer(events, { type: "provider_turn.updated", driver, providerTurn: turn });
