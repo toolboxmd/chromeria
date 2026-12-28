@@ -48,6 +48,9 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 
+// Fork: every schedule save names a purpose.
+const forkUnscopedPurpose = { version: 1, intent: { type: "unscoped" } } as const;
+
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 
 const awaitRunningTurn = (
@@ -358,9 +361,11 @@ const restartAfterInterruptedRun = (
             decorateLaunch: (real) => ({
               ...real,
               launch: (input) =>
-                Ref.update(launches, (all) => [...all, input.initialMessage?.text ?? ""]).pipe(
-                  Effect.as(makeStubLaunchResult(ThreadId.make("thread:once"), input)),
-                ),
+                Ref.update(launches, (all) => [
+                  ...all,
+                  // Fork: scheduled runs append a self-settle note after the prompt.
+                  (input.initialMessage?.text ?? "").split("\n\n[T3 Code scheduled run]")[0]!,
+                ]).pipe(Effect.as(makeStubLaunchResult(ThreadId.make("thread:once"), input))),
             }),
           }),
         );
@@ -458,7 +463,10 @@ it.effect("a server stop before a one-time run is dispatched still sends it afte
             decorateLaunch: (real) => ({
               ...real,
               launch: (input) =>
-                Ref.update(launches, (all) => [...all, input.initialMessage?.text ?? ""]).pipe(
+                Ref.update(launches, (all) => [
+                  ...all,
+                  (input.initialMessage?.text ?? "").split("\n\n[T3 Code scheduled run]")[0]!,
+                ]).pipe(
                   Effect.as(makeStubLaunchResult(ThreadId.make("thread:once-stopped"), input)),
                 ),
             }),
@@ -546,6 +554,41 @@ it.effect("a server stop after a continue task's first launch was accepted keeps
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect.each([
+  { name: "fixed-time slot", suffix: "weekly:2026-09-09T12:00:00.000Z" },
+  { name: "Run Now", suffix: "1788955201000:manual:1af546ba-caf0-431c-b46b-fdbded81745a" },
+])("restart restores the first Continue thread from a $name receipt", ({ suffix }) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const startedAt = "2026-09-09T12:00:01.000Z";
+    const threadId = ThreadId.make("thread:continue-first");
+    const layer = makeScheduledTaskServiceLayer({ sql });
+    yield* TestClock.setTime(Date.parse(startedAt));
+    yield* seedThread(threadId, ProjectId.make("project:test")).pipe(Effect.provide(layer));
+    yield* insertRow(
+      sql,
+      {
+        id: "continue-interrupted",
+        next: "2026-09-09T12:00:00.000Z",
+        enabled: 1,
+        status: "running",
+        scheduleJson: '{"type":"fixed_time","timeOfDay":"12:00","timeZone":"UTC"}',
+      },
+      startedAt,
+    );
+    yield* sql`UPDATE scheduled_tasks SET thread_mode = 'continue', last_run_at = ${startedAt}
+      WHERE task_id = 'continue-interrupted'`;
+    yield* sql`INSERT INTO orchestration_command_receipts
+      (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+      VALUES (${"scheduled-task:continue-interrupted:" + suffix}, 'thread', ${threadId}, 'thread.create', ${startedAt}, 1, 'accepted', NULL)`;
+    yield* Effect.scoped(Layer.build(layer));
+    const [row] = yield* sql<{
+      thread_id: string | null;
+    }>`SELECT thread_id FROM scheduled_tasks WHERE task_id = 'continue-interrupted'`;
+    assert.equal(row?.thread_id, threadId);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 const restartAfterInterruptedFixedTimeRun = (options: {
   readonly accepted: boolean;
   readonly slotAlreadyCompleted?: boolean;
@@ -617,9 +660,11 @@ const restartAfterInterruptedFixedTimeRun = (options: {
             decorateLaunch: (real) => ({
               ...real,
               launch: (input) =>
-                Ref.update(launches, (all) => [...all, input.initialMessage?.text ?? ""]).pipe(
-                  Effect.as(makeStubLaunchResult(ThreadId.make("thread:fixed"), input)),
-                ),
+                Ref.update(launches, (all) => [
+                  ...all,
+                  // Fork: scheduled runs append a self-settle note after the prompt.
+                  (input.initialMessage?.text ?? "").split("\n\n[T3 Code scheduled run]")[0]!,
+                ]).pipe(Effect.as(makeStubLaunchResult(ThreadId.make("thread:fixed"), input))),
             }),
           }),
         );
@@ -746,6 +791,7 @@ it.effect("thread cleanup notifies subscribers and a finishing run cannot recrea
         workspaceStrategy: { type: "root" },
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
         runtimeMode: "full-access",
+        purposeIntent: forkUnscopedPurpose,
         interactionMode: "default",
       });
       yield* service.subscribeList().pipe(
@@ -823,6 +869,7 @@ it.effect("deleting the thread a run opened ends that run and keeps the task", (
           .pipe(Effect.asVoid, Effect.orDie),
       );
       const { task } = yield* service.upsert({
+        purposeIntent: forkUnscopedPurpose,
         id: ScheduledTaskId.make("task:opens-thread"),
         title: "Triage",
         prompt: "Triage new issues",
@@ -941,6 +988,8 @@ it.effect.each([
           createdBy: "user",
           creationSource: "web",
           mode: "auto",
+          // Fork: a scheduled send joins only a turn with the same purpose.
+          purposeIntent: forkUnscopedPurpose,
         });
         yield* effectWorker.drain();
         yield* awaitRunningTurn(threadManagement, threadId);
@@ -974,6 +1023,7 @@ it.effect.each([
         workspaceStrategy: { type: "root" },
         modelSelection,
         runtimeMode: "full-access",
+        purposeIntent: forkUnscopedPurpose,
         interactionMode: "default",
       });
       yield* service.runNow({ id: task.id });
@@ -1154,6 +1204,7 @@ it.effect("a one-time task is removed once its turn completes", () =>
         workspaceStrategy: { type: "root" },
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
         runtimeMode: "full-access",
+        purposeIntent: forkUnscopedPurpose,
         interactionMode: "default",
       });
       const dispatched = service.subscribeList().pipe(
@@ -1262,6 +1313,8 @@ it.effect("a declined steer reads as queued until its own run starts, however lo
         createdBy: "user",
         creationSource: "web",
         mode: "auto",
+        // Fork: a scheduled send joins only a turn with the same purpose.
+        purposeIntent: forkUnscopedPurpose,
       });
       yield* effectWorker.drain();
       yield* awaitRunningTurn(threadManagement, threadId);
@@ -1278,6 +1331,7 @@ it.effect("a declined steer reads as queued until its own run starts, however lo
         workspaceStrategy: { type: "root" },
         modelSelection,
         runtimeMode: "full-access",
+        purposeIntent: forkUnscopedPurpose,
         interactionMode: "default",
       });
       const awaitQueued = (expected: boolean) =>
@@ -1411,6 +1465,7 @@ it.effect("a bound run follows its thread when promotion moves it mid-send", () 
         workspaceStrategy: { type: "root" },
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
         runtimeMode: "full-access",
+        purposeIntent: forkUnscopedPurpose,
         interactionMode: "default",
       };
       yield* service.upsert({ ...input, sendMode: "auto" });
@@ -1434,9 +1489,14 @@ it.effect("a bound run follows its thread when promotion moves it mid-send", () 
         })
         .pipe(Effect.forkChild);
       yield* Deferred.await(saving);
-      yield* service.upsert({ ...input, sendMode: "queue" });
+      // Fork: each save runs in one transaction, so the mode change waits for the stale save,
+      // which keeps the stored mode.
+      const modeChange = yield* service
+        .upsert({ ...input, sendMode: "queue" })
+        .pipe(Effect.forkChild);
       yield* Deferred.succeed(resumeSave, undefined);
-      assert.equal((yield* Fiber.join(staleSave)).task.sendMode, "queue");
+      assert.equal((yield* Fiber.join(staleSave)).task.sendMode, "auto");
+      assert.equal((yield* Fiber.join(modeChange)).task.sendMode, "queue");
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -1502,6 +1562,7 @@ it.effect("a fresh-session task launches one thread, then starts each later run 
         workspaceStrategy: { type: "root" },
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
         runtimeMode: "full-access",
+        purposeIntent: forkUnscopedPurpose,
         interactionMode: "default",
       } as const;
       yield* service.upsert({ ...input, threadMode: "fresh_session" });
@@ -1519,11 +1580,20 @@ it.effect("a fresh-session task launches one thread, then starts each later run 
       const legacy = yield* service.upsert({ ...input, threadId: null });
       assert.equal(legacy.task.threadId, launched);
       assert.equal(legacy.task.threadMode, "fresh_session");
+      // Fork: a second start at the first run's instant is refused.
+      yield* TestClock.adjust(5);
       yield* service.runNow({ id: input.id });
 
       assert.equal(yield* Ref.get(launches), 1);
       assert.deepEqual(yield* Ref.get(sends), [{ threadId: launched, freshContext: true }]);
       // Its thread stays in the old project, so moving the task leaves it for a new one.
+      // Fork: a move, there and back, needs its destination project to exist.
+      yield* sql`
+        INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+        VALUES ('project:test', 'Original', '/projects/original', '[]', '1970-01-01', '1970-01-01'),
+               ('project:moved', 'Destination', '/projects/destination', '[]', '1970-01-01', '1970-01-01')
+        ON CONFLICT (project_id) DO NOTHING
+      `;
       const moved = yield* service.upsert({
         ...input,
         projectId: ProjectId.make("project:moved"),
@@ -1567,6 +1637,7 @@ it.effect("a launch that fails because the project is gone records that reason",
         workspaceStrategy: { type: "root" },
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
         runtimeMode: "full-access",
+        purposeIntent: forkUnscopedPurpose,
         interactionMode: "default",
         threadMode: "new_thread",
       } as const);
@@ -1632,6 +1703,7 @@ it.effect.each([
           workspaceStrategy: { type: "root" },
           modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
           runtimeMode: "full-access",
+          purposeIntent: forkUnscopedPurpose,
           interactionMode: "default",
         } as const;
         const { task } = yield* service.upsert(input);
@@ -1680,6 +1752,7 @@ it.effect("refuses saving an enabled task above the policy ceiling", () =>
           workspaceStrategy: { type: "root" },
           modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
           runtimeMode: "full-access",
+          purposeIntent: forkUnscopedPurpose,
           interactionMode: "default",
         });
       const refused = yield* save(true).pipe(Effect.flip);
@@ -1704,6 +1777,7 @@ it.effect("refuses saving an enabled task above the policy ceiling", () =>
         workspaceStrategy: { type: "root" },
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
         runtimeMode: "full-access",
+        purposeIntent: forkUnscopedPurpose,
         interactionMode: "default",
       } as const;
       yield* service.upsert({ ...bound, threadId: boundThreadId });
@@ -1752,6 +1826,7 @@ it.effect("checks a task's destination thread only when the destination changes"
           workspaceStrategy: { type: "root" },
           modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
           runtimeMode: "full-access",
+          purposeIntent: forkUnscopedPurpose,
           interactionMode: "default",
         });
 
@@ -1856,6 +1931,7 @@ it.effect("a task paused while the scheduler checks for a queued run does not st
         workspaceStrategy: { type: "root" },
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
         runtimeMode: "full-access",
+        purposeIntent: forkUnscopedPurpose,
         interactionMode: "default",
       });
       yield* TestClock.adjust("61 seconds");
@@ -1921,6 +1997,7 @@ it.effect(
           workspaceStrategy: { type: "worktree", baseRef: "main", startFromOrigin: true },
           modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
           runtimeMode: "full-access",
+          purposeIntent: forkUnscopedPurpose,
           interactionMode: "default",
         });
         assert.equal(task.workspaceStrategy.type, "worktree");
