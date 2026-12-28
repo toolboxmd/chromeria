@@ -202,6 +202,7 @@ vi.mock("../state/query", async (original) => ({
     return { data, isLoading: false, isPending: scopes.isBrowsePending };
   },
 }));
+vi.mock("./issues/issuePaletteThreads", () => ({ usePaletteIssueThreads: () => [] }));
 vi.mock("./settings/useAvailableSettingsSearchItems", () => ({
   useAvailableSettingsSearchItems: () => [],
 }));
@@ -230,6 +231,7 @@ it("rejects a picked POSIX folder whose name ends in a space instead of adding i
     },
   ];
   using _bridge = stubGlobal("desktopBridge", {
+    getSystemLocale: () => null,
     getWslState: async () => null,
     pickFolder: async () => "/workspace/demo ",
   });
