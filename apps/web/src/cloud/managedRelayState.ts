@@ -41,6 +41,7 @@ import { readLocalStorageValue, writeLocalStorageValue } from "../hooks/useLocal
 import { getDocumentActivity, subscribeDocumentActivity } from "../lib/documentActivity";
 import { useWorkingThreadPopout } from "../threadPopoutStore";
 import { runtime } from "../lib/runtime";
+import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { relayEnvironmentDiscovery } from "../state/relay";
 
@@ -61,7 +62,7 @@ const managedRelayQueryManager = createManagedRelayQueryManager(managedRelayAtom
 const managedRelayMutationScheduler = createAtomCommandScheduler();
 
 export const deregisterManagedRelayEnvironmentCommand = createRuntimeCommand(
-  managedRelayAtomRuntime,
+  connectionAtomRuntime,
   {
     label: "web:managed-relay:deregister-environment",
     scheduler: managedRelayMutationScheduler,

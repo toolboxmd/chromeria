@@ -1,3 +1,4 @@
+import * as Ref from "effect/Ref";
 import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -141,7 +142,7 @@ const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnviron
             return;
           }
           const generation = current.relayGeneration;
-          if (!current.listed || generation === undefined) return;
+          if (Option.isNone(current.listedSession) || generation === undefined) return;
           const saved = yield* SubscriptionRef.get(registry.entries);
           for (const { environment, availability, status } of current.environments.values()) {
             const environmentId = environment.environmentId;
@@ -178,6 +179,26 @@ const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnviron
   },
 );
 
+export const watchAccountRelayRoutes = Effect.fn("connection.watchAccountRelayRoutes")(
+  function* () {
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+    const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+    // No refresh of its own: adoptDiscoveredEnvironments lists once platform routes are applied.
+    yield* Stream.merge(
+      SubscriptionRef.changes(discovery.state),
+      SubscriptionRef.changes(registry.entries),
+    ).pipe(
+      Stream.runForEach(() =>
+        registry.reconcileRelayRoutes.pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("Could not reconcile account relay routes.", { error }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
 export type ConnectionLayerOptions = RpcSession.RpcSessionOptions &
   RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorizationOptions & {
     readonly routeOrder?: ConnectionDriver.RouteOrder;
@@ -193,20 +214,22 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
       ),
     ),
   );
-  const layerRegistry = EnvironmentRegistry.layer.pipe(Layer.provide(layerDriver));
-  const layerOnboarding = ConnectionOnboarding.layer.pipe(Layer.provide(layerRegistry));
-  const layerDiscovery = Layer.effect(
-    RelayEnvironmentDiscovery.RelayEnvironmentDiscovery,
+  const layerRegistry = Layer.unwrap(
     Effect.gen(function* () {
-      const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-      return yield* RelayEnvironmentDiscovery.make({
-        readRelayGeneration: registry.relayGeneration,
-      });
+      const generation = yield* Ref.make(0);
+      const discovery = Layer.effect(
+        RelayEnvironmentDiscovery.RelayEnvironmentDiscovery,
+        RelayEnvironmentDiscovery.make({ readRelayGeneration: Ref.get(generation) }),
+      );
+      return Layer.effect(
+        EnvironmentRegistry.EnvironmentRegistry,
+        EnvironmentRegistry.makeWithGeneration(generation),
+      ).pipe(Layer.provide(layerDriver), Layer.provideMerge(discovery));
     }),
-  ).pipe(Layer.provide(layerRegistry));
+  );
+  const layerOnboarding = ConnectionOnboarding.layer.pipe(Layer.provide(layerRegistry));
   const layerConnectionServices = Layer.mergeAll(
     layerRegistry,
-    layerDiscovery,
     layerOnboarding,
     ConnectionResolver.layer,
   );
@@ -215,6 +238,7 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
       const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
       const platformSource = yield* PlatformConnectionSource.PlatformConnectionSource;
       yield* watchDiscoveredCompatibility().pipe(Effect.forkScoped);
+      yield* watchAccountRelayRoutes().pipe(Effect.forkScoped);
       yield* registry.start;
       yield* wakeBackedOffDiscoveredEnvironments().pipe(Effect.forkScoped);
       // Platform environments are applied first, or this machine's own environment, which the
