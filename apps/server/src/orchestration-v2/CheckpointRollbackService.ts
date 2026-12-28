@@ -44,6 +44,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { RuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as ContextmdServing from "../contextmd/ContextmdServing.ts";
 
 export const ROLLBACK_FAILED_MESSAGE =
   "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
@@ -132,6 +133,7 @@ export const layer: Layer.Layer<
   | ServerSettings.ServerSettingsService
   | TaskFolders.TaskFolders
   | ThreadCommandExecutor.ThreadCommandExecutor
+  | ContextmdServing.ContextmdServing
 > = Layer.effect(
   CheckpointRollbackServiceV2,
   Effect.gen(function* () {
@@ -148,6 +150,7 @@ export const layer: Layer.Layer<
     const taskFolders = yield* TaskFolders.TaskFolders;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
+    const contextmdServing = yield* ContextmdServing.ContextmdServing;
 
     // Merges `from` into `to` by renaming; an entry `to` already has stays as it is there.
     const moveMissingEntries = Effect.fn("orchestrationV2.checkpointRollback.moveMissingEntries")(
@@ -524,17 +527,27 @@ export const layer: Layer.Layer<
       // Work an earlier rewind to this point left running could overwrite the restored files.
       const endsKeptWork =
         nothingToDiscard && restoreFiles && providerThread.rollbackKeptBackgroundWork === true;
+      const contextmd = context.thread.bare === undefined ? contextmdServing : undefined;
+      const newSessionInstructions =
+        contextmd !== undefined && session?.driver === "grok" && runsToRollback.length > 0
+          ? yield* contextmd.currentInstructions(session.driver)
+          : undefined;
       const snapshot =
         (nothingToDiscard && !endsKeptWork) || providerNeverStarted
           ? { providerThread }
           : session === undefined
             ? clearedNonTruncatingThread()
             : yield* session.rollbackThread({
+                ...(newSessionInstructions === undefined ? {} : { newSessionInstructions }),
                 providerThread,
                 target: rollbackTarget,
                 providerThreadTurns,
                 restoreFiles,
               });
+      if (contextmd !== undefined && session?.driver === "grok")
+        yield* contextmd.recordInstallations(session.createdSessions?.() ?? [], {
+          threadId: input.threadId,
+        });
       if (restoreFiles) {
         yield* checkpoints.restore({ targets: restoreTargets, scopes: [scope, ...repositories] });
       }

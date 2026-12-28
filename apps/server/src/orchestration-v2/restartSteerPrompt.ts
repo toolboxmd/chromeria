@@ -1,3 +1,4 @@
+import { executionPurposeOf, purposeScopesJoinable } from "@t3tools/contracts/executionPurpose";
 import {
   type ChatAttachment,
   getProviderAttachmentLimitError,
@@ -27,14 +28,17 @@ type PromptPart = Parameters<typeof withMessageSenderNote>[0] &
 const promptPartText = (
   part: PromptPart,
   previousCreatedBy: PromptPart["createdBy"] | undefined,
+  ownText?: string,
 ) => {
-  const text = withMessageSenderNote(
-    part,
-    projectComposerContextForProvider({
-      text: part.text,
-      records: part.context?.records ?? [],
-    }),
-  );
+  const text =
+    ownText ??
+    withMessageSenderNote(
+      part,
+      projectComposerContextForProvider({
+        text: part.text,
+        records: part.context?.records ?? [],
+      }),
+    );
   return part.createdBy === "user" && previousCreatedBy === "agent"
     ? `User message:\n${text}`
     : text;
@@ -82,6 +86,8 @@ export const joinWaitingSteers = Effect.fn("ProviderTurnStartService.joinWaiting
         !canJoinPrompt(message) ||
         queued.freshContext === true ||
         queued.outputSchema !== undefined ||
+        // Fork: a message for other work keeps the purpose checks of an ordinary steer.
+        !purposeScopesJoinable(executionPurposeOf(queued).scope, executionPurposeOf(run).scope) ||
         !modelSelectionsEqual(
           (message.followsThreadSelection === true ? thread : queued).modelSelection,
           run.modelSelection,
@@ -117,6 +123,8 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
     readonly providerMessage: OrchestrationV2ConversationMessage;
     readonly manualResume: boolean;
     readonly session: ProviderAdapterSessionRuntime;
+    /** Fork: the caller's provider text for the message itself (bare threads, app notices). */
+    readonly providerMessageText?: string;
   }) {
     const { attempt, providerMessage } = input;
     const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -153,7 +161,13 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
         : [];
     const promptMessages = [...carriedSteers, providerMessage];
     const promptText = promptMessages
-      .map((part, index) => promptPartText(part, promptMessages[index - 1]?.createdBy))
+      .map((part, index) =>
+        promptPartText(
+          part,
+          promptMessages[index - 1]?.createdBy,
+          part === providerMessage ? input.providerMessageText : undefined,
+        ),
+      )
       .join("\n\n");
     const promptAttachments = promptMessages.flatMap((part) => part.attachments);
     return {
