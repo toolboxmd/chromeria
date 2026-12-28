@@ -1,5 +1,22 @@
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
+import * as ThreadMcpConfig from "./ThreadMcpConfig.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as BareLaunch from "./BareLaunch.ts";
+import * as RecoveryWaitSignals from "../peer/recoveryWaitSignals.ts";
+import * as RecoveryWait from "../peer/recoveryWait.ts";
+import * as Spectrum from "../spectrum/runtimeLayer.ts";
+import * as ContextmdServing from "../contextmd/ContextmdServing.ts";
+import * as PrismRecovery from "../prism/RecoveryCoordinator.ts";
+import * as PrismStreamClock from "../prism/streamClock.ts";
+import * as PrismStreamStats from "../prism/StreamStatsStore.ts";
+import * as PrismProviderEventIngestor from "../prism/ProviderEventIngestor.ts";
+import * as PrismStaleTurnMonitor from "../prism/staleTurnMonitor.ts";
+import * as PrismRecoveryHooks from "../prism/RecoveryHooks.ts";
+import * as PrismRecoveryReactor from "../prism/RecoveryReactor.ts";
+import * as WightAdmission from "../wight/AdmissionHooks.ts";
+import * as WightMode from "../wight/WightService.ts";
+import * as KeepWarm from "../keepWarm/KeepWarmService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as Layer from "effect/Layer";
@@ -7,6 +24,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as PromachosVoiceStore from "../promachos/voice/PromachosVoiceStore.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as McpAppRequests from "../mcpApps/McpAppRequests.ts";
 import * as McpSignInNotices from "../mcp/McpSignInNotices.ts";
@@ -70,6 +88,8 @@ import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as ScheduledTaskChecks from "../scheduledTaskChecks/ScheduledTaskChecks.ts";
+import * as Prism from "../prism/PrismService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as FeedbackStore from "../feedback/FeedbackStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
@@ -130,7 +150,10 @@ export const layerProjectService = ProjectService.layer.pipe(
   ),
 );
 
-const layerProviderEventIngestorProvided = ProviderEventIngestor.layer.pipe(
+const layerPrismStreamClockProvided = PrismStreamClock.layer.pipe(
+  Layer.provide(PrismStreamStats.layer),
+);
+const layerProviderEventIngestorBase = ProviderEventIngestor.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       layerEventSink,
@@ -140,13 +163,27 @@ const layerProviderEventIngestorProvided = ProviderEventIngestor.layer.pipe(
     ),
   ),
 );
+// Fork: the stream clock is a leaf, so replay tests keep the no-op clock or provide their own.
+const layerProviderEventIngestorProvided = PrismProviderEventIngestor.layer.pipe(
+  Layer.provide(layerProviderEventIngestorBase),
+);
 
 const layerCheckpointServiceProvided = CheckpointService.layer.pipe(
   Layer.provide(Layer.merge(IdAllocator.layer, layerWorkspaceFoldersProvided)),
 );
 const layerContextHandoffServiceProvided = ContextHandoffService.layer.pipe(
-  Layer.provide(IdAllocator.layer),
+  Layer.provide(
+    Layer.mergeAll(IdAllocator.layer, ProjectionStore.layer, PromachosVoiceStore.layer),
+  ),
 );
+
+const layerProviderAdapterRegistryProvided =
+  ProviderAdapterRegistry.layerFromProviderInstanceRegistry;
+export const layerThreadMcpConfig = ThreadMcpConfig.layer.pipe(
+  Layer.provide(ServerSecretStore.layer),
+);
+// The adapter registry comes from the leaves, so tests that replace it see one registry.
+export const layerBareLaunchProvided = BareLaunch.layer;
 
 // The server provides this same layer to PullRequestWatchReactor; memoized, they share one map.
 const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
@@ -156,7 +193,6 @@ const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
       layerEventSink,
       IdAllocator.layer,
       layerProviderEventIngestorProvided,
-      ProviderInstallationGate.layer,
       ThreadCommandExecutor.layer,
       ThreadViewers.layer,
     ),
@@ -172,6 +208,7 @@ const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
     Layer.mergeAll(
       DelegateLaunches.layer,
       McpAppModelContext.layer,
+      PromachosVoiceStore.layer,
       PreviewAgentActivity.layer,
       layerCheckpointServiceProvided,
       layerEventSink,
@@ -189,7 +226,9 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
     Layer.mergeAll(
       DelegateLaunches.layer,
       BackgroundCompactionService.layer,
+      layerBareLaunchProvided,
       layerContextHandoffServiceProvided,
+      PromachosVoiceStore.layer,
       layerEventSink,
       IdAllocator.layer,
       ProjectStore.layer,
@@ -203,7 +242,12 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
 
 const layerProviderTurnControlServiceProvided = ProviderTurnControlService.layer.pipe(
   Layer.provide(
-    Layer.mergeAll(layerEventSink, McpAppModelContext.layer, layerProviderSessionManagerProvided),
+    Layer.mergeAll(
+      layerEventSink,
+      McpAppModelContext.layer,
+      PromachosVoiceStore.layer,
+      layerProviderSessionManagerProvided,
+    ),
   ),
 );
 const layerRuntimeRequestServiceProvided = RuntimeRequestService.layer.pipe(
@@ -235,12 +279,21 @@ const layerRunFinalizationServiceProvided = RunFinalizationService.layer.pipe(
   Layer.provide(layerCheckpointCaptureServiceProvided),
 );
 
+const layerPrismRecoveryProvided = PrismRecovery.layer.pipe(
+  Layer.provideMerge(RecoveryWaitSignals.layerSignals),
+);
+const layerPrismRecoveryHooksProvided = PrismRecoveryHooks.layer.pipe(
+  Layer.provide(Layer.mergeAll(layerPrismRecoveryProvided, ProjectionStore.layer)),
+);
+
 const layerOrchestratorProvided = Orchestrator.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       BackgroundCompactionService.layer,
       layerCheckpointServiceProvided,
       CommandPolicy.layer,
+      ProjectStore.layer,
+      layerBareLaunchProvided,
       layerStores,
       layerEventSink,
       layerCommandReceiptStoreProvided,
@@ -253,6 +306,7 @@ const layerOrchestratorProvided = Orchestrator.layer.pipe(
       ProviderSwitchService.layer,
       layerRunExecutionServiceProvided,
       ThreadForkService.layer,
+      layerPrismRecoveryHooksProvided,
     ),
   ),
 );
@@ -276,13 +330,19 @@ const layerAgentSessionImporterProvided = AgentSessionImporter.layer.pipe(
   ),
 );
 
+const layerRecoveryWaitProvided = RecoveryWait.layer.pipe(
+  Layer.provide(Layer.mergeAll(layerPrismRecoveryHooksProvided, RecoveryWaitSignals.layerSignals)),
+);
+
 const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImporter.pipe(
+  Layer.provide(layerPrismRecoveryHooksProvided),
   Layer.provide(
     Layer.mergeAll(
       layerOrchestratorProvided,
       layerLegacyV1ThreadImporterProvided,
       layerCommandReceiptStoreProvided,
       layerProviderSessionManagerProvided,
+      layerRecoveryWaitProvided,
     ),
   ),
 );
@@ -293,10 +353,14 @@ export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe
 );
 const layerManagedProjectFoldersProvided = ManagedProjectFolders.layer.pipe(
   Layer.provide(layerProjectService),
+  Layer.provide(layerCommandReceiptStoreProvided),
 );
 const layerThreadLaunchProvided = ThreadLaunchService.layer.pipe(
+  Layer.provide(layerThreadMcpConfig),
+  Layer.provide(layerProviderAdapterRegistryProvided),
   Layer.provide(
     Layer.mergeAll(
+      layerBareLaunchProvided,
       layerProjectSetupScriptRunner,
       layerManagedProjectFoldersProvided,
       layerThreadManagementProvided,
@@ -327,14 +391,23 @@ const layerSecretRequestsProvided = SecretRequests.layer.pipe(
 const layerFeedbackStoreProvided = FeedbackStore.layer.pipe(
   Layer.provide(layerThreadManagementProvided),
 );
-const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
+// Fork: outcome-checked scheduled tasks wrap upstream's one scheduler.
+const layerScheduledTaskProvided = ScheduledTaskChecks.withOutcomeChecks(
+  ScheduledTaskService.layer,
+).pipe(
   Layer.provide(
     Layer.mergeAll(
+      layerBareLaunchProvided,
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
       layerManagedProjectFoldersProvided,
       layerSecretRequestsProvided,
+      layerCommandReceiptStoreProvided,
+      ProjectStore.layer,
       ProcessRunner.layer,
+      Prism.layer,
+    ).pipe(
+      Layer.provideMerge(Layer.merge(ProjectionStore.layer, layerProviderAdapterRegistryProvided)),
     ),
   ),
 );
@@ -412,7 +485,10 @@ const layerMcpSignInProvided = McpSignIn.layer.pipe(
  * generation, and worktree restore.
  * Production provides them with `layerLeaves`; tests provide their own, so both run this graph.
  */
-export const layerCore = Layer.mergeAll(
+// Fork: replay tests that dispatch continuation wakes themselves build the core without its worker.
+export const layerCoreWithoutContinuationWorker = Layer.mergeAll(
+  layerCommandReceiptStoreProvided,
+  layerRecoveryWaitProvided,
   DelegateLaunches.layer,
   BackgroundCompactionService.layer,
   layerOrchestratorProvided,
@@ -425,8 +501,28 @@ export const layerCore = Layer.mergeAll(
   layerProviderRuntimeRecoveryProvided,
   layerProjectionMaintenanceProvided,
   layerLegacyV1ThreadImporterProvided,
-  layerProviderContinuationWorkerProvided,
   layerThreadTitleRegenerationProvided,
+);
+
+export const layerCore = Layer.merge(
+  layerCoreWithoutContinuationWorker,
+  layerProviderContinuationWorkerProvided,
+);
+
+const layerSpectrumProvided = Spectrum.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      ProjectStore.layer,
+      layerBareLaunchProvided,
+      layerStores,
+      layerEventSink,
+      layerOrchestratorProvided,
+      layerThreadManagementProvided,
+      Prism.layer,
+      ThreadCommandExecutor.layer,
+      RecoveryWaitSignals.layerSignals,
+    ).pipe(Layer.provideMerge(layerProviderAdapterRegistryProvided)),
+  ),
 );
 
 const layerLeaves = Layer.mergeAll(
@@ -437,18 +533,45 @@ const layerLeaves = Layer.mergeAll(
   ProjectionStore.layer,
   CommandOutputHub.layer.pipe(Layer.provide(Layer.merge(layerEventSink, ProjectionStore.layer))),
   TextGeneration.layer.pipe(Layer.provide(ProviderInstallationGate.layer)),
+  // Fork: a leaf so replay tests can hold an installation update open on the same gate.
+  ProviderInstallationGate.layer,
   // Terminal launch restores through it, so turn start still runs setup.
   layerThreadWorktreeRestore,
+  // Fork: reads the user's ContextMD serving config, so tests provide their own.
+  ContextmdServing.layer,
+  layerPrismStreamClockProvided,
 );
 
-export const layer = layerCore.pipe(Layer.provideMerge(layerLeaves));
+export const layer = Layer.mergeAll(layerCore, layerEventSink, EffectOutbox.layer).pipe(
+  Layer.provideMerge(layerLeaves),
+);
 
-export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(layerLeaves));
+/** Fork: `layer` without its continuation worker, for tests that drive continuation wakes. */
+export const layerWithoutContinuationWorker = Layer.mergeAll(
+  layerCoreWithoutContinuationWorker,
+  layerEventSink,
+  EffectOutbox.layer,
+).pipe(Layer.provideMerge(layerLeaves));
 
 export const layerProduction = Layer.mergeAll(
   layerCommandReceiptStoreProvided,
   WorktreeBranchSync.layer.pipe(Layer.provide(layerThreadManagementProvided)),
+  layerBareLaunchProvided,
+  layerThreadMcpConfig,
+  layerSpectrumProvided,
+  WightMode.layer.pipe(
+    Layer.provide(layerThreadManagementProvided.pipe(Layer.provideMerge(ProjectionStore.layer))),
+  ),
+  KeepWarm.layer.pipe(
+    Layer.provide(
+      Layer.merge(layerThreadManagementProvided, layerScheduledTaskProvided).pipe(
+        Layer.provideMerge(ProjectionStore.layer),
+      ),
+    ),
+  ),
   layerCore,
+  layerEventSink,
+  EffectOutbox.layer,
   layerManagedProjectFoldersProvided,
   layerThreadLaunchProvided,
   layerThreadImportProvided,
@@ -458,6 +581,23 @@ export const layerProduction = Layer.mergeAll(
   layerSecretRequestsProvided,
   layerFeedbackStoreProvided,
   GuestShareService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
+  PrismStaleTurnMonitor.layer.pipe(
+    Layer.provide(
+      layerThreadManagementProvided.pipe(
+        Layer.provideMerge(Layer.merge(layerPrismStreamClockProvided, ProjectionStore.layer)),
+      ),
+    ),
+  ),
+  PrismRecoveryReactor.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerPrismRecoveryProvided,
+        layerThreadManagementProvided,
+        layerOrchestratorProvided,
+        layerEventSink,
+      ).pipe(Layer.provideMerge(ProjectionStore.layer)),
+    ),
+  ),
   UsageLimitRecoveryWorker.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
   ),
@@ -466,6 +606,10 @@ export const layerProduction = Layer.mergeAll(
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 ).pipe(
   Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),
+  Layer.provideMerge(ContextmdServing.layer),
+  Layer.provideMerge(Spectrum.layerAdmission),
+  Layer.provideMerge(Spectrum.layerSchedulerAdapter),
+  Layer.provide(WightAdmission.layer),
   Layer.provideMerge(layerLeaves),
   Layer.provideMerge(layerProjectService),
   Layer.provide(Scheduler.layer),
