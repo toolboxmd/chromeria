@@ -42,7 +42,7 @@ import {
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import { GitCommandError, type VcsRef } from "@t3tools/contracts/git";
 import {
-  PullRequestDetail,
+  type PullRequestDetail,
   PullRequestOperationError,
   type PullRequestAction,
   type PullRequestActor,
