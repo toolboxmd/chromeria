@@ -873,6 +873,7 @@ describe("orchestrator MCP toolkit", () => {
         readonly fields: ReadonlyArray<string>;
       }> = [];
       // Runs once, right before an acknowledgement commits.
+      const acknowledgedRunIds: Array<RunId | undefined> = [];
       let beforeAcknowledgement: Effect.Effect<unknown> | undefined;
       const layerThreads = Layer.effect(
         ThreadManagementService.ThreadManagementService,
@@ -881,6 +882,8 @@ describe("orchestrator MCP toolkit", () => {
             ...service,
             dispatch: (command) =>
               Effect.suspend(() => {
+                if (command.type === "delegated_task.completion-delivery.acknowledge")
+                  acknowledgedRunIds.push(command.resultRunId);
                 const hook = beforeAcknowledgement;
                 if (
                   hook === undefined ||
@@ -1591,6 +1594,23 @@ describe("orchestrator MCP toolkit", () => {
           textOffset: result.length - 1,
         });
         expect(yield* deliveryState).toBe("claimed");
+        // A wake can still hold this result while a newer one waits, so the read names it.
+        yield* recordTask("waiting", {
+          ...unreadTask,
+          completionSource: {
+            ...unreadTask.completionSource!,
+            runId: RunId.make("run:mcp-newer-follow-up"),
+          },
+          completionDelivery: { state: "pending", observedByRunId: null },
+        });
+        acknowledgedRunIds.length = 0;
+        yield* invoke("t3_thread_read", {
+          threadId: delegated.childThreadId,
+          itemId: finalItem!.itemId,
+          textOffset: result.length - 1,
+        });
+        expect(acknowledgedRunIds).toEqual([queuedFollowup.runId]);
+        expect(yield* deliveryState).toBe("pending");
         yield* recordTask("restored", deliveredTask);
         // Reading the finished result in the child's thread acknowledges it.
         let shown = "";
