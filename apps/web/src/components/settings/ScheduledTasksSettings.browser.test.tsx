@@ -1,4 +1,4 @@
-import { RegistryContext } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import * as Effect from "effect/Effect";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -79,19 +79,14 @@ const state = vi.hoisted(() => ({
   providers: null as unknown as Atom.Writable<ReadonlyArray<ServerProvider>>,
   settings: null as unknown as UnifiedSettings,
   upsert: vi.fn(),
+  prismRoles: false,
 }));
 const secondaryId = EnvironmentId.make("secondary");
 const permissions = new Map<string, Atom.Writable<boolean>>();
 type TaskList = { readonly tasks: ReadonlyArray<ScheduledTask>; readonly timeZone: string };
 // The list each machine streams when several are in scope; unset machines are still loading.
 const taskLists = new Map<string, Atom.Writable<AsyncResult.AsyncResult<TaskList>>>();
-function taskList(id: string) {
-  const existing = taskLists.get(id);
-  if (existing) return existing;
-  const created = Atom.make<AsyncResult.AsyncResult<TaskList>>(AsyncResult.initial());
-  taskLists.set(id, created);
-  return created;
-}
+const tasksFailed = Atom.make(false);
 
 function setup() {
   state.connected = true;
@@ -103,6 +98,7 @@ function setup() {
   state.providers = Atom.make<ReadonlyArray<ServerProvider>>([]);
   state.settings = DEFAULT_UNIFIED_SETTINGS;
   state.upsert.mockReset().mockReturnValue(Effect.succeed({ id: task.id }));
+  state.prismRoles = false;
   permissions.clear();
   taskLists.clear();
   permissions.set(environmentId, Atom.make(true));
@@ -126,7 +122,15 @@ function environment() {
     entry: { target: { _tag: "PrimaryConnectionTarget" } },
     connection: { phase: state.pendingPhase ?? (state.connected ? "connected" : "disconnected") },
     serverConfig: state.connected
-      ? { environment: { platform: "linux", capabilities: { oneTimeSchedules: true } } }
+      ? {
+          environment: {
+            platform: "linux",
+            capabilities: {
+              oneTimeSchedules: true,
+              ...(state.prismRoles ? { scheduledTaskPrismRoles: true } : {}),
+            },
+          },
+        }
       : null,
   };
 }
@@ -143,6 +147,7 @@ vi.mock(import("./SettingsScopeContext"), async (original) => {
           : [entry]
         : [],
       environment: entry,
+      groups: [],
       target: null,
       targets: [],
     };
@@ -160,12 +165,15 @@ vi.mock(import("../../state/server"), async (original) => {
     providersIgnoringCheckedAtAtom: (() => state.providers) as never,
     serverEnvironment: {
       ...actual.serverEnvironment,
+      // The list reads every environment's live tasks through atoms, not the query hook. A test
+      // that streams a machine's list itself registers it with taskList first.
+      scheduledTasksLive: (({ environmentId }: { environmentId: string }) =>
+        taskLists.get(environmentId) ??
+        Atom.make(AsyncResult.success({ tasks: state.tasks }))) as never,
       deleteScheduledTask: {
         ...actual.serverEnvironment.deleteScheduledTask,
         run: state.remove,
       },
-      scheduledTasksLive: (({ environmentId }: { environmentId: string }) =>
-        taskList(environmentId)) as never,
       upsertScheduledTask: {
         ...actual.serverEnvironment.upsertScheduledTask,
         run: state.upsert,
@@ -185,19 +193,21 @@ function subscribeToTasks(notify: () => void) {
   taskReaders.add(notify);
   return () => void taskReaders.delete(notify);
 }
-// Mirrors the real query: a null request (disconnected environment) has no data, and a changed
-// list re-renders its readers.
+// Mirrors the real query: a null request (disconnected environment) has no data, a changed list
+// re-renders its readers, and a failed stream keeps its last list beside the error.
 vi.mock(import("../../state/query"), async (original) => ({
   ...(await original()),
   useEnvironmentQuery: ((request: unknown) => {
     const tasks = useSyncExternalStore(subscribeToTasks, () => state.tasks);
+    const failed = useAtomValue(tasksFailed) && request !== null && request !== threadFamilyRead;
     return {
       data:
         request === null || request === threadFamilyRead
           ? request
           : { tasks: state.tasksLoaded ? tasks : [] },
-      error: null,
+      error: failed ? "Connection lost" : null,
       isPending: false,
+      isSuccess: request !== null && !failed,
       refresh: vi.fn(),
     };
   }) as never,
@@ -222,7 +232,15 @@ function setupEffortTask() {
     ...task.modelSelection,
     options: [{ id: "reasoningEffort", value: "high" }],
   };
-  state.tasks = [{ ...task, threadId: null, modelSelection: selection }];
+  // Fork: a task saved without a purpose must pick one before it saves again.
+  state.tasks = [
+    {
+      ...task,
+      threadId: null,
+      modelSelection: selection,
+      purposeIntent: { version: 1, intent: { type: "unscoped" } },
+    },
+  ];
   state.settings = { ...DEFAULT_UNIFIED_SETTINGS, defaultModelSelection: selection };
   state.providers = Atom.make<ReadonlyArray<ServerProvider>>([
     {
@@ -278,16 +296,20 @@ describe("ScheduledTasksSettings", () => {
         <ConfirmDialogHost />
       </>,
     );
-    await userEvent.click(screen.getByRole("button", { name: "Actions for Review issues" }));
+    await userEvent.click(
+      screen.getByRole("button", { name: "Actions for Review issues · Laptop" }),
+    );
     await userEvent.click(page.getByRole("menuitem", { name: "Delete", exact: true }));
     await expect.element(page.getByRole("alertdialog")).toBeVisible();
     expect(state.remove).not.toHaveBeenCalled();
     await userEvent.click(page.getByRole("button", { name: "Cancel", exact: true }));
     expect(state.remove).not.toHaveBeenCalled();
     await expect
-      .element(screen.getByRole("button", { name: "Actions for Review issues" }))
+      .element(screen.getByRole("button", { name: "Actions for Review issues · Laptop" }))
       .toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Actions for Review issues" }));
+    await userEvent.click(
+      screen.getByRole("button", { name: "Actions for Review issues · Laptop" }),
+    );
     await userEvent.click(page.getByRole("menuitem", { name: "Delete", exact: true }));
     await userEvent.click(page.getByRole("button", { name: "Confirm", exact: true }));
     await vi.waitFor(() =>
@@ -396,6 +418,28 @@ describe("ScheduledTasksSettings", () => {
     });
   });
 
+  it("saves a shell command that returns to the one the form opened with", async () => {
+    setup();
+    const withCommand = (command: string): ScheduledTask => ({
+      ...task,
+      threadId: null,
+      purposeIntent: { version: 1, intent: { type: "unscoped" } },
+      command: { command, run: null, failureStreak: 0, lastSuccessfulRunId: null },
+    });
+    state.tasks = [withCommand("sweep")];
+    state.upsert.mockReturnValue(Effect.succeed({ task: withCommand("sweep") }));
+    await using _screen = await render(<ScheduledTasksSettings taskId={task.id} />);
+    const command = page.getByRole("textbox", { name: "Shell command" });
+    await expect.element(command).toHaveValue("sweep");
+    state.tasks = [withCommand("sweep --all")];
+    await expect.element(command).toHaveValue("sweep --all");
+    await userEvent.fill(command, "sweep");
+    await page.getByRole("button", { name: "Save task" }).click();
+    await vi.waitFor(() =>
+      expect(state.upsert.mock.lastCall?.[1].input).toMatchObject({ shellCommand: "sweep" }),
+    );
+  });
+
   it("shows loading instead of disconnected while a machine's config is pending", async () => {
     setup();
     state.connected = false;
@@ -435,5 +479,154 @@ describe("ScheduledTasksSettings", () => {
     await expect.element(create).toBeEnabled();
     await create.click();
     await expect.element(page.getByLabelText("Runs on")).toHaveTextContent("Secondary");
+  });
+
+  it("does not open a linked task from a failed subscription's stale list", async () => {
+    setup();
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    registry.set(tasksFailed, true);
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ScheduledTasksSettings taskId={task.id} />
+      </RegistryContext.Provider>,
+    );
+    await expect.element(screen.getByText("Review issues", { exact: true })).toBeVisible();
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("opens a command task as its command and saves only an edited command", async () => {
+    setup();
+    const commandTask: ScheduledTask = {
+      ...task,
+      threadId: null,
+      purposeIntent: { version: 1, intent: { type: "unscoped" } },
+      command: {
+        command: "/usr/local/bin/sweep",
+        run: null,
+        failureStreak: 0,
+        lastSuccessfulRunId: null,
+      },
+    };
+    state.tasks = [commandTask];
+    state.upsert.mockReturnValue(
+      Effect.succeed({
+        task: { ...commandTask, command: { ...commandTask.command!, command: "sweep --all" } },
+      }),
+    );
+    await using _screen = await render(<ScheduledTasksSettings taskId={task.id} />);
+    const dialog = page.getByRole("dialog");
+    const command = dialog.getByRole("textbox", { name: "Shell command" });
+    await expect.element(command).toHaveValue("/usr/local/bin/sweep");
+    expect(dialog.getByRole("textbox", { name: "Prompt", exact: true }).query()).toBeNull();
+    expect(dialog.getByText("Model", { exact: true }).query()).toBeNull();
+    expect(dialog.getByText("Destination", { exact: true }).query()).toBeNull();
+
+    await dialog.getByRole("button", { name: "Save task" }).click();
+    await vi.waitFor(() => expect(state.upsert).toHaveBeenCalledTimes(1));
+    const unchanged = state.upsert.mock.lastCall?.[1];
+    expect(unchanged.input).not.toHaveProperty("shellCommand");
+    expect(unchanged.input).toMatchObject({
+      prompt: task.prompt,
+      modelSelection: task.modelSelection,
+    });
+
+    await _screen.rerender(<ScheduledTasksSettings />);
+    await _screen.rerender(<ScheduledTasksSettings taskId={task.id} />);
+    await userEvent.fill(page.getByRole("textbox", { name: "Shell command" }), " sweep --all ");
+    await page.getByRole("button", { name: "Save task" }).click();
+    await vi.waitFor(() =>
+      expect(state.upsert).toHaveBeenLastCalledWith(expect.anything(), {
+        environmentId,
+        input: expect.objectContaining({ shellCommand: "sweep --all", prompt: task.prompt }),
+      }),
+    );
+  });
+
+  it("defaults a fresh task to Prism only where the server offers roles", async () => {
+    setupEffortTask();
+    state.prismRoles = true;
+    const writerTask = { ...state.tasks[0]!, prismRole: { role: "writer" as const } };
+    state.tasks = [writerTask];
+    state.upsert.mockImplementation((_, { input }) =>
+      Effect.succeed({ task: { ...writerTask, prismRole: input.prismRole ?? undefined } }),
+    );
+    const savedInput = () => state.upsert.mock.lastCall?.[1].input;
+    // A fresh registry, so the list does not show another test's cached tasks.
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    const view = (taskId?: ScheduledTaskId) => (
+      <RegistryContext.Provider value={registry}>
+        <ScheduledTasksSettings {...(taskId ? { taskId } : {})} />
+      </RegistryContext.Provider>
+    );
+    await using screen = await render(view());
+    await expect.element(screen.getByText("Review issues", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Prism · Writer", { exact: true })).toBeVisible();
+
+    await screen.getByRole("button", { name: "New task" }).click();
+    await page.getByRole("combobox", { name: "Workspace" }).click();
+    await page.getByRole("option", { name: "Use the project checkout" }).click();
+    await fillTitleAndPrompt();
+    await expect
+      .element(page.getByRole("combobox", { name: "Prism role" }))
+      .toHaveTextContent("Worker");
+    await expect
+      .element(page.getByRole("combobox", { name: "Worker lane" }))
+      .toHaveTextContent("Medium");
+    expect(page.getByRole("button", { name: "Model: GPT-5.4", exact: true }).query()).toBeNull();
+    await page.getByRole("button", { name: "Fixed model" }).click();
+    await expect
+      .element(page.getByRole("button", { name: "Model: GPT-5.4", exact: true }))
+      .toBeVisible();
+    await page.getByRole("button", { name: "Create task" }).click();
+    await vi.waitFor(() => expect(state.upsert).toHaveBeenCalledTimes(1));
+    expect(savedInput()).toMatchObject({ prismRole: null });
+
+    await screen.rerender(view(task.id));
+    await expect
+      .element(page.getByRole("combobox", { name: "Prism role" }))
+      .toHaveTextContent("Writer");
+    expect(page.getByRole("combobox", { name: "Worker lane" }).query()).toBeNull();
+    await page.getByRole("button", { name: "Save task" }).click();
+    await vi.waitFor(() => expect(state.upsert).toHaveBeenCalledTimes(2));
+    expect(savedInput()).toMatchObject({ prismRole: { role: "writer" } });
+
+    // An older server would drop the role, so the form neither shows nor sends one.
+    state.prismRoles = false;
+    await screen.rerender(view());
+    await screen.rerender(view(task.id));
+    await expect
+      .element(page.getByRole("button", { name: "Model: GPT-5.4", exact: true }))
+      .toBeVisible();
+    expect(page.getByRole("combobox", { name: "Prism role" }).query()).toBeNull();
+    await page.getByRole("button", { name: "Save task" }).click();
+    await vi.waitFor(() => expect(state.upsert).toHaveBeenCalledTimes(3));
+    expect(savedInput()).not.toHaveProperty("prismRole");
+  });
+
+  it("blocks saving while the task subscription is failed and keeps the draft", async () => {
+    setup();
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    await using _screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ScheduledTasksSettings taskId={task.id} />
+      </RegistryContext.Provider>,
+    );
+    const dialog = page.getByRole("dialog");
+    const name = dialog.getByRole("textbox", { name: "Name" });
+    const save = dialog.getByRole("button", { name: "Save task" });
+    await expect.element(name).toHaveValue("Review issues");
+    await userEvent.fill(name, "Review stale issues");
+    await expect.element(save).toBeEnabled();
+
+    await act(() => registry.set(tasksFailed, true));
+    await expect.element(dialog.getByText("Connection lost")).toBeVisible();
+    await expect.element(save).toBeDisabled();
+    await expect.element(name).toHaveValue("Review stale issues");
+
+    await act(() => registry.set(tasksFailed, false));
+    await expect.element(save).toBeEnabled();
   });
 });
