@@ -6966,7 +6966,6 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
       yield* orchestrator.recoverDelegatedTasks;
       const read = orchestrator.getThreadProjection(threadId);
       const parentRun = (yield* read).runs.find((run) => run.id === runId)!;
-      const delivery = parentRun.delegatedCompletion!.delivery!;
       const update = (task: OrchestrationV2Subagent, label: string) =>
         eventSink.write({
           events: [
@@ -6992,26 +6991,41 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
         },
         "first",
       );
-      yield* orchestrator.dispatch({
-        type: "message.dispatch",
-        createdBy: "agent",
-        creationSource: "server",
-        commandId: CommandId.make(`command:${name}:wake`),
-        threadId,
-        messageId: delivery.messageId,
-        text: "Delegated tasks completed",
-        attachments: [],
-        modelSelection,
-        dispatchMode: { type: "queue_after_active" },
-        delegatedCompletion: {
-          parentRunId: runId,
-          generation: delivery.generation,
-          taskIds: delivery.taskIds,
-        },
+      const queueWake = Effect.gen(function* () {
+        const delivery = (yield* read).runs.find((run) => run.id === runId)!.delegatedCompletion!
+          .delivery!;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "agent",
+          creationSource: "server",
+          commandId: CommandId.make(`command:${name}:wake:${delivery.generation}`),
+          threadId,
+          messageId: delivery.messageId,
+          text: "Delegated tasks completed",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "queue_after_active" },
+          delegatedCompletion: {
+            parentRunId: runId,
+            generation: delivery.generation,
+            taskIds: delivery.taskIds,
+          },
+        });
+        const wake = (yield* read).runs.find((run) => run.userMessageId === delivery.messageId)!;
+        assert.equal(wake.status, "queued");
+        return wake;
       });
-      const wake = (yield* read).runs.find((run) => run.userMessageId === delivery.messageId)!;
-      assert.equal(wake.status, "queued");
+      let wake = yield* queueWake;
       const { completionDelivery: _delivery, completionSource: _source, ...bare } = childTask;
+      const endWake = (status: "completed" | "failed") =>
+        eventSink.write({
+          events: [
+            {
+              ...runEvent({ threadId, runId: wake.id, ordinal: wake.ordinal, status, now }),
+              payload: { ...wake, status, startedAt: now, completedAt: now },
+            },
+          ],
+        });
       // The wake's end drops its reservation and reserves what still waits.
       const settled = <A, E, R>(end: Effect.Effect<A, E, R>) =>
         Effect.gen(function* () {
@@ -7023,7 +7037,7 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
                 stored.event.type === "run.updated" &&
                 stored.event.payload.id === runId &&
                 stored.event.payload.delegatedCompletion?.delivery?.messageId !==
-                  delivery.messageId,
+                  wake.userMessageId,
             ),
             Stream.take(1),
             Stream.runDrain,
@@ -7042,7 +7056,7 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
         followUpRunId: RunId.make(`run:${name}:2`),
         read,
         text: read.pipe(
-          Effect.map((row) => row.messages.find((m) => m.id === delivery.messageId)!.text),
+          Effect.map((row) => row.messages.find((m) => m.id === wake.userMessageId)!.text),
         ),
         /** Starts tasks that run elsewhere, then finishes them in order. */
         finish: (tasks: ReadonlyArray<{ readonly id: NodeId; readonly group?: NodeId }>) =>
@@ -7147,29 +7161,21 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
             });
           }),
         /** The parent's queued wake runs to its end, which settles its reservation. */
-        completeWake: settled(
-          eventSink.write({
-            events: [
-              {
-                ...runEvent({
-                  threadId,
-                  runId: wake.id,
-                  ordinal: wake.ordinal,
-                  status: "completed",
-                  now,
-                }),
-                payload: { ...wake, status: "completed", startedAt: now, completedAt: now },
-              },
-            ],
-          }),
-        ),
+        completeWake: settled(Effect.suspend(() => endWake("completed"))),
+        /** The provider fails before it takes the prompt, and the wake is queued again. */
+        retryWake: Effect.gen(function* () {
+          yield* settled(Effect.suspend(() => endWake("failed")));
+          wake = yield* queueWake;
+        }),
         cancelWake: settled(
-          orchestrator.dispatch({
-            type: "queued-run.cancel",
-            commandId: CommandId.make(`command:${name}:cancel`),
-            threadId,
-            runId: wake.id,
-          }),
+          Effect.suspend(() =>
+            orchestrator.dispatch({
+              type: "queued-run.cancel",
+              commandId: CommandId.make(`command:${name}:cancel`),
+              threadId,
+              runId: wake.id,
+            }),
+          ),
         ),
       };
     });
@@ -7214,6 +7220,44 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
       assert.isUndefined(next?.purposeCauses?.[0]?.reservedResult);
       assert.equal(stateOf(wake.childId), "claimed");
     }),
+  );
+
+  it.effect("a queued Run group wake that fails to start is sent again with what it reserved", () =>
+    Effect.gen(function* () {
+      const name = "queued-group-failed-start";
+      const joined = NodeId.make(`node:${name}-joined`);
+      const wake = yield* queueChildWake(name, NodeId.make(`group:${name}`));
+      yield* wake.followUp("other scope");
+      yield* wake.retryWake;
+      // A task that joins, and one the parent reads, rewrite the new wake too.
+      yield* wake.finish([{ id: joined }, { id: NodeId.make(`${joined}-read`) }]);
+      yield* wake.acknowledge(NodeId.make(`${joined}-read`));
+      const text = yield* wake.text;
+      assert.equal(text.split("CHILD FIRST").length - 1, 1);
+      assert.include(text, `RESULT ${joined}`);
+      const { stateOf, next } = yield* wake.completeWake;
+      assert.equal(stateOf(joined), "delivered");
+      assert.deepEqual(next?.taskIds, [wake.childId]);
+      assert.equal(next?.purposeCauses?.[0]?.runId, wake.followUpRunId);
+      assert.isUndefined(next?.purposeCauses?.[0]?.reservedResult);
+    }),
+  );
+
+  it.effect(
+    "stopping a standalone task's follow-up keeps its result in a wake with a Run group",
+    () =>
+      Effect.gen(function* () {
+        const name = "queued-mixed-stopped";
+        const group = NodeId.make(`group:${name}`);
+        const wake = yield* queueChildWake(name);
+        yield* wake.finish([{ id: NodeId.make(`node:${name}-member`), group }]);
+        yield* wake.followUp("stopped");
+        yield* wake.finish([{ id: NodeId.make(`node:${name}-later`) }]);
+        assert.include(yield* wake.text, "CHILD FIRST");
+        const { stateOf, next } = yield* wake.completeWake;
+        assert.equal(stateOf(wake.childId), "delivered");
+        assert.isNull(next);
+      }),
   );
 
   it.effect("a Run group that joins a queued wake sends each unread result once", () =>

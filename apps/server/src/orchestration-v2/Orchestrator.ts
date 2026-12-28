@@ -5596,7 +5596,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         isTerminalDelegatedTaskStatus(candidate.status) &&
         (!hasLiveRun({ runs: [parentRun] }) || candidate.completionWake === "always") &&
         // Its earlier result is still in this wake, so the newer one waits for the next.
-        !(deliveryRun?.status === "queued" && reservedResult(delivery, candidate.id) !== undefined),
+        reservedResult(delivery, candidate.id) === undefined,
     );
     const retainedIds = delivery.taskIds.filter((taskId) => taskId !== task.id);
     const unitOf = (taskId: NodeId) =>
@@ -5946,7 +5946,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const keepOpen = keptTaskIds.size > 0;
     const nextCohort = keepOpen
-      ? cohort!
+      ? {
+          ...cohort!,
+          delivery: cohort!.delivery && {
+            ...cohort!.delivery,
+            // The earlier results went with the wake, so its end does not send them again.
+            purposeCauses: cohort!.delivery.purposeCauses?.filter(
+              (cause) =>
+                cause.reservedResult === undefined || wakeTaskIds?.includes(cause.taskId) !== true,
+            ),
+          },
+        }
       : ({
           disposition: cohort?.disposition === "disposed" ? "disposed" : input.disposition,
           nextGeneration: cohort?.nextGeneration ?? 1,
@@ -11477,7 +11487,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? ""
         : delegatedCompletion === undefined
           ? command.text
-          : yield* completionWakeDetail(projection, delegatedCompletion);
+          : yield* completionWakeDetail(
+              projection,
+              projection.runs.find((run) => run.id === delegatedCompletion?.parentRunId)
+                ?.delegatedCompletion?.delivery ?? delegatedCompletion,
+            );
     const sourcePlanProjection =
       command.sourcePlanRef === undefined
         ? null
@@ -21616,6 +21630,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...input.parentProjection.subagents.filter((task) => task.id !== input.task.id),
       input.updatedTask,
     ];
+    // Fork: the wake still sends this task's earlier result, so the newer one keeps waiting.
+    if (delivery !== null && reservedResult(delivery, input.task.id) !== undefined) {
+      return {
+        task: {
+          ...input.updatedTask,
+          completionDelivery: { state: "pending" as const, observedByRunId: null },
+        },
+        parentRun: undefined,
+        message: undefined,
+        offer: false,
+      };
+    }
     if (delivery !== null) {
       const taskIds = Array.from(
         new Set([...delivery.taskIds, input.task.id, ...input.siblingIds]),
@@ -21627,11 +21653,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         deliveryRun?.status === "queued" && deliveryRun.userMessageId === delivery.messageId;
       const purposeCauses = completionPurposeCauses(latestTasks, taskIds).map(
         (cause) =>
-          (queuedWake && cause.taskId !== input.task.id
-            ? delivery.purposeCauses?.find(
-                (kept) => kept.taskId === cause.taskId && kept.reservedResult !== undefined,
-              )
-            : undefined) ?? cause,
+          delivery.purposeCauses?.find(
+            (kept) => kept.taskId === cause.taskId && kept.reservedResult !== undefined,
+          ) ?? cause,
       );
       const combined = { ...delivery, taskIds, purposeCauses };
       // Fork: a task's newer result replaces the one its queued wake holds when it shares the
@@ -21715,8 +21739,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       if (deliveryRun !== undefined) {
         // Fork: the queued wake keeps the result it reserved, and the newer one waits its turn.
-        const keepsReserved =
-          queuedWake && !sameCompletion && reservedResult(delivery, input.task.id) === undefined;
+        const keepsReserved = queuedWake && !sameCompletion;
         // The terminal-run listener reserves successor wakes; keep racing siblings pending to avoid competing deliveries.
         return {
           task: {
@@ -22293,12 +22316,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             completedAt: now,
             updatedAt: now,
           };
+      const cohort = parentRun?.delegatedCompletion;
+      const delivery = cohort?.delivery ?? null;
+      const deliveryRun = completionDeliveryRun(planRecords, delivery);
+      // Fork: a stopped follow-up is never sent, so its task leaves a queued wake holding its
+      // earlier result.
+      const leavesQueuedWake =
+        explicitlyStopped &&
+        delivery !== null &&
+        queuedWakeRewritable(planRecords.subagents, delivery, task) &&
+        observedDelivery?.state === "claimed" &&
+        parentRun !== undefined &&
+        cohort !== undefined &&
+        delivery.taskIds.includes(task.id) &&
+        deliveryRun?.status === "queued" &&
+        deliveryRun.userMessageId === delivery.messageId;
       // Fork: a stopped follow-up is not a result, so an unread one stays the one a wake sends.
-      // A Run group member's stays in the wake that holds it.
+      // A wake that holds the task's result keeps it, unless the task leaves that wake below.
       const keepsUnreadResult =
         explicitlyStopped &&
         (observedDelivery?.state === "pending" ||
-          (observedDelivery?.state === "claimed" && task.runGroupId !== undefined));
+          (observedDelivery?.state === "claimed" && !leavesQueuedWake));
       const updatedTask: OrchestrationV2Subagent = {
         ...resultTask,
         ...(keepsUnreadResult
@@ -22324,21 +22362,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       };
       // The parent sent the follow-up after the delegating turn, so no blocking
       // wait owns it and a stop of that turn does not cancel it.
-      const cohort = parentRun?.delegatedCompletion;
-      const delivery = cohort?.delivery ?? null;
-      const deliveryRun = completionDeliveryRun(planRecords, delivery);
-      // Fork: a stopped follow-up is never sent, so its task leaves a queued wake holding its
-      // earlier result.
-      const leavesQueuedWake =
-        explicitlyStopped &&
-        delivery !== null &&
-        queuedWakeRewritable(planRecords.subagents, delivery, task) &&
-        observedDelivery?.state === "claimed" &&
-        parentRun !== undefined &&
-        cohort !== undefined &&
-        delivery.taskIds.includes(task.id) &&
-        deliveryRun?.status === "queued" &&
-        deliveryRun.userMessageId === delivery.messageId;
       const completionPlan = leavesQueuedWake
         ? {
             ...(yield* leaveQueuedWake({
@@ -22615,6 +22638,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       >;
       readonly now: DateTime.Utc;
       readonly retryDelayMs?: number;
+      /** Fork: earlier results an unread wake still owes for tasks whose newer result waits. */
+      readonly reservedCauses?: NonNullable<
+        OrchestrationV2DelegatedCompletionDelivery["purposeCauses"]
+      >;
       /** Fork: an unconsumed, never-started wake whose tasks are unchanged is offered again as it is. */
       readonly retryUnstarted?: NonNullable<
         NonNullable<OrchestrationV2Run["delegatedCompletion"]>["delivery"]
@@ -22623,9 +22650,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const { projection, parentRun, cohort, now } = input;
       const threadId = projection.thread.id;
       const nextTaskStates = new Map(input.nextTaskStates);
+      // They go first, under the scope they were produced in, so they return in one wake.
+      const reserved = new Map((input.reservedCauses ?? []).map((cause) => [cause.taskId, cause]));
+      const owedTasks = projection.subagents
+        .map((task) => {
+          const cause = reserved.get(task.id);
+          return cause === undefined
+            ? task
+            : { ...task, completionSource: { runId: cause.runId, purpose: cause.purpose } };
+        })
+        .toSorted((a, b) => Number(reserved.has(b.id)) - Number(reserved.has(a.id)));
       const pendingTaskIds = successorTaskIds(
-        projection.subagents,
-        projection.subagents
+        owedTasks,
+        owedTasks
           .filter(
             (task) =>
               task.origin === "app_owned" &&
@@ -22666,11 +22703,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   }),
                 ),
             taskIds: pendingTaskIds,
-            purposeCauses: completionPurposeCauses(projection.subagents, pendingTaskIds),
+            purposeCauses: completionPurposeCauses(owedTasks, pendingTaskIds).map(
+              (cause) => reserved.get(cause.taskId) ?? cause,
+            ),
           }
         : null;
       if (nextDelivery !== null) {
         for (const taskId of pendingTaskIds) {
+          if (reserved.has(taskId)) continue;
           nextTaskStates.set(taskId, {
             state: "claimed",
             observedByRunId: null,
@@ -22944,6 +22984,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     >();
     const heldTaskIds = heldDelegatedWakes.get(threadId)?.get(parentRun.id)?.taskIds;
     let reopenedForRetry = false;
+    const reservedCauses = (delivery.purposeCauses ?? []).filter(
+      (cause) =>
+        cause.reservedResult !== undefined &&
+        delivery.taskIds.includes(cause.taskId) &&
+        (unconsumed ||
+          retryPlan?.retryTaskIds.has(cause.taskId) === true ||
+          (retryPlan !== undefined && heldTaskIds?.has(cause.taskId) === true)),
+    );
+    if (retryPlan !== undefined && reservedCauses.length > 0) reopenedForRetry = true;
     for (const task of projection.subagents) {
       if (
         task.origin !== "app_owned" ||
@@ -22998,6 +23047,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       parentRun,
       cohort: { ...cohort, delivery: null },
       nextTaskStates,
+      reservedCauses,
       now,
       ...(reopenedForRetry && retryPlan?.delayMs !== undefined
         ? { retryDelayMs: retryPlan.delayMs }
