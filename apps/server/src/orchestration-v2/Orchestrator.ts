@@ -4978,9 +4978,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   // Fork: a restart cut or a turn end came before the provider read a wake it had accepted.
-  // The local standalone results that wake still owes (not read, not replaced) become fresh
-  // results, and the mailbox plans them as it plans any result. Run group and
-  // linked-environment results stay.
+  // The results that wake still owes (not read, not replaced) become fresh results, and the
+  // mailbox plans them as it plans any result. A Run group's members return in one wake.
   const returnUnreadWakeResults = Effect.fn("Orchestrator.returnUnreadWakeResults")(function* (
     threadId: ThreadId,
     messageId: MessageId,
@@ -4996,8 +4995,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const owed = records.subagents.flatMap((task) =>
       task.origin === "app_owned" &&
       task.runId === parentRunId &&
-      task.runGroupId === undefined &&
-      task.remoteChild === undefined &&
       isTerminalDelegatedTaskStatus(task.status) &&
       task.completionDelivery?.state === "delivered" &&
       task.completionDelivery.messageId === messageId &&
