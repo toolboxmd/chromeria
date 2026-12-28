@@ -1,7 +1,11 @@
+import { PromachosSidebar } from "./promachos/PromachosSidebar";
+import { usePromachosMode, useRecordPromachosViewPlace } from "./promachos/promachosMode";
+import { useCodeSidebarRoute } from "./promachos/useCodeSidebarRoute";
 import { useAtomValue } from "@effect/atom-react";
 import { useGT } from "gt-react";
 import * as Schema from "effect/Schema";
 import {
+  Activity,
   useEffect,
   useState,
   useSyncExternalStore,
@@ -438,6 +442,15 @@ export function AppSidebarLayout({
     observedKey: null,
     pendingKey: null,
   }));
+  const [promachosMode] = usePromachosMode();
+  const codeSidebarRoute = useCodeSidebarRoute(promachosMode);
+  useRecordPromachosViewPlace();
+  // Each view's sidebar stays mounted once shown, hidden behind the other, so switching views
+  // leaves its scroll position and open shelves where they were.
+  const [seenViews, setSeenViews] = useState({ code: !promachosMode, promachos: promachosMode });
+  if (!seenViews[promachosMode ? "promachos" : "code"]) {
+    setSeenViews({ code: true, promachos: true });
+  }
   const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
     usePanelAnimationSettings();
   // The rendered route, not the location: a navigation moves the location one commit before
@@ -480,7 +493,6 @@ export function AppSidebarLayout({
   } as CSSProperties;
   const threadsLabel = gt`Threads`;
   const sidebarArea = workspaceAreaProps("sidebar", 0, threadsLabel);
-  const threadSidebar = <ThreadSidebar routeReveal={sidebarRouteReveal} />;
 
   return (
     <PanelAnimationSuppressionProvider value={panelAnimationsSuppressed}>
@@ -513,7 +525,16 @@ export function AppSidebarLayout({
               }}
               style={windowControlsInsetStyle}
             >
-              {threadSidebar}
+              {seenViews.promachos || promachosMode ? (
+                <Activity mode={promachosMode ? "visible" : "hidden"}>
+                  <PromachosSidebar />
+                </Activity>
+              ) : null}
+              {seenViews.code || !promachosMode ? (
+                <Activity mode={promachosMode ? "hidden" : "visible"}>
+                  <ThreadSidebar routeReveal={sidebarRouteReveal} route={codeSidebarRoute} />
+                </Activity>
+              ) : null}
               <SidebarRail onDoubleClick={resetSidebarWidth} />
             </Sidebar>
           </>

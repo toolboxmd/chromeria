@@ -5,14 +5,11 @@ import { createContext, use, useMemo, useState, type Dispatch, type ReactNode } 
 
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../../state/preferences";
 import { useAtomCommand } from "../../../state/use-atom-command";
-import {
-  isSharedSlotTab,
-  effectiveHiddenNavigationTabs,
-  resolveSelectedNavigationTab,
-} from "./navigation-tab-order";
+import { launchWorkspaceTab, noteWorkspaceShownTab } from "./workspace-selection-store";
+import { isSharedSlotTab } from "./navigation-tab-order";
+import { rememberWorkspaceTabSelection } from "./workspace-tab-navigation";
 import {
   initialWorkspaceTabsState,
-  resolveWorkspaceTabOrder,
   workspaceTabsReducer,
   type WorkspaceSearchTab,
   type WorkspaceTab,
@@ -65,16 +62,7 @@ function resolveWorkspaceTabsSelection(
   preferences: MobilePreferencesResult,
 ): WorkspaceTabsState {
   const saved = AsyncResult.isSuccess(preferences) ? preferences.value : undefined;
-  const order = resolveWorkspaceTabOrder(saved?.navigationTabOrder);
-  const hidden = effectiveHiddenNavigationTabs(
-    saved?.hiddenNavigationTabs,
-    state.selectedTab,
-    saved?.sharedSlotTab,
-  );
-  const selected = resolveSelectedNavigationTab(order, hidden, state.selectedTab);
-  return selected && selected !== state.selectedTab
-    ? workspaceTabsReducer(state, { type: "select", tab: selected })
-    : state;
+  return rememberWorkspaceTabSelection(state, saved, noteWorkspaceShownTab);
 }
 
 // One model per provider. Handlers on frozen screens keep stale closures, so
@@ -83,6 +71,7 @@ function createWorkspaceTabsModel(selectedTab?: WorkspaceTab) {
   const stored = Atom.make(initialWorkspaceTabsState(selectedTab));
   const scrollOffsets: Record<WorkspaceSearchTab, number> = {
     threads: 0,
+    promachos: 0,
     pullRequests: 0,
     issues: 0,
     workflows: 0,
@@ -107,14 +96,23 @@ export function WorkspaceTabsProvider(props: {
   readonly initialTab?: WorkspaceTab;
 }) {
   const registry = use(RegistryContext);
-  const [model] = useState(() => createWorkspaceTabsModel(props.initialTab));
+  const [model] = useState(() => {
+    const initial = props.initialTab ?? launchWorkspaceTab();
+    if (initial) noteWorkspaceShownTab(initial);
+    return createWorkspaceTabsModel(initial);
+  });
   // Keeps the tab state alive without re-rendering this provider on each change.
   useAtomMount(model.resolved);
   const savePreferences = useAtomCommand(saveMobilePreferences);
   const dispatch = (action: WorkspaceTabsAction) => {
+    if (action.type === "select") noteWorkspaceShownTab(action.tab);
+    const previous = registry.get(model.resolved).selectedTab;
     registry.set(model.stored, workspaceTabsReducer(registry.get(model.resolved), action));
     if (action.type === "select" && isSharedSlotTab(action.tab))
       void savePreferences({ sharedSlotTab: action.tab });
+    // Fork: a cold start reopens the tab used last (toolboxmd/chromeria#898).
+    if (action.type === "select" && action.tab !== previous)
+      void savePreferences({ lastWorkspaceTab: action.tab });
   };
   const context = {
     stateAtom: model.resolved,
