@@ -916,15 +916,23 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
   it.effect.each([
     { newest: 2, delivery: "pending", latest: 2, acknowledged: true },
     { newest: 2, delivery: "claimed", latest: 2, acknowledged: true },
+    { newest: 2, delivery: "claimed", wake: "queued", latest: 2, acknowledged: true },
+    { newest: 2, delivery: "claimed", wake: "running", latest: 3, acknowledged: false },
     // The provider has this result and may still read or drop it, so its wake keeps it.
     { newest: 2, delivery: "delivered", latest: 3, acknowledged: false },
     { newest: 2, delivery: "acknowledged", latest: 3, acknowledged: false },
     // The answer always carries the task's first result.
     { newest: 1, delivery: "pending", latest: 3, acknowledged: true },
     { newest: 1, delivery: "delivered", latest: 3, acknowledged: true },
-  ] as const)(
-    "reads a stopped follow-up behind result $newest that is $delivery",
-    ({ newest, delivery, latest, acknowledged }) =>
+  ] as ReadonlyArray<{
+    readonly newest: number;
+    readonly delivery: "pending" | "claimed" | "delivered" | "acknowledged";
+    readonly wake?: "queued" | "running";
+    readonly latest: number;
+    readonly acknowledged: boolean;
+  }>)(
+    "reads a stopped follow-up behind result $newest that is $delivery (wake: $wake)",
+    ({ newest, delivery, wake, latest, acknowledged }) =>
       Effect.gen(function* () {
         const parentThreadId = ThreadId.make("thread:mcp-stopped-parent");
         const childThreadId = ThreadId.make("thread:mcp-stopped-child");
@@ -934,7 +942,53 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
         // With result 1 the newest, run 2 is the stopped one and there is no run 3.
         const stopped = newest + 1;
         const ordinals = Array.from({ length: stopped }, (_, index) => index + 1);
+        const parentRunId = RunId.make("run:mcp-stopped-parent");
+        const wakeRunId = RunId.make("run:mcp-stopped-wake");
+        const wakeMessageId = MessageId.make("message:mcp-stopped-wake");
         const parentProjection = makeThreadProjection(parentThreadId, {
+          runs: [
+            {
+              ...makeRun({
+                id: parentRunId,
+                threadId: parentThreadId,
+                ordinal: 1,
+                status: "completed",
+                startedAt: at(1),
+                completedAt: at(1),
+              }),
+              delegatedCompletion: {
+                disposition: "open",
+                nextGeneration: 2,
+                delivery: { generation: 1, messageId: wakeMessageId, taskIds: [taskId] },
+              },
+            },
+            ...(wake === undefined
+              ? []
+              : [
+                  makeRun({
+                    id: wakeRunId,
+                    threadId: parentThreadId,
+                    ordinal: 2,
+                    status: wake,
+                    startedAt: wake === "running" ? at(3) : null,
+                    completedAt: null,
+                  }),
+                ]),
+          ],
+          messages:
+            wake === undefined
+              ? []
+              : [
+                  makeMessage({
+                    id: wakeMessageId,
+                    threadId: parentThreadId,
+                    runId: wakeRunId,
+                    role: "user",
+                    text: "RESULT 2",
+                    createdAt: at(2),
+                    updatedAt: at(2),
+                  }),
+                ],
           subagents: [
             {
               ...makeSubagent({
@@ -944,6 +998,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                 model: "gpt-5.6-terra",
                 status: "completed",
               }),
+              runId: parentRunId,
               result: "RESULT 1",
               completionSource: {
                 runId: runId(newest),

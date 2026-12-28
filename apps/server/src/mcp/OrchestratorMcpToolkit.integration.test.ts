@@ -4,16 +4,17 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
-  EventId,
-  ProviderThreadId,
-  ProviderTurnId,
-  RuntimeRequestId,
-  TurnItemId,
+  ContextTransferId,
   EnvironmentId,
+  EventId,
   MessageId,
   ProjectId,
+  ProviderThreadId,
+  ProviderTurnId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -1473,6 +1474,84 @@ describe("orchestrator MCP toolkit", () => {
             .filter(({ fields }) => fields.includes("runs") || fields.includes("contextTransfers"))
             .map(({ threadId }) => threadId),
         ).toEqual([delegated.childThreadId]);
+
+        // The provider holds the follow-up's result unread, and someone stopped a later follow-up.
+        const beforeStop = yield* orchestrator.getThreadProjection(parentThreadId);
+        const childBeforeStop = yield* orchestrator.getThreadProjection(delegated.childThreadId!);
+        const finishedRun = childBeforeStop.runs.find((run) => run.id === queuedFollowup.runId)!;
+        const stoppedRunId = RunId.make("run:mcp-stopped-follow-up");
+        const now = yield* DateTime.now;
+        const unreadTask = beforeStop.subagents.find((task) => task.id === delegated.taskId)!;
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            {
+              id: EventId.make("event:mcp-stopped-follow-up:run"),
+              type: "run.created",
+              threadId: finishedRun.threadId,
+              runId: stoppedRunId,
+              occurredAt: now,
+              payload: {
+                ...finishedRun,
+                id: stoppedRunId,
+                ordinal: finishedRun.ordinal + 1,
+                status: "interrupted",
+              },
+            },
+            {
+              id: EventId.make("event:mcp-stopped-follow-up:transfer"),
+              type: "context-transfer.created",
+              threadId: parentThreadId,
+              occurredAt: now,
+              payload: {
+                ...followupTransfer!,
+                id: ContextTransferId.make("transfer:mcp-stopped-follow-up"),
+                sourcePoint: { threadId: finishedRun.threadId, runId: stoppedRunId },
+              },
+            },
+            {
+              id: EventId.make("event:mcp-stopped-follow-up:task"),
+              type: "subagent.updated",
+              threadId: parentThreadId,
+              occurredAt: now,
+              payload: {
+                ...unreadTask,
+                completionDelivery: { state: "delivered", observedByRunId: null },
+              },
+            },
+          ],
+        });
+        const deliveryState = orchestrator
+          .getThreadProjection(parentThreadId)
+          .pipe(
+            Effect.map(
+              (projection) =>
+                projection.subagents.find((task) => task.id === delegated.taskId)
+                  ?.completionDelivery?.state,
+            ),
+          );
+        const stoppedStatus = yield* decodeDelegateTaskResult(
+          (yield* invoke("task_status", { taskId: delegated.taskId })).structuredContent,
+        ).pipe(Effect.orDie);
+        expect(stoppedStatus.latestTerminalRunId).toBe(stoppedRunId);
+        expect(yield* deliveryState).toBe("delivered");
+        // Reading the finished result in the child's thread acknowledges it.
+        let shown = "";
+        let offset: number | null = 0;
+        while (offset !== null) {
+          expect(yield* deliveryState).toBe("delivered");
+          const page: typeof firstPage = yield* decodeThreadRead(
+            (yield* invoke("t3_thread_read", {
+              threadId: delegated.childThreadId,
+              itemId: finalItem!.itemId,
+              textOffset: offset,
+              maxCharsPerItem: 50_000,
+            })).structuredContent,
+          );
+          shown += page.items[0]?.text ?? "";
+          offset = page.items[0]?.nextTextOffset ?? null;
+        }
+        expect(shown).toBe(result);
+        expect(yield* deliveryState).toBe("acknowledged");
 
         // Archiving detaches the provider session, so it must not land under the caller's own turn.
         const beforeSelfArchive = yield* orchestrator.getThreadProjection(parentThreadId);

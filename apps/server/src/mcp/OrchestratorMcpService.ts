@@ -1021,6 +1021,20 @@ function taskResultTransfer(
   )[0];
 }
 
+/** The transfer of the result the task records as its newest; a later stopped follow-up is none. */
+function newestResultTransfer(
+  child: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "contextTransfers">,
+  task: OrchestrationV2Subagent,
+  parentThreadId: ThreadId,
+) {
+  const recorded = task.completionSource?.runId;
+  return (
+    delegatedResultTransfers(child, task.id, child.contextTransfers, parentThreadId).find(
+      (transfer) => recorded !== undefined && transfer.sourcePoint.runId === recorded,
+    ) ?? latestDelegatedResultTransfer(child, task.id, child.contextTransfers, parentThreadId)
+  );
+}
+
 function pageIncludesTerminalTaskResult(input: {
   readonly parentThreadId: ThreadId;
   readonly items: ReadonlyArray<OrchestratorMcpThreadTimelineItem>;
@@ -1030,12 +1044,7 @@ function pageIncludesTerminalTaskResult(input: {
     "thread" | "runs" | "contextTransfers" | "messages" | "turnItems" | "providerTurns"
   >;
 }): boolean {
-  const transfer = latestDelegatedResultTransfer(
-    input.target,
-    input.task.id,
-    input.target.contextTransfers,
-    input.parentThreadId,
-  );
+  const transfer = newestResultTransfer(input.target, input.task, input.parentThreadId);
   if (transfer === undefined) return false;
   const run =
     transfer.sourcePoint.runId === undefined
@@ -2724,6 +2733,28 @@ const make = Effect.gen(function* () {
     );
   });
 
+  /** A claimed result is with the provider once the wake that holds it left the queue. */
+  const resultReachedProvider = Effect.fn("OrchestratorMcpService.resultReachedProvider")(
+    function* (parentThreadId: ThreadId, task: OrchestrationV2Subagent) {
+      if (task.completionDelivery?.state === "delivered") return true;
+      if (task.completionDelivery?.state !== "claimed" || task.runId === null) return false;
+      const { runs: spawning } = yield* loadThreadRecords(parentThreadId, ["runs"], {
+        runIds: [task.runId],
+      });
+      const wakeMessageId = spawning.find((run) => run.id === task.runId)?.delegatedCompletion
+        ?.delivery?.messageId;
+      if (wakeMessageId === undefined) return false;
+      const { messages } = yield* loadThreadRecords(parentThreadId, ["messages"], {
+        messageIds: [wakeMessageId],
+      });
+      const wakeRunId = messages.find((message) => message.id === wakeMessageId)?.runId;
+      if (wakeRunId == null) return false;
+      const { runs } = yield* loadThreadRecords(parentThreadId, ["runs"], { runIds: [wakeRunId] });
+      const wake = runs.find((run) => run.id === wakeRunId);
+      return wake !== undefined && wake.status !== "queued";
+    },
+  );
+
   const readTask = Effect.fn("OrchestratorMcpService.readTask")(function* (
     scope: McpThreadInvocationScope,
     taskId: NodeId,
@@ -2797,16 +2828,19 @@ const make = Effect.gen(function* () {
       heldForRestart ? taskResultRun : undefined,
     );
     // Fork: a stopped follow-up can end after a finished one the parent has not read. A result
-    // that still waits for its wake is returned here. One the provider already has stays owed.
+    // that still waits for its wake is returned here. One the provider already has stays owed,
+    // unless the caller just showed it from the child's transcript.
     const hiddenResultRun = stoppedAfterUnreadResult(
       childControls,
       task,
       latestTerminalRun,
       taskResultTransfer(scope.thread.threadId, childControls, task)?.sourcePoint.runId,
     );
+    const providerHasResult =
+      hiddenResultRun !== undefined && (yield* resultReachedProvider(scope.thread.threadId, task));
     const leavesResultOwed =
-      hiddenResultRun !== undefined && task.completionDelivery?.state === "delivered";
-    const terminalRun = leavesResultOwed
+      providerHasResult && acknowledgementOperation !== "thread-read-acknowledge";
+    const terminalRun = providerHasResult
       ? latestTerminalRun
       : (hiddenResultRun ?? latestTerminalRun);
     const workState =
@@ -6158,12 +6192,7 @@ const make = Effect.gen(function* () {
       const readPastEnd = (input.textOffset ?? 0) > 0 && items.every((item) => !item.text);
       if (parent !== undefined && scope.thread !== undefined && tasks.length > 0 && !readPastEnd) {
         for (const task of tasks) {
-          const transfer = latestDelegatedResultTransfer(
-            target,
-            task.id,
-            target.contextTransfers,
-            parent.thread.id,
-          );
+          const transfer = newestResultTransfer(target, task, parent.thread.id);
           const resultRunId = transfer?.sourcePoint.runId ?? delegatedTaskRun(target, task)?.id;
           const resultRunIds = restartResultRunIds(
             target.runs,

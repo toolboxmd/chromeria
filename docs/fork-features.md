@@ -4429,6 +4429,7 @@ sources and reasons.
   "sharedFiles": [
     "apps/server/src/mcp/OrchestratorMcpService.test.ts",
     "apps/server/src/mcp/OrchestratorMcpService.ts",
+    "apps/server/src/mcp/OrchestratorMcpToolkit.integration.test.ts",
     "apps/server/src/orchestration-v2/EffectOutbox.ts",
     "apps/server/src/orchestration-v2/Orchestrator.ts",
     "apps/server/src/orchestration-v2/ProjectionStore.ts",
