@@ -5509,6 +5509,72 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       return plan.parentRun?.id;
     }
+    // Fork: the reader saw the result a wake still holds for this task, while a newer one waits.
+    if (
+      command.type === "delegated_task.completion-delivery.acknowledge" &&
+      command.resultRunId !== undefined &&
+      parentRun?.delegatedCompletion?.delivery != null
+    ) {
+      const { delegatedCompletion: cohort } = parentRun;
+      const delivery = parentRun.delegatedCompletion.delivery;
+      if (
+        task.completionDelivery?.state === "pending" &&
+        reservedResult(delivery, task.id) !== undefined &&
+        delivery.purposeCauses?.some(
+          (cause) => cause.taskId === task.id && cause.runId === command.resultRunId,
+        )
+      ) {
+        const { messages } = yield* loadProjectionForCommand(command, ["messages"], {
+          messageRoles: ["user"],
+          messageIds: [delivery.messageId],
+        });
+        const wakeRunId = completionDeliveryMessage({ messages }, delivery)?.runId ?? null;
+        const { runs } = yield* loadProjectionForCommand(command, ["runs"], {
+          runIds: wakeRunId === null ? [] : [wakeRunId],
+        });
+        const deliveryRun = completionDeliveryRun({ messages, runs }, delivery);
+        const taskIds = delivery.taskIds.filter((taskId) => taskId !== task.id);
+        const plan =
+          deliveryRun?.status === "queued"
+            ? yield* leaveQueuedWake({
+                parentProjection: {
+                  messages,
+                  ...(yield* loadProjectionForCommand(command, ["subagents"], {
+                    subagentIds: taskIds,
+                  })),
+                },
+                parentRun,
+                cohort,
+                delivery,
+                deliveryRun,
+                task,
+                now,
+              }).pipe(mapDispatchError(command))
+            : deliveryRun === undefined
+              ? withoutReadResult({ parentRun, cohort, delivery, task, taskIds })
+              : undefined;
+        if (plan !== undefined) {
+          yield* emitEvent({
+            type: "subagent.updated",
+            threadId: command.parentThreadId,
+            ...(task.runId === null ? {} : { runId: task.runId }),
+            nodeId: task.id,
+            driver: task.driver,
+            providerInstanceId: task.providerInstanceId,
+            occurredAt: now,
+            payload: { ...plan.task, updatedAt: now },
+          });
+          for (const event of delegatedCompletionPlanEvents(
+            command.parentThreadId,
+            plan,
+            parentRun.providerInstanceId,
+            now,
+          ))
+            yield* emitEvent(event);
+          return parentRun.id;
+        }
+      }
+    }
     // Fork: another result finished after the reader took its answer; its own wake brings it.
     const readOlderResult =
       command.type === "delegated_task.completion-delivery.acknowledge" &&
@@ -21502,6 +21568,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         deliveryOwnsLatestCompletion(delivery, reserved)
       );
     });
+
+  // Fork: a reserved wake that is not queued yet drops a result that was read. Left alone, it
+  // carries the task's newer result instead.
+  const withoutReadResult = (input: {
+    readonly parentRun: OrchestrationV2Run;
+    readonly cohort: OrchestrationV2DelegatedCompletionCohort;
+    readonly delivery: OrchestrationV2DelegatedCompletionDelivery;
+    readonly task: OrchestrationV2Subagent;
+    readonly taskIds: ReadonlyArray<NodeId>;
+  }) => {
+    const alone = input.taskIds.length === 0;
+    return {
+      task: alone
+        ? {
+            ...input.task,
+            completionDelivery: { state: "claimed" as const, observedByRunId: null },
+          }
+        : input.task,
+      parentRun: {
+        ...input.parentRun,
+        delegatedCompletion: {
+          ...input.cohort,
+          delivery: {
+            ...input.delivery,
+            taskIds: alone ? input.delivery.taskIds : input.taskIds,
+            purposeCauses: alone
+              ? completionPurposeCauses([input.task], [input.task.id])
+              : input.delivery.purposeCauses?.filter((cause) => cause.taskId !== input.task.id),
+          },
+        },
+      },
+      message: undefined,
+    };
+  };
 
   // Fork: a task leaves a queued wake that has not started when its newer result cannot be sent
   // there. The wake is rewritten without it, or cancelled while keeping its delivery, so the
