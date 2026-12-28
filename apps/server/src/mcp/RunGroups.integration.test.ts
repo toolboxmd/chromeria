@@ -11,14 +11,17 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   NodeId,
   ProjectId,
   ProviderThreadId,
   ProviderTurnId,
+  RunId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import { executionPurposeOf } from "@t3tools/contracts/executionPurpose";
 import { LEGACY_EXECUTION_PURPOSE, type PurposeIntent } from "@t3tools/contracts/executionPurpose";
 import type {
   OrchestrationV2ServerCommand,
@@ -69,6 +72,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { runGroupWakeDetail } from "../orchestration-v2/RunGroups.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
@@ -375,6 +379,8 @@ function waitForProjection(
   });
 }
 
+const newerRunId = RunId.make("run:newer-follow-up");
+
 /**
  * A parent thread with a live turn on Codex, the orchestrator MCP toolkit,
  * and child turns that end as `outcome` decides (the parent's own turn hangs).
@@ -410,6 +416,10 @@ const withParent = <A, E>(
     /** The first wake offered to the parent itself. */
     readonly parentOffer: Effect.Effect<ProviderContinuationRequests.ProviderContinuationRequest>;
     readonly drain: Effect.Effect<number, EffectWorker.OrchestrationEffectWorkerError>;
+    /** From here on, a newer result commits right before each acknowledgement does. */
+    readonly finishBeforeAcknowledgement: () => void;
+    /** Turns a finished task into one that ran on a linked environment. */
+    readonly linkTask: (taskId: NodeId) => Effect.Effect<void>;
   }) => Effect.Effect<A, E, Orchestrator.OrchestratorV2>,
   purposeIntent?: PurposeIntent,
   installationGateLayer?: typeof ProviderInstallationGate.layer,
@@ -440,6 +450,7 @@ const withParent = <A, E>(
           adapter(entry.instanceId, entry.driver, entry.capabilities, childOutcome),
         ),
       ]);
+      let finishesBeforeAcknowledgement = false;
       const offers = yield* Ref.make<
         ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
       >([]);
@@ -480,7 +491,50 @@ const withParent = <A, E>(
       const layerSettings = ServerSettings.layerTest(settings);
       const layerOrchestration = Layer.merge(
         layerOrchestrator,
-        ThreadManagementService.layer.pipe(
+        Layer.effect(
+          ThreadManagementService.ThreadManagementService,
+          Effect.gen(function* () {
+            const service = yield* ThreadManagementService.ThreadManagementService;
+            const sink = yield* EventSink.EventSinkV2;
+            return ThreadManagementService.ThreadManagementService.of({
+              ...service,
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (
+                    finishesBeforeAcknowledgement &&
+                    command.type === "delegated_task.completion-delivery.acknowledge"
+                  ) {
+                    const { subagents } = yield* service
+                      .getThreadRecords(command.parentThreadId, ["subagents"])
+                      .pipe(Effect.orDie);
+                    const task = subagents.find((row) => row.id === command.taskId)!;
+                    yield* sink
+                      .write({
+                        events: [
+                          {
+                            id: EventId.make(`event:newer:${command.commandId}`),
+                            type: "subagent.updated",
+                            threadId: command.parentThreadId,
+                            occurredAt: task.updatedAt,
+                            payload: {
+                              ...task,
+                              completionSource: {
+                                runId: newerRunId,
+                                purpose: executionPurposeOf(task),
+                              },
+                              completionDelivery: { state: "claimed", observedByRunId: null },
+                            },
+                          },
+                        ],
+                      })
+                      .pipe(Effect.orDie);
+                  }
+                  return yield* service.dispatch(command);
+                }),
+            });
+          }),
+        ).pipe(
+          Layer.provide(ThreadManagementService.layer),
           Layer.provide(layerOrchestrator),
           Layer.provide(layerSettings),
           Layer.provide(
@@ -524,7 +578,9 @@ const withParent = <A, E>(
         Layer.provide(unusedScheduledTasks),
         Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
-        Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
+        Layer.provide(
+          Layer.mock(RemoteDelegation.RemoteDelegation)({ wakeTask: () => Effect.void }),
+        ),
         Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
         Layer.provide(
           Layer.mock(ProjectService.ProjectService)({
@@ -543,6 +599,7 @@ const withParent = <A, E>(
       return yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+        const eventSink = yield* EventSink.EventSinkV2;
         const server = yield* McpServer.McpServer;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         yield* orchestrator.dispatch({
@@ -599,6 +656,35 @@ const withParent = <A, E>(
         const invoke = (name: string, args: Record<string, unknown>) =>
           invokeAs(parentThreadId, name, args);
         return yield* body({
+          linkTask: (taskId) =>
+            Effect.gen(function* () {
+              const sink = yield* EventSink.EventSinkV2;
+              const { subagents } = yield* orchestrator.getThreadProjection(parentThreadId);
+              const task = subagents.find((row) => row.id === taskId)!;
+              yield* sink.write({
+                events: [
+                  {
+                    id: EventId.make(`event:linked:${taskId}`),
+                    type: "subagent.updated",
+                    threadId: parentThreadId,
+                    occurredAt: task.updatedAt,
+                    payload: {
+                      ...task,
+                      childThreadId: null,
+                      remoteChild: {
+                        environmentId: EnvironmentId.make("environment:linked"),
+                        threadId: ThreadId.make("thread:linked-child"),
+                        label: "Linked",
+                        cursor: 1,
+                      },
+                    },
+                  },
+                ],
+              });
+            }).pipe(Effect.provideService(EventSink.EventSinkV2, eventSink), Effect.orDie),
+          finishBeforeAcknowledgement: () => {
+            finishesBeforeAcknowledgement = true;
+          },
           orchestrator,
           threadManagement,
           invoke,
@@ -1752,6 +1838,55 @@ describe("Run groups", () => {
           ).toMatchObject({ generation: delivery.generation, taskIds: delivery.taskIds });
         }),
     ),
+  );
+
+  // The answer was read before the newer result existed, so only its wake may bring that one.
+  it.live.each([
+    { caller: "task_status", tool: "task_status", target: "task" },
+    { caller: "task_status on a Run group", tool: "task_status", target: "group" },
+    { caller: "task_status on a linked task", tool: "task_status", target: "linked" },
+    { caller: "a waiting delegate_task", tool: "delegate_task", target: "task" },
+    { caller: "a waiting Run group", tool: "delegate_task", target: "group" },
+  ] as const)(
+    "$caller does not mark a result that finishes before its acknowledgement commits",
+    ({ tool, target }) =>
+      withParent(
+        roastRun([codexColor, claudeColor], 2),
+        () => Effect.succeed<TurnOutcome>("complete"),
+        ({ orchestrator, invoke, drain, finishBeforeAcknowledgement, linkTask }) =>
+          Effect.gen(function* () {
+            const request = {
+              task: "Review it.",
+              ...(target === "group" ? { prismRole: "roast" } : { role: "review" }),
+            };
+            if (tool === "delegate_task") finishBeforeAcknowledgement();
+            const answer = yield* invoke("delegate_task", {
+              ...request,
+              ...(tool === "delegate_task" ? { mode: "wait" } : {}),
+            });
+            const ids =
+              target === "group"
+                ? (yield* group(answer)).tasks.map((task) => task.taskId)
+                : [(yield* decodeTask(answer.structuredContent).pipe(Effect.orDie)).taskId];
+            if (tool === "task_status") {
+              yield* waitForProjection(orchestrator, parentThreadId, (projection) =>
+                ids.every((id) => subagent(projection, id)?.completionSource !== undefined),
+              );
+              yield* drain;
+              if (target === "linked") yield* linkTask(ids[0]!);
+              finishBeforeAcknowledgement();
+              const status = yield* invoke("task_status", {
+                taskId: target === "group" ? (yield* group(answer)).groupId : ids[0]!,
+              });
+              expect(status.isError, JSON.stringify(status.content)).not.toBe(true);
+            }
+            const after = yield* orchestrator.getThreadProjection(parentThreadId);
+            for (const id of ids) {
+              expect(subagent(after, id)?.completionSource?.runId).toBe(newerRunId);
+              expect(subagent(after, id)?.completionDelivery?.state).toBe("claimed");
+            }
+          }),
+      ),
   );
 
   it.live("a single task stopped by the user still wakes the parent", () =>

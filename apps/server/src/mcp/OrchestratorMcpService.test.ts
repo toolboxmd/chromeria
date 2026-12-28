@@ -16,6 +16,7 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { GitCommandError } from "@t3tools/contracts/git";
@@ -47,6 +48,7 @@ import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ScheduledTask, ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";
@@ -910,6 +912,333 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
         ),
       );
     }),
+  );
+
+  // Run 1 gave the task's result, follow-up run 2 finished, and someone stopped follow-up run 3.
+  it.effect.each([
+    // task_status shows the stop, and the wake that owes result 2 still brings it.
+    { result: "waits for a wake", newest: 2, delivery: { state: "pending" } },
+    { result: "is in a wake", newest: 2, delivery: { state: "claimed" } },
+    { result: "is with the provider", newest: 2, delivery: { state: "delivered" } },
+    // A run that ended interrupted without a Stop owes its result too.
+    {
+      result: "ended by an interruption",
+      newest: 2,
+      delivery: { state: "claimed" },
+      interrupted: true,
+    },
+    {
+      result: "is with the provider while another follow-up finishes",
+      newest: 2,
+      delivery: { state: "delivered" },
+      finishesDuringRead: true,
+    },
+    { result: "was read", newest: 2, delivery: { state: "acknowledged" } },
+    {
+      result: "was read from its wake",
+      newest: 2,
+      delivery: { state: "delivered" },
+      wake: "completed",
+    },
+    // No wake is left, so the answer names the thread that holds it.
+    {
+      result: "was dropped unread by a stop of the parent",
+      newest: 2,
+      delivery: { state: "delivered" },
+      wake: "cancelled",
+      points: true,
+    },
+    // The result returns once the restart's continuation took its place.
+    {
+      result: "is in a wake a restart cut",
+      newest: 2,
+      delivery: { state: "delivered" },
+      wake: "cancelled",
+      restart: "scheduled",
+    },
+    {
+      result: "was in a wake a restart cut for good",
+      newest: 2,
+      delivery: { state: "delivered" },
+      wake: "cancelled",
+      restart: "continued",
+      points: true,
+    },
+    {
+      result: "ended by an interruption and lost its wake to a stop",
+      newest: 2,
+      delivery: { state: "disposed", disposedBy: "stop" },
+      interrupted: true,
+      points: true,
+    },
+    // Both follow-ups were stopped, so nothing finished after the first result.
+    {
+      result: "is the first and two follow-ups were stopped",
+      newest: 1,
+      stops: 2,
+      recorded: 3,
+      delivery: { state: "disposed", disposedBy: "stop" },
+    },
+    {
+      result: "was dropped when the parent was stopped",
+      newest: 2,
+      delivery: { state: "disposed", disposedBy: "stop" },
+      points: true,
+    },
+    {
+      result: "left its queued wake with the stopped follow-up",
+      newest: 2,
+      recorded: 3,
+      delivery: { state: "disposed", disposedBy: "stop" },
+      points: true,
+    },
+    { result: "was given up by a cancel", newest: 2, delivery: { state: "disposed" } },
+    // The answer always carries the task's first result.
+    { result: "is the first and waits", newest: 1, delivery: { state: "pending" }, reads: true },
+    {
+      result: "is the first, dropped by a stop",
+      newest: 1,
+      delivery: { state: "disposed", disposedBy: "stop" },
+    },
+  ] as ReadonlyArray<{
+    readonly result: string;
+    readonly newest: number;
+    readonly recorded?: number;
+    readonly delivery:
+      | { readonly state: "pending" | "claimed" | "delivered" | "acknowledged" }
+      | { readonly state: "disposed"; readonly disposedBy?: "stop" };
+    readonly finishesDuringRead?: boolean;
+    readonly interrupted?: boolean;
+    readonly stops?: number;
+    /** What became of the wake the provider accepted. */
+    readonly wake?: "completed" | "cancelled";
+    readonly restart?: "scheduled" | "continued";
+    readonly points?: boolean;
+    readonly reads?: boolean;
+  }>)(
+    "shows a stopped follow-up when the finished result before it $result",
+    ({
+      newest,
+      recorded = newest,
+      delivery,
+      finishesDuringRead,
+      interrupted,
+      stops = 1,
+      wake,
+      restart,
+      points,
+      reads,
+    }) =>
+      Effect.gen(function* () {
+        const parentThreadId = ThreadId.make("thread:mcp-stopped-parent");
+        const childThreadId = ThreadId.make("thread:mcp-stopped-child");
+        const taskId = NodeId.make("node:mcp-stopped-task");
+        const runId = (ordinal: number) => RunId.make(`run:mcp-stopped-${ordinal}`);
+        const at = (ordinal: number) => DateTime.makeUnsafe(`2026-12-28T10:0${ordinal}:30Z`);
+        // With result 1 the newest, run 2 is the stopped one and there is no run 3.
+        const stopped = newest + stops;
+        const ordinals = Array.from({ length: stopped }, (_, index) => index + 1);
+        const wakeMessageId = MessageId.make("message:mcp-stopped-wake");
+        const itemBase = (id: TurnItemId) => ({
+          id,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          title: null,
+          startedAt: at(1),
+          completedAt: at(1),
+          updatedAt: at(1),
+        });
+        const cutRunId = RunId.make("run:mcp-stopped-cut");
+        const parentRun = (id: RunId, ordinal: number) =>
+          makeRun({
+            id,
+            threadId: parentThreadId,
+            ordinal,
+            status: ordinal === 1 ? "cancelled" : "running",
+            startedAt: at(1),
+            completedAt: ordinal === 1 ? at(1) : null,
+          });
+        const parentProjection = makeThreadProjection(parentThreadId, {
+          runs:
+            restart === undefined
+              ? []
+              : [
+                  {
+                    ...parentRun(cutRunId, 1),
+                    restartCut: { cutAt: at(1), continuation: "scheduled" },
+                  },
+                  ...(restart === "continued"
+                    ? [
+                        {
+                          ...parentRun(RunId.make("run:mcp-stopped-continuation"), 2),
+                          restartContinuationOfRunId: cutRunId,
+                        },
+                      ]
+                    : []),
+                ],
+          subagents: [
+            {
+              ...makeSubagent({
+                id: taskId,
+                threadId: parentThreadId,
+                childThreadId,
+                model: "gpt-5.6-terra",
+                status: "completed",
+              }),
+              result: "RESULT 1",
+              completionSource: {
+                runId: runId(recorded),
+                purpose: {
+                  version: 1,
+                  scope: { type: "unscoped", reason: "deliberate" },
+                  provenance: { type: "declared" },
+                },
+              },
+              completionDelivery:
+                delivery.state === "delivered"
+                  ? {
+                      state: "delivered",
+                      observedByRunId: null,
+                      messageId: wakeMessageId,
+                      completionRunId: runId(recorded),
+                    }
+                  : { ...delivery, observedByRunId: null },
+            },
+          ],
+          turnItems: [
+            {
+              ...itemBase(IdAllocator.derive.userTurnItem({ messageId: wakeMessageId })),
+              threadId: parentThreadId,
+              runId: restart === undefined ? null : cutRunId,
+              type: "notification",
+              source: { kind: "delegated_task", taskIds: [taskId] },
+              outcome: "completed",
+              summary: "Delegated task completed",
+              status: wake ?? "pending",
+            },
+          ],
+        });
+        const childProjection = makeThreadProjection(childThreadId, {
+          thread: { title: "Child task" },
+          runs: ordinals.map((ordinal) =>
+            makeRun({
+              id: runId(ordinal),
+              threadId: childThreadId,
+              ordinal,
+              status:
+                ordinal > newest || (interrupted === true && ordinal === newest)
+                  ? "interrupted"
+                  : "completed",
+              delegatedTaskId: taskId,
+              startedAt: DateTime.makeUnsafe(`2026-12-28T10:0${ordinal}:00Z`),
+              completedAt: at(ordinal),
+            }),
+          ),
+          messages: ordinals.slice(0, -1).map((ordinal) =>
+            makeMessage({
+              id: MessageId.make(`message:mcp-stopped-${ordinal}`),
+              threadId: childThreadId,
+              runId: runId(ordinal),
+              role: "assistant",
+              text: `RESULT ${ordinal}`,
+              createdAt: at(ordinal),
+              updatedAt: at(ordinal),
+            }),
+          ),
+          turnItems: ordinals
+            .filter((ordinal) => ordinal > newest)
+            .map((ordinal) => ({
+              ...itemBase(TurnItemId.make(`turn-item:mcp-stopped-${ordinal}`)),
+              threadId: childThreadId,
+              runId: runId(ordinal),
+              type: "run_interrupt_request" as const,
+              status: "completed" as const,
+              message: "Stop the follow-up.",
+            })),
+          contextTransfers: ordinals.map((ordinal) => ({
+            id: ContextTransferId.make(`transfer:mcp-stopped-${ordinal}`),
+            type: "subagent_result",
+            sourceThreadId: childThreadId,
+            targetThreadId: parentThreadId,
+            sourcePoint: { threadId: childThreadId, runId: runId(ordinal) },
+            basePoint: null,
+            sourceProviderInstanceId: ProviderInstanceId.make("codex"),
+            targetProviderInstanceId: ProviderInstanceId.make("codex"),
+            targetRunId: null,
+            status: "consumed",
+            resolution: null,
+            createdBy: "system",
+            error: null,
+            createdAt: at(ordinal),
+            updatedAt: at(ordinal),
+            consumedAt: at(ordinal),
+          })),
+        });
+        // Run 4 is recorded on the task, with a wake of its own, once the read has begun.
+        const newerResult = {
+          ...parentProjection,
+          subagents: parentProjection.subagents.map((task) => ({
+            ...task,
+            completionSource: { ...task.completionSource!, runId: runId(4) },
+            completionDelivery: { state: "claimed" as const, observedByRunId: null },
+          })),
+        };
+        let taskReads = 0;
+        const acknowledgements = yield* Ref.make(0);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const status = yield* service.taskStatus(
+            {
+              environmentId: EnvironmentId.make("environment:mcp-stopped"),
+              requestNamespace: "provider-session:mcp-stopped",
+              thread: {
+                threadId: parentThreadId,
+                providerSessionId: "provider-session:mcp-stopped",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"]),
+              issuedAt: 1,
+            },
+            taskId,
+          );
+          assert.equal(status.summary, "RESULT 1");
+          assert.equal(status.latestTerminalRunId, runId(stopped));
+          assert.equal(status.latestTerminalStatus, "interrupted");
+          assert.notInclude(status.latestTerminalSummary ?? "", "RESULT 2");
+          assert.equal(status.next?.includes(childThreadId) ?? false, points === true);
+          assert.equal(yield* Ref.get(acknowledgements), reads === true ? 1 : 0);
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorMcp({
+              wrapThreads: (real) =>
+                ThreadManagementService.ThreadManagementService.of({
+                  ...real,
+                  getThreadRecords: (threadId) =>
+                    Effect.sync(() => {
+                      if (threadId !== parentThreadId) return childProjection;
+                      taskReads += 1;
+                      return finishesDuringRead === true && taskReads > 1
+                        ? newerResult
+                        : parentProjection;
+                    }),
+                  readRestartCutView: () => Effect.undefined,
+                  delegatedTaskResultPending: () => Effect.succeed(false),
+                  recoveredQuestionPending: () => Effect.succeed(false),
+                  dispatch: (command) =>
+                    (command.type === "delegated_task.completion-delivery.acknowledge"
+                      ? Ref.update(acknowledgements, (count) => count + 1)
+                      : Effect.void
+                    ).pipe(Effect.as(emptyDispatchResult)),
+                }),
+            }),
+          ),
+        );
+      }),
   );
 
   it.effect("takes a silent run's report only from the same task's earlier runs", () =>

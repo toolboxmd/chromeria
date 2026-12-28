@@ -7163,10 +7163,12 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
         /** The parent's queued wake runs to its end, which settles its reservation. */
         completeWake: settled(Effect.suspend(() => endWake("completed"))),
         /** The provider fails before it takes the prompt, and the wake is queued again. */
-        retryWake: Effect.gen(function* () {
-          yield* settled(Effect.suspend(() => endWake("failed")));
-          wake = yield* queueWake;
-        }),
+        retryWake: <A, E, R>(whileReserved: Effect.Effect<A, E, R>) =>
+          Effect.gen(function* () {
+            yield* settled(Effect.suspend(() => endWake("failed")));
+            yield* whileReserved;
+            wake = yield* queueWake;
+          }),
         cancelWake: settled(
           Effect.suspend(() =>
             orchestrator.dispatch({
@@ -7209,6 +7211,23 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
       }),
   );
 
+  it.effect.each(["standalone", "Run group"] as const)(
+    "a stopped follow-up leaves a %s result in the wake that is reserved but not started",
+    (kind) =>
+      Effect.gen(function* () {
+        const name = `reserved-wake-stopped-${kind.replaceAll(" ", "-")}`;
+        const wake = yield* queueChildWake(
+          name,
+          kind === "standalone" ? undefined : NodeId.make(`group:${name}`),
+        );
+        yield* wake.retryWake(wake.followUp("stopped"));
+        assert.include(yield* wake.text, "CHILD FIRST");
+        const { stateOf, next } = yield* wake.completeWake;
+        assert.equal(stateOf(wake.childId), "delivered");
+        assert.isNull(next);
+      }),
+  );
+
   it.effect("cancelling a queued Run group wake keeps a newer result it did not carry", () =>
     Effect.gen(function* () {
       const name = "queued-group-cancel";
@@ -7228,7 +7247,7 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
       const joined = NodeId.make(`node:${name}-joined`);
       const wake = yield* queueChildWake(name, NodeId.make(`group:${name}`));
       yield* wake.followUp("other scope");
-      yield* wake.retryWake;
+      yield* wake.retryWake(Effect.void);
       // A task that joins, and one the parent reads, rewrite the new wake too.
       yield* wake.finish([{ id: joined }, { id: NodeId.make(`${joined}-read`) }]);
       yield* wake.acknowledge(NodeId.make(`${joined}-read`));
