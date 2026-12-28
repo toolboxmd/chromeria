@@ -206,20 +206,38 @@ export function filterWithoutMovedCopies<T extends MovableThread>(
 /**
  * Filters a thread list to top-level searchable conversations: excludes archived
  * threads, subagents, remote delegates (`delegatedFrom`), side chats, workflow
- * steps, and departed handoff copies.
+ * steps, and departed handoff copies. Chromeria fork: `keepDelegated` keeps delegated tasks.
  */
 export function filterSearchableThreads<
   T extends MovableThread &
     Pick<EnvironmentThreadShell, "archivedAt" | "lineage"> & {
       readonly delegatedFrom?: EnvironmentThreadShell["delegatedFrom"] | undefined;
     },
->(threads: ReadonlyArray<T>): T[] {
+>(threads: ReadonlyArray<T>, options?: { readonly keepDelegated?: boolean }): T[] {
   return filterWithoutMovedCopies(
     threads,
     (thread) =>
       thread.archivedAt === null &&
-      thread.delegatedFrom == null &&
+      (options?.keepDelegated === true || thread.delegatedFrom == null) &&
       isListedThreadLineage(thread.lineage),
+  );
+}
+
+/**
+ * Fork: command palettes hide provider-native children and delegated tasks the client lists under
+ * their parent (`delegatedUnderParent`), but keep a remote child whose parent it cannot list.
+ */
+export function filterPaletteThreads<
+  T extends MovableThread &
+    Pick<EnvironmentThreadShell, "archivedAt" | "lineage"> & {
+      readonly delegatedFrom?: EnvironmentThreadShell["delegatedFrom"] | undefined;
+    },
+>(threads: ReadonlyArray<T>, delegatedUnderParent: ReadonlySet<string>): T[] {
+  return filterSearchableThreads(threads, { keepDelegated: true }).filter(
+    (thread) =>
+      !delegatedUnderParent.has(
+        threadKey({ environmentId: thread.environmentId, threadId: thread.id }),
+      ),
   );
 }
 

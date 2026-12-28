@@ -1,3 +1,4 @@
+import { requestNamespace } from "./requestIdentity.ts";
 import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2AppThread,
@@ -52,7 +53,7 @@ function commandId(input: {
     [
       "command",
       "mcp",
-      stablePart(input.scope.requestNamespace),
+      stablePart(requestNamespace(input.scope)),
       "thread-update",
       stablePart(input.threadId),
       stablePart(input.action),

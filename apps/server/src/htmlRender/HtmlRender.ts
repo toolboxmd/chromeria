@@ -30,10 +30,13 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-
 import { openMediaFile } from "../assets/MediaFile.ts";
 import { extractedTextPath, resolveAttachmentRelativePath } from "../attachmentPaths.ts";
-import { createAttachmentId, removeAttachmentFiles } from "../attachmentStore.ts";
+import {
+  createAttachmentId,
+  removeAttachmentFiles,
+  createDeterministicAttachmentId,
+} from "../attachmentStore.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
@@ -42,6 +45,16 @@ import * as HeadlessChrome from "./headlessChrome.ts";
 import * as ThreadViewers from "../orchestration-v2/ThreadViewers.ts";
 import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
+import { assertSameLink } from "../mcp/linkOrigin.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as Invocation from "../mcp/McpInvocationContext.ts";
+import { assertLiveCaller, loadCaller, unavailable } from "../mcp/threadAccess.ts";
+import {
+  confirmNotDispatched,
+  externalDispatch,
+  CurrentRequest,
+} from "../mcp/McpRequestReceipts.ts";
+import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 
 const MIB = 1024 * 1024;
 const MAX_IMAGE_BYTES = 10 * MIB;
@@ -49,6 +62,13 @@ const MAX_PAGE_BYTES = 25 * MIB;
 const HTML_FILE_EXTENSION = /\.html?$/i;
 // Like the image check, judge the bytes: a renamed .env or key does not start like a page.
 const HTML_DOCUMENT_START = /^\s*<(?:!doctype\s+html|html)[\s>]/i;
+/** A peer-prepared render, transferred before the source publishes its local reference. */
+export const PreparedDocument = Schema.Struct({
+  preparedHtml: Schema.String,
+  title: Schema.String,
+  height: Schema.Number,
+});
+
 // Round up, so a size just over a limit never reads as the limit itself.
 const formatMib = (bytes: number) => `${(Math.ceil((bytes * 10) / MIB) / 10).toFixed(1)} MiB`;
 
@@ -243,7 +263,19 @@ export class HtmlRender extends Context.Service<
       | HtmlRenderFileTooLargeError
       | HtmlRenderPrepareError
       | HtmlRenderStoreError
+      | OrchestratorMcpFailure
     >;
+    /** Stores a page already prepared on a peer, without interpreting local paths again. */
+    readonly publishPrepared: (input: {
+      readonly threadId: ThreadId;
+      readonly html: string;
+      readonly title: string;
+      readonly height: number;
+    }) => Effect.Effect<
+      HtmlRenderReference,
+      HtmlRenderPageTooLargeError | HtmlRenderStoreError | OrchestratorMcpFailure
+    >;
+    /** Screenshots a page in headless Chrome, tolerating unreadable local images. */
     readonly preview: (
       input: HtmlRenderSource & {
         readonly threadId?: ThreadId | undefined;
@@ -715,18 +747,31 @@ const make = Effect.gen(function* () {
     return inlined.html;
   });
 
-  const publish = Effect.fn("HtmlRender.publish")(function* (
-    input: HtmlRenderSource & {
+  const publishPrepared = Effect.fn("HtmlRender.publishPrepared")(function* (
+    input: {
       readonly threadId: ThreadId;
+      readonly html: string;
       readonly title: string;
       readonly height: number;
-      readonly localImages: boolean;
     },
+    source: {
+      readonly html: string;
+      readonly path?: string | undefined;
+      readonly title: string;
+      readonly height: number;
+    } = input,
   ) {
-    const source = yield* readSource(input);
-    const html = yield* prepare(source, input.localImages);
+    const html = input.html;
+    const sizeBytes = new TextEncoder().encode(html).byteLength;
+    if (sizeBytes > MAX_PAGE_BYTES) return yield* new HtmlRenderPageTooLargeError({ sizeBytes });
     // The `-html` id suffix makes the asset route serve it as a sandboxed text/html document.
-    const attachmentId = createAttachmentId(input.threadId, "html");
+    const request = yield* CurrentRequest;
+    const deterministicId =
+      request === undefined ? null : createDeterministicAttachmentId(input.threadId, request.id);
+    const attachmentId =
+      deterministicId === null
+        ? createAttachmentId(input.threadId, "html")
+        : `${deterministicId}-html`;
     const filePath =
       attachmentId === null
         ? null
@@ -737,55 +782,102 @@ const make = Effect.gen(function* () {
     if (attachmentId === null || filePath === null) {
       return yield* new HtmlRenderStoreError({ cause: new Error("Invalid thread id.") });
     }
-    const baseReference: HtmlRenderReference = {
-      attachmentId,
-      title: input.title.trim().slice(0, HTML_RENDER_MAX_TITLE_LENGTH) || "HTML",
-      height: clampHtmlRenderHeight(input.height),
-    };
-    return yield* fileSystem.writeFileString(filePath, html).pipe(
-      Effect.mapError((cause) => new HtmlRenderStoreError({ cause })),
-      Effect.uninterruptible,
-      Effect.andThen(measure(html)),
-      Effect.tap((measured) =>
-        measured?.text
-          ? fileSystem.writeFileString(extractedTextPath(filePath), measured.text).pipe(
-              Effect.catch((cause) =>
-                Effect.logWarning("Could not save HTML render text for Find.", {
-                  attachmentId,
-                  cause,
-                }),
+    return yield* externalDispatch(
+      Effect.gen(function* () {
+        // Publication can follow remote preparation and receipt waits. Check the original
+        // invocation here, where the page bytes become a source-owned artifact.
+        yield* Effect.gen(function* () {
+          const invocation = yield* Effect.serviceOption(Invocation.McpInvocationContext);
+          if (Option.isSome(invocation)) {
+            const scope = yield* Invocation.requireThreadScope(invocation.value, "html_render");
+            if (scope.thread.threadId !== input.threadId) return yield* unavailable();
+            const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+            if (Option.isNone(threads)) return yield* unavailable();
+            yield* loadCaller().pipe(
+              Effect.provideService(Invocation.McpInvocationContext, scope),
+              Effect.provideService(ThreadManagement.ThreadManagementService, threads.value),
+              Effect.tap((caller) =>
+                scope.client?.linked === true && caller.caller !== undefined
+                  ? assertSameLink({ scope, caller: undefined }, caller.caller)
+                  : assertLiveCaller(caller),
               ),
-            )
-          : Effect.void,
-      ),
-      Effect.andThen((measured) => {
-        const reference: HtmlRenderReference = {
-          ...baseReference,
-          ...(measured === undefined ? {} : { heights: measured.heights }),
+            );
+          }
+        }).pipe(Effect.tapError(() => confirmNotDispatched));
+        const baseReference: HtmlRenderReference = {
+          attachmentId,
+          title: input.title.trim().slice(0, HTML_RENDER_MAX_TITLE_LENGTH) || "HTML",
+          height: clampHtmlRenderHeight(input.height),
         };
-        return mcpSessions
-          .recordHtmlRender(
-            input.threadId,
-            {
-              html: source,
-              path: "path" in input ? input.path : undefined,
-              title: input.title,
-              height: input.height,
-            },
-            reference,
-          )
-          .pipe(Effect.as(reference));
+        return yield* fileSystem
+          .writeFileString(filePath, html, request === undefined ? undefined : { flag: "wx" })
+          .pipe(
+            Effect.mapError((cause) => new HtmlRenderStoreError({ cause })),
+            Effect.uninterruptible,
+            Effect.andThen(measure(html)),
+            Effect.tap((measured) =>
+              measured?.text
+                ? fileSystem.writeFileString(extractedTextPath(filePath), measured.text).pipe(
+                    Effect.catch((cause) =>
+                      Effect.logWarning("Could not save HTML render text for Find.", {
+                        attachmentId,
+                        cause,
+                      }),
+                    ),
+                  )
+                : Effect.void,
+            ),
+            Effect.andThen((measured) => {
+              const reference: HtmlRenderReference = {
+                ...baseReference,
+                ...(measured === undefined ? {} : { heights: measured.heights }),
+              };
+              return mcpSessions
+                .recordHtmlRender(input.threadId, source, reference)
+                .pipe(Effect.as(reference));
+            }),
+            // An interrupted legacy publish leaves neither an attachment nor a recoverable reference.
+            // Keyed ambiguous attempts keep their exact artifact for inspection instead.
+            Effect.onError(() =>
+              request !== undefined
+                ? Effect.void
+                : Effect.all(
+                    [
+                      removeAttachmentFiles(fileSystem, filePath).pipe(Effect.ignore),
+                      mcpSessions
+                        .takeHtmlRender(input.threadId, source, baseReference)
+                        .pipe(Effect.ignore),
+                    ],
+                    { discard: true },
+                  ),
+            ),
+          );
       }),
-      // An interrupted publish must leave neither an attachment nor a recoverable reference.
-      Effect.onError(() =>
-        Effect.all(
-          [
-            removeAttachmentFiles(fileSystem, filePath).pipe(Effect.ignore),
-            mcpSessions.takeHtmlRender(input.threadId, input, baseReference).pipe(Effect.ignore),
-          ],
-          { discard: true },
-        ),
-      ),
+    );
+  });
+
+  const publish = Effect.fn("HtmlRender.publish")(function* (
+    input: HtmlRenderSource & {
+      readonly threadId: ThreadId;
+      readonly title: string;
+      readonly height: number;
+      readonly localImages: boolean;
+    },
+  ) {
+    const source = yield* readSource(input);
+    return yield* publishPrepared(
+      {
+        threadId: input.threadId,
+        html: yield* prepare(source, input.localImages),
+        title: input.title,
+        height: input.height,
+      },
+      {
+        html: source,
+        path: "path" in input ? input.path : undefined,
+        title: input.title,
+        height: input.height,
+      },
     );
   });
 
@@ -844,7 +936,7 @@ const make = Effect.gen(function* () {
     } satisfies HtmlPreview;
   });
 
-  return HtmlRender.of({ prepare, publish, preview });
+  return HtmlRender.of({ prepare, publish, publishPrepared, preview });
 });
 
 export const layer = Layer.effect(HtmlRender, make);
