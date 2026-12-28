@@ -65,6 +65,9 @@ it("meters microphone-only capture like transcription without emitting PCM", asy
   transcription.process([[new Float32Array(24_000).fill(1e-5)]]);
   transcription.port.onmessage?.({ data: "check-sound" });
   expect(transcription.port.postMessage).toHaveBeenLastCalledWith("silence");
+  // A stopped processor must end, or it would run in every later recording on the same context.
+  expect(microphone.process([])).toBe(true);
   microphone.port.onmessage?.({ data: "stop" });
   expect(microphone.port.postMessage).toHaveBeenLastCalledWith("stopped");
+  expect(microphone.process([])).toBe(false);
 });
