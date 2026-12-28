@@ -119,6 +119,8 @@ interface SendOptions {
   readonly deliveryIntent?: "auto" | "steer" | "restart";
   readonly freshContext?: boolean;
   readonly scheduledTaskId?: ScheduledTaskId;
+  /** Fork: a keep-warm ping is known by its message id. */
+  readonly messageId?: MessageId;
   readonly notification?: OrchestrationV2Notification;
   readonly explicitQueue?: true;
   readonly outputSchema?: OrchestrationV2Run["outputSchema"];
@@ -138,7 +140,7 @@ const dispatchMessage = (
   type: "message.dispatch",
   commandId: ctx.nextCommandId(prefix),
   threadId,
-  messageId: ctx.nextMessageId(prefix),
+  messageId: options.messageId ?? ctx.nextMessageId(prefix),
   text,
   attachments: [...(options.attachments ?? [])],
   ...(options.modelSelection === undefined ? {} : { modelSelection: options.modelSelection }),

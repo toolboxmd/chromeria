@@ -165,7 +165,9 @@ describe("Spec: Queue and Holds", () => {
         Story.succeed(story.providers.codex.interruptTurn),
         Story.emit(Provider.turnInterrupted(t2)),
         Story.when(Thread.setModel(t2, altModel)),
-        Story.when(Thread.resumeQueue(t2)),
+        // Fork (child-threads): Stop retires the thread, and only a person's explicit send of
+        // the held message reopens it; a bare queue.resume carries no such intent.
+        Story.when(Thread.startQueued(t2)),
         Story.call(story.providers.codex.unloadThread, { threadId: t2 }),
         Story.succeed(story.providers.codex.unloadThread),
         Story.call(story.providers.codex_alt.startTurn, {
@@ -278,12 +280,18 @@ describe("Spec: Queue and Holds", () => {
       Story.runs(t1, ["failed", stopped ? "queued:held" : "queued"]),
       Story.advance("61 minutes"),
       // The automatic continuation is an agent's message, which releases no hold on a user's.
-      Story.when(Thread.send(t1, "continue", { createdBy: "agent", creationSource: "server" })),
-      Story.turnStarts(t1, "continue"),
-      Story.emit(Provider.turnCompleted(t1)),
+      // Fork: a stopped thread refuses one, so nothing runs until a person sends or resumes.
       ...(stopped
-        ? [Story.runs(t1, ["failed", "queued:held", "completed"])]
-        : [Story.turnStarts(t1, "follow-up"), Story.emit(Provider.turnCompleted(t1))]),
+        ? [Story.runs(t1, ["failed", "queued:held"])]
+        : [
+            Story.when(
+              Thread.send(t1, "continue", { createdBy: "agent", creationSource: "server" }),
+            ),
+            Story.turnStarts(t1, "continue"),
+            Story.emit(Provider.turnCompleted(t1)),
+            Story.turnStarts(t1, "follow-up"),
+            Story.emit(Provider.turnCompleted(t1)),
+          ]),
     );
   });
 
