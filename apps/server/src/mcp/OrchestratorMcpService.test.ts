@@ -16,6 +16,7 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { GitCommandError } from "@t3tools/contracts/git";
@@ -47,6 +48,7 @@ import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ScheduledTask, ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";
@@ -932,7 +934,35 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
       finishesDuringRead: true,
     },
     { result: "was read", newest: 2, delivery: { state: "acknowledged" } },
+    {
+      result: "was read from its wake",
+      newest: 2,
+      delivery: { state: "delivered" },
+      wake: "completed",
+    },
     // No wake is left, so the answer names the thread that holds it.
+    {
+      result: "was dropped unread by a stop of the parent",
+      newest: 2,
+      delivery: { state: "delivered" },
+      wake: "cancelled",
+      points: true,
+    },
+    {
+      result: "ended by an interruption and lost its wake to a stop",
+      newest: 2,
+      delivery: { state: "disposed", disposedBy: "stop" },
+      interrupted: true,
+      points: true,
+    },
+    // Both follow-ups were stopped, so nothing finished after the first result.
+    {
+      result: "is the first and two follow-ups were stopped",
+      newest: 1,
+      stops: 2,
+      recorded: 3,
+      delivery: { state: "disposed", disposedBy: "stop" },
+    },
     {
       result: "was dropped when the parent was stopped",
       newest: 2,
@@ -963,11 +993,24 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
       | { readonly state: "disposed"; readonly disposedBy?: "stop" };
     readonly finishesDuringRead?: boolean;
     readonly interrupted?: boolean;
+    readonly stops?: number;
+    /** What became of the wake the provider accepted. */
+    readonly wake?: "completed" | "cancelled";
     readonly points?: boolean;
     readonly reads?: boolean;
   }>)(
     "shows a stopped follow-up when the finished result before it $result",
-    ({ newest, recorded = newest, delivery, finishesDuringRead, interrupted, points, reads }) =>
+    ({
+      newest,
+      recorded = newest,
+      delivery,
+      finishesDuringRead,
+      interrupted,
+      stops = 1,
+      wake,
+      points,
+      reads,
+    }) =>
       Effect.gen(function* () {
         const parentThreadId = ThreadId.make("thread:mcp-stopped-parent");
         const childThreadId = ThreadId.make("thread:mcp-stopped-child");
@@ -975,8 +1018,22 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
         const runId = (ordinal: number) => RunId.make(`run:mcp-stopped-${ordinal}`);
         const at = (ordinal: number) => DateTime.makeUnsafe(`2026-12-28T10:0${ordinal}:30Z`);
         // With result 1 the newest, run 2 is the stopped one and there is no run 3.
-        const stopped = newest + 1;
+        const stopped = newest + stops;
         const ordinals = Array.from({ length: stopped }, (_, index) => index + 1);
+        const wakeMessageId = MessageId.make("message:mcp-stopped-wake");
+        const itemBase = (id: TurnItemId) => ({
+          id,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          title: null,
+          startedAt: at(1),
+          completedAt: at(1),
+          updatedAt: at(1),
+        });
         const parentProjection = makeThreadProjection(parentThreadId, {
           subagents: [
             {
@@ -996,7 +1053,27 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                   provenance: { type: "declared" },
                 },
               },
-              completionDelivery: { ...delivery, observedByRunId: null },
+              completionDelivery:
+                delivery.state === "delivered"
+                  ? {
+                      state: "delivered",
+                      observedByRunId: null,
+                      messageId: wakeMessageId,
+                      completionRunId: runId(recorded),
+                    }
+                  : { ...delivery, observedByRunId: null },
+            },
+          ],
+          turnItems: [
+            {
+              ...itemBase(IdAllocator.derive.userTurnItem({ messageId: wakeMessageId })),
+              threadId: parentThreadId,
+              runId: null,
+              type: "notification",
+              source: { kind: "delegated_task", taskIds: [taskId] },
+              outcome: "completed",
+              summary: "Delegated task completed",
+              status: wake ?? "pending",
             },
           ],
         });
@@ -1008,7 +1085,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
               threadId: childThreadId,
               ordinal,
               status:
-                ordinal === stopped || (interrupted === true && ordinal === newest)
+                ordinal > newest || (interrupted === true && ordinal === newest)
                   ? "interrupted"
                   : "completed",
               delegatedTaskId: taskId,
@@ -1027,6 +1104,16 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
               updatedAt: at(ordinal),
             }),
           ),
+          turnItems: ordinals
+            .filter((ordinal) => ordinal > newest)
+            .map((ordinal) => ({
+              ...itemBase(TurnItemId.make(`turn-item:mcp-stopped-${ordinal}`)),
+              threadId: childThreadId,
+              runId: runId(ordinal),
+              type: "run_interrupt_request" as const,
+              status: "completed" as const,
+              message: "Stop the follow-up.",
+            })),
           contextTransfers: ordinals.map((ordinal) => ({
             id: ContextTransferId.make(`transfer:mcp-stopped-${ordinal}`),
             type: "subagent_result",

@@ -872,6 +872,8 @@ describe("orchestrator MCP toolkit", () => {
         readonly threadId: ThreadId;
         readonly fields: ReadonlyArray<string>;
       }> = [];
+      // Runs once, right after a tool read the named task.
+      let afterTaskRead: Effect.Effect<unknown> | undefined;
       const layerThreads = Layer.effect(
         ThreadManagementService.ThreadManagementService,
         Effect.map(ThreadManagementService.ThreadManagementService, (service) =>
@@ -880,6 +882,12 @@ describe("orchestrator MCP toolkit", () => {
             getThreadRecords: (threadId, fields, filter) =>
               Effect.sync(() => threadRecordReads.push({ threadId, fields })).pipe(
                 Effect.andThen(service.getThreadRecords(threadId, fields, filter)),
+                Effect.tap(() => {
+                  if (filter?.subagentIds === undefined) return Effect.void;
+                  const hook = afterTaskRead ?? Effect.void;
+                  afterTaskRead = undefined;
+                  return hook;
+                }),
               ),
           }),
         ),
@@ -1534,6 +1542,39 @@ describe("orchestrator MCP toolkit", () => {
         ).pipe(Effect.orDie);
         expect(stoppedStatus.latestTerminalRunId).toBe(stoppedRunId);
         expect(yield* deliveryState).toBe("delivered");
+        // Another follow-up finishes while the page is read. Its result was not on that page.
+        const sink = yield* EventSink.EventSinkV2;
+        const recordTask = (label: string, task: typeof unreadTask) =>
+          sink.write({
+            events: [
+              {
+                id: EventId.make(`event:mcp-stopped-follow-up:${label}`),
+                type: "subagent.updated",
+                threadId: parentThreadId,
+                occurredAt: now,
+                payload: task,
+              },
+            ],
+          });
+        const deliveredTask = {
+          ...unreadTask,
+          completionDelivery: { state: "delivered" as const, observedByRunId: null },
+        };
+        afterTaskRead = recordTask("newer", {
+          ...unreadTask,
+          completionSource: {
+            ...unreadTask.completionSource!,
+            runId: RunId.make("run:mcp-newer-follow-up"),
+          },
+          completionDelivery: { state: "claimed", observedByRunId: null },
+        }).pipe(Effect.orDie);
+        yield* invoke("t3_thread_read", {
+          threadId: delegated.childThreadId,
+          itemId: finalItem!.itemId,
+          textOffset: result.length - 1,
+        });
+        expect(yield* deliveryState).toBe("claimed");
+        yield* recordTask("restored", deliveredTask);
         // Reading the finished result in the child's thread acknowledges it.
         let shown = "";
         let offset: number | null = 0;

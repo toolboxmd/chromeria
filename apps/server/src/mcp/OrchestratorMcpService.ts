@@ -1122,41 +1122,6 @@ function latestTerminalResultRun(
     );
 }
 
-/**
- * A finished follow-up that a later stopped one hides from `task_status`: `owed` while its wake
- * still brings it, `dropped` when a Stop took that wake away.
- */
-function resultBehindStoppedFollowUp(
-  child: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "contextTransfers">,
-  task: OrchestrationV2Subagent,
-  latest: OrchestrationV2Run | undefined,
-  parentThreadId: ThreadId,
-): "owed" | "dropped" | undefined {
-  if (task.result === null || (latest?.status !== "interrupted" && latest?.status !== "cancelled"))
-    return undefined;
-  const transfers = delegatedResultTransfers(
-    child,
-    task.id,
-    child.contextTransfers,
-    parentThreadId,
-  );
-  // The answer always carries the task's first result.
-  const first = taskResultTransfer(parentThreadId, child, task);
-  const earlier = child.runs.filter(
-    (run) =>
-      run.ordinal < latest.ordinal &&
-      transfers.some((transfer) => transfer !== first && transfer.sourcePoint.runId === run.id),
-  );
-  const delivery = task.completionDelivery;
-  if (delivery === undefined || delivery.state === "acknowledged") return undefined;
-  if (delivery.state === "disposed")
-    return delivery.disposedBy === "stop" &&
-      earlier.some((run) => run.status === "completed" || run.status === "failed")
-      ? "dropped"
-      : undefined;
-  return earlier.some((run) => run.id === task.completionSource?.runId) ? "owed" : undefined;
-}
-
 const droppedResultNext = (childThreadId: ThreadId) =>
   `A follow-up finished before the stopped one, and no completion will wake you for it. Read its result in thread ${childThreadId} with t3_thread_read.`;
 
@@ -2751,12 +2716,72 @@ const make = Effect.gen(function* () {
     );
   });
 
+  /**
+   * A finished follow-up that a later stopped one hides from `task_status`: `owed` while its wake
+   * still brings it, `dropped` when a Stop took that wake away.
+   */
+  const resultBehindStoppedFollowUp = Effect.fn(
+    "OrchestratorMcpService.resultBehindStoppedFollowUp",
+  )(function* (
+    child: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "contextTransfers">,
+    task: OrchestrationV2Subagent,
+    latest: OrchestrationV2Run | undefined,
+    parentThreadId: ThreadId,
+  ) {
+    const delivery = task.completionDelivery;
+    if (
+      task.result === null ||
+      (latest?.status !== "interrupted" && latest?.status !== "cancelled") ||
+      delivery === undefined ||
+      delivery.state === "acknowledged"
+    )
+      return undefined;
+    // The answer always carries the task's first result.
+    const first = taskResultTransfer(parentThreadId, child, task);
+    const transfers = delegatedResultTransfers(
+      child,
+      task.id,
+      child.contextTransfers,
+      parentThreadId,
+    ).filter((transfer) => transfer !== first);
+    const earlier = child.runs.filter(
+      (run) =>
+        run.ordinal < latest.ordinal &&
+        transfers.some((transfer) => transfer.sourcePoint.runId === run.id),
+    );
+    if (delivery.state === "disposed") {
+      if (delivery.disposedBy !== "stop" || earlier.length === 0) return undefined;
+      // A run someone stopped has no result; one that was only interrupted does.
+      const { turnItems: stops } = yield* loadThreadRecords(child.thread.id, ["turnItems"], {
+        turnItemTypes: ["run_interrupt_request"],
+        turnItemRunIds: earlier.map((run) => run.id),
+      });
+      return earlier.some(
+        (run) =>
+          run.status !== "cancelled" &&
+          (run.status !== "interrupted" || !stops.some((stop) => stop.runId === run.id)),
+      )
+        ? "dropped"
+        : undefined;
+    }
+    if (!earlier.some((run) => run.id === task.completionSource?.runId)) return undefined;
+    if (delivery.state !== "delivered" || delivery.messageId === undefined) return "owed";
+    // A wake that ended unread and left the result `delivered` has no successor.
+    const wakeItemId = IdAllocator.derive.userTurnItem({ messageId: delivery.messageId });
+    const { turnItems: wakes } = yield* loadThreadRecords(parentThreadId, ["turnItems"], {
+      turnItemId: wakeItemId,
+    });
+    const wake = wakes.find((item) => item.id === wakeItemId);
+    return wake?.status === "cancelled" || wake?.status === "interrupted" ? "dropped" : "owed";
+  });
+
   const readTask = Effect.fn("OrchestratorMcpService.readTask")(function* (
     scope: McpThreadInvocationScope,
     taskId: NodeId,
     waitTimedOut = false,
     acknowledgeTerminal = false,
-    acknowledgementOperation = "task-status-acknowledge",
+    /** A thread read that showed a result: acknowledge that one, and no newer one. */
+    shown?: { readonly resultRunId: RunId | undefined },
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     yield* requireCapability(scope);
     const task = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
@@ -2823,7 +2848,7 @@ const make = Effect.gen(function* () {
       childRun,
       heldForRestart ? taskResultRun : undefined,
     );
-    const hiddenResult = resultBehindStoppedFollowUp(
+    const hiddenResult = yield* resultBehindStoppedFollowUp(
       childControls,
       task,
       terminalRun,
@@ -3009,9 +3034,12 @@ const make = Effect.gen(function* () {
           : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
     if (
       acknowledgeTerminal &&
-      // Fork: this answer shows the stop, not the finished result before it, which its wake still
-      // brings. A thread read gets here only after it showed that result.
-      (hiddenResult !== "owed" || acknowledgementOperation === "thread-read-acknowledge") &&
+      // Fork: this answer shows the stop, not the finished result hidden behind it.
+      (shown === undefined
+        ? hiddenResult === undefined
+        : shown.resultRunId === undefined ||
+          task.completionSource === undefined ||
+          shown.resultRunId === task.completionSource.runId) &&
       isTerminalTaskStatus(status) &&
       task.completionDelivery?.state !== "acknowledged" &&
       task.completionDelivery?.state !== "disposed"
@@ -3029,7 +3057,7 @@ const make = Effect.gen(function* () {
           commandId: stableCommandId({
             scope,
             requestKey: acknowledgementRequestKey,
-            operation: acknowledgementOperation,
+            operation: shown === undefined ? "task-status-acknowledge" : "thread-read-acknowledge",
           }),
           parentThreadId: scope.thread.threadId,
           taskId,
@@ -6204,13 +6232,9 @@ const make = Effect.gen(function* () {
               target: { ...target, ...resultRecords },
             })
           ) {
-            yield* readTask(
-              scope as McpThreadInvocationScope,
-              task.id,
-              false,
-              true,
-              "thread-read-acknowledge",
-            );
+            yield* readTask(scope as McpThreadInvocationScope, task.id, false, true, {
+              resultRunId: transfer?.sourcePoint.runId,
+            });
           }
         }
       }
