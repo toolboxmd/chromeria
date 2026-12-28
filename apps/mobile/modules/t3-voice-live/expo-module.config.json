@@ -1,0 +1,10 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["T3VoiceLiveModule"],
+    "podspecPath": "ios/T3VoiceLive.podspec"
+  },
+  "android": {
+    "modules": ["expo.modules.t3voicelive.T3VoiceLiveModule"]
+  }
+}
