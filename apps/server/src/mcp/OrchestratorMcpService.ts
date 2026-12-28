@@ -1113,6 +1113,26 @@ function latestTerminalResultRun(
     );
 }
 
+/** The finished follow-up a later stopped one would hide from the parent, which has not read it. */
+function stoppedAfterUnreadResult(
+  child: Pick<OrchestrationV2ThreadProjection, "runs">,
+  task: OrchestrationV2Subagent,
+  latest: OrchestrationV2Run | undefined,
+  firstResultRunId: RunId | undefined,
+): OrchestrationV2Run | undefined {
+  const state = task.completionDelivery?.state;
+  if (
+    task.result === null ||
+    (latest?.status !== "interrupted" && latest?.status !== "cancelled") ||
+    (state !== "pending" && state !== "claimed" && state !== "delivered")
+  )
+    return undefined;
+  const newest = child.runs.find((run) => run.id === task.completionSource?.runId);
+  return newest !== undefined && newest.id !== firstResultRunId && newest.ordinal < latest.ordinal
+    ? newest
+    : undefined;
+}
+
 function canExposeTaskRunResult(run: OrchestrationV2Run | undefined): run is OrchestrationV2Run {
   return (
     run !== undefined && run.status !== "rolled_back" && isTerminalTaskStatus(taskStatusForRun(run))
@@ -2771,11 +2791,24 @@ const make = Effect.gen(function* () {
       (yield* threadManagement
         .recoveredQuestionPending(task.childThreadId, taskResultRun, childControls.runtimeRequests)
         .pipe(Effect.mapError(threadManagementFailure)));
-    const terminalRun = latestTerminalResultRun(
+    const latestTerminalRun = latestTerminalResultRun(
       childControls,
       childRun,
       heldForRestart ? taskResultRun : undefined,
     );
+    // Fork: a stopped follow-up can end after a finished one the parent has not read. A result
+    // that still waits for its wake is returned here. One the provider already has stays owed.
+    const hiddenResultRun = stoppedAfterUnreadResult(
+      childControls,
+      task,
+      latestTerminalRun,
+      taskResultTransfer(scope.thread.threadId, childControls, task)?.sourcePoint.runId,
+    );
+    const leavesResultOwed =
+      hiddenResultRun !== undefined && task.completionDelivery?.state === "delivered";
+    const terminalRun = leavesResultOwed
+      ? latestTerminalRun
+      : (hiddenResultRun ?? latestTerminalRun);
     const workState =
       task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
     const runStatus = taskStatusForRun(taskResultRun ?? childRun);
@@ -2954,6 +2987,7 @@ const make = Effect.gen(function* () {
         : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
     if (
       acknowledgeTerminal &&
+      !leavesResultOwed &&
       isTerminalTaskStatus(status) &&
       task.completionDelivery?.state !== "acknowledged" &&
       task.completionDelivery?.state !== "disposed"

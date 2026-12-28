@@ -912,6 +912,146 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
     }),
   );
 
+  // Run 1 gave the task's result, follow-up run 2 finished, and someone stopped follow-up run 3.
+  it.effect.each([
+    { newest: 2, delivery: "pending", latest: 2, acknowledged: true },
+    { newest: 2, delivery: "claimed", latest: 2, acknowledged: true },
+    // The provider has this result and may still read or drop it, so its wake keeps it.
+    { newest: 2, delivery: "delivered", latest: 3, acknowledged: false },
+    { newest: 2, delivery: "acknowledged", latest: 3, acknowledged: false },
+    // The answer always carries the task's first result.
+    { newest: 1, delivery: "pending", latest: 3, acknowledged: true },
+    { newest: 1, delivery: "delivered", latest: 3, acknowledged: true },
+  ] as const)(
+    "reads a stopped follow-up behind result $newest that is $delivery",
+    ({ newest, delivery, latest, acknowledged }) =>
+      Effect.gen(function* () {
+        const parentThreadId = ThreadId.make("thread:mcp-stopped-parent");
+        const childThreadId = ThreadId.make("thread:mcp-stopped-child");
+        const taskId = NodeId.make("node:mcp-stopped-task");
+        const runId = (ordinal: number) => RunId.make(`run:mcp-stopped-${ordinal}`);
+        const at = (ordinal: number) => DateTime.makeUnsafe(`2026-12-28T10:0${ordinal}:30Z`);
+        // With result 1 the newest, run 2 is the stopped one and there is no run 3.
+        const stopped = newest + 1;
+        const ordinals = Array.from({ length: stopped }, (_, index) => index + 1);
+        const parentProjection = makeThreadProjection(parentThreadId, {
+          subagents: [
+            {
+              ...makeSubagent({
+                id: taskId,
+                threadId: parentThreadId,
+                childThreadId,
+                model: "gpt-5.6-terra",
+                status: "completed",
+              }),
+              result: "RESULT 1",
+              completionSource: {
+                runId: runId(newest),
+                purpose: {
+                  version: 1,
+                  scope: { type: "unscoped", reason: "deliberate" },
+                  provenance: { type: "declared" },
+                },
+              },
+              completionDelivery: { state: delivery, observedByRunId: null },
+            },
+          ],
+        });
+        const childProjection = makeThreadProjection(childThreadId, {
+          thread: { title: "Child task" },
+          runs: ordinals.map((ordinal) =>
+            makeRun({
+              id: runId(ordinal),
+              threadId: childThreadId,
+              ordinal,
+              status: ordinal === stopped ? "interrupted" : "completed",
+              delegatedTaskId: taskId,
+              startedAt: DateTime.makeUnsafe(`2026-12-28T10:0${ordinal}:00Z`),
+              completedAt: at(ordinal),
+            }),
+          ),
+          messages: ordinals.slice(0, -1).map((ordinal) =>
+            makeMessage({
+              id: MessageId.make(`message:mcp-stopped-${ordinal}`),
+              threadId: childThreadId,
+              runId: runId(ordinal),
+              role: "assistant",
+              text: `RESULT ${ordinal}`,
+              createdAt: at(ordinal),
+              updatedAt: at(ordinal),
+            }),
+          ),
+          contextTransfers: ordinals.map((ordinal) => ({
+            id: ContextTransferId.make(`transfer:mcp-stopped-${ordinal}`),
+            type: "subagent_result",
+            sourceThreadId: childThreadId,
+            targetThreadId: parentThreadId,
+            sourcePoint: { threadId: childThreadId, runId: runId(ordinal) },
+            basePoint: null,
+            sourceProviderInstanceId: ProviderInstanceId.make("codex"),
+            targetProviderInstanceId: ProviderInstanceId.make("codex"),
+            targetRunId: null,
+            status: "consumed",
+            resolution: null,
+            createdBy: "system",
+            error: null,
+            createdAt: at(ordinal),
+            updatedAt: at(ordinal),
+            consumedAt: at(ordinal),
+          })),
+        });
+        const acknowledgements = yield* Ref.make(0);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const status = yield* service.taskStatus(
+            {
+              environmentId: EnvironmentId.make("environment:mcp-stopped"),
+              requestNamespace: "provider-session:mcp-stopped",
+              thread: {
+                threadId: parentThreadId,
+                providerSessionId: "provider-session:mcp-stopped",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"]),
+              issuedAt: 1,
+            },
+            taskId,
+          );
+          assert.equal(status.summary, "RESULT 1");
+          const returned = Math.min(latest, stopped);
+          assert.equal(status.latestTerminalRunId, runId(returned));
+          assert.equal(
+            status.latestTerminalStatus,
+            returned === stopped ? "interrupted" : "completed",
+          );
+          if (returned !== stopped) assert.equal(status.latestTerminalSummary, "RESULT 2");
+          assert.equal(yield* Ref.get(acknowledgements), acknowledged ? 1 : 0);
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorMcp({
+              wrapThreads: (real) =>
+                ThreadManagementService.ThreadManagementService.of({
+                  ...real,
+                  getThreadRecords: (threadId) =>
+                    Effect.succeed(
+                      threadId === parentThreadId ? parentProjection : childProjection,
+                    ),
+                  readRestartCutView: () => Effect.undefined,
+                  delegatedTaskResultPending: () => Effect.succeed(false),
+                  recoveredQuestionPending: () => Effect.succeed(false),
+                  dispatch: (command) =>
+                    (command.type === "delegated_task.completion-delivery.acknowledge"
+                      ? Ref.update(acknowledgements, (count) => count + 1)
+                      : Effect.void
+                    ).pipe(Effect.as(emptyDispatchResult)),
+                }),
+            }),
+          ),
+        );
+      }),
+  );
+
   it.effect("takes a silent run's report only from the same task's earlier runs", () =>
     Effect.gen(function* () {
       const parentThreadId = ThreadId.make("thread:mcp-report-parent");

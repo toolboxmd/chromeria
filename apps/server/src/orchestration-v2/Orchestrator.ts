@@ -22281,12 +22281,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (followedUpAfterSettle || (request !== undefined && isUnjoinedPeerFollowUp(request)));
       // Accepted is not read: the provider can still drop the wake. Its receipt moves to the
       // latest result, so a dropped one returns that. A wake it read is never returned.
-      const acceptedDelivery =
-        quietFollowUp &&
-        !explicitlyStopped &&
-        observedDelivery.state === "delivered" &&
+      const holdsReceipt =
+        observedDelivery?.state === "delivered" &&
         observedDelivery.completionRunId !== undefined &&
-        observedDelivery.completionRunId === task.completionSource?.runId
+        observedDelivery.completionRunId === task.completionSource?.runId;
+      const acceptedDelivery =
+        quietFollowUp && !explicitlyStopped && holdsReceipt
           ? { ...observedDelivery, completionRunId: childRun.id }
           : undefined;
       // A follow-up sent before the first result joins it under the whole-child
@@ -22331,12 +22331,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         delivery.taskIds.includes(task.id) &&
         deliveryRun?.status === "queued" &&
         deliveryRun.userMessageId === delivery.messageId;
-      // Fork: a stopped follow-up is not a result, so an unread one stays the one a wake sends.
-      // A wake that holds the task's result keeps it, unless the task leaves that wake below.
+      // Fork: a stopped follow-up is not a result, so an unread one stays the one a wake sends,
+      // also when the provider accepted that wake and may still drop it. A wake that holds the
+      // task's result keeps it, unless the task leaves that wake below.
       const keepsUnreadResult =
         explicitlyStopped &&
         (observedDelivery?.state === "pending" ||
-          (observedDelivery?.state === "claimed" && !leavesQueuedWake));
+          (observedDelivery?.state === "claimed" && !leavesQueuedWake) ||
+          holdsReceipt);
       const updatedTask: OrchestrationV2Subagent = {
         ...resultTask,
         ...(keepsUnreadResult
