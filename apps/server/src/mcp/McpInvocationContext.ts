@@ -33,7 +33,8 @@ const ALL_MCP_CAPABILITIES = [
 export type McpCapability = (typeof ALL_MCP_CAPABILITIES)[number];
 
 /**
- * Waits for this call's answer to leave the server: false when the caller had gone first.
+ * Waits for this call's answer to leave the server: false when the caller had gone first, or got
+ * another response instead.
  * Undefined in process, where nothing shows whether the reader got it.
  */
 export class AnswerWritten extends Context.Reference<Effect.Effect<boolean> | undefined>(

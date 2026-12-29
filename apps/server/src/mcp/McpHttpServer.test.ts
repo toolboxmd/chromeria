@@ -1362,6 +1362,132 @@ it.effect("admits provider and OAuth client credentials and points only clients 
   ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
+// Only the tool's own answer proves that the caller got it.
+it.effect.each([
+  { response: "the answer", written: true },
+  { response: "the answer in a stream, after a notification", written: true },
+  { response: "a tool failure", written: false },
+  { response: "a 404, because the session ended", written: false },
+  { response: "nothing, because the call was cancelled", written: false },
+] as const)("AnswerWritten is $written for $response", ({ response, written }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const registryContext = yield* Layer.build(layerSessionRegistry);
+      const registry = Context.get(registryContext, McpSessionRegistry.McpSessionRegistry);
+      const issued = yield* registry.issue({
+        threadId: ThreadId.make("thread-provider"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        capabilities: new Set(["orchestration"]),
+      });
+      const asked = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      const outcome = yield* Deferred.make<boolean>();
+      const testScope = yield* Effect.scope;
+      const ProbeToolkit = Toolkit.make(
+        Tool.make("probe", {
+          description: "Asks whether its answer went out.",
+          success: Schema.Struct({ ok: Schema.Boolean }),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+          dependencies: [McpServer.McpServer],
+        }),
+      );
+      const serverLayer = McpHttpServer.layerMcpTransport(
+        McpHttpServer.toolkitRegistration(
+          ProbeToolkit,
+          McpToolAccess.toLayer(ProbeToolkit, {
+            probe: McpToolAccess.reads(() =>
+              Effect.gen(function* () {
+                const answerWritten = (yield* McpInvocationContext.AnswerWritten)!;
+                yield* answerWritten.pipe(
+                  Effect.flatMap((value) => Deferred.succeed(outcome, value)),
+                  Effect.forkIn(testScope, { startImmediately: true }),
+                );
+                if (response.startsWith("the answer in a stream")) {
+                  const server = yield* McpServer.McpServer;
+                  yield* server.notifications["notifications/progress"]({
+                    progressToken: "probe",
+                    progress: 1,
+                  });
+                }
+                yield* Deferred.succeed(asked, undefined);
+                yield* Deferred.await(answer);
+                if (response === "a tool failure")
+                  return yield* new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "Failed after asking.",
+                  });
+                return { ok: true };
+              }),
+            ),
+          }),
+        ),
+      ).pipe(
+        Layer.provideMerge(ServerSettings.layerTest()),
+        Layer.provide(Layer.succeedContext(registryContext)),
+      );
+      yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.build,
+      );
+      const http = yield* HttpClient.HttpClient;
+      const headers = {
+        accept: "application/json, text/event-stream",
+        authorization: issued.config.authorizationHeader,
+      };
+      const post = (message: object, session: Record<string, string> = {}) =>
+        http.post("/mcp", {
+          headers: { ...headers, ...session },
+          body: HttpBody.text(JSON.stringify({ jsonrpc: "2.0", ...message }), "application/json"),
+        });
+      const initialized = yield* post({
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "probe", version: "1.0.0" },
+        },
+      });
+      const session = {
+        "mcp-session-id": initialized.headers["mcp-session-id"]!,
+        "mcp-protocol-version": "2025-06-18",
+      };
+      const call = yield* post(
+        {
+          id: 2,
+          method: "tools/call",
+          params: { name: "probe", arguments: {}, _meta: { progressToken: "probe" } },
+        },
+        session,
+      ).pipe(
+        Effect.flatMap((reply) =>
+          Effect.map(reply.text, (text) => ({
+            status: reply.status,
+            type: reply.headers["content-type"],
+            text,
+          })),
+        ),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(asked);
+      if (response.startsWith("a 404"))
+        yield* http.del("/mcp", { headers: { ...headers, ...session } });
+      if (response.startsWith("nothing"))
+        yield* post(
+          { method: "notifications/cancelled", params: { requestId: 2, reason: "test" } },
+          session,
+        );
+      yield* Deferred.succeed(answer, undefined);
+      const reply = yield* Fiber.join(call);
+      expect(reply.text.includes('"ok":true'), JSON.stringify(reply)).toBe(written);
+      if (response.startsWith("the answer in a stream"))
+        expect(reply.type).toContain("text/event-stream");
+      if (response.startsWith("a 404")) expect(reply.status).toBe(404);
+      expect(yield* Deferred.await(outcome)).toBe(written);
+    }),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
+);
+
 it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected credentials", () => {
   const messages: Array<unknown> = [];
   const logger = Logger.make(({ message }) => messages.push(message));

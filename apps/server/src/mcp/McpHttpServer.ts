@@ -326,6 +326,53 @@ const isUndefinedNotification = Effect.fnUntraced(function* (
 
 const isInputRequired = Schema.is(McpSchema.InputRequired);
 
+/** One POST carries one request, so a successful `result` in its response is that call's answer. */
+const carriesAnswer = (body: string) =>
+  body.split("\n").some((line) => {
+    const message = Option.getOrUndefined(decodeJsonText(line.replace(/^data: ?/, "")));
+    return (
+      Predicate.isReadonlyObject(message) &&
+      Predicate.isReadonlyObject(message.result) &&
+      message.result.isError !== true
+    );
+  });
+
+/**
+ * Fork: whether this request's answer went out. A session end or a cancellation replaces the
+ * answer, and a stream can be cut, so a finished response alone proves nothing.
+ */
+const witnessAnswer = (request: HttpServerRequest.HttpServerRequest) => {
+  // Bodies are kept only for a tool that asked, and a tool asks before it answers.
+  let asked = false;
+  let sent = "";
+  const decoder = new TextDecoder();
+  return {
+    written: Effect.callback<boolean>((resume) => {
+      asked = true;
+      afterWrite(() => NodeHttpServerRequest.toServerResponse(request), {
+        run: () => resume(Effect.sync(() => carriesAnswer(sent))),
+        cancel: () => resume(Effect.succeed(false)),
+      });
+    }),
+    watch: (response: HttpServerResponse.HttpServerResponse) => {
+      const keep = (bytes: Uint8Array) => {
+        if (asked) sent += decoder.decode(bytes, { stream: true });
+      };
+      const { body } = response;
+      if (body._tag === "Uint8Array") keep(body.body);
+      if (body._tag !== "Stream") return response;
+      return HttpServerResponse.setBody(
+        response,
+        HttpBody.stream(
+          Stream.tap(body.stream, (bytes) => Effect.sync(() => keep(bytes))),
+          body.contentType,
+          body.contentLength,
+        ),
+      );
+    },
+  };
+};
+
 // Session tokens are `<payload>.<signature>`; registry tokens are a bare base64url secret.
 const looksLikeProviderToken = (token: string) => token.length > 0 && !token.includes(".");
 
@@ -717,19 +764,13 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
     const linkExpiresAt = admitted.client?.linkExpiresAt;
+    const answer = witnessAnswer(request);
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
-      Effect.provideService(
-        McpInvocationContext.AnswerWritten,
-        Effect.callback<boolean>((resume) =>
-          afterWrite(() => NodeHttpServerRequest.toServerResponse(request), {
-            run: () => resume(Effect.succeed(true)),
-            cancel: () => resume(Effect.succeed(false)),
-          }),
-        ),
-      ),
+      Effect.provideService(McpInvocationContext.AnswerWritten, answer.written),
       Effect.map(normalizeMcpHttpResponse),
       Effect.map((response) => endWithSession(response, request, admitted.client)),
+      Effect.map(answer.watch),
       Effect.map((response) =>
         linkExpiresAt === undefined
           ? response
