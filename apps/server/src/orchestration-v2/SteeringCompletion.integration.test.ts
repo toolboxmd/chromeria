@@ -5603,6 +5603,15 @@ it.effect.each([
           kept: [],
           ending,
         },
+        { case: "Run group", wakes: [3], change: "group", owed: [0, 1, 2], kept: [], ending },
+        {
+          case: "linked-environment task",
+          wakes: [1],
+          change: "remote",
+          owed: [0],
+          kept: [],
+          ending,
+        },
       ] as const,
   ),
   {
@@ -5614,18 +5623,41 @@ it.effect.each([
     ending: "restart",
   },
   {
+    case: "Run group beside a linked-environment task",
+    wakes: [3],
+    change: "group and remote",
+    owed: [0, 1, 2],
+    kept: [],
+    ending: "restart",
+  },
+  {
+    case: "Run group, one result read",
+    wakes: [3],
+    change: "group, one read",
+    owed: [1, 2],
+    kept: [],
+    ending: "restart",
+  },
+  {
+    case: "Run group, all read by the provider",
+    wakes: [3],
+    change: "group",
+    owed: [],
+    kept: [0, 1, 2],
+    ending: "restart",
+  },
+  {
+    case: "Run group of a stopped parent",
+    wakes: [3],
+    change: "stopped group",
+    owed: [],
+    kept: [0, 1, 2],
+    ending: "restart",
+  },
+  {
     case: "quiet peer follow-up after reading",
     wakes: [1],
     change: "peer follow-up",
-    owed: [],
-    kept: [0],
-    ending: "restart",
-  },
-  { case: "Run group", wakes: [2], change: "group", owed: [], kept: [0, 1], ending: "restart" },
-  {
-    case: "linked-environment task",
-    wakes: [1],
-    change: "remote",
     owed: [],
     kept: [0],
     ending: "restart",
@@ -5662,7 +5694,9 @@ it.effect.each([
       Effect.gen(function* () {
         const name = `accepted-wake-${label.replaceAll(" ", "-")}-${ending.replaceAll(/[ ,]+/g, "-")}`;
         const continues = ending === "restart";
-        const wakeRead = label.endsWith("after reading");
+        const grouped =
+          change === "group" || change === "group, one read" || change === "stopped group";
+        const wakeRead = label.endsWith("after reading") || label.endsWith("read by the provider");
         const scheduled = continues || ending === "restart, continuation declined";
         const { events, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
           name,
@@ -5707,8 +5741,10 @@ it.effect.each([
               runId: sourceRunId(id, "first"),
               purpose: executionPurposeOf(parent),
             },
-            ...(change === "group" ? { runGroupId: NodeId.make(`group:${name}`) } : {}),
-            ...(change === "remote"
+            ...(grouped || (change === "group and remote" && id !== taskIds[2])
+              ? { runGroupId: NodeId.make(`group:${name}`) }
+              : {}),
+            ...(change === "remote" || (change === "group and remote" && id === taskIds[2])
               ? {
                   remoteChild: {
                     environmentId: EnvironmentId.make("environment:remote"),
@@ -5718,8 +5754,10 @@ it.effect.each([
                   },
                 }
               : {}),
-            status: "completed",
-            result: "done first",
+            // A group's last member was cancelled; it keeps its place in the group's wake.
+            ...(grouped && id === taskIds.at(-1)
+              ? { status: "cancelled", result: null }
+              : { status: "completed", result: `done ${id}` }),
             startedAt: now,
             completedAt: now,
             updatedAt: now,
@@ -5799,7 +5837,7 @@ it.effect.each([
             (candidate) => candidate.id === taskIds[0],
           )!;
           assert.equal(accepted.completionDelivery?.state, "delivered");
-          if (change === "acknowledge") {
+          if (change === "acknowledge" || change === "group, one read") {
             yield* orchestrator.dispatch({
               type: "delegated_task.completion-delivery.acknowledge",
               commandId: CommandId.make(`${name}:acknowledge`),
@@ -5826,6 +5864,13 @@ it.effect.each([
                 },
               },
             ]);
+          }
+          if (change === "stopped group") {
+            yield* write("stopped-parent", [], {
+              disposition: "stopped",
+              nextGeneration: 2,
+              delivery: null,
+            });
           }
           // Another agent's follow-up to the finished child ends, or a person stops one.
           if (change === "peer follow-up" || change === "stopped follow-up") {
@@ -6113,6 +6158,53 @@ it.effect.each([
           }
           // A second recovery pass redelivers nothing more.
           assert.equal(fresh[0], fresh[1]);
+          if (grouped && owed.length > 0) {
+            const parentRun = (yield* read).runs.find((run) => run.id === parent.id)!;
+            const {
+              messageId,
+              generation,
+              taskIds: ids,
+            } = parentRun.delegatedCompletion!.delivery!;
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`${name}:fresh-wake`),
+              threadId,
+              messageId,
+              text: "",
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              createdBy: "agent",
+              creationSource: "server",
+              delegatedCompletion: { parentRunId: parent.id, generation, taskIds: ids },
+            });
+            // One wake names every member it owes and never repeats a result the parent read.
+            const expectWake = Effect.fnUntraced(function* (expected: ReadonlyArray<NodeId>) {
+              const text = (yield* read).messages.find((row) => row.id === messageId)!.text;
+              for (const [index, id] of taskIds.entries()) {
+                const section =
+                  index === 2
+                    ? `[${id} · ${instanceId}] cancelled\n(no result)`
+                    : `[${id} · ${instanceId}] completed\ndone ${id}`;
+                assert.equal(text.split(section).length - 1, expected.includes(id) ? 1 : 0);
+              }
+            });
+            yield* expectWake(owedIds);
+            // The returned wake waits behind the restart continuation; reading a member rewrites it.
+            if (change === "group, one read") {
+              assert.equal(
+                (yield* read).runs.find((run) => run.userMessageId === messageId)?.status,
+                "queued",
+              );
+              yield* orchestrator.dispatch({
+                type: "delegated_task.completion-delivery.acknowledge",
+                commandId: CommandId.make(`${name}:acknowledge-queued`),
+                parentThreadId: threadId,
+                taskId: taskIds[1]!,
+                observedByRunId: parent.id,
+              });
+              yield* expectWake([taskIds[2]!]);
+            }
+          }
         }).pipe(Effect.provide(layer));
       }),
     ),

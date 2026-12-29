@@ -1008,7 +1008,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
     },
     { result: "was given up by a cancel", newest: 2, delivery: { state: "disposed" } },
     // The answer always carries the task's first result.
-    { result: "is the first and waits", newest: 1, delivery: { state: "pending" }, reads: true },
+    { result: "is the first and waits", newest: 1, delivery: { state: "pending" } },
     {
       result: "is the first, dropped by a stop",
       newest: 1,
@@ -1029,7 +1029,6 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
     readonly wake?: "completed" | "cancelled";
     readonly restart?: "scheduled" | "continued";
     readonly points?: boolean;
-    readonly reads?: boolean;
   }>)(
     "shows a stopped follow-up when the finished result before it $result",
     ({
@@ -1043,7 +1042,6 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
       wake,
       restart,
       points,
-      reads,
     }) =>
       Effect.gen(function* () {
         const parentThreadId = ThreadId.make("thread:mcp-stopped-parent");
@@ -1204,7 +1202,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
           })),
         };
         let taskReads = 0;
-        const acknowledgements = yield* Ref.make(0);
+        const named = yield* Ref.make<ReadonlyArray<RunId | undefined>>([]);
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const status = yield* service.taskStatus(
@@ -1227,7 +1225,11 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
           assert.equal(status.latestTerminalStatus, "interrupted");
           assert.notInclude(status.latestTerminalSummary ?? "", "RESULT 2");
           assert.equal(status.next?.includes(childThreadId) ?? false, points === true);
-          assert.equal(yield* Ref.get(acknowledgements), reads === true ? 1 : 0);
+          // The answer shows result 1, and never result 2.
+          assert.deepEqual(
+            yield* Ref.get(named),
+            delivery.state === "disposed" || delivery.state === "acknowledged" ? [] : [runId(1)],
+          );
         }).pipe(
           Effect.provide(
             layerOrchestratorMcp({
@@ -1247,7 +1249,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                   recoveredQuestionPending: () => Effect.succeed(false),
                   dispatch: (command) =>
                     (command.type === "delegated_task.completion-delivery.acknowledge"
-                      ? Ref.update(acknowledgements, (count) => count + 1)
+                      ? Ref.update(named, (runs) => [...runs, command.resultRunId])
                       : Effect.void
                     ).pipe(Effect.as(emptyDispatchResult)),
                 }),
@@ -1321,7 +1323,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
           }),
         ),
       });
-      const acknowledgements = yield* Ref.make(0);
+      const named = yield* Ref.make<ReadonlyArray<RunId | undefined>>([]);
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         const status = yield* service.taskStatus(
@@ -1341,7 +1343,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
         );
         assert.equal(status.summary, "RESULT 1");
         assert.equal(status.latestTerminalSummary, "RESULT 3");
-        assert.equal(yield* Ref.get(acknowledgements), 0);
+        assert.deepEqual(yield* Ref.get(named), [runId(1)]);
       }).pipe(
         Effect.provide(
           layerOrchestratorMcp({
@@ -1353,10 +1355,11 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                 readRestartCutView: () => Effect.undefined,
                 delegatedTaskResultPending: () => Effect.succeed(false),
                 recoveredQuestionPending: () => Effect.succeed(false),
-                dispatch: () =>
-                  Ref.update(acknowledgements, (count) => count + 1).pipe(
-                    Effect.as(emptyDispatchResult),
-                  ),
+                dispatch: (command) =>
+                  (command.type === "delegated_task.completion-delivery.acknowledge"
+                    ? Ref.update(named, (runs) => [...runs, command.resultRunId])
+                    : Effect.void
+                  ).pipe(Effect.as(emptyDispatchResult)),
               }),
           }),
         ),

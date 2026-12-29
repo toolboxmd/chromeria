@@ -4978,9 +4978,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   // Fork: a restart cut or a turn end came before the provider read a wake it had accepted.
-  // The local standalone results that wake still owes (not read, not replaced) become fresh
-  // results, and the mailbox plans them as it plans any result. Run group and
-  // linked-environment results stay.
+  // The results that wake still owes (not read, not replaced) become fresh results, and the
+  // mailbox plans them as it plans any result. A Run group's members return in one wake.
   const returnUnreadWakeResults = Effect.fn("Orchestrator.returnUnreadWakeResults")(function* (
     threadId: ThreadId,
     messageId: MessageId,
@@ -4996,8 +4995,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const owed = records.subagents.flatMap((task) =>
       task.origin === "app_owned" &&
       task.runId === parentRunId &&
-      task.runGroupId === undefined &&
-      task.remoteChild === undefined &&
       isTerminalDelegatedTaskStatus(task.status) &&
       task.completionDelivery?.state === "delivered" &&
       task.completionDelivery.messageId === messageId &&
@@ -5466,6 +5463,73 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } = yield* loadProjectionForCommand(command, ["runs"], {
       runIds: task.runId === null ? [] : [task.runId],
     });
+    // Fork: the reader saw the result a wake still holds for this task, while a newer one waits.
+    // That holds for a read with no live turn too: the newer result still reaches the parent.
+    if (
+      command.type === "delegated_task.completion-delivery.acknowledge" &&
+      command.resultRunId !== undefined &&
+      parentRun?.delegatedCompletion?.delivery != null
+    ) {
+      const { delegatedCompletion: cohort } = parentRun;
+      const delivery = parentRun.delegatedCompletion.delivery;
+      if (
+        task.completionDelivery?.state === "pending" &&
+        reservedResult(delivery, task.id) !== undefined &&
+        delivery.purposeCauses?.some(
+          (cause) => cause.taskId === task.id && cause.runId === command.resultRunId,
+        )
+      ) {
+        const { messages } = yield* loadProjectionForCommand(command, ["messages"], {
+          messageRoles: ["user"],
+          messageIds: [delivery.messageId],
+        });
+        const wakeRunId = completionDeliveryMessage({ messages }, delivery)?.runId ?? null;
+        const { runs } = yield* loadProjectionForCommand(command, ["runs"], {
+          runIds: wakeRunId === null ? [] : [wakeRunId],
+        });
+        const deliveryRun = completionDeliveryRun({ messages, runs }, delivery);
+        const taskIds = delivery.taskIds.filter((taskId) => taskId !== task.id);
+        const plan =
+          deliveryRun?.status === "queued"
+            ? yield* leaveQueuedWake({
+                parentProjection: {
+                  messages,
+                  ...(yield* loadProjectionForCommand(command, ["subagents"], {
+                    subagentIds: taskIds,
+                  })),
+                },
+                parentRun,
+                cohort,
+                delivery,
+                deliveryRun,
+                task,
+                now,
+              }).pipe(mapDispatchError(command))
+            : deliveryRun === undefined
+              ? withoutReadResult({ parentRun, cohort, delivery, task, taskIds })
+              : undefined;
+        if (plan !== undefined) {
+          yield* emitEvent({
+            type: "subagent.updated",
+            threadId: command.parentThreadId,
+            ...(task.runId === null ? {} : { runId: task.runId }),
+            nodeId: task.id,
+            driver: task.driver,
+            providerInstanceId: task.providerInstanceId,
+            occurredAt: now,
+            payload: { ...plan.task, updatedAt: now },
+          });
+          for (const event of delegatedCompletionPlanEvents(
+            command.parentThreadId,
+            plan,
+            parentRun.providerInstanceId,
+            now,
+          ))
+            yield* emitEvent(event);
+          return parentRun.id;
+        }
+      }
+    }
     // A late wait can arrive after finalization held the result for its still-live spawning run.
     // A Stopped parent parks its results until resume, so reading one there acknowledges it.
     if (
@@ -21505,6 +21569,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         deliveryOwnsLatestCompletion(delivery, reserved)
       );
     });
+
+  // Fork: a reserved wake that is not queued yet drops a result that was read. Left alone, it
+  // carries the task's newer result instead.
+  const withoutReadResult = (input: {
+    readonly parentRun: OrchestrationV2Run;
+    readonly cohort: OrchestrationV2DelegatedCompletionCohort;
+    readonly delivery: OrchestrationV2DelegatedCompletionDelivery;
+    readonly task: OrchestrationV2Subagent;
+    readonly taskIds: ReadonlyArray<NodeId>;
+  }) => {
+    const alone = input.taskIds.length === 0;
+    return {
+      task: alone
+        ? {
+            ...input.task,
+            completionDelivery: { state: "claimed" as const, observedByRunId: null },
+          }
+        : input.task,
+      parentRun: {
+        ...input.parentRun,
+        delegatedCompletion: {
+          ...input.cohort,
+          delivery: {
+            ...input.delivery,
+            taskIds: alone ? input.delivery.taskIds : input.taskIds,
+            purposeCauses: alone
+              ? completionPurposeCauses([input.task], [input.task.id])
+              : input.delivery.purposeCauses?.filter((cause) => cause.taskId !== input.task.id),
+          },
+        },
+      },
+      message: undefined,
+    };
+  };
 
   // Fork: a task leaves a queued wake that has not started when its newer result cannot be sent
   // there. The wake is rewritten without it, or cancelled while keeping its delivery, so the
