@@ -7,12 +7,14 @@ import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
 } from "../state/models.ts";
+import { threadKey } from "../state/entities.ts";
 import type { OlderSettledScope } from "../state/olderSettledThreads.ts";
 import {
   deriveLogicalProjectKeyFromSettings,
   type ProjectGroupingSettings,
 } from "../state/projectGrouping.ts";
 import { effectiveSnoozed, type ThreadSnoozeShell } from "../state/threadSettled.ts";
+import { movedThreadCopyKeys } from "../state/threadShell.ts";
 import { sortSettledThreads, type SettledThreadTimestampInput } from "../state/threadSort.ts";
 
 type HomeProject = Pick<
@@ -115,7 +117,8 @@ export function isInPromachosHome(
 /**
  * The Promachos's conversations: the home's own top-level threads on every
  * machine, newest activity first. Drafters he starts as child threads stay in
- * the Lineage section of the conversation that started them.
+ * the Lineage section of the conversation that started them. A moved conversation
+ * shows only where it continues, when this list holds that copy.
  */
 export function promachosConversations<
   T extends Pick<
@@ -128,6 +131,8 @@ export function promachosConversations<
     | "updatedAt"
     | "lineage"
     | "delegatedFrom"
+    | "handoff"
+    | "movedFrom"
   >,
 >(threads: ReadonlyArray<T>, homeRefs: ReadonlyArray<ScopedProjectRef>): T[] {
   if (homeRefs.length === 0 || threads.length === 0) return [];
@@ -146,7 +151,14 @@ export function promachosConversations<
     }
   }
   keyed.sort((left, right) => right.activityMs - left.activityMs);
-  return keyed.map((entry) => entry.thread);
+  const listed = keyed.map((entry) => entry.thread);
+  // Only a continuation this list shows hides its source; otherwise both would vanish.
+  const movedCopies = movedThreadCopyKeys(listed);
+  if (movedCopies.size === 0) return listed;
+  return listed.filter(
+    (thread) =>
+      !movedCopies.has(threadKey({ environmentId: thread.environmentId, threadId: thread.id })),
+  );
 }
 
 /**

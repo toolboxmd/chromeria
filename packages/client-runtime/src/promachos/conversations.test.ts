@@ -27,6 +27,7 @@ function thread(
   return {
     id: ThreadId.make(id),
     delegatedFrom: null,
+    handoff: null,
     lineage: {
       rootThreadId: ThreadId.make("root"),
       ...(overrides.lineage ?? { parentThreadId: null, relationshipToParent: null }),
@@ -97,6 +98,36 @@ describe("promachosConversations", () => {
     expect(promachosConversations(threads, [home, homeOnB]).map((entry) => entry.id)).toEqual([
       "chat",
       "other-machine",
+    ]);
+  });
+
+  it("shows a moved conversation once, keeping a copy whose continuation it cannot list", () => {
+    const departed = (id: string, continuesAs: string) => ({
+      ...thread(id),
+      handoff: {
+        state: "departed" as const,
+        handoffId: `handoff-${id}`,
+        environmentId: homeOnB.environmentId,
+        label: "B",
+        threadId: ThreadId.make(continuesAs),
+      },
+    });
+    const onB = { environmentId: "env-b", projectId: "home-b" };
+    const threads = [
+      departed("handed-off", "arrived"),
+      thread("arrived", onB),
+      // The source went offline before the client heard of the move.
+      thread("stale-source"),
+      {
+        ...thread("moved", onB),
+        movedFrom: { environmentId: home.environmentId, threadId: ThreadId.make("stale-source") },
+      },
+      departed("continuation-unlisted", "not-here"),
+    ];
+    expect(promachosConversations(threads, [home, homeOnB]).map((entry) => entry.id)).toEqual([
+      "arrived",
+      "moved",
+      "continuation-unlisted",
     ]);
   });
 
