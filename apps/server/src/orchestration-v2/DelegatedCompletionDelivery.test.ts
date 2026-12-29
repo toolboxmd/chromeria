@@ -7094,13 +7094,13 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
               });
           }),
         /** A `resultRunId` names the result that was read. */
-        acknowledge: (taskId: NodeId, resultRunId?: RunId) =>
+        acknowledge: (taskId: NodeId, resultRunId?: RunId, observedByRunId: RunId | null = runId) =>
           orchestrator.dispatch({
             type: "delegated_task.completion-delivery.acknowledge",
             commandId: CommandId.make(`command:${name}:acknowledge:${taskId}`),
             parentThreadId: threadId,
             taskId,
-            observedByRunId: runId,
+            observedByRunId,
             ...(resultRunId === undefined ? {} : { resultRunId }),
           }),
         followUp: (kind: "same scope" | "other scope" | "stopped") =>
@@ -7288,17 +7288,27 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
     { wake: "queued with another member", sibling: true, started: true },
     { wake: "queued alone", sibling: false, started: true },
     { wake: "reserved with another member", sibling: true, started: false },
+    { wake: "queued while the parent is idle", sibling: true, started: true, idle: true },
     { wake: "reserved alone", sibling: false, started: false },
-  ] as const)(
+  ] as ReadonlyArray<{
+    readonly wake: string;
+    readonly sibling: boolean;
+    readonly started: boolean;
+    readonly idle?: boolean;
+  }>)(
     "reading a result takes it out of its wake, $wake, and keeps the newer one",
-    ({ sibling, started }) =>
+    ({ sibling, started, idle }) =>
       Effect.gen(function* () {
-        const name = `read-reserved-${sibling}-${started}`;
+        const name = `read-reserved-${sibling}-${started}-${idle === true}`;
         const other = NodeId.make(`node:${name}-other`);
         const wake = yield* queueChildWake(name, NodeId.make(`group:${name}`));
         if (sibling) yield* wake.finish([{ id: other }]);
         yield* wake.followUp("same scope");
-        const read = wake.acknowledge(wake.childId, wake.firstRunId);
+        const read = wake.acknowledge(
+          wake.childId,
+          wake.firstRunId,
+          ...(idle === true ? [null] : []),
+        );
         if (started && !sibling) {
           // The emptied wake is cancelled, and the newer result gets the next one.
           const { next } = yield* wake.settledAfter(read);

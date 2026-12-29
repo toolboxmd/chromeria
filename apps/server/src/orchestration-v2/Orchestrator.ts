@@ -5463,53 +5463,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } = yield* loadProjectionForCommand(command, ["runs"], {
       runIds: task.runId === null ? [] : [task.runId],
     });
-    // A late wait can arrive after finalization held the result for its still-live spawning run.
-    // A Stopped parent parks its results until resume, so reading one there acknowledges it.
-    if (
-      isUnobservedAcknowledgement(command) &&
-      !(yield* retirement(command.parentThreadId).pipe(mapDispatchError(command))).retired
-    ) {
-      if (
-        !isTerminalDelegatedTaskStatus(task.status) ||
-        task.completionDelivery?.state !== "pending"
-      )
-        return;
-      if (parentRun !== undefined && isLiveRun(parentRun)) return;
-      const records = yield* loadProjectionForCommand(
-        command,
-        ["runs", "subagents", "messages", "providerTurns"],
-        { messageRoles: ["user"] },
-      );
-      const plan = yield* planRunGroupCompletionDelivery({
-        parentProjection: records,
-        parentRun,
-        task,
-        updatedTask: task,
-        now,
-      }).pipe(mapDispatchError(command));
-      if (plan.task.completionDelivery?.state === "pending") return;
-      yield* emitEvent({
-        type: "subagent.updated",
-        threadId: command.parentThreadId,
-        ...(task.runId === null ? {} : { runId: task.runId }),
-        nodeId: task.id,
-        driver: task.driver,
-        providerInstanceId: task.providerInstanceId,
-        occurredAt: now,
-        payload: plan.task,
-      });
-      for (const event of releasedSiblingEvents(plan.siblings, now)) yield* emitEvent(event);
-      for (const event of delegatedCompletionPlanEvents(
-        command.parentThreadId,
-        plan,
-        records.thread.providerInstanceId,
-        now,
-      )) {
-        yield* emitEvent(event);
-      }
-      return plan.parentRun?.id;
-    }
     // Fork: the reader saw the result a wake still holds for this task, while a newer one waits.
+    // That holds for a read with no live turn too: the newer result still reaches the parent.
     if (
       command.type === "delegated_task.completion-delivery.acknowledge" &&
       command.resultRunId !== undefined &&
@@ -5574,6 +5529,52 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return parentRun.id;
         }
       }
+    }
+    // A late wait can arrive after finalization held the result for its still-live spawning run.
+    // A Stopped parent parks its results until resume, so reading one there acknowledges it.
+    if (
+      isUnobservedAcknowledgement(command) &&
+      !(yield* retirement(command.parentThreadId).pipe(mapDispatchError(command))).retired
+    ) {
+      if (
+        !isTerminalDelegatedTaskStatus(task.status) ||
+        task.completionDelivery?.state !== "pending"
+      )
+        return;
+      if (parentRun !== undefined && isLiveRun(parentRun)) return;
+      const records = yield* loadProjectionForCommand(
+        command,
+        ["runs", "subagents", "messages", "providerTurns"],
+        { messageRoles: ["user"] },
+      );
+      const plan = yield* planRunGroupCompletionDelivery({
+        parentProjection: records,
+        parentRun,
+        task,
+        updatedTask: task,
+        now,
+      }).pipe(mapDispatchError(command));
+      if (plan.task.completionDelivery?.state === "pending") return;
+      yield* emitEvent({
+        type: "subagent.updated",
+        threadId: command.parentThreadId,
+        ...(task.runId === null ? {} : { runId: task.runId }),
+        nodeId: task.id,
+        driver: task.driver,
+        providerInstanceId: task.providerInstanceId,
+        occurredAt: now,
+        payload: plan.task,
+      });
+      for (const event of releasedSiblingEvents(plan.siblings, now)) yield* emitEvent(event);
+      for (const event of delegatedCompletionPlanEvents(
+        command.parentThreadId,
+        plan,
+        records.thread.providerInstanceId,
+        now,
+      )) {
+        yield* emitEvent(event);
+      }
+      return plan.parentRun?.id;
     }
     // Fork: another result finished after the reader took its answer; its own wake brings it.
     const readOlderResult =
