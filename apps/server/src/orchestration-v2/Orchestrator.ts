@@ -2999,6 +2999,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ? undefined
       : projection.messages.find((candidate) => candidate.id === delivery.messageId);
 
+  /** Nothing shows that a reader got this answer: no live turn, and no written response. */
   const isUnobservedAcknowledgement = (
     command: OrchestrationV2ServerCommand,
   ): command is Extract<
@@ -3006,7 +3007,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     { readonly type: "delegated_task.completion-delivery.acknowledge" }
   > & { readonly observedByRunId: null } =>
     command.type === "delegated_task.completion-delivery.acknowledge" &&
-    command.observedByRunId === null;
+    command.observedByRunId === null &&
+    command.answerWritten !== true;
 
   /** Parent run and wake message events that commit a planDelegatedCompletionDelivery result. */
   const delegatedCompletionPlanEvents = (

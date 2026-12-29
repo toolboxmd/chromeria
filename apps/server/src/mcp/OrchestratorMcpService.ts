@@ -227,6 +227,7 @@ import * as ScheduledTaskChecks from "../scheduledTaskChecks/ScheduledTaskChecks
 import {
   callerThread,
   clientModeCeiling,
+  AnswerWritten,
   type McpInvocationScope,
   type McpThreadInvocationScope,
   requireThreadScope,
@@ -1974,6 +1975,7 @@ function threadListRowsWithinBudget(
 const make = Effect.gen(function* () {
   const { attachmentsDir } = yield* ServerConfig.ServerConfig;
   const observe = yield* HistoryReads.HistoryReads;
+  const serviceScope = yield* Effect.scope;
   const random = yield* SecureRandom.SecureRandom;
   const threadMcpConfig = yield* Effect.serviceOption(ThreadMcpConfig.ThreadMcpConfig);
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
@@ -3081,7 +3083,11 @@ const make = Effect.gen(function* () {
         ),
       });
       const acknowledgementRequestKey = yield* requestKey(undefined);
-      yield* threadManagement
+      // Fork: a thread read never waits, so with no live turn its own response is the witness. The
+      // mark follows the answer: a caller that left first, or a restart, must not lose the result.
+      const answerWritten =
+        shown !== undefined && observingRun === undefined ? yield* AnswerWritten : undefined;
+      const acknowledge = threadManagement
         .dispatch({
           type: "delegated_task.completion-delivery.acknowledge",
           commandId: stableCommandId({
@@ -3093,6 +3099,7 @@ const make = Effect.gen(function* () {
           taskId,
           observedByRunId: observingRun?.id ?? null,
           ...(answered.resultRunId === undefined ? {} : { resultRunId: answered.resultRunId }),
+          ...(answerWritten === undefined ? {} : { answerWritten: true as const }),
         })
         .pipe(
           Effect.mapError((error) =>
@@ -3101,6 +3108,13 @@ const make = Effect.gen(function* () {
               `Unable to acknowledge delegated task ${taskId}: ${errorMessage(error)}`,
             ),
           ),
+        );
+      if (answerWritten === undefined) yield* acknowledge;
+      else
+        yield* answerWritten.pipe(
+          Effect.flatMap((written) => (written ? acknowledge : Effect.void)),
+          Effect.ignoreCause({ log: true }),
+          Effect.forkIn(serviceScope, { startImmediately: true }),
         );
     }
     if (resultRunIds.length > 0) observe?.("taskResultLookup", resultRecords.turnItems);

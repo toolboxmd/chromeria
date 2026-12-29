@@ -68,6 +68,8 @@ import {
   PeerTaskLifecycleRequest,
 } from "@t3tools/contracts/peerTask";
 import * as SpectrumToolkit from "../spectrum/mcpToolkit.ts";
+import { afterWrite } from "../contextmd/ContextmdRoute.ts";
+import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as McpRouting from "./McpRouting.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as DeviceHubProxy from "../device/DeviceHubProxy.ts";
@@ -717,6 +719,15 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+      Effect.provideService(
+        McpInvocationContext.AnswerWritten,
+        Effect.callback<boolean>((resume) =>
+          afterWrite(() => NodeHttpServerRequest.toServerResponse(request), {
+            run: () => resume(Effect.succeed(true)),
+            cancel: () => resume(Effect.succeed(false)),
+          }),
+        ),
+      ),
       Effect.map(normalizeMcpHttpResponse),
       Effect.map((response) => endWithSession(response, request, admitted.client)),
       Effect.map((response) =>

@@ -6,6 +6,7 @@ import * as ThreadImportService from "../orchestration-v2/ThreadImportService.ts
 import * as ThreadViewers from "../orchestration-v2/ThreadViewers.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -58,6 +59,10 @@ import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as McpSchema from "effect/ai/McpSchema";
 import * as McpServer from "effect/ai/McpServer";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import { ClaudeProviderCapabilities } from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
@@ -84,9 +89,11 @@ import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMoc
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { layerLoopbackServerTest } from "../testUtils/loopbackHttpServer.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 
 /** These tests never move a thread; upstream removed the shared handoff testkit. */
 const layerHandoffUnused = Layer.merge(
@@ -125,7 +132,7 @@ const declaredFailure = (result: McpSchema.CallToolResult) => {
 };
 
 /** How a turn ends: an answer, a provider failure, or nothing until it is interrupted. */
-type TurnOutcome = "complete" | "fail" | "hang";
+type TurnOutcome = "complete" | "fail" | "hang" | { readonly completeAfter: Effect.Effect<void> };
 
 function provider(instanceId: ProviderInstanceId, driver: string, model: string): ServerProvider {
   return {
@@ -209,6 +216,63 @@ function adapter(
             completedAt: status === "running" ? null : at,
           },
         });
+        const finish = (
+          turn: ProviderAdapter.ProviderAdapterTurnInput,
+          id: ProviderTurnId,
+          ending: "complete" | "fail",
+        ) =>
+          Effect.gen(function* () {
+            const at = yield* DateTime.now;
+            const status = ending === "complete" ? "completed" : "failed";
+            yield* publish([
+              providerTurn(turn, id, status, at),
+              {
+                type: "turn_item.updated",
+                driver,
+                turnItem: {
+                  id: TurnItemId.make(`turn-item:${turn.threadId}:${turn.runOrdinal}:assistant`),
+                  threadId: turn.threadId,
+                  runId: turn.runId,
+                  nodeId: turn.rootNodeId,
+                  providerThreadId: turn.providerThread.id,
+                  providerTurnId: id,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: turn.runOrdinal * 100 + 1,
+                  status: "completed",
+                  title: null,
+                  startedAt: at,
+                  completedAt: at,
+                  updatedAt: at,
+                  type: "assistant_message",
+                  messageId: MessageId.make(
+                    `message:${turn.threadId}:${turn.runOrdinal}:assistant`,
+                  ),
+                  text: `${instanceId} ${ending === "complete" ? "answered" : "gave up"}.`,
+                  streaming: false,
+                },
+              },
+              {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: turn.providerThread.id,
+                providerTurnId: id,
+                runOrdinal: turn.runOrdinal,
+                ...(ending === "complete"
+                  ? { status: "completed" as const, failure: null }
+                  : {
+                      status: "failed" as const,
+                      failureItemOrdinal: turn.runOrdinal * 100 + 2,
+                      failure: makeProviderFailure({
+                        message: "Simulated provider failure.",
+                        code: "simulated_failure",
+                        class: "provider_error",
+                      }),
+                    }),
+                threadDisposition: "reusable",
+              },
+            ]);
+          });
         return {
           instanceId,
           driver,
@@ -247,56 +311,14 @@ function adapter(
               yield* publish([providerTurn(turn, id, "running", yield* DateTime.now)]);
               const ending = yield* outcome(turn, instanceId);
               if (ending === "hang") return;
-              const at = yield* DateTime.now;
-              const status = ending === "complete" ? "completed" : "failed";
-              yield* publish([
-                providerTurn(turn, id, status, at),
-                {
-                  type: "turn_item.updated",
-                  driver,
-                  turnItem: {
-                    id: TurnItemId.make(`turn-item:${turn.threadId}:${turn.runOrdinal}:assistant`),
-                    threadId: turn.threadId,
-                    runId: turn.runId,
-                    nodeId: turn.rootNodeId,
-                    providerThreadId: turn.providerThread.id,
-                    providerTurnId: id,
-                    nativeItemRef: null,
-                    parentItemId: null,
-                    ordinal: turn.runOrdinal * 100 + 1,
-                    status: "completed",
-                    title: null,
-                    startedAt: at,
-                    completedAt: at,
-                    updatedAt: at,
-                    type: "assistant_message",
-                    messageId: MessageId.make(
-                      `message:${turn.threadId}:${turn.runOrdinal}:assistant`,
-                    ),
-                    text: `${instanceId} ${ending === "complete" ? "answered" : "gave up"}.`,
-                    streaming: false,
-                  },
-                },
-                {
-                  type: "turn.terminal",
-                  driver,
-                  providerThreadId: turn.providerThread.id,
-                  providerTurnId: id,
-                  runOrdinal: turn.runOrdinal,
-                  ...(ending === "complete"
-                    ? { status: "completed" as const, failure: null }
-                    : {
-                        status: "failed" as const,
-                        failureItemOrdinal: turn.runOrdinal * 100 + 2,
-                        failure: makeProviderFailure({
-                          message: "Simulated provider failure.",
-                          code: "simulated_failure",
-                          class: "provider_error",
-                        }),
-                      }),
-                  threadDisposition: "reusable",
-                },
-              ]);
+              if (typeof ending === "object") {
+                yield* ending.completeAfter.pipe(
+                  Effect.andThen(finish(turn, id, "complete")),
+                  Effect.forkDetach,
+                );
+                return;
+              }
+              yield* finish(turn, id, ending);
             }),
           steerTurn: () => Effect.void,
           interruptTurn: ({ providerThread, providerTurnId }) =>
@@ -418,6 +440,22 @@ const withParent = <A, E>(
     readonly drain: Effect.Effect<number, EffectWorker.OrchestrationEffectWorkerError>;
     /** From here on, a newer result commits right before each acknowledgement does. */
     readonly finishBeforeAcknowledgement: () => void;
+    /**
+     * Calls a tool over HTTP, as an agent on this machine or as one on a linked machine that acts
+     * in the parent's context. With `dropped`, the caller leaves before its answer is written.
+     */
+    readonly post: (
+      reader: "same machine" | "linked machine",
+      name: string,
+      args: Record<string, unknown>,
+      options?: { readonly dropped: boolean },
+    ) => Effect.Effect<void>;
+    /** The next acknowledgement that was dispatched. */
+    readonly acknowledged: Effect.Effect<void>;
+    /** Fails the parent's ended run, which holds its queued one. */
+    readonly holdQueued: Effect.Effect<void>;
+    /** The result each acknowledgement named, in order. */
+    readonly acknowledgedRunIds: ReadonlyArray<RunId | undefined>;
     /** Turns a finished task into one that ran on a linked environment. */
     readonly linkTask: (taskId: NodeId) => Effect.Effect<void>;
   }) => Effect.Effect<A, E, Orchestrator.OrchestratorV2>,
@@ -432,6 +470,8 @@ const withParent = <A, E>(
       readonly capabilities: OrchestrationV2ProviderCapabilities;
     }>;
   },
+  /** Ends the parent's own turn, and leaves queued effects to `drain`. */
+  endParentTurn?: Effect.Effect<void>,
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -441,7 +481,11 @@ const withParent = <A, E>(
         instanceId: ProviderInstanceId,
       ) =>
         turn.threadId === parentThreadId
-          ? Effect.succeed<TurnOutcome>("hang")
+          ? Effect.succeed<TurnOutcome>(
+              endParentTurn === undefined || turn.runOrdinal > 1
+                ? "hang"
+                : { completeAfter: endParentTurn },
+            )
           : outcome(turn, instanceId);
       const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
         adapter(codex, "codex", CodexProviderCapabilities, childOutcome),
@@ -451,6 +495,8 @@ const withParent = <A, E>(
         ),
       ]);
       let finishesBeforeAcknowledgement = false;
+      const acknowledgedRunIds: Array<RunId | undefined> = [];
+      const acknowledgements = yield* Queue.unbounded<void>();
       const offers = yield* Ref.make<
         ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
       >([]);
@@ -486,7 +532,11 @@ const withParent = <A, E>(
           },
         },
         layerRegistry,
-        { installationGateLayer, continuationRequests: layerOffers },
+        {
+          installationGateLayer,
+          continuationRequests: layerOffers,
+          runEffectWorker: endParentTurn === undefined,
+        },
       );
       const layerSettings = ServerSettings.layerTest(settings);
       const layerOrchestration = Layer.merge(
@@ -500,6 +550,8 @@ const withParent = <A, E>(
               ...service,
               dispatch: (command) =>
                 Effect.gen(function* () {
+                  if (command.type === "delegated_task.completion-delivery.acknowledge")
+                    acknowledgedRunIds.push(command.resultRunId);
                   if (
                     finishesBeforeAcknowledgement &&
                     command.type === "delegated_task.completion-delivery.acknowledge"
@@ -529,7 +581,10 @@ const withParent = <A, E>(
                       })
                       .pipe(Effect.orDie);
                   }
-                  return yield* service.dispatch(command);
+                  const dispatched = yield* service.dispatch(command);
+                  if (command.type === "delegated_task.completion-delivery.acknowledge")
+                    yield* Queue.offer(acknowledgements, undefined);
+                  return dispatched;
                 }),
             });
           }),
@@ -542,7 +597,71 @@ const withParent = <A, E>(
           ),
         ),
       );
-      const layerTest = McpHttpServer.layerOrchestratorToolkit.pipe(
+      const sameMachine: McpInvocationContext.McpThreadInvocationScope = {
+        environmentId: EnvironmentId.make("environment:run-group"),
+        requestNamespace: "mcp-provider-session-run-group",
+        thread: {
+          threadId: parentThreadId,
+          providerSessionId: "mcp-provider-session-run-group",
+          providerInstanceId: codex,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      // Holds an answer that is ready until its caller has gone.
+      let held:
+        | { readonly ready: Deferred.Deferred<void>; readonly gone: Deferred.Deferred<void> }
+        | undefined;
+      const layerHeldAnswer = HttpRouter.middleware(
+        (app) =>
+          Effect.gen(function* () {
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            const response = yield* app;
+            if (held !== undefined) {
+              const { ready, gone } = held;
+              const socket = NodeHttpServerRequest.toServerResponse(request);
+              socket.once("close", () => Deferred.doneUnsafe(gone, Effect.void));
+              yield* Deferred.succeed(ready, undefined);
+              yield* Deferred.await(gone);
+            }
+            return response;
+          }),
+        { global: true },
+      );
+      const layerServed = HttpRouter.serve(
+        McpHttpServer.layerMcpTransport(McpHttpServer.layerOrchestratorToolkit).pipe(
+          Layer.provideMerge(layerHeldAnswer),
+          Layer.provide(
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+              resolve: (token) =>
+                Effect.succeed(token === "same machine" ? sameMachine : undefined),
+              scopeForThread: () => Effect.undefined,
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+              authenticate: () =>
+                Effect.succeed({
+                  ...sameMachine,
+                  requestNamespace: "client:linked",
+                  client: {
+                    sessionId: "linked",
+                    label: "Linked",
+                    access: "full-access",
+                    linked: true,
+                  },
+                }),
+            }),
+          ),
+        ),
+        { disableListenLog: true, disableLogger: true },
+      );
+      const layerTest = Layer.merge(
+        McpHttpServer.layerOrchestratorToolkit,
+        endParentTurn === undefined ? Layer.empty : layerServed,
+      ).pipe(
+        Layer.provideMerge(layerLoopbackServerTest),
         Layer.provide(
           ServerConfig.layerTest(process.cwd(), { prefix: "t3-run-groups-" }).pipe(
             Layer.provide(NodeServices.layer),
@@ -610,6 +729,15 @@ const withParent = <A, E>(
           threadId: parentThreadId,
           projectId,
           owner: "Pauli",
+          ...(endParentTurn === undefined
+            ? {}
+            : {
+                linkOrigin: {
+                  sessionId: "linked",
+                  label: "Linked",
+                  access: "full-access" as const,
+                },
+              }),
           title: "Run group parent",
           modelSelection: { instanceId: codex, model: codexModel },
           runtimeMode: "full-access",
@@ -630,32 +758,96 @@ const withParent = <A, E>(
           modelSelection: { instanceId: codex, model: codexModel },
           dispatchMode: { type: "start_immediately" },
         });
+        if (endParentTurn !== undefined) yield* worker.drain();
         yield* waitForProjection(orchestrator, parentThreadId, (projection) =>
           projection.providerTurns.some((turn) => turn.status === "running"),
         );
-        const scope: McpInvocationContext.McpInvocationScope = {
-          environmentId: EnvironmentId.make("environment:run-group"),
-          requestNamespace: "mcp-provider-session-run-group",
-          thread: {
-            threadId: parentThreadId,
-            providerSessionId: "mcp-provider-session-run-group",
-            providerInstanceId: codex,
-          },
-          client: undefined,
-          capabilities: new Set(["orchestration"]),
-          issuedAt: 1,
-        };
         const invokeAs = (threadId: ThreadId, name: string, args: Record<string, unknown>) =>
           server.callTool({ name, arguments: args }).pipe(
             Effect.provideService(McpInvocationContext.McpInvocationContext, {
-              ...scope,
-              thread: { ...scope.thread!, threadId },
+              ...sameMachine,
+              thread: { ...sameMachine.thread, threadId },
             }),
             Effect.provideService(McpSchema.McpServerClient, client),
           );
         const invoke = (name: string, args: Record<string, unknown>) =>
           invokeAs(parentThreadId, name, args);
+        const http = yield* HttpClient.HttpClient;
+        const post = (
+          reader: "same machine" | "linked machine",
+          name: string,
+          args: Record<string, unknown>,
+          options?: { readonly dropped: boolean },
+        ) =>
+          Effect.gen(function* () {
+            const answer = http
+              .post("/mcp", {
+                headers: {
+                  accept: "application/json, text/event-stream",
+                  authorization: `Bearer ${reader}`,
+                  "mcp-method": "tools/call",
+                  "mcp-name": name,
+                  "mcp-protocol-version": "2026-07-28",
+                },
+                body: HttpBody.text(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 1,
+                    method: "tools/call",
+                    params: {
+                      name,
+                      arguments: args,
+                      _meta: {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                        "io.modelcontextprotocol/clientInfo": { name: "reader", version: "1" },
+                      },
+                    },
+                  }),
+                  "application/json",
+                ),
+              })
+              .pipe(Effect.flatMap((response) => response.text));
+            if (options?.dropped === true) {
+              held = { ready: yield* Deferred.make<void>(), gone: yield* Deferred.make<void>() };
+              const caller = yield* Effect.forkChild(answer);
+              yield* Deferred.await(held.ready);
+              yield* Fiber.interrupt(caller);
+              yield* Deferred.await(held.gone);
+              held = undefined;
+              // A mark this read still made would commit before this command does.
+              yield* orchestrator.dispatch({
+                type: "thread.mark-unread",
+                commandId: CommandId.make("command:run-group:after-drop"),
+                threadId: parentThreadId,
+              });
+              return;
+            }
+            const text = yield* answer;
+            expect(text).toContain("answered.");
+          }).pipe(Effect.orDie);
         return yield* body({
+          post,
+          acknowledged: Queue.take(acknowledgements),
+          acknowledgedRunIds,
+          holdQueued: Effect.gen(function* () {
+            const { runs } = yield* orchestrator.getThreadProjection(parentThreadId);
+            const [ended] = runs;
+            const queued = runs.find((run) => run.status === "queued")!;
+            yield* eventSink.write({
+              events: [
+                { ...ended!, status: "failed" as const },
+                { ...queued, queueHeld: true },
+              ].map((run) => ({
+                id: EventId.make(`event:held:${run.id}`),
+                type: "run.updated" as const,
+                threadId: parentThreadId,
+                runId: run.id,
+                occurredAt: queued.requestedAt,
+                payload: run,
+              })),
+            });
+          }).pipe(Effect.orDie),
           linkTask: (taskId) =>
             Effect.gen(function* () {
               const sink = yield* EventSink.EventSinkV2;
@@ -1887,6 +2079,107 @@ describe("Run groups", () => {
             }
           }),
       ),
+  );
+
+  // The reader's own connection shows whether it got the answer, so no live turn is needed.
+  it.live.each([
+    { wake: "queued behind a checkpoint", reader: "same machine", read: "answered" },
+    { wake: "queued behind a checkpoint", reader: "linked machine", read: "answered" },
+    { wake: "on hold", reader: "linked machine", read: "answered" },
+    { wake: "reserved", reader: "linked machine", read: "answered" },
+    { wake: "on hold", reader: "linked machine", read: "before a newer result" },
+    { wake: "on hold", reader: "same machine", read: "dropped" },
+    { wake: "on hold", reader: "linked machine", read: "dropped" },
+    { wake: "on hold", reader: "voice", read: "answered" },
+  ] as const)(
+    "an idle parent's wake $wake, with its result read from $reader, $read",
+    ({ wake, reader, read }) =>
+      Effect.gen(function* () {
+        const parentDone = yield* Deferred.make<void>();
+        yield* withParent(
+          undefined,
+          () => Effect.succeed<TurnOutcome>("complete"),
+          ({ orchestrator, invoke, post, acknowledgedRunIds, drain, ...harness }) =>
+            Effect.gen(function* () {
+              const { taskId, childThreadId } = yield* decodeTask(
+                (yield* invoke("delegate_task", { task: "Review it.", role: "review" }))
+                  .structuredContent,
+              ).pipe(Effect.orDie);
+              yield* drain;
+              const parent = orchestrator.getThreadProjection(parentThreadId);
+              const finished = yield* waitForProjection(
+                orchestrator,
+                parentThreadId,
+                (row) => subagent(row, taskId)?.completionDelivery?.state === "claimed",
+              );
+              const resultRunId = subagent(finished, taskId)?.completionSource?.runId;
+              const { messageId, generation } = finished.runs[0]!.delegatedCompletion!.delivery!;
+              yield* Deferred.succeed(parentDone, undefined);
+              yield* waitForProjection(
+                orchestrator,
+                parentThreadId,
+                (row) => row.runs[0]?.status === "completed",
+              );
+              const wakeRun = parent.pipe(
+                Effect.map((row) => row.runs.find((run) => run.userMessageId === messageId)),
+              );
+              if (wake !== "reserved") {
+                yield* orchestrator.dispatch({
+                  type: "message.dispatch",
+                  createdBy: "agent",
+                  creationSource: "server",
+                  commandId: CommandId.make("command:idle-read:wake"),
+                  threadId: parentThreadId,
+                  messageId,
+                  text: "Delegated task reached a terminal state.",
+                  attachments: [],
+                  dispatchMode: { type: "queue_after_active" },
+                  delegatedCompletion: {
+                    parentRunId: finished.runs[0]!.id,
+                    generation,
+                    taskIds: [taskId],
+                  },
+                });
+                expect((yield* wakeRun)?.status).toBe("queued");
+              }
+              if (wake === "on hold") yield* harness.holdQueued;
+              if (wake !== "queued behind a checkpoint") yield* drain;
+              if (wake === "on hold") expect((yield* wakeRun)?.queueHeld).toBe(true);
+              const readChild = { threadId: childThreadId };
+
+              if (read === "before a newer result") harness.finishBeforeAcknowledgement();
+              if (reader === "voice") yield* invoke("t3_thread_read", readChild);
+              else if (read === "dropped") {
+                yield* post(reader, "t3_thread_read", readChild, { dropped: true });
+                expect(subagent(yield* parent, taskId)?.completionDelivery?.state).toBe("claimed");
+                // Asking again gets the answer, and only that read counts.
+                yield* post(reader, "t3_thread_read", readChild);
+              } else yield* post(reader, "t3_thread_read", readChild);
+
+              yield* harness.acknowledged;
+              const settled = yield* parent;
+              const state = subagent(settled, taskId)?.completionDelivery?.state;
+              if (reader === "voice" || read === "before a newer result") {
+                expect(state).toBe("claimed");
+                expect((yield* wakeRun)?.status).toBe("queued");
+                return;
+              }
+              expect(state).toBe("acknowledged");
+              expect(acknowledgedRunIds).toEqual([resultRunId]);
+              expect(settled.runs[0]?.delegatedCompletion?.delivery).toBeNull();
+              yield* drain;
+              // Nothing is left to start, so the parent stays settled.
+              expect((yield* parent).runs.slice(1).map((run) => run.status)).toEqual(
+                wake === "reserved" ? [] : ["cancelled"],
+              );
+            }),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          Deferred.await(parentDone),
+        );
+      }),
   );
 
   it.live("a single task stopped by the user still wakes the parent", () =>

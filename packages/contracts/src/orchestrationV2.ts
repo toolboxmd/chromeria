@@ -4646,6 +4646,8 @@ export const OrchestrationV2Command = Schema.Union([
     // Fork: the run whose result was read. A task with a newer result ignores the command;
     // absent, it acknowledges whatever the task holds.
     resultRunId: Schema.optional(RunId),
+    // Fork: the answer went out over a live connection, so it counts without an observing run.
+    answerWritten: Schema.optional(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.completion-delivery.dispose"),

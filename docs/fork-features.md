@@ -4418,17 +4418,20 @@ sources and reasons.
 ```json
 {
   "id": "steered-wake-recovery",
-  "purpose": "A notification wake (delegated-task question, command notice, mailbox delivery) steered into a running turn keeps the provider's unread status, so a restart before the provider reads it requeues it in its place like a steered user message (a mailbox wake only while it holds its reservation), and Stop drops it without a resend notice. One owner settles each unread mailbox wake: a restart cut's accepted wake returns, once the restart continuation has taken its place, the local standalone results it carried that the parent has not read and nothing replaced, as fresh results (returnCutRunWakeResults); a wake still pending at turn end that the cohort had accepted returns the same owed results inside upstream's reopenUnreadDelegatedSteers (returnUnreadWakeResults), which each task's delivered state names; a follow-up someone stopped is no result, so the unread original still returns, and task_status (#1569) then shows the stop without acknowledging the finished result before it, which its wake still brings, or names the child thread when no wake is left; every acknowledgement names the result that was read, and the orchestrator ignores it when the task has a newer one; a reserved wake is requeued (requeueUnreadSteers). A steer of any kind whose steer effect never ran before the process ended is marked unread at reconciliation and requeued the same way. Drop when upstream requeues unread notification steers across restarts, returns only a dropped wake's owed results, and tracks unsent steers.",
+  "purpose": "A notification wake (delegated-task question, command notice, mailbox delivery) steered into a running turn keeps the provider's unread status, so a restart before the provider reads it requeues it in its place like a steered user message (a mailbox wake only while it holds its reservation), and Stop drops it without a resend notice. One owner settles each unread mailbox wake: a restart cut's accepted wake returns, once the restart continuation has taken its place, the local standalone results it carried that the parent has not read and nothing replaced, as fresh results (returnCutRunWakeResults); a wake still pending at turn end that the cohort had accepted returns the same owed results inside upstream's reopenUnreadDelegatedSteers (returnUnreadWakeResults), which each task's delivered state names; a follow-up someone stopped is no result, so the unread original still returns, and task_status (#1569) then shows the stop without acknowledging the finished result before it, which its wake still brings, or names the child thread when no wake is left; every acknowledgement names the result that was read, and the orchestrator ignores it when the task has a newer one; with no live turn of the parent, only a t3_thread_read whose response was written to a caller still connected counts as read, marked after the write (AnswerWritten, #1576), and any other such read leaves the result to its wake; a reserved wake is requeued (requeueUnreadSteers). A steer of any kind whose steer effect never ran before the process ended is marked unread at reconciliation and requeued the same way. Drop when upstream requeues unread notification steers across restarts, returns only a dropped wake's owed results, and tracks unsent steers.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/875",
     "https://github.com/toolboxmd/chromeria/issues/880",
     "https://github.com/toolboxmd/chromeria/issues/883",
-    "https://github.com/toolboxmd/chromeria/issues/1569"
+    "https://github.com/toolboxmd/chromeria/issues/1569",
+    "https://github.com/toolboxmd/chromeria/issues/1576"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/879"],
   "newFiles": [],
   "upstreamFiles": [],
   "sharedFiles": [
+    "apps/server/src/mcp/McpHttpServer.ts",
+    "apps/server/src/mcp/McpInvocationContext.ts",
     "apps/server/src/mcp/OrchestratorMcpService.test.ts",
     "apps/server/src/mcp/OrchestratorMcpService.ts",
     "apps/server/src/mcp/OrchestratorMcpToolkit.integration.test.ts",
@@ -4441,6 +4444,7 @@ sources and reasons.
     "packages/contracts/src/orchestrationV2.ts"
   ],
   "keywords": [
+    "AnswerWritten",
     "isSteerTurnItem",
     "requeueUnreadSteers",
     "unread-steers",

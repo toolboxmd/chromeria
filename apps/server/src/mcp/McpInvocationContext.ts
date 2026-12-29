@@ -32,6 +32,15 @@ const ALL_MCP_CAPABILITIES = [
 ] as const;
 export type McpCapability = (typeof ALL_MCP_CAPABILITIES)[number];
 
+/**
+ * Waits for this call's answer to leave the server: false when the caller had gone first.
+ * Undefined in process, where nothing shows whether the reader got it.
+ */
+export class AnswerWritten extends Context.Reference<Effect.Effect<boolean> | undefined>(
+  "t3/mcp/AnswerWritten",
+  { defaultValue: () => undefined },
+) {}
+
 export interface McpThreadCaller {
   readonly threadId: ThreadId;
   readonly providerSessionId: string;
