@@ -1645,7 +1645,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "evals/mcp-tool-use/cases/thread-follow-ups.ndjson",
     "evals/mcp-tool-use/cases/thread-links.ndjson",
     "evals/mcp-tool-use/cases/prism.ndjson",
-    "evals/mcp-tool-use/cases/computer-use.ndjson"
+    "evals/mcp-tool-use/cases/computer-use.ndjson",
+    "evals/mcp-tool-use/cases/no-reply.ndjson"
   ],
   "upstreamFiles": [
     "packages/provider-pi/src/server/mcpExtensionSource.test.ts",
