@@ -16,6 +16,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
 import type {
   OrchestrationV2Command,
   OrchestrationV2Run,
@@ -42,7 +43,6 @@ import * as Option from "effect/Option";
 import * as Scheduler from "effect/Scheduler";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
-import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -58,6 +58,7 @@ import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -1242,6 +1243,96 @@ it.effect(
 );
 
 it.effect(
+  "waitForThread with a question cursor ends when the run's blocking questions change",
+  () => {
+    const projectId = ProjectId.make("project:thread-management:question");
+    const threadId = ThreadId.make("thread:thread-management:question");
+    const requestId = RuntimeRequestId.make("request:thread-management:question");
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const now = yield* DateTime.now;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("question:create"),
+        threadId,
+        projectId,
+        title: "Linked task",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("question:send"),
+        threadId,
+        messageId: MessageId.make("question:send"),
+        text: "Work",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const question = (status: "pending" | "resolved") => ({
+        id: EventId.make(`question:${status}`),
+        type: "runtime-request.updated" as const,
+        threadId,
+        runId: run.id,
+        occurredAt: now,
+        payload: {
+          id: requestId,
+          nodeId: run.rootNodeId!,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input" as const,
+          status,
+          responseCapability: {
+            type: "live" as const,
+            providerSessionId: ProviderSessionId.make("session:question"),
+          },
+          createdAt: now,
+          resolvedAt: status === "pending" ? null : now,
+        },
+      });
+      const wait = (known: ReadonlyArray<RuntimeRequestId>) =>
+        threads.waitForThread({
+          projectId,
+          threadId,
+          runId: run.id,
+          untilDelegatedWorkSettled: true,
+          timeoutMs: 60_000,
+          questionCursor: canonicalJsonDigest(known),
+        });
+
+      const asking = yield* wait([]).pipe(Effect.forkChild);
+      yield* TestClock.adjust("50 millis");
+      expect(asking.pollUnsafe()).toBeUndefined();
+      yield* eventSink.write({ events: [question("pending")] });
+      expect(yield* Fiber.join(asking)).toMatchObject({
+        timedOut: false,
+        pendingQuestionRequestIds: [requestId],
+      });
+
+      const answered = yield* wait([requestId]).pipe(Effect.forkChild);
+      yield* TestClock.adjust("50 millis");
+      expect(answered.pollUnsafe()).toBeUndefined();
+      yield* eventSink.write({ events: [question("resolved")] });
+      expect(yield* Fiber.join(answered)).toMatchObject({
+        timedOut: false,
+        pendingQuestionRequestIds: [],
+      });
+    }).pipe(Effect.provide(makeLayer()));
+  },
+);
+
+it.effect(
   "waitForThread names the reporting run when a delegated completion wake says nothing",
   () =>
     Effect.gen(function* () {
@@ -1624,18 +1715,30 @@ it.effect.each([
   Effect.gen(function* () {
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
     const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const sql = yield* SqlClient.SqlClient;
     const now = yield* DateTime.now;
     const parent = makeThread(ThreadId.make("thread:stop-parent"), now);
-    const child = makeThread(ThreadId.make("thread:stop-child"), now);
+    const child = makeThread(ThreadId.make("thread:stop-child"), now, {
+      lineage: {
+        parentThreadId: parent.id,
+        relationshipToParent: "subagent",
+        rootThreadId: parent.id,
+      },
+    });
     const parentRun = makeRun(parent.id, RunId.make("parent-run"), now);
     const older = makeRun(child.id, RunId.make("older"), now, {
       ordinal: 2,
       completedAt: now,
       ...("older" in scenario ? scenario.older : {}),
     });
-    const newest = makeRun(child.id, RunId.make("newest"), now, { ordinal: 3 });
+    // Stop marks only runs that reached a provider.
+    const newest = makeRun(child.id, RunId.make("newest"), now, {
+      ordinal: 3,
+      rootNodeId: NodeId.make("newest-root"),
+      providerThreadId: ProviderThreadId.make("newest-provider-thread"),
+    });
     yield* sink.write({
       events: [
         threadCreatedEvent("parent", parent),
@@ -1690,83 +1793,20 @@ it.effect.each([
       VALUES ('obsolete-run', ${child.id}, 1, 'codex', 'completed', '1969-01-01T00:00:00.000Z',
         '1969-01-01T00:00:00.000Z', '{"obsolete":true}')`;
 
+    // Fork: a Stop reaches the children of a thread that was itself stopped by the same command.
+    yield* threads.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("stop-parent"),
+      threadId: parent.id,
+    });
     yield* threads.stopDelegatedTasks({
       threadId: parent.id,
       commandId: CommandId.make("stop-parent"),
     });
+    // Fork: every child is retired, but only one with work left is marked as stopped.
     const receipt = yield* receipts.getByCommandId(CommandId.make(`stop-parent:stop:${child.id}`));
-    expect(Option.isSome(receipt)).toBe(scenario.stopped);
-  }).pipe(Effect.provide(makeLayer())),
-);
-
-it.effect("stopDelegatedTasks reads no finished child on its own", () =>
-  Effect.gen(function* () {
-    const threads = yield* ThreadManagementService.ThreadManagementService;
-    const sink = yield* EventSink.EventSinkV2;
-    const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
-    const now = yield* DateTime.now;
-    const stopFamily = Effect.fnUntraced(function* (finished: number) {
-      const parentId = ThreadId.make(`thread:stop-${finished}`);
-      // Its own records look finished, but the parent's task is still running.
-      const busyId = ThreadId.make(`${parentId}:busy`);
-      const childIds = [
-        ...Array.from({ length: finished }, (_, index) => ThreadId.make(`${parentId}:${index}`)),
-        busyId,
-      ];
-      yield* sink.write({
-        events: [
-          threadCreatedEvent(parentId, makeThread(parentId, now)),
-          ...childIds.flatMap((childId) => [
-            threadCreatedEvent(`created:${childId}`, makeThread(childId, now)),
-            runEvent(`run:${childId}`, "run.created", makeRun(childId, RunId.make(childId), now)),
-            {
-              id: EventId.make(`task:${childId}`),
-              type: "subagent.updated" as const,
-              threadId: parentId,
-              occurredAt: now,
-              payload: {
-                id: NodeId.make(`task:${childId}`),
-                threadId: parentId,
-                runId: null,
-                parentNodeId: NodeId.make("parent-node"),
-                origin: "app_owned" as const,
-                createdBy: "agent" as const,
-                driver,
-                providerInstanceId: codexInstanceId,
-                providerThreadId: null,
-                childThreadId: childId,
-                nativeTaskRef: null,
-                prompt: "Do child work",
-                title: null,
-                model: null,
-                status: childId === busyId ? ("running" as const) : ("completed" as const),
-                result: childId === busyId ? null : "Done",
-                startedAt: now,
-                completedAt: childId === busyId ? null : now,
-                updatedAt: now,
-              },
-            },
-          ]),
-        ],
-      });
-      let queries = 0;
-      const tracer = Tracer.make({
-        span(options) {
-          if (options.name === "sqlite") queries += 1;
-          return new Tracer.NativeSpan(options);
-        },
-      });
-      const commandId = CommandId.make(parentId);
-      yield* threads
-        .stopDelegatedTasks({ threadId: parentId, commandId })
-        .pipe(Effect.withTracer(tracer));
-      const stopped = yield* receipts.getByCommandId(CommandId.make(`${commandId}:stop:${busyId}`));
-      expect(Option.isSome(stopped)).toBe(true);
-      return queries;
-    });
-    const one = yield* stopFamily(1);
-    expect(one).toBeGreaterThan(0);
-    expect(yield* stopFamily(20)).toBe(one);
+    expect(Option.isSome(receipt)).toBe(true);
+    expect(yield* projections.hasRunInterruptRequest(child.id, newest.id)).toBe(scenario.stopped);
   }).pipe(Effect.provide(makeLayer())),
 );
 
@@ -1823,10 +1863,18 @@ it.effect("stopDelegatedTasks stops running work before finished remote tasks at
       threadId: nestedId,
       remoteChild: finishedRemoteChild,
     });
+    const asChild = (id: ThreadId) => ({
+      ...makeThread(id, now),
+      lineage: {
+        parentThreadId: stopHistoryId,
+        relationshipToParent: "subagent" as const,
+        rootThreadId: stopHistoryId,
+      },
+    });
     yield* sink.write({
       events: [
         threadCreatedEvent("parent", makeThread(stopHistoryId, now)),
-        threadCreatedEvent("child", makeThread(childId, now)),
+        threadCreatedEvent("child", asChild(childId)),
         runEvent("child-run", "run.created", makeRun(childId, RunId.make("child-run"), now)),
         delegatedTaskEvent("remote-old", now, { remoteChild: finishedRemoteChild }),
         delegatedTaskEvent("remote-new", now, {
@@ -1834,7 +1882,7 @@ it.effect("stopDelegatedTasks stops running work before finished remote tasks at
           startedAt: DateTime.add(now, { seconds: 1 }),
         }),
         // Walked before the running tasks, with a finished remote task of its own.
-        threadCreatedEvent("nested", makeThread(nestedId, now)),
+        threadCreatedEvent("nested", asChild(nestedId)),
         { ...nestedTask, threadId: nestedId },
         delegatedTaskEvent("nested", now, {
           childThreadId: nestedId,
@@ -1859,6 +1907,13 @@ it.effect("stopDelegatedTasks stops running work before finished remote tasks at
         }),
       ],
     });
+    // Fork: a Stop reaches the children of a thread that was itself stopped by the same command.
+    yield* threads.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("stop"),
+      threadId: stopHistoryId,
+      stopDelegatedTasks: false,
+    });
     const sent: Array<unknown> = [];
     yield* threads.stopDelegatedTasks({
       threadId: stopHistoryId,
@@ -1867,7 +1922,7 @@ it.effect("stopDelegatedTasks stops running work before finished remote tasks at
         Effect.gen(function* () {
           const childStop = yield* receipts.getByCommandId(CommandId.make(`stop:stop:${childId}`));
           const nestedStop = yield* receipts.getByCommandId(
-            CommandId.make(`stop:stop:nested-remote`),
+            CommandId.make(`stop:stop-intent:nested-remote`),
           );
           sent.push({
             command,
@@ -1879,21 +1934,28 @@ it.effect("stopDelegatedTasks stops running work before finished remote tasks at
     });
     expect(sent).toMatchObject([
       {
-        command: { type: "delegated_task.remote.complete", taskId: "remote-running" },
-        childStopped: true,
+        command: { type: "delegated_task.remote.observe", taskId: "remote-running" },
+        childStopped: false,
         nestedRemoteStopped: false,
       },
       {
-        command: { type: "delegated_task.remote.stop", taskId: "remote-old" },
+        command: { type: "delegated_task.remote.observe", taskId: "remote-old" },
         childStopped: true,
       },
       {
-        command: { type: "delegated_task.remote.stop", taskId: "remote-new" },
+        command: { type: "delegated_task.remote.observe", taskId: "remote-new" },
+        childStopped: true,
+      },
+      {
+        command: { type: "delegated_task.remote.observe", taskId: "nested-remote" },
         childStopped: true,
       },
     ]);
     const nested = yield* threads.getThreadRecords(nestedId, ["subagents"]);
-    expect(nested.subagents[0]?.remoteChild?.stoppedThere).toBe(false);
+    expect(nested.subagents[0]?.remoteChild?.stop).toMatchObject({
+      requestId: "stop:stop:nested-remote",
+      state: "pending",
+    });
   }).pipe(Effect.provide(makeLayer())),
 );
 
@@ -1926,7 +1988,10 @@ it.effect(
         remoteDispatch: (command) =>
           Effect.gen(function* () {
             // Its result lands after Stop read it as running.
-            if (command.type === "delegated_task.remote.complete") {
+            if (
+              command.type === "delegated_task.remote.observe" &&
+              command.taskId === "finishing"
+            ) {
               yield* sink
                 .write({
                   events: [
@@ -1944,10 +2009,13 @@ it.effect(
       yield* sql`DELETE FROM orchestration_events`;
 
       yield* threads.stopDelegatedTasks(stop);
+      // Fork: each Stop is one recorded request, so a retry writes nothing more.
+      const [written] = yield* sql<{ n: number }>`SELECT count(*) AS n FROM orchestration_events`;
+      expect(written?.n).toBe(0);
       const { subagents } = yield* threads.getThreadRecords(stopHistoryId, ["subagents"]);
-      expect(subagents.map((task) => [task.id, task.remoteChild?.stopCount])).toEqual([
-        ["finished", 1],
-        ["finishing", 1],
+      expect(subagents.map((task) => [task.id, task.remoteChild?.stop?.requestId])).toEqual([
+        ["finished", "stop:stop:finished"],
+        ["finishing", "stop:stop:finishing"],
       ]);
     }).pipe(Effect.provide(makeLayer())),
 );

@@ -21,6 +21,7 @@ import { useProjects } from "../../state/entities";
 import { readNewThreadProject } from "../../state/new-thread-project";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
 import {
+  environmentThreadShells,
   searchThreadShellsAtom,
   steadyNavigationThreadShellsAtom,
   useThreadListOnScreen,
@@ -90,6 +91,15 @@ export function HomeRouteScreen() {
       visible,
     ),
   );
+  // Chromeria (toolboxmd fork): search also lists delegated and remote tasks.
+  const listThreads = useLaunchingThreads(
+    useAtomValueWhileVisible(
+      searching
+        ? environmentThreadShells.visibleThreadShellsAtom
+        : steadyNavigationThreadShellsAtom,
+      visible,
+    ),
+  );
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
   const navigation = useNavigation();
   const selectTab = useSelectWorkspaceTab();
@@ -156,6 +166,8 @@ export function HomeRouteScreen() {
     options: listOptions,
     setSelectedEnvironmentId,
     setSelectedProjectKey,
+    threadSortOrder,
+    setThreadSortOrder,
   } = useHomeListOptions(availableEnvironmentIds);
   const selectedEnvironmentId = listOptions.selectedEnvironmentId;
   const projectScopes = useMemo(
@@ -231,6 +243,8 @@ export function HomeRouteScreen() {
               selectedProjectKey,
               onEnvironmentChange: setSelectedEnvironmentId,
               onProjectChange: setSelectedProjectKey,
+              threadSortOrder,
+              onThreadSortOrderChange: setThreadSortOrder,
               ...(hasSelectableThreads && !effectiveSelection.active
                 ? { onSelectThreads: () => setSelection(enterThreadSelection()) }
                 : {}),
@@ -299,7 +313,8 @@ export function HomeRouteScreen() {
         selectedEnvironmentId={selectedEnvironmentId}
         selectedProjectKey={selectedProjectKey}
         selection={effectiveSelection}
-        threads={threads}
+        threads={listThreads}
+        navigationThreads={threads}
         visible={visible}
       />
     </>

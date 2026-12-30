@@ -17,7 +17,11 @@ import {
   previewStreamHostSetupMessage,
 } from "@t3tools/client-runtime/preview/server-browser-stream";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { PreviewStreamHostSetup, PreviewViewportSetting } from "@t3tools/contracts/preview";
+import type {
+  PreviewViewerResource,
+  PreviewStreamHostSetup,
+  PreviewViewportSetting,
+} from "@t3tools/contracts/preview";
 import {
   type ClipboardEvent,
   type FormEvent,
@@ -44,7 +48,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { cn } from "~/lib/utils";
-import { refreshPreviewStreamAccess, usePreviewStreamAccess } from "~/state/previewStream";
+import { usePreviewStreamAccessState } from "~/state/previewStream";
 import { observeResize } from "~/lib/observeResize";
 import { hasCommandForKeyDown } from "~/shortcuts/dispatcher";
 
@@ -184,10 +188,20 @@ function offerDownload(download: PreviewStreamDownload, m: M) {
       children: m(msg({ context: "verb, saves a downloaded file" })`Save`),
       onClick: () => {
         toastManager.close(id);
-        const anchor = document.createElement("a");
-        anchor.href = download.url;
-        anchor.download = download.fileName;
-        anchor.click();
+        void (async () => {
+          const url =
+            download.resolveUrl === undefined ? download.url : await download.resolveUrl();
+          const anchor = document.createElement("a");
+          anchor.href = url;
+          anchor.download = download.fileName;
+          anchor.click();
+        })().catch((cause: unknown) =>
+          toastManager.add({
+            type: "error",
+            title: m(msg("Could not save the download")),
+            description: cause instanceof Error ? cause.message : undefined,
+          }),
+        );
       },
     },
   });
@@ -195,6 +209,7 @@ function offerDownload(download: PreviewStreamDownload, m: M) {
 
 export function ServerBrowserSurface(props: {
   readonly environmentId: EnvironmentId;
+  readonly resource?: PreviewViewerResource;
   readonly threadId: string;
   readonly tabId: string;
   readonly visible: boolean;
@@ -205,7 +220,8 @@ export function ServerBrowserSurface(props: {
   readonly onViewport?: (viewport: PreviewStreamViewport) => void;
   readonly onControlBarHeight?: (height: number) => void;
   readonly onControl?: (control: PreviewStreamControl | null) => void;
-  readonly onPopup?: (tabId: string) => void;
+  /** The page opened a new tab from this viewer's click; the viewer should switch to it. */
+  readonly onPopup?: (tabId: string, resource?: PreviewViewerResource) => void;
   readonly className?: string;
   readonly pdfUrl?: string | null;
   readonly ref?: Ref<ServerBrowserHandle>;
@@ -229,6 +245,13 @@ export function ServerBrowserSurface(props: {
   } = props;
   const gt = useGT();
   const resolve = useMessages();
+  const unauthorizedRef = useRef(0);
+  const [accessDenied, setAccessDenied] = useState(false);
+  const {
+    access,
+    error: accessError,
+    refresh: refreshAccess,
+  } = usePreviewStreamAccessState(environmentId, props.resource, visible, visible && !accessDenied);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const controlBarRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -266,8 +289,6 @@ export function ServerBrowserSurface(props: {
       )
       .finally(() => setUploadingChooser((current) => (current === chooser ? null : current)));
   };
-  const unauthorizedRef = useRef(0);
-  const [accessDenied, setAccessDenied] = useState(false);
   const connectedRef = useRef(false);
   const noFrameTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const documentHidden = useSyncExternalStore(
@@ -275,7 +296,6 @@ export function ServerBrowserSurface(props: {
     getDocumentHidden,
     getServerDocumentHidden,
   );
-  const access = usePreviewStreamAccess(environmentId, { retry: visible && !accessDenied });
   const [hostSetup, setHostSetup] = useState<PreviewStreamHostSetup | null>(null);
   const [unavailable, setUnavailable] = useState<string | null>(null);
   const pendingMoveRef = useRef<MouseInput | null>(null);
@@ -315,7 +335,9 @@ export function ServerBrowserSurface(props: {
   );
   const controlBarResized = useEffectEvent((height: number) => onControlBarHeight?.(height));
   const controlChanged = useEffectEvent((next: PreviewStreamControl | null) => onControl?.(next));
-  const popupOpened = useEffectEvent((popupTabId: string) => onPopup?.(popupTabId));
+  const popupOpened = useEffectEvent((popupTabId: string, resource?: PreviewViewerResource) =>
+    onPopup?.(popupTabId, resource),
+  );
   // A ref, not state: a new cap goes to the open stream, since reconnecting drops control.
   // Bumping the generation reconnects with it when the stream cannot take it in place.
   const capRef = useRef<{ width: number; height: number } | null>(null);
@@ -466,13 +488,14 @@ export function ServerBrowserSurface(props: {
   useEffect(() => {
     const element = canvasRef.current?.parentElement;
     if (!element) return;
+    const view = element.ownerDocument.defaultView ?? window;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let capTimer: ReturnType<typeof setTimeout> | null = null;
     const updateCap = () => {
       capTimer = null;
       const size = sizeRef.current;
       if (!size) return;
-      const ratio = window.devicePixelRatio || 1;
+      const ratio = view.devicePixelRatio || 1;
       const width = Math.max(1, Math.round(size.width * ratio));
       const height = Math.max(1, Math.round(size.height * ratio));
       const current = capRef.current;
@@ -509,8 +532,24 @@ export function ServerBrowserSurface(props: {
       if (timer !== null) return;
       timer = setTimeout(measure, sizeRef.current === null ? 0 : RESIZE_THROTTLE_MS);
     });
+    let dprQuery: MediaQueryList | null = null;
+    const handleDprChange = () => {
+      subscribeDpr();
+      if (capTimer !== null) clearTimeout(capTimer);
+      updateCap();
+    };
+    const subscribeDpr = () => {
+      dprQuery?.removeEventListener("change", handleDprChange);
+      dprQuery = null;
+      if (typeof view.matchMedia !== "function") return;
+      const ratio = view.devicePixelRatio || 1;
+      dprQuery = view.matchMedia(`(resolution: ${ratio}dppx)`);
+      dprQuery.addEventListener("change", handleDprChange);
+    };
+    subscribeDpr();
     return () => {
       stopObserving();
+      dprQuery?.removeEventListener("change", handleDprChange);
       if (timer !== null) clearTimeout(timer);
       if (capTimer !== null) clearTimeout(capTimer);
     };
@@ -553,8 +592,10 @@ export function ServerBrowserSurface(props: {
         access,
         threadId,
         tabId,
+        ...(props.resource === undefined ? {} : { resource: props.resource }),
         maxWidth: cap.width,
         maxHeight: cap.height,
+        quality: 82,
         paused: getDocumentHidden(),
       },
       {
@@ -580,6 +621,12 @@ export function ServerBrowserSurface(props: {
         },
         onClipboard: (text) => void copyPageText(text),
         onDownload: (download) => downloadReady(download),
+        onInputRejected: async (description) =>
+          toastManager.add({
+            type: "error",
+            title: (await getMessages())(msg("Browser input refused")),
+            description,
+          }),
         onPopup: popupOpened,
         onFileChooser: setFileChooser,
         onSelectMenu: setSelectMenu,
@@ -644,7 +691,7 @@ export function ServerBrowserSurface(props: {
             return;
           }
           refreshTimer = setTimeout(
-            () => refreshPreviewStreamAccess(environmentId),
+            () => refreshAccess(),
             refusals === 1 ? 0 : 1_000 * 2 ** (refusals - 1),
           );
         },
@@ -669,6 +716,8 @@ export function ServerBrowserSurface(props: {
     capGeneration,
     clearInput,
     environmentId,
+    props.resource,
+    refreshAccess,
     followSize,
     hostSetup,
     tabId,
@@ -1248,11 +1297,11 @@ export function ServerBrowserSurface(props: {
           </Button>
         </div>
       ) : null}
-      {visible && accessDenied ? (
+      {visible && (accessDenied || accessError !== null) ? (
         // The page can be invisible beneath an empty or unreachable state; reconnect must remain reachable.
         <div className="visible absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-background p-3 text-center">
           <p role="alert" className="text-xs text-muted-foreground">
-            <T>Browser connection was refused.</T>
+            {accessError ?? <T>Browser connection was refused.</T>}
           </p>
           <Button
             variant="outline"
@@ -1260,7 +1309,7 @@ export function ServerBrowserSurface(props: {
             onClick={() => {
               unauthorizedRef.current = 0;
               setAccessDenied(false);
-              refreshPreviewStreamAccess(environmentId);
+              refreshAccess();
             }}
           >
             <T>Reconnect</T>

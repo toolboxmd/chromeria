@@ -1,8 +1,9 @@
-import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { AuthMcpClientAccess, AuthMcpGrantLimits } from "@t3tools/contracts/auth";
+import { EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2LinkedSender,
   OrchestrationV2ThreadReference,
+  OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
@@ -16,6 +17,7 @@ import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Schema from "effect/Schema";
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
 
@@ -36,12 +38,23 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /**
+   * Server-internal marker for an active in-process Promachos voice call bound to this thread.
+   * Never set from external headers; lets an idle unarchived voice-bound thread call
+   * thread-scoped MCP tools (such as web_search, web_read, and current-project schedule_task).
+   */
+  readonly voiceCall?: boolean;
+  /**
+   * Server-internal authenticated session id backing an active Promachos voice call.
+   */
+  readonly voiceSessionId?: string;
 }
 
 export interface McpClientCaller {
   readonly sessionId: string;
   readonly label: string;
   readonly access: AuthMcpClientAccess;
+  readonly limits?: AuthMcpGrantLimits;
   /**
    * Another T3 Code environment's peer link. What it starts here carries its
    * session as `linkOrigin`, and it changes only that work (`linkOrigin.ts`).
@@ -58,6 +71,11 @@ export interface McpClientCaller {
   readonly senderThread?: OrchestrationV2LinkedSender | undefined;
   /** An outside client's thread links go through this hosted app, as Copy thread's do. */
   readonly hostedAppUrl?: string | undefined;
+  /**
+   * The Promachos thread in the linked environment this call answers for
+   * (`T3-Promachos-Thread`), set only on a peer link (toolboxmd/chromeria#532).
+   */
+  readonly promachosThreadId?: ThreadId | undefined;
 }
 
 /**
@@ -67,6 +85,7 @@ export interface McpClientCaller {
  * `clientModeCeiling`), so a client gains nothing by sending a broad one.
  */
 export const MODE_LIMIT_HEADER = "t3-mode-limit";
+export const PROMACHOS_THREAD_HEADER = "t3-promachos-thread";
 
 /**
  * `T3-Link-Expires-At: <ISO time>` answers a peer link's request with when its
@@ -80,6 +99,14 @@ export const LINK_EXPIRES_AT_HEADER = "t3-link-expires-at";
  * it. Read only from a linked client.
  */
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
+export const PEER_LINK_HEADER = "t3-peer-link";
+export const PeerLinkIdentity = Schema.Struct({
+  environmentId: EnvironmentId,
+  generation: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2048)),
+});
+export const SECRET_ORIGIN_HEADER = "t3-secret-origin";
+export const REQUEST_OWNER_HEADER = "t3-request-owner";
+export const TASK_ID_HEADER = "t3-task-id";
 
 /** A header because older peers reject unknown tool arguments. */
 export const QUESTION_CURSOR_HEADER = "t3-question-cursor";
@@ -116,18 +143,7 @@ export const clientModeCeiling = (client: McpClientCaller | undefined): ClientMo
       client === undefined || client.access === "read-only" ? "approval-required" : client.access,
     interactionMode: "default",
   };
-  const asked = client?.narrowedTo;
-  if (asked === undefined) return approved;
-  return {
-    runtimeMode:
-      runtimeModeRank[asked.runtimeMode] < runtimeModeRank[approved.runtimeMode]
-        ? asked.runtimeMode
-        : approved.runtimeMode,
-    interactionMode:
-      interactionModeRank[asked.interactionMode] < interactionModeRank[approved.interactionMode]
-        ? asked.interactionMode
-        : approved.interactionMode,
-  };
+  return intersectModes(approved, client?.narrowedTo);
 };
 
 /**
@@ -157,9 +173,44 @@ export const withRuntimeModeCeiling = (
   };
 };
 
+/** Narrow a caller's derived mode limits by the server's managed runtime-mode ceiling. */
+export const applyRuntimeModeCeiling = (
+  limits: ClientModes,
+  ceiling: RuntimeMode | undefined,
+): ClientModes =>
+  ceiling === undefined
+    ? limits
+    : intersectModes(limits, { runtimeMode: ceiling, interactionMode: "default" });
+
 /** Thread callers default to their own thread; client callers need thread for tools that act as the caller. */
+/** Intersect mode ceilings without inventing a caller or credential. */
+const intersectModes = (approved: ClientModes, asked: ClientModes | undefined): ClientModes =>
+  asked === undefined
+    ? approved
+    : {
+        runtimeMode:
+          runtimeModeRank[asked.runtimeMode] < runtimeModeRank[approved.runtimeMode]
+            ? asked.runtimeMode
+            : approved.runtimeMode,
+        interactionMode:
+          interactionModeRank[asked.interactionMode] < interactionModeRank[approved.interactionMode]
+            ? asked.interactionMode
+            : approved.interactionMode,
+      };
+
+/**
+ * A thread caller's omitted target falls back to its own thread; a client
+ * caller has no own thread, so tools that act as the caller (delegate_task,
+ * preview, worktree handoff) need `thread`.
+ */
 export interface McpInvocationScope {
+  readonly secretOrigin?: import("@t3tools/contracts/remoteSecret").RemoteSecretOrigin;
+  readonly peer?: typeof PeerLinkIdentity.Type & { readonly credentialIdentity: string };
+  readonly requestOwner?: { readonly namespace: string; readonly generation: string };
+  readonly requestGeneration?: string;
+  readonly taskId?: import("@t3tools/contracts/baseSchemas").NodeId;
   readonly questionCursor?: string | undefined;
+  readonly bareToolNames?: ReadonlyArray<string>;
   readonly environmentId: EnvironmentId;
   readonly capabilities: ReadonlySet<McpCapability>;
   readonly issuedAt: number;
@@ -236,7 +287,8 @@ export const hiddenFromSubagents = (): boolean => {
 export const hiddenFromOutsideClients = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return scope === undefined || scope.thread !== undefined;
+  // Fork: a linked peer acts for its source thread, so it keeps these tools.
+  return scope === undefined || scope.thread !== undefined || scope.client?.linked === true;
 };
 
 /** `hiddenFromOutsideClients`, and hidden from a thread whose provider cannot hold for background work. */
@@ -358,3 +410,24 @@ export const requireThreadScope = (scope: McpInvocationScope, operation: string)
   scope.thread === undefined
     ? Effect.fail(threadCallerRequired(operation))
     : Effect.succeed(scope as McpThreadInvocationScope);
+
+/**
+ * A caller's thread is live while it is not archived, runs on the caller's provider instance, and has
+ * an active run or a background subagent that instance started. A background subagent outlives its
+ * run and uses its thread's credential, revoked when the provider process goes away.
+ */
+export const isLiveCallerShell = (
+  shell: Pick<
+    OrchestrationV2ThreadShell,
+    "archivedAt" | "activeRunId" | "providerInstanceId" | "pendingBackgroundTasks"
+  > | null,
+  providerInstanceId: ProviderInstanceId | undefined,
+) =>
+  shell !== null &&
+  shell.archivedAt === null &&
+  shell.providerInstanceId === providerInstanceId &&
+  (shell.activeRunId !== null ||
+    (shell.pendingBackgroundTasks?.some(
+      (task) => task.kind === "subagent" && task.providerInstanceId === providerInstanceId,
+    ) ??
+      false));

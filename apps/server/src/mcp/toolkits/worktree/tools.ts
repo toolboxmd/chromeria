@@ -1,3 +1,4 @@
+import * as McpRouting from "../../McpRouting.ts";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { VcsListRefsInput, VcsListRefsResult } from "@t3tools/contracts/git";
 import {
@@ -31,7 +32,7 @@ const WorktreeToolFailure = Schema.Union([WorktreeMcpFailure, OrchestratorMcpFai
 const WorktreeHandoffTool = Tool.make("t3_worktree_handoff", {
   description:
     "Move THIS thread to a new git worktree and branch; `git worktree add` does not. Call last in your turn; the next resumes the task there. Separate agent: `t3_thread_launch` with `workspaceStrategy`. Already in a worktree: use `git worktree add`. Deleting the thread keeps the worktree.",
-  parameters: WorktreeMcpHandoffInput,
+  parameters: McpRouting.parameters(WorktreeMcpHandoffInput),
   success: WorktreeMcpHandoffResult,
   failure: WorktreeToolFailure,
   failureMode: "return",
@@ -47,10 +48,7 @@ const WorktreeHandoffTool = Tool.make("t3_worktree_handoff", {
 const WorktreeStatusTool = Tool.make("t3_worktree_status", {
   description:
     "Report this thread's worktree: attached or not, path, branch, project root, and the `startFromOrigin` default. Check before `t3_worktree_handoff`.",
-  // No `parameters`: Tool.make defaults to Tool.EmptyParams, which serializes
-  // to a top-level `type: "object"` JSON Schema. An explicit empty
-  // Schema.Struct({}) serializes to `anyOf: [object, array]`, which is not a
-  // valid MCP tool input schema and makes clients reject the whole server.
+  parameters: McpRouting.parameters(Schema.Struct({})),
   success: WorktreeMcpStatusResult,
   failure: WorktreeToolFailure,
   failureMode: "return",
