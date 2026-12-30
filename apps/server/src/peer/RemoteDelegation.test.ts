@@ -1959,6 +1959,75 @@ it.effect.each([
     ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
+it.effect("options named without a model are refused, never dropped", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      const options = [{ id: "serviceTier", value: "priority" }];
+      const delegate = (clientRequestId: string, target: object = {}) =>
+        a.call("delegate_task", {
+          task: "Run the suite on the box.",
+          target: { environmentId: box.environmentId, ...target },
+          mode: "async",
+          clientRequestId,
+        });
+      const tasks = a.threads
+        .getThreadRecords(parentThreadId, ["subagents"])
+        .pipe(Effect.map(({ subagents }) => subagents));
+
+      for (const [name, refused] of [
+        ["options", options],
+        ["cleared", []],
+      ] as const) {
+        const result = yield* delegate(name, { options: refused });
+        expect(result.isError, name).toBe(true);
+        expect(JSON.stringify(result.content), name).toContain("Pass target.model");
+      }
+      const commandId = CommandId.make("command:options-group");
+      const group = yield* a.remote
+        .delegateGroup(
+          parentScope as McpInvocationContext.McpThreadInvocationScope,
+          {
+            task: "Review the plan.",
+            prismRole: "reviewer",
+            target: { environmentId: box.environmentId, projectId: boxProject, options },
+          },
+          {
+            commandId,
+            groupId: NodeId.make(`run-group:${commandId}`),
+            key: "options-group",
+            role: "reviewer",
+            run: 2,
+          },
+        )
+        .pipe(Effect.flip);
+      expect(group.message).toContain("omit target.options");
+      expect(yield* tasks).toEqual([]);
+      expect(yield* Ref.get(thread.launchIds)).toEqual([]);
+
+      // Neither named: Prism there picks, and a retry replays even with options added.
+      const accepted = yield* delegate("neither");
+      expect(accepted.isError, JSON.stringify(accepted.content)).toBe(false);
+      const replayed = yield* delegate("neither", { options });
+      expect(replayed.isError, JSON.stringify(replayed.content)).toBe(false);
+      expect(yield* tasks).toHaveLength(1);
+      expect(yield* Ref.get(thread.launchIds)).toHaveLength(1);
+
+      const named = yield* delegate("named", { model: "gpt-5.4", options });
+      expect(named.isError, JSON.stringify(named.content)).toBe(false);
+      expect((yield* Ref.get(thread.launchedWith))?.modelSelection.options).toEqual(options);
+    }),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
+);
+
 it.effect("a task naming another driver there runs on it with the options saved there", () =>
   Effect.scoped(
     Effect.gen(function* () {
