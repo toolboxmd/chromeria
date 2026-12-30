@@ -138,6 +138,8 @@ const makeTestInstallation = (
 const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   options: {
     readonly config?: Partial<AntigravitySettings>;
+    /** Fork: a disabled instance. */
+    readonly enabled?: boolean;
     /** Extra instance variables, such as ones a parent T3 turn already exported. */
     readonly environment?: ReadonlyArray<{ readonly name: string; readonly value: string }>;
     readonly installState?: ProviderInstallState;
@@ -185,6 +187,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       readonly newSessionErrorData?: unknown;
       readonly initialMode?: string;
       readonly agentVersion?: string;
+      /** Fork: writes the `--log-file` a bare launch checks, as `agy` does. */
+      readonly writesLog?: boolean;
     } = {},
   ) {
     const directory = path.join(root, name);
@@ -210,6 +214,11 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         ...(options.initialMode === undefined
           ? []
           : [`export T3_ACP_INITIAL_MODE=${shellQuote(options.initialMode)}`]),
+        ...(options.writesLog
+          ? [
+              `previous=; for arg; do if [ "$previous" = --log-file ]; then echo started > "$arg"; fi; previous=$arg; done`,
+            ]
+          : []),
         `export T3_ACP_AGENT_VERSION=${shellQuote(options.agentVersion ?? "1.5.12")}`,
         `exec ${shellQuote(nodePath)} ${shellQuote(mockAgentPath)} "$@"`,
         "",
@@ -356,7 +365,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   const createInput = {
     instanceId,
     displayName: "Google test account",
-    enabled: true,
+    enabled: options.enabled ?? true,
     config: { ...AntigravityDriver.defaultConfig(), ...options.config },
     environment: [
       { name: "PATH", value: instancePath },
@@ -376,7 +385,14 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     savedUsageAccess === undefined
       ? AntigravityDriver.create({
           ...createInput,
-          ...(options.usageAccess !== undefined ? { usageAccess: options.usageAccess } : {}),
+          // Fork: access is tri-state; a withheld grant here is one not yet given.
+          ...(options.usageAccess !== undefined
+            ? {
+                usageAccess: options.usageAccess.pipe(
+                  Effect.map((allowed) => (allowed ? ("allowed" as const) : undefined)),
+                ),
+              }
+            : {}),
         })
       : Effect.gen(function* () {
           const { instanceId: _instanceId, ...entry } = createInput;
@@ -479,6 +495,9 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
     () =>
       Effect.gen(function* () {
         const h = yield* makeHarness();
+        const chatConfig = h.path.join(h.profileDirectory, "config");
+        yield* h.fs.makeDirectory(chatConfig, { recursive: true });
+        yield* h.fs.writeFileString(h.path.join(chatConfig, "hooks.json"), '{"profile":{}}');
         yield* h.refresh();
         const snapshot = yield* h.instance.snapshot.getSnapshot;
         expect(snapshot.status).toBe("ready");
@@ -499,6 +518,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           { binaryPath: "", path: h.instancePath },
         ]);
         const agentLaunches = h.launches.filter((launch) => launch.agent);
+        const helperProfile = `${h.profileDirectory}-helper`;
         expect(agentLaunches.map((launch) => launch.command)).toEqual([
           h.first.executablePath,
           h.second.executablePath,
@@ -507,11 +527,11 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           expect(launch.args).toEqual([
             "acp",
             "--gemini-dir",
-            h.profileDirectory,
+            helperProfile,
             "--app-data-dir",
             "antigravity-acp",
           ]);
-          expect(launch.profileDirectory).toBe(h.profileDirectory);
+          expect(launch.profileDirectory).toBe(helperProfile);
           expect(launch.forceFileStorage).toBe("1");
           expect(launch.extendEnv).toBe(false);
         }
@@ -573,6 +593,9 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           runtimePolicy,
         });
         yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+        expect(
+          h.launches.filter((launch) => launch.agent).map((launch) => launch.profileDirectory),
+        ).toEqual([helperProfile, helperProfile, helperProfile, h.profileDirectory]);
 
         const helper = {
           fs: { readTextFile: false, writeTextFile: false },
@@ -818,6 +841,65 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           expect(methods).not.toContain("session/new");
           yield* h.assertClosed;
         }),
+    );
+  }
+
+  // Fork: bare launch. A PATH launcher can report one version and run another, so the handshake decides.
+  for (const { agentVersion, opens } of [
+    { agentVersion: "1.5.32", opens: true },
+    { agentVersion: "1.5.31", opens: false },
+  ]) {
+    it.effect.skipIf(windowsHost)(`${opens ? "opens" : "refuses"} bare on ${agentVersion}`, () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({ signedIn: true });
+        const runtime = yield* h.makeExecutable("runtime bare", { agentVersion, writesLog: true });
+        h.controls.selected = { ...runtime, source: "path", version: null };
+        yield* h.refresh();
+        expect(yield* h.instance.orchestrationAdapter.bareSupport!).toMatchObject({
+          supported: opens,
+        });
+        const requestsBefore = (yield* h.readRequests).length;
+        const threadId = ThreadId.make("thread-antigravity-bare-driver");
+        const modelSelection = { instanceId: h.instance.instanceId, model: "gemini-test-low" };
+        const exit = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-bare-" }),
+              bare: { additions: [] },
+            });
+            const session = yield* h.instance.orchestrationAdapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("provider-session-antigravity-bare"),
+              modelSelection,
+              runtimePolicy,
+            });
+            yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+          }),
+        ).pipe(Effect.exit);
+        const launch = h.launches.findLast((candidate) => candidate.agent)!;
+        const home = launch.profileDirectory!;
+        expect(home).toContain(`/bare/${h.instance.instanceId}/antigravity/thread-`);
+        expect(launch.args).toEqual([
+          "acp",
+          "--gemini-dir",
+          home,
+          "--app-data-dir",
+          "antigravity-acp",
+          "--log-file",
+          expect.stringContaining(`${home}/antigravity-acp/log/`),
+          "--agent",
+          expect.stringMatching(/^t3-bare-[0-9a-f]{64}$/),
+        ]);
+        const token = "antigravity-acp/antigravity-oauth-token";
+        expect(yield* h.fs.readLink(`${home}/${token}`)).toBe(`${h.profileDirectory}/${token}`);
+        const methods = (yield* h.readRequests).slice(requestsBefore).map(({ method }) => method);
+        expect(methods.includes("session/new")).toBe(opens);
+        if (Exit.isSuccess(exit)) expect(opens).toBe(true);
+        else expect(Cause.pretty(exit.cause)).toContain("needs agy 1.5.32");
+        yield* h.assertClosed;
+      }),
     );
   }
 
