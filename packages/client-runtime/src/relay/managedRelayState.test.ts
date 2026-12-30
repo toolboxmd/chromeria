@@ -8,6 +8,8 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as RelayEnvironmentDiscovery from "./discovery.ts";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { afterEach, vi } from "vite-plus/test";
 
@@ -163,6 +165,9 @@ describe("createManagedRelayQueryManager", () => {
     Effect.gen(function* () {
       const unlinkEnvironment = vi.fn(() => Effect.succeed({ ok: false }));
       setSession();
+      const discoveryState = yield* SubscriptionRef.make(
+        RelayEnvironmentDiscovery.EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE,
+      );
       const deregister = (accountId: string) =>
         deregisterManagedRelayEnvironment(registry, {
           accountId,
@@ -173,6 +178,10 @@ describe("createManagedRelayQueryManager", () => {
             ManagedRelay.ManagedRelayClient,
             createClient({ unlinkEnvironment }),
           ),
+          Effect.provideService(RelayEnvironmentDiscovery.RelayEnvironmentDiscovery, {
+            state: discoveryState,
+            refresh: Effect.void,
+          }),
           Effect.flip,
         );
 
