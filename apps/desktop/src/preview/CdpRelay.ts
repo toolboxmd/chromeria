@@ -27,6 +27,8 @@ export interface CdpRelayTarget {
 export interface CdpRelayConnection {
   readonly receive: (raw: string) => void;
   readonly event: (method: string, params: unknown, sessionId: string | undefined) => void;
+  /** Resets frame-pacing state when the host stops or restarts the native screencast. */
+  readonly resetScreencastState: () => void;
 }
 
 const EXTRA_PAGE_NETWORK_EVENTS: ReadonlySet<string> = new Set([
@@ -39,6 +41,7 @@ const EXTRA_PAGE_NETWORK_EVENTS: ReadonlySet<string> = new Set([
   "Network.loadingFailed",
 ]);
 const EXTRA_PAGE_RUNTIME_EVENTS: ReadonlySet<string> = new Set(["Runtime.consoleAPICalled"]);
+const EXTRA_PAGE_CONSOLE_EVENTS: ReadonlySet<string> = new Set(["Console.messageAdded"]);
 
 interface CdpCommand {
   readonly id: number;
@@ -166,6 +169,9 @@ export function createCdpRelayConnection(
   const extraRuntimeEnabled = new Set<string>();
   // Chromium sends a binding's calls only to the session that added it; the shared debugger sends them to all.
   const bindingsBySession = new Map<string, Set<string>>();
+  const extraConsoleEnabled = new Set<string>();
+  let mainConsoleEnabled = false;
+  let mainConsoleDisabled = false;
   // Each page session holds one unacknowledged frame and keeps the newest one skipped meanwhile.
   const unackedFrames = new Map<string, number>();
   const skippedFrames = new Map<string, Record<string, unknown>>();
@@ -250,6 +256,7 @@ export function createCdpRelayConnection(
           extraNetworkEnabled.delete(sessionId);
           extraRuntimeEnabled.delete(sessionId);
           bindingsBySession.delete(sessionId);
+          extraConsoleEnabled.delete(sessionId);
           unackedFrames.delete(sessionId);
           skippedFrames.delete(sessionId);
           releaseHeldFramesWithoutHolders();
@@ -274,15 +281,37 @@ export function createCdpRelayConnection(
   };
 
   let runtimeReset: Promise<unknown> | undefined;
+  const contexts = new Map<number, unknown>();
 
   const pageCommand = (command: CdpCommand, received?: () => void): Promise<unknown> => {
     const child = sessions.get(command.sessionId!) === "page" ? undefined : command.sessionId;
     const owner =
       child === undefined && command.sessionId !== PAGE_SESSION_ID ? command.sessionId : undefined;
+    if (child === undefined) {
+      if (command.method === "Console.enable") {
+        if (owner === undefined) {
+          mainConsoleEnabled = true;
+          mainConsoleDisabled = false;
+        } else {
+          extraConsoleEnabled.add(owner);
+        }
+      } else if (command.method === "Console.disable") {
+        if (owner === undefined) {
+          mainConsoleEnabled = false;
+          mainConsoleDisabled = true;
+        } else {
+          extraConsoleEnabled.delete(owner);
+        }
+        if (mainConsoleEnabled || extraConsoleEnabled.size > 0) {
+          return Promise.resolve({});
+        }
+      }
+    }
     if (owner !== undefined) {
       if (command.method === "Network.enable") extraNetworkEnabled.add(owner);
       else if (command.method === "Runtime.enable") extraRuntimeEnabled.add(owner);
     }
+    if (child === undefined && command.method === "Runtime.disable") contexts.clear();
     const binding = command.params?.["name"];
     if (child === undefined && typeof binding === "string") {
       const sessionId = command.sessionId!;
@@ -337,6 +366,11 @@ export function createCdpRelayConnection(
     // The shared debugger keeps Runtime enabled after an earlier connection, and a repeated
     // enable reports no existing contexts; Playwright waits for them, so reset once per connection.
     if (command.method === "Runtime.enable" && child === undefined) {
+      if (owner !== undefined && runtimeReset && contexts.size > 0) {
+        for (const params of contexts.values())
+          send({ method: "Runtime.executionContextCreated", params, sessionId: command.sessionId });
+        return Promise.resolve({});
+      }
       runtimeReset ??= target.send("Runtime.disable", {}, undefined, owner).catch(() => undefined);
       return runtimeReset.then(() =>
         target.send(command.method, command.params ?? {}, undefined, owner),
@@ -348,6 +382,11 @@ export function createCdpRelayConnection(
   };
 
   return {
+    resetScreencastState: () => {
+      heldNativeFrames.length = 0;
+      unackedFrames.clear();
+      skippedFrames.clear();
+    },
     receive: (raw) => {
       if (closed) return;
       let command: unknown;
@@ -429,6 +468,15 @@ export function createCdpRelayConnection(
         send({ method, params, sessionId });
         return;
       }
+      if (method === "Runtime.executionContextsCleared") contexts.clear();
+      if (method === "Runtime.executionContextDestroyed") {
+        const id = (params as { executionContextId?: number } | null)?.executionContextId;
+        if (typeof id === "number") contexts.delete(id);
+      }
+      if (method === "Runtime.executionContextCreated") {
+        const id = (params as { context?: { id?: number } } | null)?.context?.id;
+        if (typeof id === "number") contexts.set(id, params);
+      }
       if (method === "Page.screencastFrame") {
         const frame = (params ?? {}) as Record<string, unknown>;
         const frameId = frame["sessionId"];
@@ -462,9 +510,12 @@ export function createCdpRelayConnection(
       for (const [id, kind] of sessions) {
         if (kind !== "page") continue;
         if (binding !== undefined && !bindingsBySession.get(id)?.has(binding)) continue;
-        if (id !== PAGE_SESSION_ID) {
+        if (id === PAGE_SESSION_ID) {
+          if (EXTRA_PAGE_CONSOLE_EVENTS.has(method) && mainConsoleDisabled) continue;
+        } else {
           if (EXTRA_PAGE_NETWORK_EVENTS.has(method) && !extraNetworkEnabled.has(id)) continue;
           if (EXTRA_PAGE_RUNTIME_EVENTS.has(method) && !extraRuntimeEnabled.has(id)) continue;
+          if (EXTRA_PAGE_CONSOLE_EVENTS.has(method) && !extraConsoleEnabled.has(id)) continue;
         }
         send({ method, params, sessionId: id });
       }
