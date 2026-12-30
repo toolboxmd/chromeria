@@ -184,12 +184,14 @@ describe("Spec: Steering & Completion Races", () => {
   it.effect("[PR #67574] queues an answer to an async question while Stop is in flight", () => {
     const stopping = Thread.ref("answer-question-stopping");
     const held = Thread.ref("answer-question-held");
+    // Fork: only a person's answer resumes a stopped thread, so it names its client.
+    const answer = { answers: { q: "Yes" }, createdBy: "user", creationSource: "web" } as const;
     return story(
       Story.runningTurn(stopping, "first"),
       askQuestion(stopping),
       Story.when(Thread.stop(stopping)),
       Story.call(Provider.interruptTurn, { threadId: stopping }),
-      Story.when(Thread.respond(stopping, "question", { answers: { q: "Yes" } })),
+      Story.when(Thread.respond(stopping, "question", answer)),
       Story.runs(stopping, ["running", "queued"]),
       Story.succeed(Provider.interruptTurn),
       Story.emit(Provider.turnInterrupted(stopping)),
@@ -201,7 +203,7 @@ describe("Spec: Steering & Completion Races", () => {
       Story.when(Thread.queue(held, "already queued")),
       Story.when(Thread.stop(held)),
       Story.call(Provider.interruptTurn, { threadId: held }),
-      Story.when(Thread.respond(held, "question", { answers: { q: "Yes" } })),
+      Story.when(Thread.respond(held, "question", answer)),
       Story.runs(held, ["running", "queued:held", "queued:held"]),
       Story.succeed(Provider.interruptTurn),
       Story.emit(Provider.turnInterrupted(held)),
