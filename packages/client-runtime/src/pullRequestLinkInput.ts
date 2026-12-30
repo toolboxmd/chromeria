@@ -1,9 +1,23 @@
-import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { RepositoryIdentity, ScopedThreadRef } from "@t3tools/contracts/environment";
+import {
+  purposeSelectionOf,
+  savedPurposeIntentForScope,
+  type PurposeSelection,
+} from "@t3tools/contracts/executionPurpose";
+import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
+import { threadPullRequestKeysEqual } from "./threadPullRequests.ts";
 
 import { sourceControlClients, type ChangeRequestTerminology } from "./sourceControlClients.ts";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
+
+type WatchThreadPullRequestInput = Omit<
+  Extract<OrchestrationV2Command, { type: "thread.pull-request.watch" }>,
+  "type" | "commandId"
+>;
 
 const PULL_REQUEST_NUMBER_PATTERN = /^#?(\d+)$/;
 
@@ -135,4 +149,55 @@ export function resolveLinkPullRequestInput(
       url: webUrl,
     },
   };
+}
+
+export function threadPullRequestWatchInput(input: {
+  readonly threadId: ThreadId;
+  readonly reference: ThreadPullRequestLink;
+  readonly ownLinks: ReadonlyArray<ThreadPullRequestLink>;
+  readonly watching: boolean;
+}): WatchThreadPullRequestInput {
+  return {
+    threadId: input.threadId,
+    host: input.reference.host,
+    repository: input.reference.repository,
+    number: input.reference.number,
+    watching: input.watching,
+    ...(input.watching &&
+    !input.ownLinks.some((link) => threadPullRequestKeysEqual(link, input.reference))
+      ? { link: { url: input.reference.url, source: "manual" } }
+      : {}),
+  };
+}
+
+export function createThreadPullRequestWatchAction<Result>(input: {
+  readonly threadRef: ScopedThreadRef;
+  readonly ownLinks: ReadonlyArray<ThreadPullRequestLink>;
+  /** Present when the environment advertises purpose v1: the thread's current selection. */
+  readonly purpose?: { readonly selection: PurposeSelection | undefined } | undefined;
+  readonly watch: (command: {
+    readonly environmentId: ScopedThreadRef["environmentId"];
+    readonly input: WatchThreadPullRequestInput;
+  }) => Result;
+}) {
+  return (reference: ThreadPullRequestLink, watching: boolean) =>
+    input.watch({
+      environmentId: input.threadRef.environmentId,
+      input: {
+        ...threadPullRequestWatchInput({
+          threadId: input.threadRef.threadId,
+          ownLinks: input.ownLinks,
+          reference,
+          watching,
+        }),
+        // A new watch saves the thread's chosen purpose, as a schedule does.
+        ...(watching && input.purpose !== undefined
+          ? {
+              purposeIntent: savedPurposeIntentForScope(
+                purposeSelectionOf({ purposeSelection: input.purpose.selection }).scope,
+              ),
+            }
+          : {}),
+      },
+    });
 }
