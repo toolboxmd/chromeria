@@ -11,7 +11,17 @@ import {
   type ScheduledTaskUpsertSchedule,
   type ScheduledTaskWebhookSignature,
 } from "@t3tools/contracts/scheduledTask";
-
+import {
+  type ScheduledTaskForkSchedule,
+  type ScheduledTaskPrismRole,
+  isForkScheduledTaskSchedule,
+} from "@t3tools/contracts/scheduledTaskChecks";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import {
+  purposeScopeOfSavedIntent,
+  type ExecutionPurposeScope,
+} from "@t3tools/contracts/executionPurpose";
 import {
   parseMaxDeliveryAge,
   parseWebhookFilterDrafts,
@@ -22,9 +32,42 @@ import {
   type WebhookDedupeDraft,
   type WebhookFilterDraft,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
+import { DEFAULT_SCHEDULED_TASK_PRISM_ROLE } from "@t3tools/client-runtime/scheduled-task-fork";
+import {
+  resolveProjectSettings,
+  type LegacyProjectSettingsFields,
+} from "@t3tools/shared/projectSettings";
+import {
+  buildModelOptions,
+  resolveDefaultableModelSelection,
+  resolveNewTaskModelSelection,
+} from "../../lib/modelOptions";
+
+export function scheduledTaskDefaultModel(
+  config: ServerConfig | null,
+  project: (LegacyProjectSettingsFields & { readonly id: ProjectId }) | null,
+): ModelSelection | null {
+  const settings = config?.settings ?? DEFAULT_SERVER_SETTINGS;
+  const configured = resolveProjectSettings(settings, project?.id ?? null, project).settings
+    .defaultModelSelection;
+  const projectDefaultSelection =
+    resolveDefaultableModelSelection(config, configured, project?.id ?? null) ??
+    resolveDefaultableModelSelection(config, settings.defaultModelSelection, project?.id ?? null);
+  return resolveNewTaskModelSelection({
+    draftSelection: null,
+    projectDefaultSelection,
+    stickySelection: null,
+    modelOptions: buildModelOptions(
+      config,
+      projectDefaultSelection,
+      undefined,
+      project?.id ?? null,
+    ),
+  });
+}
 
 export type ScheduleDraft = WebhookDedupeDraft & {
-  readonly mode: "fixed_time" | "once" | "interval" | "webhook";
+  readonly mode: "fixed_time" | "once" | "interval" | "webhook" | "preserved";
   readonly timeOfDay: string;
   /** ISO time for a one-time run. Empty until the user picks the "Once" mode. */
   readonly runAt: string;
@@ -35,6 +78,8 @@ export type ScheduleDraft = WebhookDedupeDraft & {
   readonly filters: ReadonlyArray<WebhookFilterDraft>;
   /** The filter rows the form opened with. */
   readonly savedFilters: ReadonlyArray<WebhookFilterDraft>;
+  /** A fork trigger saved back exactly as loaded. */
+  readonly preserved: ScheduledTaskForkSchedule | null;
 };
 
 export const DEFAULT_SCHEDULE: ScheduleDraft = {
@@ -50,9 +95,12 @@ export const DEFAULT_SCHEDULE: ScheduleDraft = {
   coalesceWindowSeconds: "",
   filters: [],
   savedFilters: [],
+  preserved: null,
 };
 
 export function scheduleDraftForTask(task: Pick<ScheduledTask, "schedule">): ScheduleDraft {
+  if (isForkScheduledTaskSchedule(task.schedule))
+    return { ...DEFAULT_SCHEDULE, mode: "preserved", preserved: task.schedule };
   switch (task.schedule.type) {
     case "fixed_time":
       return {
@@ -94,6 +142,7 @@ export function scheduleFromDraft(
   draft: ScheduleDraft,
   sendWebhookSettings = false,
 ): ScheduledTaskUpsertSchedule | null {
+  if (draft.mode === "preserved") return draft.preserved;
   if (draft.mode === "webhook") {
     const maxDeliveryAgeMinutes = parseMaxDeliveryAge(draft.maxDeliveryAgeMinutes);
     if (maxDeliveryAgeMinutes === undefined) return null;
@@ -165,6 +214,7 @@ export function scheduleFromDraft(
 
 type Workspace = "worktree" | "root" | "existing_worktree";
 export type ScheduledTaskDraft = {
+  readonly purposeScope?: ExecutionPurposeScope;
   readonly task: ScheduledTask | null;
   readonly title: string;
   readonly prompt: string;
@@ -182,11 +232,14 @@ export type ScheduledTaskDraft = {
   readonly runtimeMode: RuntimeMode;
   readonly sendMode: ScheduledTaskSendMode;
   readonly gateScript: string;
+  /** Chromeria (toolboxmd fork): the Prism role a fresh thread runs with; null pins the model. */
+  readonly prismRole: ScheduledTaskPrismRole | null;
 };
 
 function draftSignature(draft: ScheduledTaskDraft): string {
   return JSON.stringify([
     draft.title,
+    draft.purposeScope,
     draft.prompt,
     draft.projectId,
     draft.threadId,
@@ -214,6 +267,8 @@ function draftSignature(draft: ScheduledTaskDraft): string {
     draft.runtimeMode,
     draft.sendMode,
     draft.gateScript,
+    draft.prismRole?.role,
+    draft.prismRole?.lane,
   ]);
 }
 
@@ -261,7 +316,14 @@ export function changeDraftProject(
     };
     return draft.threadMode === "new_thread" ? unbindDraftFromThread(restored) : restored;
   }
-  return { ...unbindDraftFromThread(draft), projectId, baseRef: "", checkoutPath: "" };
+  const unbound = unbindDraftFromThread(draft);
+  return {
+    ...unbound,
+    projectId,
+    workspace: unbound.workspace === "existing_worktree" ? "worktree" : unbound.workspace,
+    baseRef: "",
+    checkoutPath: "",
+  };
 }
 
 export function createDraft(
@@ -269,6 +331,7 @@ export function createDraft(
   modelSelection: ModelSelection | null,
 ): ScheduledTaskDraft {
   return {
+    purposeScope: { type: "unscoped", reason: "deliberate" },
     task: null,
     title: "",
     prompt: "",
@@ -286,11 +349,13 @@ export function createDraft(
     runtimeMode: "full-access",
     sendMode: "queue",
     gateScript: "",
+    prismRole: DEFAULT_SCHEDULED_TASK_PRISM_ROLE,
   };
 }
 
 export function editDraft(task: ScheduledTask): ScheduledTaskDraft {
   return {
+    purposeScope: purposeScopeOfSavedIntent(task.purposeIntent),
     task,
     title: task.title,
     prompt: task.prompt,
@@ -305,5 +370,6 @@ export function editDraft(task: ScheduledTask): ScheduledTaskDraft {
     runtimeMode: task.runtimeMode,
     sendMode: task.sendMode,
     gateScript: task.gateScript ?? "",
+    prismRole: task.prismRole ?? null,
   };
 }
