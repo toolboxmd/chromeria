@@ -1,5 +1,4 @@
 import * as NodeNet from "node:net";
-
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -7,11 +6,11 @@ import {
   CommandAvailability,
   PosixProbeTimeoutError,
   WindowsShellEnvironment,
+  LOGIN_SHELL_CAPTURE_TIMEOUT_MS,
 } from "@t3tools/shared/shell";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-
 import { fixPath, PosixAccountShell, PosixShellProbe, refreshWindowsPath } from "./os-jank.ts";
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -129,8 +128,8 @@ it.effect("waits longer for a login shell that times out at startup", () =>
       Effect.provideService(HostProcess.Platform, "linux"),
       Effect.provideService(HostProcess.Environment, env),
       Effect.provideService(PosixShellProbe, (file, _args, timeout) =>
-        // This profile takes 8 seconds while the machine is under load.
-        Duration.toSeconds(timeout) < 8
+        // This profile takes about 15 seconds while the machine is under load.
+        Duration.toMillis(timeout) <= LOGIN_SHELL_CAPTURE_TIMEOUT_MS
           ? Effect.fail(new PosixProbeTimeoutError({ file }))
           : Effect.succeed("__T3CODE_ENV_PATH_START__\n/opt/tools/bin\n__T3CODE_ENV_PATH_END__\n"),
       ),
@@ -180,6 +179,28 @@ it.effect("leaves SHELL unset when the account shell is a disabled login", () =>
     );
 
     assert.equal(env.SHELL, undefined);
+  }),
+);
+
+it.effect("hydrates PATH when desktop preparation failed", () =>
+  Effect.gen(function* () {
+    let calls = 0;
+    const env: NodeJS.ProcessEnv = { SHELL: "/bin/bash", PATH: "/usr/bin" };
+
+    yield* fixPath({ shellEnvironmentPrepared: false }).pipe(
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(HostProcess.Environment, env),
+      Effect.provideService(PosixShellProbe, () =>
+        Effect.sync(() => {
+          calls += 1;
+          return "__T3CODE_ENV_PATH_START__\n/opt/tools/bin\n__T3CODE_ENV_PATH_END__\n";
+        }),
+      ),
+      Effect.provide(NodeServices.layer),
+    );
+
+    assert.equal(calls, 1);
+    assert.equal(env.PATH, "/opt/tools/bin:/usr/bin");
   }),
 );
 
