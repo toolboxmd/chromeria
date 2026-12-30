@@ -1,3 +1,4 @@
+import type { ExecutionPurpose } from "@t3tools/contracts/executionPurpose";
 import { MessageId, ProviderThreadId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Notification } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
@@ -11,6 +12,12 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 
 export interface ProviderContinuationRequest {
+  /** Captured at the native operation owner before buffered output is ingested. */
+  readonly nativeCauses?: ReadonlyArray<{
+    readonly operationId: string;
+    readonly purpose?: ExecutionPurpose;
+  }>;
+  readonly recordDisposition?: (disposition: "dropped_disabled") => Effect.Effect<void>;
   readonly threadId: ThreadId;
   readonly providerThreadId: ProviderThreadId;
   readonly driver: ProviderDriverKind;
