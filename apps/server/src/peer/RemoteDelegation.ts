@@ -399,9 +399,23 @@ const make = Effect.gen(function* () {
   const acceptedAsTask: RemoteDelegation["Service"]["acceptedAsTask"] = (scope, key) =>
     threads.hasReceipt(singleCommandId(scope, key)).pipe(Effect.orElseSucceed(() => false));
 
+  /** Options travel in a model selection, so without a named model they cannot reach Prism there. */
+  const optionsWithoutModel = (target: { readonly model?: unknown; readonly options?: unknown }) =>
+    target.model === undefined && target.options !== undefined
+      ? Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message:
+              "Without target.model, Prism there picks the model and its options. Pass target.model, or omit target.options.",
+          }),
+        )
+      : Effect.void;
+
   const delegateGroup: RemoteDelegation["Service"]["delegateGroup"] = Effect.fn(
     "RemoteDelegation.delegateGroup",
   )(function* (scope, input, group) {
+    // A committed group replays before this, so only a new one is refused.
+    yield* optionsWithoutModel(input.target);
     const threadId = scope.thread.threadId;
     const parent = yield* threads
       .getThreadRecords(threadId, ["runs", "subagents"], {
@@ -741,6 +755,7 @@ const make = Effect.gen(function* () {
           : parentModes.runtimeMode;
       const commandId = singleCommandId(scope, key);
       const isRetry = yield* threads.hasReceipt(commandId);
+      if (!isRetry) yield* optionsWithoutModel(target);
       const prismRole =
         input.prismRole === undefined
           ? Prism.delegatedPrismRole(input.role)
