@@ -99,6 +99,7 @@ import { environmentServerConfigsAtom, serverEnvironment } from "../../state/ser
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useNewTaskFlow } from "./new-task-flow-provider";
+import { NewTaskBareRow, useNewTaskBareToggle } from "./NewTaskBareRow";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import {
   createProviderCatalogRefreshRunner,
@@ -311,6 +312,8 @@ type ThreadSettingsSessionProps = {
   readonly onClose: () => void;
   readonly restoreSelection?: (selection: ModelSelection) => ModelSelection;
   readonly onUpdateOptionSelections: (selections: ReadonlyArray<ProviderOptionSelection>) => void;
+  /** Fork: the Bare row for a new task (toolboxmd/chromeria#319). */
+  readonly bareOption?: ReactNode;
   /** Left out where only a model is chosen. */
   readonly runtimeMode?: RuntimeMode;
   readonly onUpdateRuntimeMode?: (mode: RuntimeMode) => void;
@@ -360,6 +363,7 @@ type ThreadSettingsSessionValue = {
   readonly toggleProvider: (providerKey: string) => void;
   /** The provider whose catalog for this folder the picker keeps fresh. */
   readonly workspaceScan: { readonly instanceId: ProviderInstanceId; readonly cwd: string } | null;
+  readonly bareOption: ReactNode;
 };
 
 const ThreadSettingsSessionContext = createContext<ThreadSettingsSessionValue | null>(null);
@@ -643,6 +647,7 @@ function ThreadSettingsSessionProvider(
     toggleProvider,
     toggleFavorite,
     workspaceScan,
+    bareOption: props.bareOption ?? null,
   } satisfies ThreadSettingsSessionValue;
 
   return (
@@ -993,6 +998,7 @@ function ThreadSettingsOptionsItem(props: {
             </Animated.View>
           );
         })}
+        {session.bareOption}
         {session.runtimeMode === undefined ? null : (
           <Animated.View layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}>
             <OptionMenu
@@ -1172,7 +1178,10 @@ function ThreadSettingsMainContent(props: {
   const catalogItems = buildThreadSettingsCatalogItems(session, m, locale);
   const [height, setHeight] = useState(0);
   const searching = session.searchQuery.trim().length > 0;
-  const hasOptions = session.runtimeMode !== undefined || session.displayedDescriptors.length > 0;
+  const hasOptions =
+    session.runtimeMode !== undefined ||
+    session.displayedDescriptors.length > 0 ||
+    session.bareOption != null;
   const pinsOptions =
     hasOptions &&
     !searching &&
@@ -1442,6 +1451,10 @@ export function ExistingThreadSettingsRouteScreen({
 
 export function NewTaskThreadSettingsRouteScreen() {
   const flow = useNewTaskFlow();
+  const bare = useNewTaskBareToggle({
+    draftKey: flow.draftKey,
+    provider: flow.selectedProviderStatus,
+  });
   const navigation = useNavigation<NativeStackNavigationProp<Record<string, object | undefined>>>();
 
   return (
@@ -1458,6 +1471,7 @@ export function NewTaskThreadSettingsRouteScreen() {
       onUpdateOptionSelections={flow.setSelectedModelOptions}
       runtimeMode={flow.runtimeMode}
       onUpdateRuntimeMode={flow.setRuntimeMode}
+      bareOption={<NewTaskBareRow state={bare.state} onToggle={bare.toggle} />}
       onClose={() => navigation.goBack()}
     />
   );

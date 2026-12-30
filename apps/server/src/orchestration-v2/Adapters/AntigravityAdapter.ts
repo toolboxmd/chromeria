@@ -76,6 +76,7 @@ import {
   diagnoseAntigravityExit,
 } from "../../provider/acp/AntigravityPromptFailure.ts";
 import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
+import type { AntigravityBareHome } from "../../provider/antigravityBareProfile.ts";
 import {
   makeAcpAdapter,
   type AcpAdapterFlavor,
@@ -83,6 +84,7 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 
 import { AntigravityProviderCapabilities } from "../../provider/acp/AntigravityConfig.ts";
+import { withAntigravityBare } from "./AntigravityBareAdapter.ts";
 
 const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60_000;
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
@@ -103,6 +105,8 @@ export type AntigravityAdapterRuntimeInput = Omit<
 > & {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly profileMcpLogFile?: string;
+  /** Fork: starts `agy` in this private profile on this stripped agent. */
+  readonly bare?: AntigravityBareHome;
 };
 
 // A child transcript can still encode the thinking level in the model ID.
@@ -610,9 +614,11 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
     path: yield* Path.Path,
     host: yield* ProviderHost.ProviderHost,
   };
-  return yield* makeAcpAdapter({
+  const makeFlavor = (flavorOptions: AntigravityAdapterOptions) =>
+    makeAntigravityAcpAdapterFlavor({ ...flavorOptions, ...services });
+  const normal = yield* makeAcpAdapter({
     instanceId: options.instanceId,
-    flavor: makeAntigravityAcpAdapterFlavor({ ...options, ...services }),
+    flavor: makeFlavor(options),
     selfInvocation: options.selfInvocation,
     ...(options.environment === undefined ? {} : { environment: options.environment }),
     ...(options.nativeLogging === undefined ? {} : { nativeLogging: options.nativeLogging }),
@@ -620,4 +626,5 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
       ? {}
       : { continuationRequests: options.continuationRequests }),
   });
+  return yield* withAntigravityBare(normal, options, makeFlavor);
 });
