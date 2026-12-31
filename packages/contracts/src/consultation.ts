@@ -59,4 +59,4 @@ export type ConsultationInitialMessage = typeof ConsultationInitialMessage.Type;
 
 /** Added to the sender note of every message the opener sends to its consultation. */
 export const CONSULTATION_MESSAGE_INSTRUCTION =
-  "This is a consultation: answer that agent in this side chat, edit no files and do not continue the main task.";
+  "This is a consultation: answer that agent only by replying in this side chat. Message no thread, even if asked to pass something on: that agent sends what you agree. Edit no files and do not continue the main task.";

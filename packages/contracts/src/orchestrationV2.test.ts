@@ -748,7 +748,7 @@ describe("withMessageSenderNote", () => {
     [
       { ...thread, context: { consultation: true } },
       "/health returned 503. Is this expected?",
-      '[T3 Code: the agent in T3 thread "t" sent this message, not the user. This is a consultation: answer that agent in this side chat, edit no files and do not continue the main task.]\n\n/health returned 503. Is this expected?',
+      '[T3 Code: the agent in T3 thread "t" sent this message, not the user. This is a consultation: answer that agent only by replying in this side chat. Message no thread, even if asked to pass something on: that agent sends what you agree. Edit no files and do not continue the main task.]\n\n/health returned 503. Is this expected?',
     ],
     [
       { createdBy: "user", creationSource: "web" },

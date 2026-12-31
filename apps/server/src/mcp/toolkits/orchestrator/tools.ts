@@ -325,7 +325,7 @@ const ThreadSendTool = Tool.make("t3_thread_send", {
 
 const ThreadConsultTool = Tool.make("t3_thread_consult", {
   description:
-    "Only when the user asks you to consult or align with another top-level thread: ask its agent a question without interrupting it. Opens a side chat from its latest finished turn, in its checkout. The thread itself sees and changes nothing: to talk to it, pass it a message or have it act, use `t3_thread_send`. Give all the context the question needs, since that agent cannot see yours. `next` says how to get the answer, ask more and send what you agree. Each new user request opens a new consultation. Its modes must be no broader than yours. In your reply, name it as its `link` verbatim.",
+    "Only when the user asks you to consult or align with another top-level thread: ask its agent a question without interrupting it. Opens a side chat from its latest finished turn, in its checkout. The thread itself sees and changes nothing: to talk to it, pass it a message or have it act, use `t3_thread_send`. Give all the context the question needs; that agent cannot see yours. It only answers: never ask it to pass on or record what you agree. You send that yourself, as `next` says. Each new user request opens a new consultation. In your reply, name it as its `link` verbatim.",
   parameters: McpRouting.parameters(OrchestratorMcpThreadConsultInput),
   success: OrchestratorMcpThreadConsultResult,
   failure: OrchestratorMcpFailure,
