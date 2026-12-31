@@ -4623,6 +4623,8 @@
   "22ac26b63f2b4ddf": ["Falló la consulta con ", { "i": 1, "v": "v" }],
   "06741e5845485a81": ["Se detuvo la consulta con ", { "i": 1, "v": "v" }],
   "ddda4a3be83868b6": ["Consultó a ", { "i": 1, "v": "v" }],
+  "149b827d089116ca": ["Acordado con ", { "i": 1, "v": "v" }],
+  "a585753d354592e0": "Acuerdo cancelado",
   "afdcf9a76edcdcff": [["additions"], " adiciones, ", ["deletions"], " eliminaciones"],
   "4c363d865e9f082e": "Elige un proyecto",
   "348af08b0abfeedd": "Añade un proyecto",

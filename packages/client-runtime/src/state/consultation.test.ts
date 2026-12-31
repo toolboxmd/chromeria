@@ -1,8 +1,9 @@
 import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { agreementMessageText } from "@t3tools/contracts/consultation";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import { expect, it } from "vite-plus/test";
 
-import { consultationLine } from "./consultation.ts";
+import { agreementLine, consultationLine } from "./consultation.ts";
 import { v2Now, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 
 const consulted = ThreadId.make("consulted");
@@ -55,4 +56,46 @@ it("keeps the line when the side chat is unloaded, archived or deleted", () => {
     canOpen: false,
   });
   expect(consultationLine({ ...item, consultation: undefined }, archived)).toBeNull();
+});
+
+it("keeps what became of the agreement, whatever the side chat does or once it is gone", () => {
+  for (const agreed of ["agreed", "cancelled"] as const) {
+    const marked = {
+      ...item,
+      consultation: {
+        threadId: consulted,
+        agreement: { state: agreed, runId: RunId.make("run"), delivery: "queued" as const },
+      },
+    };
+    const talking = sideChat({ status: "running", activeRunId: RunId.make("round") });
+    expect(consultationLine(marked, talking)).toMatchObject({ state: agreed, canOpen: true });
+    // A reload, or an archived side chat, leaves only the item.
+    expect(consultationLine(marked, null)).toMatchObject({ state: agreed, canOpen: true });
+    expect(consultationLine(marked, null, true)).toMatchObject({ state: agreed, canOpen: false });
+  }
+});
+
+it("draws the consulted thread's line from the agreement's message alone", () => {
+  const asking = ThreadId.make("asking");
+  const message = {
+    senderThreadId: asking,
+    text: agreementMessageText("/health returned 503\n\nWe retry twice."),
+    context: {
+      version: 1 as const,
+      records: [],
+      agreement: { consultationThreadId: sideChatId, askingTitle: "Site rebuild" },
+    },
+  };
+  const line = {
+    askingThreadId: asking,
+    askingTitle: "Site rebuild",
+    outcome: "/health returned 503\n\nWe retry twice.",
+    sideChatId,
+    canOpen: true,
+  };
+  expect(agreementLine(message, null)).toEqual(line);
+  expect(agreementLine(message, sideChat({ archivedAt: v2Now }))).toEqual(line);
+  expect(agreementLine(message, null, true)).toEqual({ ...line, canOpen: false });
+  expect(agreementLine(message, sideChat({ deletedAt: v2Now }))?.canOpen).toBe(false);
+  expect(agreementLine({ ...message, context: undefined }, null)).toBeNull();
 });

@@ -4795,6 +4795,8 @@
   "22ac26b63f2b4ddf": ["Fehlgeschlagen: Konsultation mit ", { "i": 1, "v": "v" }],
   "06741e5845485a81": ["Gestoppt: Konsultation mit ", { "i": 1, "v": "v" }],
   "ddda4a3be83868b6": [{ "i": 1, "v": "v" }, " konsultiert"],
+  "149b827d089116ca": ["Vereinbart mit ", { "i": 1, "v": "v" }],
+  "a585753d354592e0": "Vereinbarung abgebrochen",
   "afdcf9a76edcdcff": [["additions"], " Hinzufügungen, ", ["deletions"], " Löschungen"],
   "4c363d865e9f082e": "Projekt wählen",
   "348af08b0abfeedd": "Projekt hinzufügen",

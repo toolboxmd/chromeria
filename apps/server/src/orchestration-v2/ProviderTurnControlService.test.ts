@@ -10,6 +10,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { agreementMessageText } from "@t3tools/contracts/consultation";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2AppThread,
@@ -610,12 +611,13 @@ it.effect(
 
 it.effect.each([
   { name: "carries", bare: false, consultation: false },
+  { name: "names an agreement's own text for notices and carries", bare: false, agreement: true },
   // Fork: a bare thread's steered turn stays as bare as its start.
-  { name: "leaves out", bare: true, consultation: false },
+  { name: "leaves out", bare: true },
   { name: "frames a consultation and leaves out", bare: true, consultation: true },
 ])(
   "steering a running turn with its sender $name the thread's MCP app model context",
-  ({ bare, consultation }) =>
+  ({ bare, consultation = false, agreement = false }) =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
       const threadId = ThreadId.make("thread:steer-app-context");
@@ -654,13 +656,24 @@ it.effect.each([
                   attempt: projection.attempts[0],
                   message: {
                     id: MessageId.make("message:steer-app-context"),
-                    text: "What did the app report?",
+                    text: agreement
+                      ? agreementMessageText("Gap is 12px")
+                      : "What did the app report?",
                     attachments: [],
                     createdBy: "agent",
                     creationSource: "mcp",
                     senderThreadId: ThreadId.make("thread:steer-sender"),
                     ...(consultation
                       ? { context: { version: 1, records: [], consultation: true } }
+                      : {}),
+                    ...(agreement
+                      ? {
+                          context: {
+                            version: 1,
+                            records: [],
+                            agreement: { consultationThreadId: "side", askingTitle: "Asker" },
+                          },
+                        }
                       : {}),
                   } as unknown as NonNullable<
                     ProjectionStore.ProjectionProviderControlContext["message"]
@@ -713,8 +726,9 @@ it.effect.each([
         steered[0]!.message.text,
         bare
           ? `${consultation ? `${consultationFraming(ThreadId.make("thread:steer-sender"))}\n\n` : ""}What did the app report?`
-          : '[T3 Code: the agent in T3 thread "thread:steer-sender" sent this message, not the user.]\n\nWhat did the app report?',
+          : `[T3 Code: the agent in T3 thread "thread:steer-sender" sent this message, not the user.]\n\n${agreement ? agreementMessageText("Gap is 12px") : "What did the app report?"}`,
       );
+      assert.equal(steered[0]!.message.noticeText, agreement ? "Gap is 12px" : undefined);
       assert.deepEqual(
         "appContext" in steered[0]! ? steered[0].appContext : undefined,
         bare

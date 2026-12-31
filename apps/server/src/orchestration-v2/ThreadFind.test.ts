@@ -12,6 +12,7 @@ import {
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { agreementMessageText } from "@t3tools/contracts/consultation";
 import type {
   OrchestrationV2TurnItem,
   OrchestrationV2Run,
@@ -425,6 +426,14 @@ describe("V2 thread find", () => {
         item("assistant", 4, "check the build twice: check the build"),
         item("plan-item", 5, "# Check the build\nShip it", "proposed_plan"),
         item("url", 6, "[documentation](https://hidden.example/needle)"),
+        {
+          ...item("agreement", 7, agreementMessageText("Gap is 12px"), "user_message"),
+          context: {
+            version: 1,
+            records: [],
+            agreement: { consultationThreadId: ThreadId.make("side"), askingTitle: "Asker" },
+          },
+        } as OrchestrationV2TurnItem,
       ]);
       const matches = [];
       for (let index = 0; index < 5; index++) {
@@ -447,6 +456,12 @@ describe("V2 thread find", () => {
         (yield* projection.searchThread({ threadId, query: "hidden.example" })).totalMatches,
         0,
       );
+      // An agreement's line shows its outcome without the stored heading.
+      for (const [query, count] of [
+        ["side chat", 0],
+        ["12px", 1],
+      ] as const)
+        assert.equal((yield* projection.searchThread({ threadId, query })).totalMatches, count);
       assert.equal(
         (yield* projection.searchThread({ threadId, query: "check", index: 99 })).activeIndex,
         4,

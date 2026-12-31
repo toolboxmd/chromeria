@@ -13,6 +13,8 @@ import { MediaVideoPlayer } from "../components/MediaVideoPlayer";
 import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { acquireAudioSession, activateAudioSession, releaseAudioSession } from "./audioSession";
 import { ThreadFeed } from "../features/threads/ThreadFeed";
+import { ThreadConsultationRow } from "../features/threads/ThreadConsultationRow";
+import { agreementMessageText } from "@t3tools/contracts/consultation";
 import { PromachosChatContext } from "../features/promachos/PromachosChatContext";
 import type { ThreadFeedEntry } from "@t3tools/client-runtime/work-log/thread-feed";
 import { RunId } from "@t3tools/contracts/baseSchemas";
@@ -43,6 +45,8 @@ const audio = vi.hoisted(() => ({
   sessionOwned: false,
   enabled: true,
   played: vi.fn(),
+  threadTitles: null as Record<string, string> | null,
+  openThread: vi.fn(),
   video: {
     playing: false,
     playbackRequested: false,
@@ -209,6 +213,16 @@ vi.mock("../features/threads/useLiveThreadLinkLabels", () => ({
 }));
 vi.mock("../state/entities", () => ({
   useEnvironmentPreviewTunnelOff: () => false,
+  useQuietThreadShell: () => null,
+}));
+vi.mock("../state/query", () => ({
+  useEnvironmentQuery: (atom: unknown) => ({ data: atom === null ? null : audio.threadTitles }),
+}));
+vi.mock("../state/orchestration", () => ({
+  orchestrationEnvironment: { threadTitles: (input: unknown) => input },
+}));
+vi.mock("../features/threads/useOpenLinkedThread", () => ({
+  useOpenLinkedThread: () => audio.openThread,
 }));
 vi.mock("../state/peerLinks", () => ({ useLinkedEnvironments: () => new Map() }));
 vi.mock("../features/threads/useOpenThreadLink", () => ({ useOpenThreadLink: () => vi.fn() }));
@@ -635,6 +649,51 @@ describe("inline file previews", () => {
   });
 });
 
+async function renderFeedText(
+  threadId: ThreadId,
+  feed: ReadonlyArray<ThreadFeedEntry>,
+  promachos: boolean,
+  inspect?: (container: HTMLElement) => void,
+) {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        createElement(
+          PromachosChatContext.Provider,
+          { value: promachos },
+          createElement(ThreadFeed, {
+            environmentId: EnvironmentId.make("environment-1"),
+            threadId,
+            detailRef: null,
+            threadTitle: "no-reply",
+            workspaceRoot: "/repo",
+            feed,
+            queuedMessages: [],
+            dispatchingMessageId: null,
+            onEditPendingMessage: null,
+            contentPresentation: { kind: "ready" },
+            latestRun: null,
+            activeWorkStartedAt: null,
+            listRef: { current: null },
+            freeze: { value: false } as Parameters<typeof ThreadFeed>[0]["freeze"],
+            contentInsetEndAdjustment: { value: 0 } as Parameters<
+              typeof ThreadFeed
+            >[0]["contentInsetEndAdjustment"],
+            anchorMessageId: null,
+            keyboardOffset: 0,
+          }),
+        ),
+      ),
+    );
+    inspect?.(container);
+    return container.textContent ?? "";
+  } finally {
+    await act(async () => root.unmount());
+  }
+}
+
 describe("ThreadFeed previews", () => {
   it("opens a tapped workspace image on its own gallery page, in message order", async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -814,51 +873,112 @@ describe("ThreadFeed previews", () => {
       },
     ];
 
-    const renderMode = async (promachos: boolean) => {
-      const container = document.createElement("div");
-      const root = createRoot(container);
-      try {
-        await act(async () =>
-          root.render(
-            createElement(
-              PromachosChatContext.Provider,
-              { value: promachos },
-              createElement(ThreadFeed, {
-                environmentId: EnvironmentId.make("environment-1"),
-                threadId,
-                detailRef: null,
-                threadTitle: "no-reply",
-                workspaceRoot: "/repo",
-                feed,
-                queuedMessages: [],
-                dispatchingMessageId: null,
-                onEditPendingMessage: null,
-                contentPresentation: { kind: "ready" },
-                latestRun: null,
-                activeWorkStartedAt: null,
-                listRef: { current: null },
-                freeze: { value: false } as Parameters<typeof ThreadFeed>[0]["freeze"],
-                contentInsetEndAdjustment: { value: 0 } as Parameters<
-                  typeof ThreadFeed
-                >[0]["contentInsetEndAdjustment"],
-                anchorMessageId: null,
-                keyboardOffset: 0,
-              }),
-            ),
-          ),
-        );
-        return container.textContent ?? "";
-      } finally {
-        await act(async () => root.unmount());
-      }
-    };
-
     for (const promachos of [true, false]) {
-      const text = await renderMode(promachos);
+      const text = await renderFeedText(threadId, feed, promachos);
       expect(text).toContain("Deploy finished.");
       expect(text).toContain("Anything else?");
       expect(text).not.toContain("[[no-re");
       expect(text).not.toContain("No reply");
+    }
+  });
+
+  it("draws an agreement as one line with its outcome, also once the side chat is deleted", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const environmentId = EnvironmentId.make("environment-1");
+    const threadId = ThreadId.make("thread-consulted");
+    const sideChatId = ThreadId.make("thread-side-chat");
+    const timestamp = "2026-12-10T12:00:00.000Z";
+    const message = {
+      attachments: [],
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      runId: RunId.make("run-1"),
+      streaming: false,
+      visibility: "local" as const,
+      sourceThreadId: threadId,
+    };
+    const agreementId = MessageId.make("agreement");
+    const replyId = MessageId.make("reply");
+    const feed: ReadonlyArray<ThreadFeedEntry> = [
+      {
+        type: "message",
+        id: agreementId,
+        createdAt: timestamp,
+        message: {
+          ...message,
+          id: agreementId,
+          role: "user",
+          createdBy: "agent",
+          senderThreadId: ThreadId.make("thread-asking"),
+          text: agreementMessageText("Use the success token."),
+          context: {
+            version: 1,
+            records: [],
+            agreement: { consultationThreadId: sideChatId, askingTitle: "Site rebuild" },
+          },
+        },
+      },
+      {
+        type: "message",
+        id: replyId,
+        createdAt: timestamp,
+        message: { ...message, id: replyId, role: "assistant", text: "I will ship it." },
+      },
+    ];
+    const lineButton = (container: HTMLElement) =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button.textContent?.includes("Agreed with Site rebuild"),
+      );
+
+    for (const titles of [{ [sideChatId]: "Side chat" }, {}]) {
+      audio.threadTitles = titles;
+      audio.openThread.mockClear();
+      const text = await renderFeedText(threadId, feed, false, (container) =>
+        lineButton(container)?.click(),
+      );
+      expect(text).toContain("Agreed with Site rebuild");
+      expect(text).toContain("Use the success token.");
+      expect(text).toContain("I will ship it.");
+      expect(text).not.toContain("in a side chat:");
+      expect(audio.openThread.mock.calls).toEqual(
+        sideChatId in titles ? [[{ environmentId, threadId: sideChatId }]] : [],
+      );
+    }
+  });
+
+  it("says in the asking chat what became of the agreement", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    audio.threadTitles = null;
+    for (const [state, line] of [
+      ["agreed", "Agreed with Design system"],
+      ["cancelled", "Agreement cancelled"],
+    ] as const) {
+      const container = document.createElement("div");
+      const root = createRoot(container);
+      const item = {
+        type: "thread_created",
+        title: "Design system",
+        targetThreadId: ThreadId.make("thread-side-chat"),
+        consultation: {
+          threadId: ThreadId.make("thread-consulted"),
+          agreement: { state, runId: RunId.make("run-1"), delivery: "started" },
+        },
+      } as Parameters<typeof ThreadConsultationRow>[0]["item"];
+      try {
+        await act(async () =>
+          root.render(
+            createElement(ThreadConsultationRow, {
+              environmentId: EnvironmentId.make("environment-1"),
+              item,
+              copied: false,
+              onCopy: () => {},
+            }),
+          ),
+        );
+        expect(container.textContent).toBe(line);
+      } finally {
+        await act(async () => root.unmount());
+      }
     }
   });
 });

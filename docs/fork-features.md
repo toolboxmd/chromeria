@@ -5291,12 +5291,16 @@ sources and reasons.
 ```json
 {
   "id": "consultations",
-  "purpose": "Let an agent consult another thread in a side chat: one command opens it with its first message and the asking chat's line, t3_thread_consult and its guidance drive it, and clients hide it and its results except while it waits for the user.",
+  "purpose": "Let an agent consult another thread in a side chat: one command opens it with its first message and the asking chat's line, t3_thread_consult and its guidance drive it, clients hide it and its results except while it waits for the user, and t3_thread_send with consultationThreadId sends the agreement to the consulted thread, which shows it as one line with its outcome, and marks the asking chat's line.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/1594",
-    "https://github.com/toolboxmd/chromeria/issues/1601"
+    "https://github.com/toolboxmd/chromeria/issues/1601",
+    "https://github.com/toolboxmd/chromeria/issues/1602"
   ],
-  "prs": ["https://github.com/toolboxmd/chromeria/compare/main...feat/1601-consult-side-chat"],
+  "prs": [
+    "https://github.com/toolboxmd/chromeria/compare/main...feat/1601-consult-side-chat",
+    "https://github.com/toolboxmd/chromeria/compare/main...feat/1602-consult-agreement"
+  ],
   "newFiles": [
     "apps/mobile/src/features/threads/ThreadConsultationRow.tsx",
     "apps/server/src/consultation/*",
@@ -5309,21 +5313,32 @@ sources and reasons.
   ],
   "upstreamFiles": [
     "apps/mobile/src/features/archive/archivedThreadList.ts",
+    "apps/mobile/src/features/threads/LinkedThreadSheet.tsx",
+    "apps/mobile/src/features/threads/threadQueueControlPresentation.test.ts",
+    "apps/mobile/src/features/threads/threadQueueControlPresentation.ts",
     "apps/server/src/orchestration-v2/ContextHandoffDelivery.ts",
+    "apps/server/src/orchestration-v2/ThreadFind.test.ts",
     "apps/server/src/orchestration-v2/ThreadForkService.ts",
     "apps/web/src/components/ChatView.browser.test.tsx",
+    "apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx",
     "apps/web/src/components/chat/SideThreadPane.tsx",
+    "apps/web/src/components/chat/timelineMinimapItems.test.ts",
+    "apps/web/src/components/chat/timelineMinimapItems.ts",
     "apps/web/src/components/settings/ArchivedThreadsPanel.tsx",
     "apps/web/src/session-logic.test.ts",
     "apps/web/test/fakeEnvironment.ts",
     "packages/client-runtime/src/composerThreadItems.test.ts",
     "packages/client-runtime/src/composerThreadItems.ts",
+    "packages/client-runtime/src/state/threadWorkflows.ts",
     "packages/client-runtime/src/work-log/t3ToolSentences.ts",
     "packages/shared/src/t3McpToolPresentationCopy.ts"
   ],
   "sharedFiles": [
     "apps/mobile/src/components/ui/AppBar.tsx",
+    "apps/mobile/src/features/threads/ThreadFeed.tsx",
+    "apps/mobile/src/features/threads/ThreadQueueControl.tsx",
     "apps/mobile/src/features/threads/thread-work-log.tsx",
+    "apps/mobile/src/lib/filePreview.test.ts",
     "apps/server/src/childThreads/childRequestContext.ts",
     "apps/server/src/mcp/McpHttpServer.ts",
     "apps/server/src/mcp/McpToolAccess.ts",
@@ -5341,6 +5356,7 @@ sources and reasons.
     "apps/server/src/orchestration-v2/ProviderTurnStartService.bare.test.ts",
     "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
     "apps/server/src/orchestration-v2/ThreadFork.execution.test.ts",
+    "apps/server/src/orchestration-v2/ThreadFind.ts",
     "apps/server/src/orchestration-v2/ThreadManagementService.ts",
     "apps/server/src/provider/agentContextBudget.json",
     "apps/server/src/relay/AgentAwarenessRelay.test.ts",
@@ -5350,8 +5366,10 @@ sources and reasons.
     "apps/web/src/components/ThreadNotificationCoordinator.tsx",
     "apps/web/src/components/chat/MessagesTimeline.logic.test.ts",
     "apps/web/src/components/chat/MessagesTimeline.logic.ts",
+    "apps/web/src/components/chat/QueuedRunsControl.tsx",
     "apps/web/src/components/chat/ThreadRelationshipsControl.browser.test.tsx",
     "apps/web/src/components/chat/ThreadRelationshipsControl.tsx",
+    "apps/web/src/components/chat/TimelineUserMessageRow.tsx",
     "apps/web/src/components/chat/TimelineV2EventRow.tsx",
     "apps/web/src/components/chat/V2LifecycleRow.tsx",
     "apps/web/src/session-logic.ts",
@@ -5360,12 +5378,16 @@ sources and reasons.
     "packages/client-runtime/package.json",
     "packages/client-runtime/src/state/threadShell.test.ts",
     "packages/client-runtime/src/state/threadShell.ts",
+    "packages/client-runtime/src/state/threadWorkflows.test.ts",
+    "packages/client-runtime/src/userMessage.test.ts",
+    "packages/client-runtime/src/userMessage.ts",
     "packages/client-runtime/src/work-log/threadFeed.test.ts",
     "packages/client-runtime/src/work-log/threadFeed.ts",
     "packages/contracts/package.json",
     "packages/contracts/src/composerContext.ts",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestrationV2ShellWire.ts",
+    "packages/contracts/src/orchestratorMcp.ts",
     "packages/provider-core/src/server/orchestrationInstructions.ts",
     "packages/shared/src/agentAwareness.test.ts",
     "packages/shared/src/agentAwareness.ts",
@@ -5378,6 +5400,9 @@ sources and reasons.
     "openerThreadId",
     "isConsultation",
     "1601",
+    "1602",
+    "consultationThreadId",
+    "agreementLine",
     "ConsultationRow"
   ]
 }

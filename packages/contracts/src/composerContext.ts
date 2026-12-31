@@ -15,6 +15,7 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import { AgreementMark } from "./consultation.ts";
 import { GUEST_MESSAGE_MAX_LENGTH, GUEST_NAME_MAX_LENGTH } from "./guestShare.ts";
 
 /** Image and file records reference `ChatAttachment` ids, never bytes. */
@@ -354,6 +355,8 @@ export const OrchestrationMessageContext = Schema.Struct({
   outboundMessage: Schema.optional(OutboundMessageAttribution),
   /** Fork: the opener's agent sent this to its consultation, set by the server (toolboxmd/chromeria#1601). */
   consultation: Schema.optional(Schema.Literal(true)),
+  /** Fork: the outcome of a consultation, set by the server (toolboxmd/chromeria#1602). */
+  agreement: Schema.optional(AgreementMark),
   records: Schema.Array(Schema.Unknown)
     .check(
       Schema.isMaxLength(COMPOSER_CONTEXT_MAX_RECORDS),

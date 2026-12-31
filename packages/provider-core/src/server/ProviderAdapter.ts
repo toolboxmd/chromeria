@@ -143,6 +143,8 @@ export const ProviderAdapterTurnMessage = Schema.Struct({
   notification: OrchestrationV2ConversationMessage.fields.notification,
   /** Pending steers included in this prompt, in delivery order. */
   carriedSteerMessageIds: Schema.optional(Schema.Array(MessageId)),
+  /** Fork: quoted to the user instead of `text`, which adds a heading to an agreement (toolboxmd/chromeria#1602). */
+  noticeText: Schema.optional(Schema.String),
 });
 export type ProviderAdapterTurnMessage = typeof ProviderAdapterTurnMessage.Type;
 

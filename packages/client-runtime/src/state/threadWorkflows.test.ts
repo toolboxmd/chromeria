@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { RunId } from "@t3tools/contracts/baseSchemas";
+import { agreementMessageText } from "@t3tools/contracts/consultation";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 
 import {
@@ -75,6 +76,7 @@ describe("thread workflows", () => {
       runs: [
         { id: "notice", status: "queued", userMessageId: "stale-notice", ordinal: 1 },
         { id: "user", status: "queued", userMessageId: "user-message", ordinal: 2 },
+        { id: "agreement", status: "queued", userMessageId: "agreement-message", ordinal: 3 },
       ],
       messages: [
         {
@@ -92,14 +94,22 @@ describe("thread workflows", () => {
           },
         },
         { id: "user-message", text: "Please continue", attachments: [] },
+        {
+          id: "agreement-message",
+          text: agreementMessageText("Use the success token."),
+          attachments: [],
+          context: { agreement: { consultationThreadId: "side-chat", askingTitle: "Rebuild" } },
+        },
       ],
       providerThreads: [],
       providerTurns: [],
       providerSessions: [],
     } as unknown as OrchestrationV2ThreadProjection;
-    expect(getUserQueuedThreadRuns(projection).map((run) => run.id)).toEqual(["user"]);
+    expect(getUserQueuedThreadRuns(projection).map((run) => run.id)).toEqual(["user", "agreement"]);
     expect(deriveThreadQueueWorkflowState(projection).queuedRuns.map(({ text }) => text)).toEqual([
       "Please continue",
+      // Without the heading the agent reads.
+      "Use the success token.",
     ]);
   });
   it("allows a completed thread to switch providers after its session detaches", () => {

@@ -1,6 +1,11 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
-import { isConsultation } from "@t3tools/contracts/consultation";
+import {
+  agreementOutcome,
+  isConsultation,
+  type ConsultationAgreement,
+} from "@t3tools/contracts/consultation";
 import type {
+  OrchestrationV2ConversationMessage,
   OrchestrationV2ThreadShell,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
@@ -11,8 +16,17 @@ import type { EnvironmentThreadShell } from "./models.ts";
 
 type ThreadCreatedItem = Extract<OrchestrationV2TurnItem, { readonly type: "thread_created" }>;
 
-/** `unknown`: the side chat is not loaded, so only the fact that it was consulted is known. */
-export type ConsultationLineState = "talking" | "failed" | "stopped" | "asked" | "unknown";
+/**
+ * `agreed` and `cancelled` tell what became of the agreement, also once the side chat is gone.
+ * `unknown`: the side chat is not loaded, so only the fact that it was consulted is known.
+ */
+export type ConsultationLineState =
+  | ConsultationAgreement["state"]
+  | "talking"
+  | "failed"
+  | "stopped"
+  | "asked"
+  | "unknown";
 
 /** Each consultation keeps its own line, so it never joins the other created threads. */
 export function isConsultationItem(
@@ -70,9 +84,43 @@ export function consultationLine(
     consultedThreadId: item.consultation.threadId,
     consultedTitle: item.title,
     sideChatId: item.targetThreadId,
-    state: loaded === null ? "unknown" : consultationState(loaded),
+    state:
+      item.consultation.agreement?.state ??
+      (loaded === null ? "unknown" : consultationState(loaded)),
     messageCount: loaded?.consultationMessageCount ?? null,
     canOpen: !gone,
+  };
+}
+
+/** The consulted thread's line for an agreement (toolboxmd/chromeria#1602). */
+export interface AgreementLine {
+  readonly askingThreadId: ThreadId;
+  /** The asking thread's title when it sent the agreement. */
+  readonly askingTitle: string;
+  readonly outcome: string;
+  readonly sideChatId: ThreadId;
+  /** False once the side chat is deleted: the line stays, without its link. */
+  readonly canOpen: boolean;
+}
+
+/**
+ * The line that replaces an agreement's message, or null for any other message. Takes the stored
+ * message or its timeline item. While queued, the message stays in the queue and cannot be edited.
+ */
+export function agreementLine(
+  message: Pick<OrchestrationV2ConversationMessage, "context" | "senderThreadId" | "text">,
+  sideChat: Pick<OrchestrationV2ThreadShell, "deletedAt"> | null,
+  /** As for `consultationLine`. */
+  deleted = false,
+): AgreementLine | null {
+  const agreement = message.context?.agreement;
+  if (agreement === undefined || message.senderThreadId === undefined) return null;
+  return {
+    askingThreadId: message.senderThreadId,
+    askingTitle: agreement.askingTitle,
+    outcome: agreementOutcome(message.text),
+    sideChatId: agreement.consultationThreadId,
+    canOpen: !(deleted || (sideChat !== null && sideChat.deletedAt !== null)),
   };
 }
 

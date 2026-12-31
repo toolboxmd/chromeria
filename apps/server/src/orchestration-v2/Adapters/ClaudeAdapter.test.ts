@@ -96,6 +96,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { attachmentRelativePath } from "../../attachmentStore.ts";
 import { agentTools, resolveAgentTools } from "../../mcp/resolveAgentTools.ts";
+import { consultationFraming } from "../../consultation/consultationFraming.ts";
 import { StdioRoutes } from "../../mcp/StdioMcp.ts";
 import { prepareClaudeStdio } from "./ClaudeStdio.ts";
 import { EnvironmentToolkit } from "../../mcp/toolkits/environment/tools.ts";
@@ -393,6 +394,7 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
       readonly creationSource?: ProviderAdapter.ProviderAdapterTurnMessage["creationSource"];
       readonly scheduledTaskId?: ScheduledTaskId;
       readonly requeuedIfUnread?: boolean;
+      readonly noticeText?: string;
     } = {},
   ) =>
     harness.session.steerTurn({
@@ -408,6 +410,7 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
         createdBy: "user",
         creationSource: opts.creationSource ?? "web",
         ...(opts.scheduledTaskId === undefined ? {} : { scheduledTaskId: opts.scheduledTaskId }),
+        ...(opts.noticeText === undefined ? {} : { noticeText: opts.noticeText }),
         messageId:
           opts.messageId ??
           MessageId.make(`steer-${turn.attemptId}-${fake.controller.offers().length}`),
@@ -800,7 +803,7 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
           additionalContext: `${
             consultation === undefined
               ? "You are in a side chat beside the main thread. The main thread may still be running in the same worktree. Answer the user's questions; do not continue or redo the main thread's task."
-              : `You are in a side chat beside the main thread, opened by the agent in T3 thread "thread:opener" to consult you. The main thread may still be running in the same worktree. Answer that agent from what the main thread knows; it reads your replies here. Edit no files, and do not continue or redo the main thread's task.`
+              : consultationFraming(consultation.openerThreadId)
           }\n\nUse t3_thread_read on thread thread:consulted to see the main thread's live state.`,
         },
       });
@@ -5171,6 +5174,11 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
     },
     {
       readBy: "none",
+      noticeText: "Outcome: PELICAN",
+      title: "quotes an unread agreement without its heading",
+    },
+    {
+      readBy: "none",
       scheduledTaskId: ScheduledTaskId.make("scheduled-task:web"),
       title: "keeps the grace period for a scheduled steer created on the web",
     },
@@ -5221,6 +5229,7 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       yield* h.steerTurn(turn, "Codeword: PELICAN. Remember it, I will ask for it later.", {
         ...("creationSource" in row ? { creationSource: row.creationSource } : {}),
         ...("scheduledTaskId" in row ? { scheduledTaskId: row.scheduledTaskId } : {}),
+        ...("noticeText" in row ? { noticeText: row.noticeText } : {}),
         ...(requeued ? { requeuedIfUnread: true, creationSource: "server" as const } : {}),
       });
       const steerUuid = h.claude.promptUuid(1);
@@ -5291,7 +5300,7 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       }
       assert.isDefined(undelivered);
       assert.match(undelivered ?? "", /resend|send it again|re-send/i);
-      assert.include(undelivered, "PELICAN");
+      assert.include(undelivered, "noticeText" in row ? `"${row.noticeText}"` : "PELICAN");
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 

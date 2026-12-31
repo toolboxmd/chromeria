@@ -344,7 +344,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           editBlocked: editBlockedReason !== null,
           isEditing: editing?.runId === run.id,
           isSavingEdit,
-          isGuestMessage: context?.guest !== undefined,
+          isReadOnly: context?.guest !== undefined || context?.agreement !== undefined,
           text: withoutVoiceReferences(text, context, attachments),
         });
         const title =
@@ -383,12 +383,16 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                         disabled: resuming || busyRunId !== null || beforeRunId === undefined,
                       },
                     })),
-                    {
-                      id: "edit",
-                      title: gt({ context: "verb, menu action" })`Edit`,
-                      attributes: { disabled: !controls.canEdit },
-                      image: "pencil",
-                    },
+                    ...(context?.agreement === undefined
+                      ? [
+                          {
+                            id: "edit",
+                            title: gt({ context: "verb, menu action" })`Edit`,
+                            attributes: { disabled: !controls.canEdit },
+                            image: "pencil",
+                          },
+                        ]
+                      : []),
                     {
                       id: "remove",
                       title: gt({ context: "verb, menu action" })`Remove`,

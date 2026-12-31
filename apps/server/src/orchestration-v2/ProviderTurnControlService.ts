@@ -1,3 +1,4 @@
+import { shownMessageText } from "@t3tools/contracts/consultation";
 import { executionPurposeOf } from "@t3tools/contracts/executionPurpose";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { Quiescence } from "@t3tools/shared/Quiescence";
@@ -526,6 +527,9 @@ export const layer: Layer.Layer<
                     : message.notification !== undefined
                       ? steerText
                       : withMessageSenderNote(message, steerText),
+                ...(message.context?.agreement === undefined
+                  ? {}
+                  : { noticeText: shownMessageText(message) }),
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,

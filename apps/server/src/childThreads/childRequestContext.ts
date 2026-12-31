@@ -9,6 +9,7 @@ export function keepChildRequestAttribution<
     childRequest: _claimed,
     outboundMessage: _mail,
     consultation: _consultation,
+    agreement: _agreement,
     ...context
   } = next.context;
   const childRequest = original?.childRequest;

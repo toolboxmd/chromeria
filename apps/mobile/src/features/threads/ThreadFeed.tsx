@@ -225,6 +225,8 @@ import { MARKDOWN_IMAGE_MAX_WIDTH, resolveMarkdownImageDisplaySize } from "./mar
 import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
 import { inlineFilePreviewKind, isPdfFile } from "../../lib/filePreview";
 import { ThreadInlineFilePreview } from "./ThreadInlineFilePreview";
+import { ThreadAgreementRow } from "./ThreadConsultationRow";
+import { WorkLogBlock } from "./work-log-layout";
 import {
   flattenThemeColor,
   themeColorWithContrast,
@@ -3166,6 +3168,62 @@ function renderFeedEntryRow(
         />
       );
     }
+    // Fork: an agreement reads as the consultation's line with its outcome (toolboxmd/chromeria#1602).
+    if (isUser && message.context?.agreement && message.senderThreadId) {
+      const rowId = `message:${message.id}`;
+      const outcomeWidth = props.markdownContentWidth - AGREEMENT_OUTCOME_INSET;
+      return (
+        <View className={feedRowClassName(props.promachos, "mb-2", "")}>
+          <WorkLogBlock continues>
+            <ThreadAgreementRow environmentId={props.environmentId} message={message} />
+          </WorkLogBlock>
+          <View style={{ paddingLeft: AGREEMENT_OUTCOME_INSET }}>
+            <MarkdownImageAvailableWidthContext value={outcomeWidth}>
+              <CollapsibleUserMessageBody
+                foldKey={
+                  // Linked titles can change the line count without updating the message.
+                  hasThreadLinks(renderedText)
+                    ? null
+                    : `${props.environmentId}\0${message.id}\0${message.updatedAt}\0${renderedText.length}\0agreement`
+                }
+                availableWidth={outcomeWidth}
+                typographyKey={`${props.workRowSizing.textSizeKey}:${styles.nativeTextStyle.fontFamily ?? ""}:${styles.nativeTextStyle.monoFontFamily}`}
+                collapsible
+                expanded={props.expandedWorkRows[rowId] ?? false}
+                onToggle={() => props.onToggleUserMessage(rowId, entry.id)}
+                bubbleColor={props.screenColor}
+              >
+                <UserMessageContent
+                  text={renderedText}
+                  environmentId={props.environmentId}
+                  context={message.context}
+                  markdownStyles={styles}
+                  reviewCommentColors={props.reviewCommentColors}
+                  skills={props.skills}
+                  linkHandlers={props.markdownLinkHandlers}
+                  renderImage={props.renderMarkdownImage}
+                  onCancelPendingWorkRowCopy={props.onCancelPendingWorkRowCopy}
+                  reply={message.projectedItem}
+                />
+              </CollapsibleUserMessageBody>
+            </MarkdownImageAvailableWidthContext>
+          </View>
+          {modelSwitchNote ? <View className="items-end">{modelSwitchNote}</View> : null}
+          <View className="mt-1 flex-row items-center justify-end gap-2 pr-0.5">
+            {deliveryBadge}
+            <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
+              {props.formatMessageTime(message.createdAt)}
+            </Text>
+            <UserMessageCopyButton
+              text={renderedText}
+              onBeforeCopy={props.onCancelPendingWorkRowCopy}
+              onCopy={undefined}
+              tintColor={iconSubtleColor}
+            />
+          </View>
+        </View>
+      );
+    }
     if (isUser) {
       const enterAnimated = isFreshTimestamp(message.createdAt);
       const bubbleContentMaxWidth = props.userBubbleMaxWidth - USER_BUBBLE_HORIZONTAL_PADDING * 2;
@@ -3595,6 +3653,9 @@ function renderFeedEntryRow(
     />
   );
 }
+
+/** Lines the outcome up with the line's label, past its icon. */
+const AGREEMENT_OUTCOME_INSET = 28;
 
 type UserMessageContentProps = {
   readonly text: string;

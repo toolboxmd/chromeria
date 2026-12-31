@@ -16,6 +16,11 @@ import {
   TrimmedNonEmptyString,
 } from "@t3tools/contracts/baseSchemas";
 import {
+  shownMessageText,
+  type ConsultationAgreement,
+  type ConsultationMark,
+} from "@t3tools/contracts/consultation";
+import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
 } from "@t3tools/contracts/chatAttachment";
@@ -273,6 +278,7 @@ import {
   consultationFirstMessage,
   consultationLockOrder,
   consultationTurnItem,
+  findConsultationItem,
   pendingConsultation,
   withConsultationContext,
 } from "../consultation/ConsultationFork.ts";
@@ -4936,7 +4942,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const { messages } = projection;
     const unattended = new Set(
       messages
-        .filter((message) => message.createdBy !== "user" || message.scheduledTaskId !== undefined)
+        .filter(
+          (message) =>
+            (message.createdBy !== "user" || message.scheduledTaskId !== undefined) &&
+            // Fork: an agreement keeps its place behind the user's held messages (toolboxmd/chromeria#1602).
+            message.context?.agreement === undefined,
+        )
         .map((message) => message.id),
     );
     const heldByRestart =
@@ -5391,7 +5402,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               type: "system_notice" as const,
               status: "completed" as const,
               title: "Steer delivery not confirmed",
-              message: `The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: "${message.text}"`,
+              message: `The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: "${shownMessageText(message)}"`,
               startedAt: now,
               completedAt: now,
               updatedAt: now,
@@ -8611,6 +8622,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           occurredAt: now,
           payload: cancelled,
         });
+      }
+      const cancelledMessages = yield* projectionStore
+        .getMessagesById(
+          command.threadId,
+          runsToCancel.flatMap((run) => (run.status === "queued" ? [run.userMessageId] : [])),
+        )
+        .pipe(mapDispatchError(command));
+      for (const message of cancelledMessages.values()) {
+        yield* markAgreementCancelled(command, message, events);
       }
       for (const run of runsToCancel) {
         if (run.status !== "preparing") continue;
@@ -11917,7 +11937,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       deferred === undefined || command.restartContinuationOfRunId !== undefined
         ? undefined
         : projection.runs.find((run) => run.id === deferred.runId && run.status === "queued");
-    const queueBehindRun = activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? deferredRun;
+    // Fork: an agreement joins a queue that Stop held, also once the thread is idle (toolboxmd/chromeria#1602).
+    const heldRun =
+      command.context?.agreement === undefined
+        ? undefined
+        : projection.runs.find((run) => run.status === "queued" && run.queueHeld === true);
+    const queueBehindRun =
+      activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? deferredRun ?? heldRun;
     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
     const startsOrQueuesRun =
       dispatchMode.type === "defer_start" ||
@@ -16470,6 +16496,99 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  // Fork: an agreement changes the asking thread's line in the command that queues or cancels its
+  // message in the consulted thread (toolboxmd/chromeria#1602).
+  const updateAgreement = Effect.fn("orchestrationV2.dispatch.agreement")(function* (
+    command: OrchestrationV2ServerCommand,
+    askingThreadId: ThreadId,
+    consultationThreadId: ThreadId,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    next: (mark: ConsultationMark) => ConsultationAgreement | undefined,
+  ) {
+    const asking = yield* projectionStore
+      .getThreadRecords(askingThreadId, ["turnItems"], { turnItemTypes: ["thread_created"] })
+      .pipe(
+        Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.undefined }),
+        mapDispatchError(command),
+      );
+    const item = findConsultationItem(asking?.turnItems ?? [], consultationThreadId);
+    const agreement = item === undefined ? undefined : next(item.consultation);
+    if (item === undefined || agreement === undefined) return false;
+    const now = yield* DateTime.now;
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "turn-item.updated",
+      threadId: askingThreadId,
+      ...(item.runId === null ? {} : { runId: item.runId }),
+      ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+      occurredAt: now,
+      payload: { ...item, consultation: { ...item.consultation, agreement }, updatedAt: now },
+    });
+    return true;
+  });
+
+  const markAgreed = Effect.fn("orchestrationV2.dispatch.markAgreed")(function* (
+    command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const mark = command.context?.agreement;
+    // A steer that missed its turn is queued again; its first send already marked the line.
+    if (
+      mark === undefined ||
+      command.senderThreadId === undefined ||
+      command.steerFollowUpOfRunId !== undefined
+    )
+      return;
+    const run = (yield* Ref.get(events)).flatMap((event) =>
+      event.type === "run.created" && event.payload.userMessageId === command.messageId
+        ? [event.payload]
+        : [],
+    )[0];
+    const marked =
+      run !== undefined &&
+      (yield* updateAgreement(
+        command,
+        command.senderThreadId,
+        mark.consultationThreadId,
+        events,
+        ({ threadId, agreement }) =>
+          threadId !== command.threadId || agreement !== undefined
+            ? undefined
+            : {
+                state: "agreed",
+                runId: run.id,
+                delivery: run.status === "queued" ? "queued" : "started",
+              },
+      ));
+    if (!marked)
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Consultation ${mark.consultationThreadId} cannot take this agreement.`,
+      });
+  });
+
+  const markAgreementCancelled = Effect.fn("orchestrationV2.dispatch.markAgreementCancelled")(
+    function* (
+      command: OrchestrationV2ServerCommand,
+      message: OrchestrationV2ConversationMessage | undefined,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    ) {
+      const mark = message?.context?.agreement;
+      if (mark === undefined || message?.senderThreadId === undefined) return;
+      yield* updateAgreement(
+        command,
+        message.senderThreadId,
+        mark.consultationThreadId,
+        events,
+        ({ agreement }) =>
+          agreement === undefined ? undefined : { ...agreement, state: "cancelled" },
+      );
+    },
+  );
+
   const dispatchSecretRequestRecord = Effect.fn("orchestrationV2.dispatch.secretRequestRecord")(
     function* (
       command: Extract<OrchestrationV2InternalCommand, { readonly type: "secret_request.record" }>,
@@ -17822,7 +17941,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const target = projection.runs.find((run) => run.id === command.targetRunId);
     const queuedPurpose = executionPurposeOf(queuedRun);
     const ordinaryHumanSend =
-      isPersonSteering(queuedMessage) &&
+      (isPersonSteering(queuedMessage) ||
+        // Fork: an agreement sent without a purpose joins any turn (toolboxmd/chromeria#1602).
+        (queuedMessage.context?.agreement !== undefined &&
+          queuedMessage.purposeIntent === undefined)) &&
       queuedMessage.scheduledTaskId === undefined &&
       (queuedPurpose.provenance.type === "selection" ||
         (queuedPurpose.provenance.type === "legacy" &&
@@ -18278,6 +18400,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     yield* emitQueuedRunCancellation({ command, events, projection, run: queuedRun, now });
     const emitEvent = emit(events, command);
+    yield* markAgreementCancelled(command, queuedMessage, events);
     const guest = queuedMessage?.context?.guest;
     if (guest !== undefined) {
       const thread = guestShareAfterCancelledSend(currentThread, guest, now);
@@ -18400,6 +18523,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: "Automatic completion deliveries cannot be edited.",
+      });
+    }
+    // Fork: both threads show the same outcome (toolboxmd/chromeria#1602).
+    if (queuedMessage.context?.agreement !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "An agreement cannot be edited. Cancel it instead.",
       });
     }
     // The agent text and the shown text of a guest message must stay the guest's words.
@@ -24070,6 +24201,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           restartCutDecline,
         );
         yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
+        yield* markAgreed(dispatched, events);
         break;
       }
       case "notification.delivery.accept":
@@ -25730,7 +25862,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: CommandId.make(`server:dropped-steer:${key}`),
         threadId: senderThreadId,
         messageId: MessageId.make(`message:dropped-steer:${key}`),
-        text: `Your steer to thread ${threadId} may not have been delivered: Stop ended its turn before the agent confirmed reading it, though the agent may already have acted on it. Read that thread with t3_thread_read before you send it again with t3_thread_send: "${message.text}"`,
+        text: `Your steer to thread ${threadId} may not have been delivered: Stop ended its turn before the agent confirmed reading it, though the agent may already have acted on it. Read that thread with t3_thread_read before you send it again with t3_thread_send${message.context?.agreement === undefined ? "" : ", without consultationThreadId"}: "${shownMessageText(message)}"`,
         notification: {
           source: { kind: "system" },
           outcome: "unknown",

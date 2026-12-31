@@ -58,6 +58,7 @@ import {
 import { Button } from "../ui/button";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
 import { FreshSessionRow, useModelSwitchNote } from "./V2LifecycleRow";
+import { AgreementRow } from "./ConsultationRow";
 import { useAssetUrlRefresh, useAssetUrls, useAssetUrlState } from "../../assets/assetUrls";
 import { AttachmentImage } from "../media/AttachmentImage";
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
@@ -460,6 +461,8 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
           {specialRow}
           {note ? <div className="flex justify-end pe-1 pt-1">{note}</div> : null}
         </>
+      ) : row.message.context?.agreement && row.message.senderThreadId ? (
+        <AgreementMessageRow row={row} note={note} />
       ) : resolveUserMessagePresentation(row.message).attribution === "automation" ? (
         <AutomationMessageRow row={row} note={note} />
       ) : (
@@ -524,6 +527,48 @@ function ThreadMovedRow(props: {
 }
 
 /** Automation prompts are long, repeated runbooks; a folded bubble keeps them out of the way. */
+const contextReferenceLabel = (reference: ChatMarkdownContextReference) => reference.label;
+
+/** Fork: an agreement reads as the consultation's line with its outcome (toolboxmd/chromeria#1602). */
+function AgreementMessageRow({
+  row,
+  note,
+}: {
+  row: Extract<TimelineRow, { kind: "message" }>;
+  note: ReactNode;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const { text } = resolveUserMessagePresentation(row.message);
+  return (
+    <div className="group flex min-w-0 flex-col gap-1" data-user-message-attribution="agreement">
+      <AgreementRow
+        environmentId={ctx.activeThreadEnvironmentId}
+        message={row.message}
+        onOpenThread={ctx.onOpenThread}
+      />
+      <div className="min-w-0 ps-8">
+        <CollapsibleUserMessageBody
+          text={text}
+          quotes={[]}
+          renderContextReference={contextReferenceLabel}
+          skills={ctx.skills}
+          markdownCwd={ctx.markdownCwd}
+        />
+      </div>
+      <UserMessageDeliveryMarker row={row} />
+      {note ? <div className="flex justify-end pe-1">{note}</div> : null}
+      <div className={cn("flex justify-end gap-2 pe-1", ACTIONS_REVEAL_CLASS_NAME)}>
+        <TimelineRowTimestamp
+          createdAt={row.message.createdAt}
+          timestampFormat={ctx.timestampFormat}
+          alwaysVisible
+        />
+        <MessageCopyButton text={text} variant="ghost" />
+      </div>
+    </div>
+  );
+}
+
 function AutomationMessageRow({
   row,
   note,

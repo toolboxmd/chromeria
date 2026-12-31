@@ -7,6 +7,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import { ComposerContextId } from "@t3tools/contracts/composerContext";
+import { agreementMessageText } from "@t3tools/contracts/consultation";
 
 import {
   resolveChildRequestNoticeState,
@@ -100,6 +101,19 @@ describe("resolveUserMessagePresentation", () => {
         },
       }),
     ).toEqual({ text: "Why?", attribution: "guest", scheduledTaskId: undefined, guestName: "Sam" });
+  });
+
+  it("shows an agreement's outcome without the heading the agent reads", () => {
+    expect(
+      resolveUserMessagePresentation({
+        role: "user",
+        createdBy: "agent",
+        text: agreementMessageText("/health returned 503"),
+        context: {
+          agreement: { consultationThreadId: ThreadId.make("side-chat"), askingTitle: "Rebuild" },
+        },
+      }),
+    ).toEqual({ text: "/health returned 503", attribution: "agent", scheduledTaskId: undefined });
   });
 
   it("attributes older server-sent restart continuations to T3 Code, not another agent", () => {

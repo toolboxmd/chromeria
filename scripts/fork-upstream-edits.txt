@@ -1210,6 +1210,14 @@ packages/client-runtime/src/composerThreadItems.test.ts
 packages/client-runtime/src/composerThreadItems.ts
 packages/client-runtime/src/work-log/t3ToolSentences.ts
 packages/shared/src/t3McpToolPresentationCopy.ts
+apps/mobile/src/features/threads/LinkedThreadSheet.tsx
+apps/mobile/src/features/threads/threadQueueControlPresentation.test.ts
+apps/mobile/src/features/threads/threadQueueControlPresentation.ts
+apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
+apps/web/src/components/chat/timelineMinimapItems.test.ts
+apps/web/src/components/chat/timelineMinimapItems.ts
+packages/client-runtime/src/state/threadWorkflows.ts
+apps/server/src/orchestration-v2/ThreadFind.test.ts
 
 # Disable FedCM in preview browsers (#1613)
 apps/desktop/src/preview/WebviewPreferences.test.ts

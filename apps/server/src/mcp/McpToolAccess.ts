@@ -380,36 +380,57 @@ export const writesThreads = <P, A, E, R>(
     scope: McpInvocationContext.McpInvocationScope,
   ) => ReadonlyArray<ThreadId | undefined>,
   handle: (params: P) => Effect.Effect<A, E, R>,
+  /** Fork: refuses calls that work only here, before routing. */
+  beforeRouting?: (params: P) => Effect.Effect<void, OrchestratorMcpFailure, R>,
 ) =>
-  declare((params: P) =>
-    Effect.gen(function* () {
-      const caller = yield* writingCaller;
-      for (const threadId of McpRouting.isRemote(params, caller.scope)
-        ? []
-        : threads(params, caller.scope)) {
-        if (threadId === undefined) continue;
-        const target = yield* caller.threads
-          .getThreadShell(threadId)
-          .pipe(Effect.mapError(() => ToolFailures.atStage(unavailable(), "target")));
-        if (target !== null && target.deletedAt === null) {
-          yield* assertTargetWithinLimits(caller.limits, target, caller.scope.client);
-          yield* assertSameLink(caller, target);
+  declare(
+    (params: P) =>
+      Effect.gen(function* () {
+        const caller = yield* writingCaller;
+        for (const threadId of McpRouting.isRemote(params, caller.scope)
+          ? []
+          : threads(params, caller.scope)) {
+          if (threadId === undefined) continue;
+          const target = yield* caller.threads
+            .getThreadShell(threadId)
+            .pipe(Effect.mapError(() => ToolFailures.atStage(unavailable(), "target")));
+          if (target !== null && target.deletedAt === null) {
+            yield* assertTargetWithinLimits(caller.limits, target, caller.scope.client);
+            yield* assertSameLink(caller, target);
+          }
         }
-      }
-      // Modes can rise after this check; the orchestrator rechecks under lock and records refusal before handlers wrap errors.
-      const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
-      return yield* McpRouting.invoke(params, handle).pipe(
-        Effect.provideService(DispatchModeLimit, { ...caller.limits, refused }),
-        Effect.catch((error) =>
-          Effect.flatMap(Ref.get(refused), (refusal) =>
-            Effect.fail<E | OrchestratorMcpFailure>(
-              refusal === undefined ? error : escalationDenied(refusal),
+        // Modes can rise after this check; the orchestrator rechecks under lock and records refusal before handlers wrap errors.
+        const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
+        return yield* McpRouting.invoke(params, handle).pipe(
+          Effect.provideService(DispatchModeLimit, { ...caller.limits, refused }),
+          Effect.catch((error) =>
+            Effect.flatMap(Ref.get(refused), (refusal) =>
+              Effect.fail<E | OrchestratorMcpFailure>(
+                refusal === undefined ? error : escalationDenied(refusal),
+              ),
             ),
           ),
-        ),
-      );
-    }),
+        );
+      }),
+    undefined,
+    undefined,
+    beforeRouting,
   );
+
+/** Fork: another environment, a linked caller or a selected destination thread is refused. */
+export const refuseElsewhere =
+  (elsewhere: string) => (params: { readonly contextThreadId?: ThreadId | undefined }) =>
+    McpInvocationContext.McpInvocationContext.pipe(
+      Effect.flatMap((scope) =>
+        scope.client?.linked === true ||
+        McpRouting.isRemote(params, scope) ||
+        (params.contextThreadId !== undefined && params.contextThreadId !== scope.thread?.threadId)
+          ? Effect.fail(
+              new OrchestratorMcpFailure({ code: "capability_denied", message: elsewhere }),
+            )
+          : Effect.void,
+      ),
+    );
 
 /**
  * Fork: a write by an agent in a thread here, on threads here (toolboxmd/chromeria#1601). Another
@@ -429,19 +450,7 @@ export const writesThreadsHereAsCaller = <
     (params: P) => requireThreadCaller.pipe(Effect.andThen(write(params))),
     "owned",
     true,
-    (params) =>
-      McpInvocationContext.McpInvocationContext.pipe(
-        Effect.flatMap((scope) =>
-          scope.client?.linked === true ||
-          McpRouting.isRemote(params, scope) ||
-          (params.contextThreadId !== undefined &&
-            params.contextThreadId !== scope.thread?.threadId)
-            ? Effect.fail(
-                new OrchestratorMcpFailure({ code: "capability_denied", message: elsewhere }),
-              )
-            : Effect.void,
-        ),
-      ),
+    refuseElsewhere(elsewhere),
   );
 };
 

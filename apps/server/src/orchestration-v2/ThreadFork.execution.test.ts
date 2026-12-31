@@ -14,6 +14,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import { agreementMessageText } from "@t3tools/contracts/consultation";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -2089,6 +2090,48 @@ it.effect("the first fork of an ungrouped thread puts both in a new group", () =
   ),
 );
 
+/** The opener's agent consults an idle thread, and the side chat's first turn runs. */
+const consultationSteps = (
+  consulted: ThreadId,
+  opener: ThreadId,
+  side: ThreadId,
+  text = "first round",
+) => [
+  Story.runningTurn(consulted, "work on main task"),
+  Story.emit(Provider.turnCompleted(consulted)),
+  Story.runningTurn(opener, "ask the other thread"),
+  Story.emit(Provider.turnCompleted(opener)),
+
+  Story.when({
+    _tag: "CommandBuilder",
+    label: "consult",
+    threadId: side,
+    build: (ctx, sideChatId) =>
+      projectionOf(ctx.orchestrator, opener).pipe(
+        Effect.map(({ runs }) => ({
+          type: "thread.fork",
+          commandId: ctx.nextCommandId("consult"),
+          sourceThreadId: consulted,
+          targetThreadId: sideChatId,
+          sourcePoint: { type: "latest_stable" },
+          sideChat: true,
+          initialMessage: {
+            messageId: ctx.nextMessageId("consult"),
+            text,
+            openerThreadId: opener,
+            openerRunId: runs[0]!.id,
+            openerNodeId: runs[0]!.rootNodeId!,
+          },
+          createdBy: "agent",
+          creationSource: "mcp",
+        })),
+      ),
+  }),
+  Story.call(Provider.forkThread, { threadId: side }),
+  Story.succeed(Provider.forkThread),
+  Story.turnStarts(side, /to consult you\.[\s\S]*This is a consultation[\s\S]*first round/),
+];
+
 it.effect.each(["", "/health returned 503. "])(
   "a consultation gets its own framing back after a compaction between rounds, opening %j",
   (opening) => {
@@ -2097,39 +2140,7 @@ it.effect.each(["", "/health returned 503. "])(
     const opener = Thread.ref("consult-compact-opener");
     const side = Thread.ref("consult-compact-side");
     return story(
-      Story.runningTurn(consulted, "work on main task"),
-      Story.emit(Provider.turnCompleted(consulted)),
-      Story.runningTurn(opener, "ask the other thread"),
-      Story.emit(Provider.turnCompleted(opener)),
-
-      Story.when({
-        _tag: "CommandBuilder",
-        label: "consult",
-        threadId: side,
-        build: (ctx, sideChatId) =>
-          projectionOf(ctx.orchestrator, opener).pipe(
-            Effect.map(({ runs }) => ({
-              type: "thread.fork",
-              commandId: ctx.nextCommandId("consult"),
-              sourceThreadId: consulted,
-              targetThreadId: sideChatId,
-              sourcePoint: { type: "latest_stable" },
-              sideChat: true,
-              initialMessage: {
-                messageId: ctx.nextMessageId("consult"),
-                text: `${opening}first round`,
-                openerThreadId: opener,
-                openerRunId: runs[0]!.id,
-                openerNodeId: runs[0]!.rootNodeId!,
-              },
-              createdBy: "agent",
-              creationSource: "mcp",
-            })),
-          ),
-      }),
-      Story.call(Provider.forkThread, { threadId: side }),
-      Story.succeed(Provider.forkThread),
-      Story.turnStarts(side, /to consult you\.[\s\S]*This is a consultation[\s\S]*first round/),
+      ...consultationSteps(consulted, opener, side, `${opening}first round`),
       Story.emit(
         Provider.turnItem(side, {
           id: "consult-compaction",
@@ -2155,6 +2166,102 @@ it.effect.each(["", "/health returned 503. "])(
     );
   },
 );
+
+// Codex reads another thread's long message through t3_thread_read, which a side chat may lack.
+it.effect.each(["a later round", "a steered round", "an agreement"] as const)(
+  "Codex gets %s of a consultation as full text",
+  (kind) => {
+    const consulted = Thread.ref("consult-text-consulted");
+    const opener = Thread.ref("consult-text-opener");
+    const side = Thread.ref("consult-text-side");
+    const text = `${"rule ".repeat(400)}LAST_RULE`;
+    const sender = {
+      createdBy: "agent",
+      creationSource: "mcp",
+      senderThreadId: opener,
+      deliveryIntent: "auto",
+    } as const;
+    const story = Story.make({
+      name: "consultation-text",
+      providers: { codex: { prefersMessageReferences: true } },
+    });
+    return story(
+      ...consultationSteps(consulted, opener, side),
+      ...(kind === "a steered round"
+        ? [
+            Story.when(Thread.send(side, text, sender)),
+            Story.call(Provider.steerTurn, { threadId: side, text: /(rule ){400}LAST_RULE$/ }),
+            Story.succeed(Provider.steerTurn),
+            Story.emit(Provider.steerUpdated(side, { status: "pending" })),
+            Story.when(Thread.restart(side, "replacement")),
+            Story.turnInterrupts(side),
+            Story.turnStarts(side, /(rule ){400}LAST_RULE\n\nUser message:\nreplacement$/),
+          ]
+        : [
+            Story.emit(Provider.turnCompleted(side)),
+            kind === "a later round"
+              ? Story.when(Thread.send(side, text, sender))
+              : Story.when(
+                  Thread.send(consulted, agreementMessageText(text), {
+                    ...sender,
+                    context: {
+                      version: 1,
+                      records: [],
+                      agreement: { consultationThreadId: side, askingTitle: "Asker" },
+                    },
+                  }),
+                ),
+            Story.turnStarts(kind === "a later round" ? side : consulted, /(rule ){400}LAST_RULE$/),
+          ]),
+    );
+  },
+);
+
+it.effect("Stop quotes an unread agreement in both threads without its heading", () => {
+  const consulted = Thread.ref("unread-agreement-consulted");
+  const opener = Thread.ref("unread-agreement-opener");
+  const side = Thread.ref("unread-agreement-side");
+  const story = Story.make({ name: "unread-agreement" });
+  const quotesOutcome = (text: string | undefined) => {
+    assert.include(text, '"Gap is 12px"');
+    assert.notInclude(text, "in a side chat");
+  };
+  return story(
+    ...consultationSteps(consulted, opener, side),
+    Story.emit(Provider.turnCompleted(side)),
+    Story.when(Thread.send(consulted, "more work")),
+    Story.turnStarts(consulted, /more work$/),
+    Story.when(
+      Thread.queue(consulted, agreementMessageText("Gap is 12px"), {
+        createdBy: "agent",
+        creationSource: "mcp",
+        senderThreadId: opener,
+        context: {
+          version: 1,
+          records: [],
+          agreement: { consultationThreadId: side, askingTitle: "Asker" },
+        },
+      }),
+    ),
+    Story.when(Thread.promoteQueued(consulted)),
+    Story.call(Provider.steerTurn, { threadId: consulted, text: /Gap is 12px$/ }),
+    Story.succeed(Provider.steerTurn),
+    Story.emit(Provider.steerUpdated(consulted, { status: "pending" })),
+    Story.when(Thread.stop(consulted)),
+    Story.turnInterrupts(consulted),
+    Story.projection(consulted, ({ turnItems }) => {
+      const notice = turnItems.find((item) => item.type === "system_notice");
+      quotesOutcome(notice?.message);
+    }),
+    Story.projection(opener, ({ messages }) => {
+      const notice = messages.find((message) => message.notification !== undefined)?.text;
+      quotesOutcome(notice);
+      // Resending with the same consultation would only return its first receipt.
+      assert.include(notice, "without consultationThreadId");
+    }),
+    Story.turnStarts(opener, /may not have been delivered/),
+  );
+});
 
 it.effect(
   "[#1598] re-asserts framing-only side-chat instructions after compaction and omits them on ordinary threads and after /clear",

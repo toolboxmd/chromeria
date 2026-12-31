@@ -8,6 +8,7 @@ import type {
   OrchestrationMessageContext,
   ReviewCommentContextRecord,
 } from "@t3tools/contracts/composerContext";
+import { agreementOutcome, type AgreementMark } from "@t3tools/contracts/consultation";
 import type {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
@@ -165,6 +166,7 @@ export function resolveUserMessagePresentation(message: {
         readonly guest?: GuestMessageAttribution | undefined;
         readonly outboundMessage?: OutboundMessageAttribution | undefined;
         readonly childRequest?: ChildRequestNoticeAttribution | undefined;
+        readonly agreement?: AgreementMark | undefined;
       }
     | undefined;
 }): {
@@ -195,6 +197,14 @@ export function resolveUserMessagePresentation(message: {
     message.creationSource === "server"
   ) {
     return { text: message.text, attribution: "child", scheduledTaskId: undefined, childRequest };
+  }
+  // Fork: the stored text opens with a heading for the agent; people see the outcome.
+  if (message.context?.agreement !== undefined) {
+    return {
+      text: agreementOutcome(message.text),
+      attribution: "agent",
+      scheduledTaskId: undefined,
+    };
   }
   // The stored text names the guest for the agent; people see the guest's own words.
   const guest = message.context?.guest;
