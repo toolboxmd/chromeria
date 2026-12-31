@@ -1,5 +1,4 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
-
 import type {
   NodeId,
   ProviderThreadId,
@@ -20,7 +19,6 @@ import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
-
 import * as IdAllocator from "./IdAllocator.ts";
 import type { ProviderAdapterFailureReason } from "./ProviderAdapter.ts";
 import * as Schema from "effect/Schema";
@@ -156,6 +154,10 @@ function curatedCauseMessages(cause: unknown): {
       if (typeof cause !== "object") break;
       const tag = (cause as Record<string, unknown>)._tag;
       switch (tag) {
+        case "BareLaunchError":
+          return { known: stringField(cause, "reason"), category: categoryMessage() };
+        case "BareHistoryTransferUnsupported":
+          return { known: "bare history transfer unsupported", category: categoryMessage() };
         case "ContextHandoffBudgetError":
           return { known: new ContextHandoffBudgetError().message, category: categoryMessage() };
         case "ContextHandoffBackgroundWorkError":
@@ -191,6 +193,7 @@ function curatedCauseMessages(cause: unknown): {
         case "CodexGoalObjectiveTooLongError":
         case "CodexAppServerUnresponsiveError":
         case "CodexAppServerRetiredError":
+        case "ProviderUpdateWaitEnded":
         case "ProviderSetupError":
         case "ProviderAdapterThreadInUseError":
         case "ProviderCompactionUnsupportedError":
@@ -341,7 +344,7 @@ export function knownProviderFailureMessage(cause: unknown): string | undefined 
 
 function stringField(
   value: unknown,
-  key: "message" | "errorMessage" | "code" | "details" | "resetAt",
+  key: "message" | "code" | "details" | "reason" | "errorMessage" | "resetAt",
 ): string | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   try {
@@ -350,6 +353,32 @@ function stringField(
   } catch {
     return undefined;
   }
+}
+
+// Only explicit network diagnostics qualify; a generic SDK/ACP failure can also be auth or setup.
+const networkDiagnostic =
+  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|httpConnectionFailed|responseStreamConnectionFailed|responseStreamDisconnected|responseStreamTooManyFailedAttempts)\b|can't reach (?:the )?api server|\bfetch failed\b|\bnetwork (?:error|request failed|is unreachable)\b|ConnectError: \[unavailable\]/i;
+
+function hasNetworkDiagnostic(cause: unknown): boolean {
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 16 && cause != null && !seen.has(cause); depth++) {
+    seen.add(cause);
+    if (typeof cause === "string") return networkDiagnostic.test(cause);
+    if (
+      networkDiagnostic.test(stringField(cause, "code") ?? "") ||
+      networkDiagnostic.test(stringField(cause, "message") ?? "") ||
+      networkDiagnostic.test(stringField(cause, "errorMessage") ?? "")
+    )
+      return true;
+    try {
+      if (Cause.isCause(cause)) cause = Cause.squash(cause);
+      else if (typeof cause === "object") cause = (cause as { readonly cause?: unknown }).cause;
+      else break;
+    } catch {
+      break;
+    }
+  }
+  return false;
 }
 
 function redactUrl(match: string): string {
@@ -417,6 +446,8 @@ export function makeProviderFailure(input: {
   readonly retryable?: boolean | null;
   readonly resetAt?: string | null;
   readonly verificationUrl?: unknown;
+  /** Fork: a network-looking code answered with 429 is a rate limit, not a network failure. */
+  readonly httpStatus?: number | null | undefined;
 }): OrchestrationV2ProviderFailure {
   const curated = curatedCauseMessages(input.cause);
   const requestTooLarge =
@@ -433,16 +464,23 @@ export function makeProviderFailure(input: {
   const rawCode = input.code ?? stringField(input.cause, "code") ?? curated.code ?? null;
   const code =
     rawCode === null ? null : boundedText(rawCode, MAX_PROVIDER_FAILURE_CODE_LENGTH) || null;
-  // Callers name the stage that failed; a curated class names why it did.
-  const failureClass = curated.class ?? input.class ?? "unknown";
-  const resetAt = input.resetAt ?? curated.resetAt;
   const verificationUrl = Option.getOrUndefined(decodeVerificationUrl(input.verificationUrl));
+  const network =
+    curated.class === undefined &&
+    (input.class === undefined ||
+      ["unknown", "provider_error", "transport_error"].includes(input.class)) &&
+    (hasNetworkDiagnostic(input.cause) ||
+      hasNetworkDiagnostic(input.message) ||
+      (input.httpStatus !== 429 && hasNetworkDiagnostic(input.code)));
+  // Callers name the stage that failed; a curated class names why it did.
+  const failureClass = network ? "transport_error" : (curated.class ?? input.class ?? "unknown");
+  const resetAt = input.resetAt ?? curated.resetAt;
 
   return {
     class: failureClass,
     message: message || DEFAULT_PROVIDER_FAILURE_MESSAGE,
     code,
-    retryable: requestTooLarge ? false : (input.retryable ?? null),
+    retryable: requestTooLarge ? false : network ? true : (input.retryable ?? null),
     ...(failureClass === "usage_limit" && resetAt != null && Number.isFinite(Date.parse(resetAt))
       ? { resetAt: DateTime.formatIso(DateTime.makeUnsafe(resetAt)) }
       : {}),
