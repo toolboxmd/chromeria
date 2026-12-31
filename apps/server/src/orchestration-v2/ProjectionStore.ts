@@ -15558,6 +15558,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       )
     `;
 
+    // Fork: the side chat test comes first, so only side chats read their payload.
+    const isConsultationSql = sql`(${indexedField("$.lineage.sideChat")} IS 1
+      AND ${indexedField("$.lineage.consultation", "json_type")} IS 'object')`;
+
     const isRelevantRootChildAwareness = (thread: AgentAwarenessThread): boolean => {
       if (thread.lineage.relationshipToParent === "subagent" || isConsultation(thread)) {
         const runStatus = thread.activityRunStatus ?? thread.status;
@@ -16117,9 +16121,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             }>`
                 -- One active index walk for listed threads, subagents, and recently completed
                 -- side chats, so the live-work lists are built once.
-                SELECT t.thread_id, ${indexedField("$.lineage.relationshipToParent")} IS 'subagent' AS is_child,
+                -- Fork: a live consultation is a child here, and a finished one is nobody's news.
+                SELECT t.thread_id,
+                  ${indexedField("$.lineage.relationshipToParent")} IS 'subagent'
+                    OR ${isConsultationSql} AS is_child,
                   ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'
-                    AND ${indexedField("$.lineage.sideChat")} IS 1 AS is_side_chat
+                    AND ${indexedField("$.lineage.sideChat")} IS 1
+                    AND NOT ${isConsultationSql} AS is_side_chat
                 FROM orchestration_v2_projection_threads t
                   INDEXED BY orchestration_v2_projection_threads_active_shell_idx
                 WHERE t.deleted_at IS NULL
@@ -16129,6 +16137,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       (
                         ${indexedField("$.lineage.relationshipToParent")} IS 'subagent'
                         OR ${indexedField("$.lineage.sideChat")} IS NOT 1
+                        OR ${isConsultationSql}
                       )
                       AND (${mayBeLiveSql})
                     )
@@ -16145,6 +16154,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                           AND (r.completed_at IS NULL) = 0
                           AND r.completed_at > ${completedAfter}
                       )
+                      AND NOT ${isConsultationSql}
                     )
                   )
                 UNION ALL
@@ -16155,15 +16165,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND t.archived_at IS NULL
                   AND ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'
                   AND ${indexedField("$.lineage.sideChat")} = 1
-                  AND (
-                    ${sideChatPendingTasksSql}
-                    OR (
-                      -- Fork: a consultation's approvals and questions reach it too.
-                      CASE WHEN json_valid(t.payload_json)
-                        THEN json_type(t.payload_json, '$.lineage.consultation') END = 'object'
-                      AND (${mayBeLiveSql})
-                    )
-                  )
+                  AND ${sideChatPendingTasksSql}
               `;
             const candidates = rows.filter((row) => row.is_side_chat !== 1);
             const mainCandidateIds = new Set(candidates.map((row) => row.thread_id));
