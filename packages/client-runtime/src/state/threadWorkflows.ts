@@ -1,5 +1,6 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import { agreementOutcome } from "@t3tools/contracts/consultation";
 import {
   isCompactionCommandMessage,
   type OrchestrationV2ProviderCapabilities,
@@ -276,8 +277,14 @@ export function deriveThreadQueueWorkflowState(
     const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
     return {
       run,
-      // A queued guest message shows the guest's words; the agent still gets the attributed text.
-      text: message?.context?.guest?.text ?? message?.text ?? resolve(msg("Queued message")),
+      // A queued guest message shows the guest's words and an agreement its outcome; the agent
+      // still gets the stored text.
+      text:
+        message === undefined
+          ? resolve(msg("Queued message"))
+          : message.context?.agreement === undefined
+            ? (message.context?.guest?.text ?? message.text)
+            : agreementOutcome(message.text),
       attachments: message?.attachments ?? [],
       messageId: run.userMessageId,
       stopBlocksPromotion: stopRequested && !(message !== undefined && isSlashCommand(message)),

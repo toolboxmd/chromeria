@@ -1,12 +1,30 @@
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { agreementMessageText } from "@t3tools/contracts/consultation";
 import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
 import {
   formatComposerContextReference,
   toComposerContextId,
 } from "@t3tools/shared/composerContextReferences";
 
-import { markdownPlainText, resolveTimelineMinimapPreview } from "./timelineMinimapItems";
+import {
+  deriveTimelineMinimapItems,
+  markdownPlainText,
+  resolveTimelineMinimapPreview,
+} from "./timelineMinimapItems";
+
+it("lists an agreement by its outcome, without the heading the agent reads", () => {
+  const row = {
+    kind: "message",
+    id: "agreement",
+    message: {
+      role: "user",
+      text: agreementMessageText("Use the success token."),
+      context: { agreement: { consultationThreadId: "side-chat", askingTitle: "Rebuild" } },
+    },
+  } as unknown as Parameters<typeof deriveTimelineMinimapItems>[0][number];
+  expect(deriveTimelineMinimapItems([row])[0]?.userText).toBe("Use the success token.");
+});
 
 describe("resolveTimelineMinimapPreview", () => {
   it("previews a quote, a context chip and a file link in the user's message as their text", () => {
