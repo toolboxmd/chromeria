@@ -27,13 +27,18 @@ export interface Harness {
     readonly output: Field;
     readonly transcript?: Field;
     readonly turn?: Field;
+    /** The model call within a turn, counted from 0; a later call is `before_model_call`. */
+    readonly invocation?: Field;
   };
-  /** How the harness reports a failed call: its own event, an exit code, or not at all. */
-  readonly failureBy: "event" | "exit_code" | "none";
+  /**
+   * How the harness reports a failed call: its own event, an exit code, a non-empty `error`
+   * field, or not at all.
+   */
+  readonly failureBy: "event" | "exit_code" | "error_field" | "none";
   readonly newEpochSources: ReadonlyArray<string>;
   readonly shellTools: ReadonlyArray<string>;
   readonly delivering: ReadonlyArray<MomentKind>;
-  /** Grok: text selected where the harness discards hook output waits for this moment. */
+  /** Grok, Antigravity: text selected where the harness discards hook output waits for this moment. */
   readonly carryTo: MomentKind | null;
   /** UTF-8 bytes one hook output may carry before the harness spills or clips it. */
   readonly limitBytes: number;
@@ -216,6 +221,46 @@ export const HARNESSES: Readonly<Record<string, Harness>> = {
       deny: { deny: "{{text}}" },
       pointer: { pointer: "{{text}}" },
     },
+    denyEvidence: "none",
+    shownEvidence: "none",
+  },
+  // Canary 2026-12-31 (agy 1.5.32): SessionStart and PreInvocation deliver `injectSteps`;
+  // PreInvocation fires before every model call, `invocationNum` restarting at 0 each turn.
+  // PreToolUse shows only a deny and PostToolUse nothing, so their context waits for the next
+  // model call. A failed shell call leaves `error` empty: `result` ends "Command exited with code N."
+  antigravity: {
+    name: "antigravity",
+    events: {
+      SessionStart: "session_start",
+      PreInvocation: "user_message",
+      PreToolUse: "pre_tool",
+      PostToolUse: "tool_result",
+    },
+    fields: {
+      event: "hookEventName",
+      session: "conversationId",
+      toolUseId: "toolCall.id",
+      tool: "toolCall.name",
+      toolInput: "toolCall.args",
+      cwd: "cwd",
+      error: "error",
+      output: "result",
+      transcript: "transcriptPath",
+      invocation: "invocationNum",
+    },
+    failureBy: "error_field",
+    newEpochSources: [],
+    shellTools: ["run_command"],
+    delivering: ["session_start", "user_message", "before_model_call"],
+    carryTo: "before_model_call",
+    limitBytes: 2000,
+    settleWithinMs: 2000,
+    sessionStartLimitBytes: 9500,
+    templates: {
+      context: { injectSteps: [{ systemMessage: { systemMessage: "{{text}}" } }] },
+      deny: { decision: "deny", reason: "{{text}}" },
+    },
+    // Unproven until a live hook's `toolCall.id` is matched to its projected item.
     denyEvidence: "none",
     shownEvidence: "none",
   },

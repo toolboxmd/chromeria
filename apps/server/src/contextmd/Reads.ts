@@ -23,12 +23,15 @@ const RANGE_FIELDS = [
   "endLine",
   "view_range",
   "pages",
+  "StartLine",
+  "EndLine",
+  "ByteOffset",
 ];
-/** File-reading tools and the input field naming their file: Claude Code, OpenCode, Grok. */
-const READ_TOOLS: Record<string, string> = {
+/** File-reading tools and the input fields naming their file: Claude Code, OpenCode, Grok, Antigravity. */
+const READ_TOOLS: Record<string, string | ReadonlyArray<string>> = {
   Read: "file_path",
   read: "filePath",
-  read_file: "target_file",
+  read_file: ["target_file", "Path"],
 };
 /** Options that keep a reader's output whole; any other option makes the read partial. */
 const WHOLE_OPTIONS: Record<string, ReadonlySet<string>> = {
@@ -50,8 +53,8 @@ const SINGLE_QUOTED_UNSAFE = /['\n]/u;
 const UNSAFE_PATH = /(?:^|\/)\.\.(?:\/|$)|^-$/u;
 /**
  * Truncation markers each harness writes, checked against live hook payloads on 2026-10-13, for
- * Claude Code, Codex, Grok and the OpenCode and Grok read tools. Keep the list in step with
- * `TRUNCATED` below when a harness changes its wording.
+ * Claude Code, Codex, Grok and the OpenCode and Grok read tools, and on 2026-12-31 for
+ * Antigravity. Keep the list in step with `TRUNCATED` below when a harness changes its wording.
  */
 const TRUNCATED = new RegExp(
   [
@@ -61,16 +64,26 @@ const TRUNCATED = new RegExp(
     String.raw`\[\.\.\. truncated \(\d+ chars total\)\]`,
     String.raw`Output (?:was )?truncated`,
     String.raw`\(output truncated\)`,
-    String.raw`\(Showing lines \d+-\d+`,
+    // A footer that names the total is judged by its range in `cutByRange`.
+    String.raw`\(Showing lines \d+-\d+(?! of \d)`,
     String.raw`Output capped at \d+`,
     String.raw`truncated output \(original token count`,
     String.raw`\[truncated: showing`,
     String.raw`Output too large`,
     String.raw`line truncated to \d+ chars`,
     String.raw`File has more lines`,
+    String.raw`truncated at the \d+-byte limit`,
+    String.raw`<truncated \d+ of \d+ bytes`,
+    String.raw`<truncated \d+ lines>`,
+    String.raw`The tool's output was truncated`,
+    String.raw`\[Earlier output truncated\]`,
   ].join("|"),
   "iu",
 );
+/** A read footer naming its range and the file's total: "Showing lines 1-80 of 80". */
+const SHOWN_RANGE = /Showing lines (\d+)-(\d+) of (\d+)/giu;
+const cutByRange = (s: string) =>
+  [...s.matchAll(SHOWN_RANGE)].some(([, from, to, total]) => from !== "1" || to !== total);
 const SEGMENT = /(\|\||&&|;|\n|\|)/u;
 const WORD = /'([^']*)'|"([^"]*)"|(\S+)/gu;
 const WRAPPERS = new Set(["command", "exec", "nohup", "time", "env", "sudo"]);
@@ -276,11 +289,14 @@ export const reads = Effect.fn("contextmd.reads")(function* (
   >;
   let found: Read[] = [];
   if (shellTools.includes(tool)) {
-    const command = input["command"] ?? input["cmd"];
+    const command = input["command"] ?? input["cmd"] ?? input["CommandLine"];
     if (typeof command !== "string") return [] as Read[];
     found = yield* shellReads(command, base);
   } else if (READ_TOOLS[tool] !== undefined) {
-    const target = input[READ_TOOLS[tool]];
+    const fields = READ_TOOLS[tool];
+    const target = (typeof fields === "string" ? [fields] : fields)
+      .map((f) => input[f])
+      .find((v) => typeof v === "string");
     if (typeof target !== "string") return [] as Read[];
     // `..` after a symlinked directory names another file than the collapsed path.
     if (target.split("/").includes("..")) return [] as Read[];
@@ -289,7 +305,8 @@ export const reads = Effect.fn("contextmd.reads")(function* (
       : "read_tool";
     found = (yield* existing([target], base)).map((p): Read => ({ path: p, kind }));
   }
-  const cut = cutByMetadata(response) || strings(response).some((s) => TRUNCATED.test(s));
+  const cut =
+    cutByMetadata(response) || strings(response).some((s) => TRUNCATED.test(s) || cutByRange(s));
   // A file read in full by one segment stays full even if another segment only grepped it.
   const byPath = new Map<string, Read>();
   for (const r of found) {

@@ -1323,6 +1323,182 @@ describe("select, per harness (shapes captured inside Chromeria, 2026-10-12)", (
   );
 });
 
+describe("select, Antigravity (agy 1.5.32 hook payloads, 2026-12-31)", () => {
+  const setup = () => {
+    const d = tmp();
+    const keys = NodePath.join(d, "keys");
+    const ws = NodePath.join(d, "ws");
+    NodeFS.mkdirSync(keys);
+    NodeFS.mkdirSync(NodePath.join(ws, ".git"), { recursive: true });
+    const target = NodePath.join(ws, "RULE.md");
+    NodeFS.writeFileSync(target, "# Rules\n\nPushes need the deploy key alias.\n");
+    entry(keys, "push", "A push rule applies.", {
+      command: "git push",
+      "must-know-before": "true",
+      target,
+    });
+    entry(keys, "deploy", "Deploy config changes need a review.", {
+      path: "**/deploy.yml",
+      "must-know-before": "true",
+    });
+    entry(keys, "err", "Use the deploy key alias.", { error: "Permission denied (publickey)" });
+    const config: ServingConfig = { exactKeys: [keys], sessionStart: [], cue: [], cueUrl: null };
+    const sel = (raw: Record<string, unknown>) =>
+      Store.load(config.exactKeys, new Map()).pipe(
+        Effect.flatMap((library) =>
+          select(
+            "antigravity",
+            { conversationId: "conv-1", cwd: ws, transcriptPath: "/t/conv-1.pb", ...raw },
+            config,
+            library,
+          ),
+        ),
+      );
+    const tool = (event: string, name: string, args: Record<string, unknown>, extra = {}) =>
+      sel({ hookEventName: event, toolCall: { id: "call-1", name, args }, ...extra });
+    return { ws, target, sel, tool };
+  };
+
+  it.effect("splits PreInvocation by invocationNum and keeps the canary profile", () =>
+    Effect.gen(function* () {
+      const { sel } = setup();
+      const start = yield* sel({ hookEventName: "SessionStart", workspacePaths: [] });
+      assert.strictEqual(start.moment.kind, "session_start");
+      assert.strictEqual(start.moment.transcript_path, "/t/conv-1.pb");
+      assert.deepInclude(start.profile, {
+        harness: "antigravity",
+        delivering: ["session_start", "user_message", "before_model_call"],
+        carry_to: "before_model_call",
+        limit_bytes: 2000,
+        session_start_limit_bytes: 9500,
+        deny_evidence: "none",
+      });
+      assert.deepStrictEqual(start.profile.templates, {
+        context: { injectSteps: [{ systemMessage: { systemMessage: "{{text}}" } }] },
+        deny: { decision: "deny", reason: "{{text}}" },
+      });
+      const kinds = [];
+      for (const invocationNum of [0, 1, 2, "3", undefined]) {
+        const out = yield* sel({ hookEventName: "PreInvocation", invocationNum });
+        kinds.push([out.moment.kind, out.moment.event]);
+      }
+      assert.deepStrictEqual(kinds, [
+        ["user_message", "UserPromptSubmit"],
+        ["before_model_call", null],
+        ["before_model_call", null],
+        ["before_model_call", null],
+        ["user_message", "UserPromptSubmit"],
+      ]);
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("reads run_command CommandLine and edit_file or write_file Path keys", () =>
+    Effect.gen(function* () {
+      const { ws, target, tool } = setup();
+      const push = yield* tool("PreToolUse", "run_command", { CommandLine: "git push origin" });
+      assert.deepStrictEqual(
+        [push.moment.kind, push.moment.tool_use_id, push.moment.tool],
+        ["pre_tool", "call-1", "run_command"],
+      );
+      assert.deepStrictEqual(
+        push.candidates.map((c) => [c.entry, c.must_know, c.rule]),
+        [["push", true, "pointer"]],
+      );
+      assert.isTrue(push.candidates[0]!.deny_text!.startsWith(`Read ${target} in full`));
+      for (const name of ["edit_file", "write_file"]) {
+        const write = yield* tool("PreToolUse", name, {
+          Path: NodePath.join(ws, "ops/deploy.yml"),
+        });
+        assert.deepStrictEqual(
+          write.candidates.map((c) => [c.entry, c.key, c.rule]),
+          [["deploy", "path:**/deploy.yml", "inline"]],
+          name,
+        );
+      }
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("lifts only on a whole read_file Path read", () =>
+    Effect.gen(function* () {
+      const { target, tool } = setup();
+      const kinds = (args: Record<string, unknown>, result: string) =>
+        tool("PostToolUse", "read_file", { Path: target, ...args }, { error: "", result }).pipe(
+          Effect.map((r) => r.moment.reads),
+        );
+      const whole = "# Rules\n\nPushes need the deploy key alias.\nShowing lines 1-3 of 3";
+      assert.deepStrictEqual(yield* kinds({}, whole), [{ path: target, kind: "read_tool" }]);
+      assert.deepStrictEqual(yield* kinds({}, "# Rules\n(Showing lines 1-3 of 3)"), [
+        { path: target, kind: "read_tool" },
+      ]);
+      for (const args of [{ StartLine: 1 }, { EndLine: 2 }, { ByteOffset: 0 }]) {
+        assert.deepStrictEqual(
+          yield* kinds(args, whole),
+          [{ path: target, kind: "read_partial" }],
+          JSON.stringify(args),
+        );
+      }
+      for (const result of [
+        "# Rules\nShowing lines 1-2 of 3",
+        "# Rules\nShowing lines 2-3 of 3",
+        "# Rules\nOutput truncated at the 65536-byte limit",
+        "# Rules\n<truncated 400 of 9000 bytes>",
+        "# Rules\n<truncated 12 lines>",
+        "The tool's output was truncated. # Rules",
+        "[Earlier output truncated]\n# Rules",
+      ]) {
+        assert.deepStrictEqual(
+          yield* kinds({}, result),
+          [{ path: target, kind: "read_partial" }],
+          result,
+        );
+      }
+      const shell = yield* tool(
+        "PostToolUse",
+        "run_command",
+        { CommandLine: "cat RULE.md" },
+        { error: "", result: "# Rules\nCommand exited with code 0." },
+      );
+      assert.deepStrictEqual(
+        [shell.moment.kind, shell.moment.failed, shell.moment.reads],
+        ["tool_result", false, [{ path: target, kind: "shell_full" }]],
+      );
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("finds a failure in a non-empty error or a non-zero exit in result", () =>
+    Effect.gen(function* () {
+      const { target, tool } = setup();
+      const missing = yield* tool(
+        "PostToolUse",
+        "read_file",
+        { Path: `${target}.missing` },
+        { error: "file does not exist", result: "" },
+      );
+      assert.deepStrictEqual([missing.moment.kind, missing.moment.failed], ["tool_failure", true]);
+      assert.include(missing.moment.output!, "file does not exist");
+      const shell = yield* tool(
+        "PostToolUse",
+        "run_command",
+        { CommandLine: "git push" },
+        { error: "", result: "Permission denied (publickey).\nCommand exited with code 1." },
+      );
+      assert.deepStrictEqual([shell.moment.kind, shell.moment.failed], ["tool_failure", false]);
+      assert.deepInclude(shell.notes, { matcher: "failure", outcome: "failed_by_output" });
+      assert.deepStrictEqual(
+        shell.candidates.map((c) => c.entry),
+        ["err", "push"],
+      );
+      const blank = yield* tool(
+        "PostToolUse",
+        "run_command",
+        { CommandLine: "true" },
+        { error: "  ", result: "Command exited with code 0." },
+      );
+      assert.deepStrictEqual([blank.moment.kind, blank.moment.failed], ["tool_result", false]);
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+});
+
 describe("native shown identity selection", () => {
   it.effect.each(["claude", "codex"])(
     "preserves only native string path/turn fields for %s",

@@ -37,9 +37,12 @@ const EVENT_OUT: Partial<Record<MomentKind, string>> = {
   before_done: "Stop",
 };
 
-/** A non-zero exit the command printed itself (`cmd; echo "exit=$?"`), so the call succeeded. */
+/**
+ * A non-zero exit printed in the output (`cmd; echo "exit=$?"`, Antigravity's
+ * "Command exited with code 1."), where the harness may still report success.
+ */
 const EXIT_PRINTED =
-  /\bexit(?:[ _-]?(?:code|status))?\s*[=:]\s*([1-9][0-9]{0,2})\b|\bexit[ _-]?(?:code|status)\s+([1-9][0-9]{0,2})\b/iu;
+  /\bexit(?:[ _-]?(?:code|status))?\s*[=:]\s*([1-9][0-9]{0,2})\b|\bexit[ _-]?(?:code|status)\s+([1-9][0-9]{0,2})\b|\bexited with (?:code|status)\s+([1-9][0-9]{0,2})\b/iu;
 
 export class BadEvent extends Schema.TaggedError<BadEvent>()("ContextmdBadEvent", {
   reason: Schema.String,
@@ -247,6 +250,14 @@ const text = (value: unknown): string | null =>
 
 const nativeField = (value: unknown) => (typeof value === "string" ? value : null);
 
+/** A model-call index, as a JSON number or a protojson int64 string; anything else is 0. */
+const invocationOf = (value: unknown) =>
+  typeof value === "number" && Number.isInteger(value)
+    ? value
+    : typeof value === "string" && /^[0-9]+$/u.test(value)
+      ? Number(value)
+      : 0;
+
 /** Every string in a tool output, joined: Claude's {stdout, stderr}, a plain string, a list. */
 const outputText = (value: unknown): string => {
   if (typeof value === "string") return value;
@@ -398,10 +409,15 @@ export const identify = Effect.fn("contextmd.identify")(function* (
     return yield* new BadEvent({ reason: `unknown harness ${harnessName}` });
   const f = harness.fields;
   const event = at(raw, f.event);
-  const declared = typeof event === "string" ? harness.events[event] : undefined;
-  if (declared === undefined) {
+  const named = typeof event === "string" ? harness.events[event] : undefined;
+  if (named === undefined) {
     return yield* new BadEvent({ reason: `${harnessName}: unsupported event ${text(event)}` });
   }
+  // Antigravity fires one prompt hook per model call; only the turn's first is the user message.
+  const declared: MomentKind =
+    named === "user_message" && invocationOf(at(raw, f.invocation)) > 0
+      ? "before_model_call"
+      : named;
   const session = at(raw, f.session);
   if (typeof session !== "string" || session === "") {
     return yield* new BadEvent({ reason: `${harnessName}: no session id` });
@@ -417,6 +433,12 @@ export const identify = Effect.fn("contextmd.identify")(function* (
       if (failed) kind = "tool_failure";
     } else if (harness.failureBy === "event") {
       failed = false;
+    } else if (harness.failureBy === "error_field") {
+      const error = at(raw, f.error);
+      if (typeof error === "string") {
+        failed = error.trim() !== "";
+        if (failed) kind = "tool_failure";
+      }
     } else if (harness.failureBy === "none") {
       // Codex may carry an explicit exit status inside tool_response; honor it when present (#87).
       const code = at(raw, [

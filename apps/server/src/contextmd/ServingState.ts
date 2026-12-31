@@ -1827,7 +1827,7 @@ export class ServingState {
         return finish(...this.serveContext(after, epoch, momentId, joined.runId, input.delivery));
       }
       default:
-        if (delivering && sel.profile.carry_to === null)
+        if (delivering && (sel.profile.carry_to === null || sel.profile.carry_to === m.kind))
           return finish(
             ...this.printCarries(harness, sel, epoch, momentId, joined.runId, input.delivery),
           );
@@ -2412,6 +2412,8 @@ export class ServingState {
     if (denyQueue.length > 0) {
       return this.deny(harness, sel, epoch, momentId, runId, delivery, denyQueue, now);
     }
+    // Antigravity shows a pre-tool deny but no pre-tool context; carries wait for their seam.
+    if (!sel.profile.delivering.includes("pre_tool")) return [{ status: 204 }];
     return this.printCarries(harness, sel, epoch, momentId, runId, delivery);
   }
 

@@ -10,7 +10,9 @@ export type MomentKind =
   | "tool_result"
   | "tool_failure"
   | "before_done"
-  | "compaction";
+  | "compaction"
+  /** The harness calls the model again inside a turn: carried text prints, nothing is selected. */
+  | "before_model_call";
 
 export interface Read {
   readonly path: string;

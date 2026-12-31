@@ -60,6 +60,18 @@ const GROK: Profile = {
   carry_to: "pre_tool",
 };
 
+const ANTIGRAVITY: Profile = {
+  ...PROFILE,
+  harness: "antigravity",
+  delivering: ["session_start", "user_message", "before_model_call"],
+  carry_to: "before_model_call",
+  new_epoch_sources: [],
+  templates: {
+    context: { injectSteps: [{ systemMessage: { systemMessage: "{{text}}" } }] },
+    deny: { decision: "deny", reason: "{{text}}" },
+  },
+};
+
 const SETTLE_MS = 2000;
 
 const entry = (id: string, text: string, extra: Partial<Candidate> = {}): Candidate => ({
@@ -1325,6 +1337,46 @@ describe("ServingState epochs and carries", () => {
     });
     assert.deepStrictEqual(h.outcomes("a"), ["superseded", "carried"]);
     assert.include(h.text(h.fire({ kind: "pre_tool", profile: GROK }))!, "new");
+  });
+});
+
+describe("ServingState Antigravity seams", () => {
+  const body = (r: Reply) => (r.status === 200 ? JSON.parse(r.body) : null);
+  const steps = (r: Reply) => body(r)?.injectSteps?.[0]?.systemMessage?.systemMessage as string;
+
+  it("denies at PreToolUse and carries other context to the next model call", () => {
+    const h = makeHarness();
+    const session = sessionIn(false, "antigravity");
+    const scope = { profile: ANTIGRAVITY, session };
+    const denied = h.fire({ ...scope, kind: "pre_tool", candidates: [inline("push")] });
+    assert.deepStrictEqual(body(denied), { decision: "deny", reason: "deny-head\n\nrule push" });
+    // PreToolUse shows only a deny: its other matches wait for the result like everywhere else.
+    assert.strictEqual(
+      h.fire({ ...scope, kind: "pre_tool", candidates: [entry("plain", "Plain rule.")] }).status,
+      204,
+    );
+    assert.strictEqual(
+      h.fire({ ...scope, kind: "tool_result", candidates: [entry("plain", "Plain rule.")] }).status,
+      204,
+    );
+    assert.strictEqual(
+      h.fire({
+        ...scope,
+        kind: "tool_failure",
+        failed: false,
+        candidates: [entry("err", "Use the alias.", { key: "error:denied" })],
+      }).status,
+      204,
+    );
+    // A carry never prints into a PreToolUse reply, which Antigravity would not show.
+    assert.strictEqual(h.fire({ ...scope, kind: "pre_tool" }).status, 204);
+    assert.deepStrictEqual(h.outcomes("plain"), ["selected", "carried"]);
+    const flushed = h.fire({ ...scope, kind: "before_model_call" });
+    assert.deepStrictEqual(Object.keys(body(flushed)), ["injectSteps"]);
+    assert.strictEqual(steps(flushed), "context-head\n\nPlain rule.\n\nUse the alias.");
+    assert.deepStrictEqual(h.outcomes("plain"), ["selected", "carried", "injected"]);
+    assert.deepStrictEqual(h.outcomes("err"), ["carried", "injected"]);
+    assert.strictEqual(h.fire({ ...scope, kind: "before_model_call" }).status, 204);
   });
 });
 
