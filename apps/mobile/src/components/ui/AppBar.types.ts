@@ -47,6 +47,8 @@ export interface AppBarMenu {
   readonly icon: AppSymbolName;
   readonly status?: string;
   readonly separateBackground?: boolean;
+  /** iOS: always a submenu of the overflow menu, never a toolbar button. */
+  readonly overflowOnly?: boolean;
   readonly items: ReadonlyArray<AppBarMenuItem>;
 }
 
