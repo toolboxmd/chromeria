@@ -14,6 +14,7 @@ import type {
   DesktopThreadNotification,
   DesktopThreadNotificationTarget,
 } from "@t3tools/contracts/ipc";
+import { isConsultation } from "@t3tools/contracts/consultation";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
@@ -80,6 +81,8 @@ interface NotificationState extends ThreadNotificationObservation {
   readonly subagentRequest: PendingSubagentRequest | null;
   readonly thread: EnvironmentThreadShell;
   readonly status: ThreadListStatus;
+  /** Fork: the run whose result a child's request covers; clearing the request must not announce it. */
+  readonly coveredRunId: OrchestrationV2ThreadShell["latestRunId"];
 }
 
 type ToastId = ReturnType<typeof toastManager.add>;
@@ -580,8 +583,11 @@ export function startThreadNotifications(
     );
     const delegatedUnderParent = registry.get(environmentThreadShells.delegatedUnderParentAtom);
     const changed: Array<[ThreadNotificationObservation | undefined, NotificationState]> = [];
+    const uncoveredResults = new Set<ThreadId>();
     let restingCount = 0;
     for (const rawThread of threads) {
+      // Fork: a consultation never alerts itself; its requests alert through the consulted thread.
+      if (isConsultation(rawThread)) continue;
       const sideChat = rawThread.lineage.sideChat === true;
       if (
         !sideChat &&
@@ -642,6 +648,14 @@ export function startThreadNotifications(
         completed && (hasUnseenPermissionDenial(thread) || !monitorHoldsWakeCompletion(rawThread));
       const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
       const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
+      const coveredRunId =
+        subagentRequest === null
+          ? null
+          : prior !== undefined && prior.subagentRequest !== null
+            ? prior.coveredRunId
+            : isAtRest(prior?.raw ?? rawThread)
+              ? (prior?.raw ?? rawThread).latestRunId
+              : null;
       const state = {
         raw: rawThread,
         subagentRequest,
@@ -652,9 +666,16 @@ export function startThreadNotifications(
         settled,
         completedAt: settled ? completedAt : null,
         backgroundWake: rawThread.latestRunBackgroundWake === true,
+        coveredRunId,
       };
       next.set(thread.id, state);
-      changed.push([newResult ? NOTHING_ANNOUNCED : prior, state]);
+      const uncovered =
+        subagentRequest === null &&
+        prior?.coveredRunId != null &&
+        prior.coveredRunId === rawThread.latestRunId;
+      // Its own state as the prior one: the result showed before the request did.
+      changed.push([newResult ? NOTHING_ANNOUNCED : uncovered ? state : prior, state]);
+      if (uncovered) uncoveredResults.add(rawThread.id);
       closeVisitedPending(environmentId, thread);
     }
     if (entry.restingSideChats.size > restingCount) {
@@ -674,6 +695,7 @@ export function startThreadNotifications(
         quiet:
           state.raw.latestRunStopRequested === true ||
           state.raw.latestRunQuiet === true ||
+          uncoveredResults.has(state.raw.id) ||
           !inSidebarScope(environmentId, state.thread),
         snoozed: isSnoozedForNotification(state.thread, state.completedAt, now),
       });

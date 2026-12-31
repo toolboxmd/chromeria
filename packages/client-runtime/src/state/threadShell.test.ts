@@ -636,6 +636,47 @@ describe("v2 thread shell lists", () => {
     registry.dispose();
   });
 
+  it("lists a consultation only while it waits for the user, and rolls its request up", () => {
+    const { registry, threads, snapshotAtom } = makeHarness();
+    const root = v2ThreadShell;
+    const consultation = {
+      ...root,
+      id: ThreadId.make("consultation"),
+      status: "running" as const,
+      activityRunStatus: "running" as const,
+      latestRunId: RunId.make("consultation-run"),
+      lineage: {
+        ...root.lineage,
+        parentThreadId: root.id,
+        relationshipToParent: "fork" as const,
+        sideChat: true,
+        consultation: { openerThreadId: ThreadId.make("opener") },
+      },
+    };
+    const parentRef = { environmentId, threadId: root.id };
+    const parent = threads.threadShellAtom(parentRef);
+    const sideChats = threads.sideChatsAtom(parentRef);
+    const disposals = [registry.mount(parent), registry.mount(sideChats)];
+    const show = (kind: "user_input" | "command" | null) => {
+      const pendingRuntimeRequest =
+        kind === null ? null : { id: RuntimeRequestId.make("ask"), createdAt: v2Now, kind };
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        threads: [root, { ...consultation, pendingRuntimeRequest }],
+      });
+      return [
+        registry.get(sideChats).map((thread) => thread.id),
+        registry.get(parent)?.pendingSubagentRequest,
+      ];
+    };
+    expect(show(null)).toEqual([[], null]);
+    expect(show("command")).toEqual([[consultation.id], "approval"]);
+    expect(show("user_input")).toEqual([[consultation.id], "user_input"]);
+    expect(show(null)).toEqual([[], null]);
+    for (const dispose of disposals) dispose();
+    registry.dispose();
+  });
+
   it("shows a provider-native subagent working while its runless work is active", () => {
     const child = (activityRunStatus: "running" | null) =>
       presentThreadShell(environmentId, {

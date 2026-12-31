@@ -87,6 +87,7 @@ import {
   OrchestrationV2AppThreadLineage,
 } from "@t3tools/contracts/orchestrationV2";
 import { isStrictIsoDateTime, PeerTaskSnapshotRequest } from "@t3tools/contracts/peerTask";
+import { isConsultation } from "@t3tools/contracts/consultation";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
 import { isKeepWarmPingMessage } from "@t3tools/contracts/threadIdleMode";
@@ -15558,7 +15559,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     `;
 
     const isRelevantRootChildAwareness = (thread: AgentAwarenessThread): boolean => {
-      if (thread.lineage.relationshipToParent === "subagent") {
+      if (thread.lineage.relationshipToParent === "subagent" || isConsultation(thread)) {
         const runStatus = thread.activityRunStatus ?? thread.status;
         return (
           runStatus === "queued" ||
@@ -16154,7 +16155,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND t.archived_at IS NULL
                   AND ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'
                   AND ${indexedField("$.lineage.sideChat")} = 1
-                  AND ${sideChatPendingTasksSql}
+                  AND (
+                    ${sideChatPendingTasksSql}
+                    OR (
+                      -- Fork: a consultation's approvals and questions reach it too.
+                      CASE WHEN json_valid(t.payload_json)
+                        THEN json_type(t.payload_json, '$.lineage.consultation') END = 'object'
+                      AND (${mayBeLiveSql})
+                    )
+                  )
               `;
             const candidates = rows.filter((row) => row.is_side_chat !== 1);
             const mainCandidateIds = new Set(candidates.map((row) => row.thread_id));

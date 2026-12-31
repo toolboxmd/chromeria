@@ -22,6 +22,7 @@ import {
 import {
   type SubagentRequestAwareness,
   projectThreadAwarenessV2,
+  requestAlertsParent,
   subagentUserWait,
   turnItemCanChangeUserWait,
   isExpiredAgentActivityState,
@@ -182,6 +183,16 @@ function agentAwarenessPublishIdentity(
   // a next request reads the same as the last one but is a new wait.
   const id = state.phase === "completed" || state.phase === "failed" ? latestRunId : waitRequestId;
   return JSON.stringify(id === null ? meaningfulState : [meaningfulState, id]);
+}
+
+/** Names one run's result; null for any other state. */
+function resultKey(
+  state: RelayAgentActivityState | null,
+  latestRunId: AgentAwarenessThread["latestRunId"] | undefined,
+): string | null {
+  return latestRunId != null && (state?.phase === "completed" || state?.phase === "failed")
+    ? `${state.phase}:${latestRunId}`
+    : null;
 }
 
 function remoteAwarenessPublishIdentity(
@@ -398,13 +409,8 @@ function durableLocalTimeIsLive(
 function hasAnyLocalChildWait(thread: AgentAwarenessThread | null): boolean {
   if (thread === null || thread.archivedAt !== null) return false;
   if (waitingUser(thread) !== null) return true;
-  const subagent =
-    thread.lineage.relationshipToParent === "subagent" && !isProviderNativeSubagentThread(thread);
-  if (!subagent || thread.activityRunStatus == null) return false;
-  return localRuntimeWaitsOf(thread).some(
-    (wait) =>
-      wait.kind !== "auth_refresh" && (wait.kind !== "user_input" || wait.userOnly === true),
-  );
+  if (thread.activityRunStatus == null) return false;
+  return localRuntimeWaitsOf(thread).some((wait) => requestAlertsParent(thread, wait));
 }
 
 // Local state is live if ANY local wait on the parent (every pending runtime request, secret/link
@@ -430,10 +436,9 @@ function durableLocalChildWaitIsLive(thread: AgentAwarenessThread, nowMs: number
   const subagent =
     thread.lineage.relationshipToParent === "subagent" && !isProviderNativeSubagentThread(thread);
   if (!subagent && thread.lineage.sideChat !== true) return false;
-  if (subagent && thread.activityRunStatus != null) {
+  if (thread.activityRunStatus != null) {
     for (const wait of localRuntimeWaitsOf(thread)) {
-      if (wait.kind === "auth_refresh") continue;
-      if (wait.kind === "user_input" && wait.userOnly !== true) continue;
+      if (!requestAlertsParent(thread, wait)) continue;
       if (durableLocalTimeIsLive(wait.durableCreatedAt, wait.kind === "user_input", nowMs)) {
         return true;
       }
@@ -651,6 +656,9 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
   const heartbeatDueByWorkingThread = new Map<ThreadId, boolean>();
   // A project rename emits no thread event, so the sweep re-reads waiting threads. The thread's time
   // can move without a new wait, so a rename keeps the published time and Android does not re-alert.
+  // Fork: the result last published, and whether a child's wait replaced it. Clearing that wait
+  // must not send the result again, because the relay alerts on a move from waiting to a result.
+  const publishedResultByThread = new Map<ThreadId, { key: string; waited: boolean }>();
   const publishedWaitByThread = new Map<
     ThreadId,
     { readonly identity: string; readonly updatedAt: string }
@@ -792,6 +800,7 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
     heldCompletions.clear();
     heartbeatDueByWorkingThread.clear();
     publishedWaitByThread.clear();
+    publishedResultByThread.clear();
     if (options?.clearSeedCache === true) {
       allRemoteChildrenSeeded = false;
       seededRemoteRootThreadIds.clear();
@@ -964,12 +973,19 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
         : Option.none<Project>();
 
       // Layer 1: main's local relay projection, unmodified, computed from main's own shadow state.
-      const mainSnapshot = resolveAgentAwarenessRelayPublishSnapshot({
+      const projectedSnapshot = resolveAgentAwarenessRelayPublishSnapshot({
         environmentId,
         thread,
         project,
         pendingSubagentRequest: yield* currentSubagentRequestFor(threadId),
       });
+      const publishedResult = publishedResultByThread.get(threadId);
+      const resultAlreadySent =
+        publishedResult?.waited === true &&
+        publishedResult.key === resultKey(projectedSnapshot.state, threadShell?.latestRunId);
+      const mainSnapshot = resultAlreadySent
+        ? { ...projectedSnapshot, state: null }
+        : projectedSnapshot;
       const mainPublishIdentity = agentAwarenessPublishIdentity(
         mainSnapshot.state,
         mainSnapshot.waitRequestId,
@@ -1288,6 +1304,14 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
             requestId: mainChildWait.requestId,
             updatedAt: state.updatedAt,
           };
+        }
+        const sentResult = resultKey(state, threadShell?.latestRunId);
+        if (sentResult !== null) {
+          publishedResultByThread.set(threadId, { key: sentResult, waited: false });
+        } else if (mainChildWait !== null && publishedResult !== undefined) {
+          publishedResultByThread.set(threadId, { ...publishedResult, waited: true });
+        } else if (!resultAlreadySent) {
+          publishedResultByThread.delete(threadId);
         }
         if (isHeartbeatPhase(state?.phase)) {
           heartbeatDueByWorkingThread.set(threadId, false);

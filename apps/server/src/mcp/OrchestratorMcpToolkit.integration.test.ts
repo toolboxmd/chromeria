@@ -40,6 +40,8 @@ import {
   materializeReplayTranscriptWorkspace,
 } from "@t3tools/provider-testing/replayTranscript";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import { CONSULTATION_MESSAGE_INSTRUCTION } from "@t3tools/contracts/consultation";
+import { OrchestratorMcpThreadConsultResult } from "@t3tools/contracts/orchestratorMcpConsult";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -105,6 +107,7 @@ const decodeDelegateTaskResult = Schema.decodeUnknownEffect(OrchestratorMcpDeleg
 const decodeThreadInterruptResult = Schema.decodeUnknownEffect(
   OrchestratorMcpThreadInterruptResult,
 );
+const decodeConsult = Schema.decodeUnknownEffect(OrchestratorMcpThreadConsultResult);
 const decodeThreadSendResult = Schema.decodeUnknownEffect(OrchestratorMcpThreadSendResult);
 
 const codexSelection = {
@@ -837,6 +840,310 @@ describe("orchestrator MCP toolkit", () => {
         Layer.merge(
           Layer.merge(NodeServices.layer, NodeCrypto.layer),
           DocumentText.layer.pipe(Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+        ),
+      ),
+    ),
+  );
+
+  // Fork: an agent consults another thread through the real tools (toolboxmd/chromeria#1601).
+  it.live("a consultation is opened, waited for, read by run and continued", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("consult-mcp");
+        const consultedId = ThreadId.make("consult-mcp:consulted");
+        const callerId = ThreadId.make("consult-mcp:caller");
+        const callerGate = yield* Deferred.make<void>();
+        const answerGate = yield* Deferred.make<void>();
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const base = makeDeterministicAdapter({
+          instanceId: codexInstanceId,
+          driver: ProviderDriverKind.make("codex"),
+          capabilities: CodexProviderCapabilities,
+          capturedTurns,
+          shouldComplete: () => true,
+          terminalGate: (turn) =>
+            turn.threadId === callerId
+              ? callerGate
+              : turn.threadId !== consultedId && turn.message.text.includes("Which token names")
+                ? answerGate
+                : undefined,
+          response: (turn) =>
+            `Reply to: ${/Which token names|dark theme|spacing scale/.exec(turn.message.text)?.[0] ?? "other"}`,
+        });
+        const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
+          ...base,
+          openSession: (input) =>
+            Effect.gen(function* () {
+              const scope = yield* Effect.scope;
+              const runtime = yield* base.openSession(input);
+              return {
+                ...runtime,
+                startTurn: (turn) =>
+                  runtime.startTurn(turn).pipe(Effect.forkIn(scope), Effect.asVoid),
+                forkThread: (fork) =>
+                  runtime.ensureThread({
+                    threadId: fork.targetThreadId,
+                    modelSelection: codexSelection,
+                    runtimePolicy: input.runtimePolicy,
+                  }),
+              };
+            }),
+        };
+        const registry = ProviderAdapterRegistry.layerFromAdapters([adapter]);
+        const replay = ProviderReplayHarness.layerWithRegistry({ name: "consult-mcp" }, registry, {
+          databaseLayer: layerDatabase,
+        });
+        const threads = ThreadManagementService.layer.pipe(
+          Layer.provideMerge(layerStores),
+          Layer.provideMerge(Layer.merge(replay, layerSettings)),
+        );
+        const layers = McpHttpServer.layerOrchestratorToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(registry),
+          Layer.provide(layerProviderRegistry),
+          Layer.provideMerge(layerSupport.pipe(Layer.provideMerge(threads))),
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const server = yield* McpServer.McpServer;
+          const createThread = (
+            threadId: ThreadId,
+            title: string,
+            runtimeMode: "full-access" | "approval-required" = "full-access",
+          ) =>
+            orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`${threadId}:create`),
+              threadId,
+              projectId,
+              title,
+              modelSelection: codexSelection,
+              runtimeMode,
+              interactionMode: "default",
+              branch: null,
+              worktreePath: cwd,
+              createdBy: "user",
+              creationSource: "web",
+            });
+          const say = (threadId: ThreadId, id: string, text: string) =>
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(id),
+              threadId,
+              messageId: MessageId.make(id),
+              text,
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+          const awaitRun = (threadId: ThreadId, status: "running" | "completed") =>
+            orchestrator.streamStoredEventsFrom({ threadId, afterSequence: 0 }).pipe(
+              Stream.filter(
+                ({ event }) => event.type === "run.updated" && event.payload.status === status,
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+          yield* createThread(consultedId, "Design system");
+          yield* say(consultedId, "consult-mcp:consulted-work", "Design the tokens.");
+          yield* awaitRun(consultedId, "completed");
+          yield* createThread(callerId, "Site rebuild");
+          yield* say(callerId, "consult-mcp:caller-work", "Align with the design thread.");
+          yield* awaitRun(callerId, "running");
+
+          const scopeOf = (threadId: ThreadId): McpInvocationContext.McpInvocationScope => ({
+            environmentId: EnvironmentId.make("consult-mcp:environment"),
+            requestNamespace: `consult-mcp:${threadId}`,
+            thread: {
+              threadId,
+              providerSessionId: `consult-mcp:${threadId}`,
+              providerInstanceId: codexInstanceId,
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          });
+          const invoke = (name: string, args: Record<string, unknown>, scope = scopeOf(callerId)) =>
+            server
+              .callTool({ name, arguments: args })
+              .pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+                Effect.provideService(McpSchema.McpServerClient, client),
+              );
+          const consult = {
+            threadId: consultedId,
+            message: "Which token names are final?",
+            clientRequestId: "consult-1",
+          };
+
+          const opened = yield* invoke("t3_thread_consult", consult);
+          expect(opened.isError, JSON.stringify(opened)).not.toBe(true);
+          const first = yield* decodeConsult(opened.structuredContent);
+          expect(first.consultedThreadId).toBe(consultedId);
+          expect(first.link).toContain(first.threadId);
+          expect(first.next).toContain(
+            JSON.stringify({ threadId: first.threadId, runId: first.runId }),
+          );
+          const wait = (runId: RunId, timeoutMs: number) =>
+            invoke("t3_thread_wait", { threadId: first.threadId, runId, timeoutMs }).pipe(
+              Effect.map((result) => result.structuredContent),
+            );
+          // A provider that answers late: the wait times out, and the same wait gets the reply.
+          expect(yield* wait(first.runId, 1)).toMatchObject({ timedOut: true });
+          // The user writes there meanwhile.
+          yield* say(first.threadId, "consult-mcp:user-turn", "Mind the dark theme.");
+          yield* Deferred.succeed(answerGate, undefined);
+          expect(yield* wait(first.runId, 30_000)).toMatchObject({
+            runId: first.runId,
+            status: "completed",
+            timedOut: false,
+          });
+          const answersOf = (runId: RunId) =>
+            invoke("t3_thread_read", { threadId: first.threadId, limit: 100 }).pipe(
+              Effect.flatMap((page) => decodeThreadRead(page.structuredContent)),
+              Effect.map((page) =>
+                page.items.flatMap((item) =>
+                  item.type === "assistant_message" && item.runId === runId ? [item.text] : [],
+                ),
+              ),
+            );
+          expect(yield* answersOf(first.runId)).toEqual(["Reply to: Which token names"]);
+
+          const later = yield* invoke("t3_thread_send", {
+            threadId: first.threadId,
+            message: "And the spacing scale?",
+            mode: "queue",
+          }).pipe(Effect.flatMap((sent) => decodeThreadSendResult(sent.structuredContent)));
+          expect(yield* wait(RunId.make(later.runId!), 30_000)).toMatchObject({
+            status: "completed",
+            timedOut: false,
+          });
+          expect(yield* answersOf(RunId.make(later.runId!))).toEqual(["Reply to: spacing scale"]);
+          // The answer to the user belongs to neither round.
+          const sideChat = yield* orchestrator.getThreadProjection(first.threadId);
+          const userRun = sideChat.runs.find(
+            (run) => run.userMessageId === "consult-mcp:user-turn",
+          )!;
+          expect([first.runId, later.runId]).not.toContain(userRun.id);
+
+          // Each message from the opener reaches the provider with the instruction; the user's not.
+          const prompts = (yield* Ref.get(capturedTurns)).filter(
+            (turn) => turn.threadId === first.threadId,
+          );
+          const promptWith = (text: string) =>
+            prompts.find((turn) => turn.text.includes(text))!.text;
+          expect(promptWith("Which token names")).toContain(CONSULTATION_MESSAGE_INSTRUCTION);
+          expect(promptWith("spacing scale")).toContain(CONSULTATION_MESSAGE_INSTRUCTION);
+          expect(promptWith("dark theme")).not.toContain(CONSULTATION_MESSAGE_INSTRUCTION);
+          expect((yield* orchestrator.getThreadProjection(consultedId)).runs).toHaveLength(1);
+
+          // A retry returns the first consultation, and its key cannot carry another question.
+          const retried = yield* invoke("t3_thread_consult", consult).pipe(
+            Effect.flatMap((result) => decodeConsult(result.structuredContent)),
+          );
+          expect([retried.threadId, retried.runId]).toEqual([first.threadId, first.runId]);
+
+          const emptyId = ThreadId.make("consult-mcp:empty");
+          const archivedId = ThreadId.make("consult-mcp:archived");
+          const subagentId = ThreadId.make("consult-mcp:subagent");
+          const guardedId = ThreadId.make("consult-mcp:guarded");
+          yield* createThread(emptyId, "Never started");
+          yield* createThread(guardedId, "Guarded caller", "approval-required");
+          yield* say(guardedId, "consult-mcp:guarded-work", "Work carefully.");
+          const sink = yield* EventSink.EventSinkV2;
+          const consulted = (yield* orchestrator.getThreadProjection(consultedId)).thread;
+          const now = yield* DateTime.now;
+          const stored = [
+            {
+              ...consulted,
+              id: subagentId,
+              lineage: {
+                ...consulted.lineage,
+                rootThreadId: consultedId,
+                parentThreadId: consultedId,
+                relationshipToParent: "subagent" as const,
+              },
+            },
+            { ...consulted, id: archivedId, archivedAt: now },
+          ];
+          yield* sink.write({
+            events: stored.map((thread) => ({
+              id: EventId.make(`${thread.id}:created`),
+              type: "thread.created" as const,
+              threadId: thread.id,
+              occurredAt: now,
+              payload: thread,
+            })),
+          });
+          const refusal = (
+            args: Record<string, unknown>,
+            scope?: McpInvocationContext.McpInvocationScope,
+          ) =>
+            invoke(
+              "t3_thread_consult",
+              { message: "Which token names are final?", ...args },
+              scope,
+            ).pipe(
+              Effect.map((result) => {
+                expect(result.isError).toBe(true);
+                return JSON.stringify(result);
+              }),
+            );
+          const countThreads = orchestrator
+            .getShellSnapshot()
+            .pipe(Effect.map((snapshot) => snapshot.threads.length));
+          const before = yield* countThreads;
+          expect(yield* refusal({ ...consult, message: "Something else?" })).toContain(
+            "already used",
+          );
+          expect(yield* refusal({ threadId: callerId })).toContain("cannot consult itself");
+          expect(yield* refusal({ threadId: first.threadId })).toContain(
+            `side chat of thread ${consultedId}`,
+          );
+          expect(yield* refusal({ threadId: subagentId })).toContain(
+            `subagent of thread ${consultedId}`,
+          );
+          expect(yield* refusal({ threadId: archivedId })).toContain("archived");
+          expect(yield* refusal({ threadId: emptyId })).toContain("no provider conversation");
+          expect(yield* refusal({ threadId: "consult-mcp:missing" })).toContain("not found");
+          // The tool's own schema stops a message this long before the handler runs.
+          const tooLong = yield* invoke("t3_thread_consult", {
+            threadId: consultedId,
+            message: "a".repeat(120_001),
+          }).pipe(Effect.exit);
+          expect(tooLong._tag).toBe("Failure");
+          // The consulted thread has broader permissions than this caller.
+          expect(yield* refusal({ threadId: consultedId }, scopeOf(guardedId))).toContain(
+            "full-access",
+          );
+          // Another environment, a linked caller, and a peer-selected thread, before any routing.
+          const elsewhere = "works only from a thread on this environment";
+          const linked: McpInvocationContext.McpInvocationScope = {
+            ...scopeOf(callerId),
+            thread: undefined,
+            client: {
+              sessionId: "consult-mcp:link",
+              label: "Peer",
+              access: "full-access",
+              linked: true,
+            },
+          };
+          for (const [args, scope] of [
+            [{ environmentId: "environment:other" }, undefined],
+            [{}, linked],
+            [{ contextThreadId: callerId }, linked],
+            [{ contextThreadId: consultedId }, undefined],
+          ] as const)
+            expect(yield* refusal({ threadId: consultedId, ...args }, scope)).toContain(elsewhere);
+          expect(yield* countThreads).toBe(before);
+          yield* Deferred.succeed(callerGate, undefined);
+        }).pipe(Effect.provide(layers));
+      }),
+    ).pipe(
+      Effect.provide(
+        FetchHttpClient.layer.pipe(
+          Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
         ),
       ),
     ),

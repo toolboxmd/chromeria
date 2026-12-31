@@ -969,6 +969,61 @@ describe("AgentAwarenessRelay", () => {
     }),
   );
 
+  it.effect("alerts a consultation's approval through its parent, and no result after it", () =>
+    Effect.gen(function* () {
+      const parent = shell({
+        status: "completed",
+        latestRunId: RunId.make("parent-run"),
+        latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:00:01.000Z"),
+      });
+      const shells = yield* Ref.make(new Map([[THREAD_ID, parent]]));
+      const { relay, publications } = yield* makeTestRelay({
+        readShell: (threadId) =>
+          Ref.get(shells).pipe(Effect.map((current) => current.get(threadId) ?? null)),
+      });
+      const publish = Effect.fnUntraced(function* (next: OrchestrationV2ThreadShell) {
+        yield* Ref.update(shells, (current) => new Map(current).set(next.id, next));
+        yield* relay.publishThread(next.id);
+        yield* TestClock.adjust("5 seconds");
+        yield* relay.drain;
+      });
+      const consultation = (overrides: Partial<OrchestrationV2ThreadShell>) =>
+        waitingChild({
+          lineage: {
+            rootThreadId: THREAD_ID,
+            parentThreadId: THREAD_ID,
+            relationshipToParent: "fork",
+            sideChat: true,
+            consultation: { openerThreadId: SECOND_THREAD_ID },
+          },
+          latestRunId: RunId.make("consultation-run"),
+          ...overrides,
+        });
+      const phases = () => publications.map((publication) => publication.state?.phase ?? null);
+
+      yield* publish(parent);
+      yield* publish(consultation({}));
+      assert.deepEqual(phases(), ["completed", "waiting_for_approval"]);
+      // The parent's result alerted before the approval, so clearing the approval only clears the card.
+      yield* publish(consultation({ pendingRuntimeRequest: null }));
+      yield* publish(
+        consultation({
+          pendingRuntimeRequest: null,
+          activityRunStatus: null,
+          status: "completed",
+          latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:00:30.000Z"),
+        }),
+      );
+      assert.deepEqual(phases(), ["completed", "waiting_for_approval", null]);
+      // Its own next result still alerts.
+      yield* publish({ ...parent, latestRunId: RunId.make("parent-next-run") });
+      assert.deepEqual(phases(), ["completed", "waiting_for_approval", null, "completed"]);
+      assert.isTrue(
+        publications.every((publication) => publication.url.includes(`/threads/${THREAD_ID}/`)),
+      );
+    }),
+  );
+
   it.effect("still publishes a completion when the thread settles during the hold", () =>
     Effect.gen(function* () {
       const { relay, currentShell, publications } = yield* makeTestRelay();

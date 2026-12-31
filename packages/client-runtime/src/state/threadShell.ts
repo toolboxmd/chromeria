@@ -15,6 +15,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import { isListedSideChat } from "./consultation.ts";
 import { sameData, sameDataIgnoring } from "./sameData.ts";
 import { getShellArrayReplacementIndex } from "./shellReducer.ts";
 
@@ -1100,14 +1101,16 @@ export function createEnvironmentThreadShellAtoms(input: {
         return previous;
       }
       const subagentRequests = get(pendingSubagentRequestsAtom(ref.environmentId));
-      const next = sideChats.map((thread) =>
-        scopedThread(
-          ref.environmentId,
-          thread,
-          subagentRequests,
-          get(input.connectionPhaseAtom(ref.environmentId)),
-        ),
-      );
+      const next = sideChats
+        .map((thread) =>
+          scopedThread(
+            ref.environmentId,
+            thread,
+            subagentRequests,
+            get(input.connectionPhaseAtom(ref.environmentId)),
+          ),
+        )
+        .filter(isListedSideChat);
       if (
         previous.length === next.length &&
         previous.every(

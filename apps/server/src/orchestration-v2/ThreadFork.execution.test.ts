@@ -878,6 +878,179 @@ it.effect("a side chat of an idle parent still starts with the framing note", ()
   }).pipe(Effect.provide(forkCases[0]!.layer)),
 );
 
+const openConsultation = (input: {
+  readonly commandId: string;
+  readonly consultedThreadId: ThreadId;
+  readonly sideChatId: ThreadId;
+  readonly openerThreadId: ThreadId;
+  readonly text?: string;
+  readonly openerNodeId?: NodeId;
+}) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const openerRun = (yield* orchestrator.getThreadProjection(input.openerThreadId)).runs.at(-1)!;
+    return yield* orchestrator.dispatch({
+      type: "thread.fork",
+      commandId: CommandId.make(input.commandId),
+      sourceThreadId: input.consultedThreadId,
+      targetThreadId: input.sideChatId,
+      sourcePoint: { type: "latest_stable" },
+      sideChat: true,
+      title: "Consultation from Opener",
+      initialMessage: {
+        messageId: MessageId.make(`${input.commandId}:message`),
+        text: input.text ?? "Which token names are final?",
+        openerThreadId: input.openerThreadId,
+        openerRunId: openerRun.id,
+        openerNodeId: input.openerNodeId ?? openerRun.rootNodeId!,
+      },
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+  });
+
+it.effect("a consultation commits with its opener, first run and the opener's line", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const consultedId = ThreadId.make("consult-consulted");
+    const openerId = ThreadId.make("consult-opener");
+    const sideChatId = ThreadId.make("consult-side-chat");
+    yield* createParent(consultedId);
+    yield* writeParentRun({
+      threadId: consultedId,
+      runId: RunId.make("consult-consulted-run"),
+      ordinal: 1,
+      status: "completed",
+      text: "Consulted work",
+      stable: true,
+    });
+    yield* createParent(openerId);
+    yield* askSideChat(openerId, "consult-opener-work");
+    const consultedBefore = yield* orchestrator.getThreadProjection(consultedId);
+    const open = openConsultation({
+      commandId: "consult-open",
+      consultedThreadId: consultedId,
+      sideChatId,
+      openerThreadId: openerId,
+    });
+
+    const first = yield* open;
+    const sideChat = yield* orchestrator.getThreadProjection(sideChatId);
+    assert.deepEqual(sideChat.thread.lineage.consultation, { openerThreadId: openerId });
+    assert.equal(sideChat.thread.lineage.parentThreadId, consultedId);
+    assert.isTrue(sideChat.thread.lineage.sideChat);
+    assert.lengthOf(sideChat.runs, 1);
+    assert.lengthOf(sideChat.messages, 1);
+    assert.equal(sideChat.messages[0]!.senderThreadId, openerId);
+    assert.isTrue(sideChat.messages[0]!.context?.consultation);
+    assert.lengthOf(sideChat.contextHandoffs, 1);
+    assert.include(sideChat.contextHandoffs[0]!.summaryText, JSON.stringify(openerId));
+    assert.include(sideChat.contextHandoffs[0]!.summaryText, "Edit no files");
+    const lines = (yield* orchestrator.getThreadProjection(openerId)).turnItems.filter(
+      (item) => item.type === "thread_created",
+    );
+    assert.lengthOf(lines, 1);
+    assert.deepInclude(lines[0], {
+      targetThreadId: sideChatId,
+      targetRunId: sideChat.runs[0]!.id,
+      title: "Side chat parent",
+      consultation: { threadId: consultedId },
+    });
+    // The consulted thread's own conversation is untouched.
+    const consultedAfter = yield* orchestrator.getThreadProjection(consultedId);
+    assert.deepEqual(consultedAfter.messages, consultedBefore.messages);
+    assert.deepEqual(consultedAfter.runs, consultedBefore.runs);
+    assert.deepEqual(consultedAfter.turnItems, consultedBefore.turnItems);
+
+    // A retry returns the first receipt and adds nothing.
+    assert.equal((yield* open).sequence, first.sequence);
+    assert.lengthOf((yield* orchestrator.getThreadProjection(sideChatId)).messages, 1);
+    assert.lengthOf(
+      (yield* orchestrator.getThreadProjection(openerId)).turnItems.filter(
+        (item) => item.type === "thread_created",
+      ),
+      1,
+    );
+
+    // The user's own message there carries no consultation instruction, even if it claims one.
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("consult-user-turn"),
+      threadId: sideChatId,
+      messageId: MessageId.make("consult-user-turn"),
+      text: "Also mind the dark theme.",
+      attachments: [],
+      context: { version: 1, records: [], consultation: true },
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("consult-second-round"),
+      threadId: sideChatId,
+      messageId: MessageId.make("consult-second-round"),
+      text: "And the spacing scale?",
+      attachments: [],
+      senderThreadId: openerId,
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const talking = yield* orchestrator.getThreadProjection(sideChatId);
+    assert.deepEqual(
+      Object.fromEntries(
+        talking.messages.map((message) => [message.id, message.context?.consultation === true]),
+      ),
+      { "consult-open:message": true, "consult-user-turn": false, "consult-second-round": true },
+    );
+    const shell = yield* orchestrator.getThreadShell(sideChatId);
+    assert.equal(shell?.consultationMessageCount, 3);
+    // The stored shell and the one built in memory count alike.
+    assert.equal(ProjectionStore.threadShellFromProjection(talking).consultationMessageCount, 3);
+    assert.isUndefined((yield* orchestrator.getThreadShell(consultedId))?.consultationMessageCount);
+  }).pipe(Effect.provide(forkCases[0]!.layer)),
+);
+
+it.effect("a consultation that cannot open whole stores nothing", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const consultedId = ThreadId.make("consult-atomic-consulted");
+    const openerId = ThreadId.make("consult-atomic-opener");
+    yield* createParent(consultedId);
+    yield* writeParentRun({
+      threadId: consultedId,
+      runId: RunId.make("consult-atomic-run"),
+      ordinal: 1,
+      status: "completed",
+      text: "Consulted work",
+      stable: true,
+    });
+    yield* createParent(openerId);
+    yield* askSideChat(openerId, "consult-atomic-work");
+    const openerBefore = yield* orchestrator.getThreadProjection(openerId);
+    for (const [name, broken] of [
+      ["too-long", { text: "a".repeat(1_100_000) }],
+      ["no-line", { openerNodeId: NodeId.make("consult-atomic-missing-node") }],
+    ] as const) {
+      const sideChatId = ThreadId.make(`consult-atomic-${name}`);
+      yield* openConsultation({
+        commandId: `consult-atomic-open-${name}`,
+        consultedThreadId: consultedId,
+        sideChatId,
+        openerThreadId: openerId,
+        ...broken,
+      }).pipe(Effect.flip);
+      assert.isNull(yield* orchestrator.getThreadShell(sideChatId), name);
+      assert.deepEqual(
+        (yield* orchestrator.getThreadProjection(openerId)).turnItems,
+        openerBefore.turnItems,
+        name,
+      );
+    }
+  }).pipe(Effect.provide(forkCases[0]!.layer)),
+);
+
 it.effect("a side chat waits for the parent's new worktree, also after its setup ended", () =>
   Effect.gen(function* () {
     for (const status of ["preparing", "failed", "interrupted"] as const) {

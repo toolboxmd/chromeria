@@ -12,6 +12,10 @@ export type ConsultationOpener = typeof ConsultationOpener.Type;
 export const ConsultationMark = Schema.Struct({ threadId: ThreadId });
 export type ConsultationMark = typeof ConsultationMark.Type;
 
+export const isConsultation = (thread: {
+  readonly lineage: { readonly consultation?: ConsultationOpener | undefined };
+}): boolean => thread.lineage.consultation !== undefined;
+
 /** The opener's first message, and the run whose timeline shows the consultation. */
 export const ConsultationInitialMessage = Schema.Struct({
   messageId: MessageId,
