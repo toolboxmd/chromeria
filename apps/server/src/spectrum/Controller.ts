@@ -1,4 +1,5 @@
 import { CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type {
   OrchestrationV2Command,
   OrchestrationV2DomainEvent,
@@ -18,8 +19,8 @@ import { ForkDispatchPlans } from "../fork/ForkDispatchPlans.ts";
 import * as Sink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as Projections from "../orchestration-v2/ProjectionStore.ts";
-import { followRun, runEndUnchanged } from "../scheduledTaskChecks/handoff.ts";
-import { acceptReply, barrierComplete, nextRound } from "./barrier.ts";
+import { followRunDetailed, runEndUnchanged } from "../scheduledTaskChecks/handoff.ts";
+import { acceptReply, barrierComplete, fallBackStartedSlot, nextRound } from "./barrier.ts";
 import { ownedActiveRuns, spectrumCancellationPlan } from "./cancellationPlan.ts";
 import * as Reports from "./ReportService.ts";
 import * as Rounds from "./RoundService.ts";
@@ -29,7 +30,7 @@ import { lifecycleEvents, lifecyclePlan } from "./lifecycle.ts";
 import { acceptFreeReply, isWhiteCall, retryWhiteCall } from "./freeMode.ts";
 import { endingReport, failedRunCause, type SpectrumEnding } from "./ending.ts";
 import { questionEntryId, replyEntryId } from "./roundInput.ts";
-import { spectrumTaskUpdate } from "./delegatedTask.ts";
+import { formatRecoveryCallerNotice, spectrumTaskUpdate } from "./delegatedTask.ts";
 import { makeInitialReport } from "./reportPolicy.ts";
 import { readSpectrum } from "./store.ts";
 import { memberOf, type SpectrumState } from "./state.ts";
@@ -44,6 +45,16 @@ export class SpectrumController extends Context.Service<
     readonly resume: (threadId: ThreadId) => Effect.Effect<SpectrumState, SpectrumControllerError>;
   }
 >()("t3/spectrum/Controller/SpectrumController") {}
+
+const isRecoveryNoticeCommand = (
+  state: Pick<SpectrumState, "threadId" | "callerThreadId" | "report">,
+  command: SpectrumState["outbox"][number],
+): boolean =>
+  command.type === "message.dispatch" &&
+  command.threadId === state.callerThreadId &&
+  command.commandId !== state.report?.commandId &&
+  command.commandId.startsWith(`spectrum:${state.threadId}:`) &&
+  command.commandId.includes(":recovery-notice:");
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -275,9 +286,28 @@ const make = Effect.gen(function* () {
       } else if (state.report?.commandId === command.commandId) {
         if (state.status !== "retired" || (yield* ownedWorkDrained(id))) yield* reports.deliver(id);
       } else if (command.type === "message.dispatch") {
-        const ended = yield* refusedRound(id, rounds.dispatch(id, command.commandId));
-        // Ending replaced the outbox with the round's cancellations and the report.
-        if (ended !== null) queue.splice(0, queue.length, ...ended.outbox);
+        if (isRecoveryNoticeCommand(state, command)) {
+          if (state.status === "active") {
+            // Best-effort one-shot notice: idempotent by commandId, never blocks the Spectrum.
+            yield* orchestrator.dispatch(command).pipe(Effect.ignore);
+          }
+          state = yield* read(id);
+          if (state.outbox.some((pending) => pending.commandId === command.commandId)) {
+            yield* save(
+              state,
+              {
+                ...state,
+                revision: state.revision + 1,
+                outbox: state.outbox.filter((pending) => pending.commandId !== command.commandId),
+              },
+              `${command.commandId}:drained`,
+            );
+          }
+        } else {
+          const ended = yield* refusedRound(id, rounds.dispatch(id, command.commandId));
+          // Ending replaced the outbox with the round's cancellations and the report.
+          if (ended !== null) queue.splice(0, queue.length, ...ended.outbox);
+        }
       }
       state = yield* read(id);
     }
@@ -328,10 +358,52 @@ const make = Effect.gen(function* () {
       let accepted = false;
       for (const slot of state.round.slots) {
         if (slot.runId === null || slot.replyIds !== null) continue;
-        const end = yield* followRun(slot.runId).pipe(
+        const end = yield* followRunDetailed(slot.runId).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),
         );
-        if (end.kind === "waiting") continue;
+        if (end.kind === "waiting") {
+          if (end.pendingRecovery?.reason === "reset") {
+            const noticeKey = `${slot.commandId}:${end.pendingRecovery.runId}:${end.pendingRecovery.resetAt ?? ""}`;
+            if (!(state.recoveryNotices ?? []).includes(noticeKey)) {
+              const label = memberOf(state, slot.threadId)?.label ?? slot.threadId;
+              const noticeCommandId = CommandId.make(
+                `spectrum:${id}:${state.generation}:recovery-notice:${slot.commandId}:${end.pendingRecovery.runId}`,
+              );
+              const text = formatRecoveryCallerNotice({
+                threadId: slot.threadId,
+                label,
+                runId: end.pendingRecovery.runId,
+                reason: end.pendingRecovery.reason,
+                resetAt: end.pendingRecovery.resetAt,
+              });
+              const noticeCommand: Extract<OrchestrationV2Command, { type: "message.dispatch" }> = {
+                type: "message.dispatch",
+                commandId: noticeCommandId,
+                messageId: MessageId.make(`${noticeCommandId}:message`),
+                threadId: state.callerThreadId,
+                senderThreadId: id,
+                createdBy: "system",
+                creationSource: "server",
+                attachments: [],
+                dispatchMode: { type: "queue_after_active" },
+                text,
+              };
+              state = yield* save(
+                state,
+                {
+                  ...state,
+                  revision: state.revision + 1,
+                  recoveryNotices: [...(state.recoveryNotices ?? []), noticeKey],
+                  outbox: [...state.outbox, noticeCommand],
+                },
+                `${noticeCommandId}:enqueue`,
+              );
+              accepted = true;
+              break;
+            }
+          }
+          continue;
+        }
         const runId = RunId.make(end.runId);
         const records = yield* projections.getThreadRecords(
           slot.threadId,
@@ -360,6 +432,31 @@ const make = Effect.gen(function* () {
           turnItems: records.turnItems,
         });
         if (reply.type === "failed") {
+          const member = memberOf(state, slot.threadId);
+          if (
+            end.kind !== "stopped" &&
+            (member?.fallbacks.length ?? 0) > 0 &&
+            (yield* projections.getThread(slot.threadId)).bare === undefined
+          ) {
+            const userMessages = (yield* projections.getThreadRecords(slot.threadId, ["messages"], {
+              messageRoles: ["user"],
+            })).messages;
+            const prompt = userMessages.find((message) => message.id === slot.messageId);
+            const fallback =
+              prompt === undefined
+                ? null
+                : fallBackStartedSlot(state, slot.commandId, {
+                    text: prompt.text,
+                    attachments: prompt.attachments.filter(Schema.is(ChatAttachment)),
+                  });
+            if (fallback !== null) {
+              state = yield* save(state, fallback, `${slot.commandId}:mid-run-fallback`, [
+                completion,
+              ]);
+              accepted = true;
+              break;
+            }
+          }
           const white = state.mode === "free" && isWhiteCall(state.round);
           const retry = white ? retryWhiteCall(state) : null;
           if (retry !== null) {

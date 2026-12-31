@@ -178,6 +178,7 @@ const plan = Effect.fn("Spectrum.commandPlan")(function* (
           outbox: [],
           report: null,
           reportAbandonment: null,
+          recoveryNotices: [],
         };
         // The reopened Spectrum is working again; its next report settles the row anew.
         events.push(

@@ -6,10 +6,12 @@ import {
   CommandId,
   EnvironmentId,
   EventId,
+  IsoDateTime,
   MessageId,
   RunId,
   ScheduledTaskId,
   ThreadId,
+  TurnItemId,
   type NodeId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
@@ -43,6 +45,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as CommandPlans from "./commandPlan.ts";
 import * as Controller from "./Controller.ts";
 import { base, input, setup, spareInstanceId } from "./controllerTestkit.ts";
+import * as DelegatedTask from "./delegatedTask.ts";
 import * as Launch from "./LaunchService.ts";
 import * as McpInterrupt from "./mcpInterrupt.ts";
 import * as Reports from "./ReportService.ts";
@@ -61,6 +64,7 @@ const services = Layer.mergeAll(
 ).pipe(Layer.provideMerge(dependencies));
 const spectrum = Layer.mergeAll(
   CommandPlans.layer.pipe(Layer.provide(dependencies)),
+  DelegatedTask.statusLayer.pipe(Layer.provide(dependencies)),
   McpInterrupt.layer.pipe(Layer.provide(dependencies)),
   Adapter.layer,
   Controller.layer.pipe(Layer.provideMerge(services)),
@@ -801,5 +805,429 @@ it.effect(
       assert.strictEqual(cancelled.status, "completed");
       assert.strictEqual((yield* read(state.threadId)).status, "settled");
       assert.isTrue(yield* reportReachedCaller(state.threadId));
+    }).pipe(Effect.provide(runtime)),
+);
+
+it.effect(
+  "usage-limit recovery wait surfaces Color label, reason, and reset time in task_status and sends one caller notice",
+  () =>
+    Effect.gen(function* () {
+      yield* setup;
+      yield* initializeRecoveryHistory;
+      const state = yield* (yield* Launch.SpectrumLaunchService).register(agentStart);
+      const taskId = state.delegatedTaskId!;
+      const controller = yield* Controller.SpectrumController;
+      const service = yield* Mcp.OrchestratorMcpService;
+      const projections = yield* Projection.ProjectionStoreV2;
+      const sink = yield* Events.EventSinkV2;
+
+      const running = yield* controller.resume(state.threadId);
+      const blueSlot = running.round!.slots[0]!;
+      const blueThread = yield* projections.getThread(blueSlot.threadId);
+      const blueRun = (yield* projections.getThreadRecords(blueSlot.threadId, ["runs"])).runs.find(
+        (run) => run.id === blueSlot.runId,
+      )!;
+      const resetAt = IsoDateTime.make("2026-12-31T20:00:00.000Z");
+
+      // Simulate Blue hitting a usage limit with Prism auto-resume scheduled for resetAt.
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${blueRun.id}:limit-failed`),
+            type: "run.updated",
+            threadId: blueRun.threadId,
+            occurredAt: NOW,
+            payload: { ...blueRun, status: "failed", completedAt: NOW },
+          },
+          {
+            id: EventId.make(`${blueRun.id}:limit-error`),
+            type: "turn-item.updated",
+            threadId: blueRun.threadId,
+            runId: blueRun.id,
+            occurredAt: NOW,
+            payload: {
+              id: TurnItemId.make(`${blueRun.id}:limit-error`),
+              type: "error",
+              threadId: blueRun.threadId,
+              runId: blueRun.id,
+              nodeId: blueRun.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "failed",
+              title: null,
+              startedAt: NOW,
+              completedAt: NOW,
+              updatedAt: NOW,
+              failure: {
+                class: "usage_limit",
+                code: null,
+                message: "Usage limit reached",
+                retryable: false,
+                resetAt,
+              },
+            },
+          },
+          {
+            id: EventId.make(`${blueRun.id}:limit-recovery`),
+            type: "thread.metadata-updated",
+            threadId: blueRun.threadId,
+            occurredAt: NOW,
+            payload: {
+              ...blueThread,
+              limitRecovery: { runId: blueRun.id, resetAt, autoResume: true, snooze: false },
+            },
+          },
+        ],
+      });
+
+      // Controller keeps the Spectrum active, does not cancel recovery, and sends one caller notice.
+      const waiting = yield* controller.resume(state.threadId);
+      assert.strictEqual(waiting.status, "active");
+      assert.isNull(waiting.report);
+      const callerMessagesAfterFirst = (yield* projections.getThreadRecords(input.callerThreadId, [
+        "messages",
+      ])).messages.filter((message) => message.role === "user");
+      assert.strictEqual(callerMessagesAfterFirst.length, 1);
+      assert.include(callerMessagesAfterFirst[0]!.text, "Blue");
+      assert.include(callerMessagesAfterFirst[0]!.text, resetAt);
+      assert.include(callerMessagesAfterFirst[0]!.text, "task_cancel");
+
+      // Repeated resume while still waiting does not send duplicate notices.
+      yield* controller.resume(state.threadId);
+      const callerMessagesAfterSecond = (yield* projections.getThreadRecords(input.callerThreadId, [
+        "messages",
+      ])).messages.filter((message) => message.role === "user");
+      assert.strictEqual(callerMessagesAfterSecond.length, 1);
+
+      // task_status surfaces structured recoveryWaits and readable summary while still running.
+      const status = yield* service.taskStatus(callerScope, taskId);
+      assert.strictEqual(status.status, "running");
+      assert.strictEqual(status.workState, "working");
+      assert.deepStrictEqual(status.recoveryWaits, [
+        {
+          threadId: blueSlot.threadId,
+          label: "Blue",
+          runId: blueRun.id,
+          reason: "reset",
+          resetAt,
+        },
+      ]);
+      assert.isNotNull(status.summary);
+      assert.include(status.summary!, "Blue");
+      assert.include(status.summary!, "usage-limit recovery");
+      assert.include(status.summary!, resetAt);
+
+      // Once Prism admits a continuation run after reset, recoveryWaits clears and council finishes.
+      const successor: OrchestrationV2Run = {
+        ...blueRun,
+        id: RunId.make(`${blueRun.id}:after-reset`),
+        ordinal: blueRun.ordinal + 1,
+        userMessageId: MessageId.make(`${blueRun.id}:after-reset:msg`),
+        forkPrismContinuationSourceRunId: blueRun.id,
+        status: "running",
+        completedAt: null,
+      };
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${successor.id}:created`),
+            type: "run.created",
+            threadId: successor.threadId,
+            occurredAt: NOW,
+            payload: successor,
+          },
+        ],
+      });
+      const resumedStatus = yield* service.taskStatus(callerScope, taskId);
+      assert.isUndefined(resumedStatus.recoveryWaits);
+      assert.isNull(resumedStatus.summary);
+
+      yield* ended(successor, "completed", "Blue after reset.");
+      const settled = yield* runToReport(state.threadId);
+      assert.strictEqual(settled.status, "settled");
+      assert.deepStrictEqual(settled.outbox, []);
+      const finalCallerMessages = yield* projections.getThreadRecords(input.callerThreadId, [
+        "messages",
+        "runs",
+      ]);
+      const userMessages = finalCallerMessages.messages.filter(
+        (message) => message.role === "user",
+      );
+      assert.strictEqual(userMessages.length, 2);
+      assert.isTrue(userMessages.some((message) => message.id === settled.report!.messageId));
+      assert.isTrue(
+        finalCallerMessages.runs.some((run) => run.userMessageId === settled.report!.messageId),
+      );
+      const completedStatus = yield* service.taskStatus(callerScope, taskId);
+      assert.strictEqual(completedStatus.status, "completed");
+      assert.strictEqual(completedStatus.summary, settled.report!.text);
+    }).pipe(Effect.provide(runtime)),
+);
+
+it.effect(
+  "a busy caller receives a queued usage-limit notice without blocking final Spectrum report delivery",
+  () =>
+    Effect.gen(function* () {
+      yield* setup;
+      yield* initializeRecoveryHistory;
+      const sink = yield* Events.EventSinkV2;
+      const projections = yield* Projection.ProjectionStoreV2;
+      const controller = yield* Controller.SpectrumController;
+      const service = yield* Mcp.OrchestratorMcpService;
+
+      // Start an active turn on the caller thread so it is busy when the notice arrives.
+      yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("caller:busy:cmd"),
+        messageId: MessageId.make("caller:busy:msg"),
+        threadId: input.callerThreadId,
+        createdBy: "user",
+        creationSource: "web",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        text: "Caller is working on another task.",
+      });
+
+      const state = yield* (yield* Launch.SpectrumLaunchService).register(agentStart);
+      const taskId = state.delegatedTaskId!;
+      const running = yield* controller.resume(state.threadId);
+      const blueSlot = running.round!.slots[0]!;
+      const blueThread = yield* projections.getThread(blueSlot.threadId);
+      const blueRun = (yield* projections.getThreadRecords(blueSlot.threadId, ["runs"])).runs.find(
+        (run) => run.id === blueSlot.runId,
+      )!;
+      const resetAt = IsoDateTime.make("2026-12-31T21:00:00.000Z");
+
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${blueRun.id}:busy-limit-failed`),
+            type: "run.updated",
+            threadId: blueRun.threadId,
+            occurredAt: NOW,
+            payload: { ...blueRun, status: "failed", completedAt: NOW },
+          },
+          {
+            id: EventId.make(`${blueRun.id}:busy-limit-error`),
+            type: "turn-item.updated",
+            threadId: blueRun.threadId,
+            runId: blueRun.id,
+            occurredAt: NOW,
+            payload: {
+              id: TurnItemId.make(`${blueRun.id}:busy-limit-error`),
+              type: "error",
+              threadId: blueRun.threadId,
+              runId: blueRun.id,
+              nodeId: blueRun.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "failed",
+              title: null,
+              startedAt: NOW,
+              completedAt: NOW,
+              updatedAt: NOW,
+              failure: {
+                class: "usage_limit",
+                code: null,
+                message: "Usage limit reached",
+                retryable: false,
+                resetAt,
+              },
+            },
+          },
+          {
+            id: EventId.make(`${blueRun.id}:busy-limit-recovery`),
+            type: "thread.metadata-updated",
+            threadId: blueRun.threadId,
+            occurredAt: NOW,
+            payload: {
+              ...blueThread,
+              limitRecovery: { runId: blueRun.id, resetAt, autoResume: true, snooze: false },
+            },
+          },
+        ],
+      });
+
+      const waiting = yield* controller.resume(state.threadId);
+      assert.strictEqual(waiting.status, "active");
+      assert.deepStrictEqual(waiting.outbox, []);
+      const queuedRecords = yield* projections.getThreadRecords(input.callerThreadId, [
+        "messages",
+        "runs",
+      ]);
+      const noticeMessage = queuedRecords.messages.find(
+        (message) => message.role === "user" && message.text.includes("Blue"),
+      );
+      assert.isDefined(noticeMessage);
+      assert.include(noticeMessage!.text, resetAt);
+      const noticeRun = queuedRecords.runs.find((run) => run.userMessageId === noticeMessage!.id);
+      assert.isDefined(noticeRun);
+      assert.strictEqual(noticeRun!.status, "queued");
+
+      // Color recovers and finishes while caller is still busy; final report still delivers cleanly.
+      const successor: OrchestrationV2Run = {
+        ...blueRun,
+        id: RunId.make(`${blueRun.id}:busy-after-reset`),
+        ordinal: blueRun.ordinal + 1,
+        userMessageId: MessageId.make(`${blueRun.id}:busy-after-reset:msg`),
+        forkPrismContinuationSourceRunId: blueRun.id,
+        status: "running",
+        completedAt: null,
+      };
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${successor.id}:created`),
+            type: "run.created",
+            threadId: successor.threadId,
+            occurredAt: NOW,
+            payload: successor,
+          },
+        ],
+      });
+      yield* ended(successor, "completed", "Blue after busy reset.");
+      const settled = yield* runToReport(state.threadId);
+      assert.strictEqual(settled.status, "settled");
+      assert.deepStrictEqual(settled.outbox, []);
+      const afterReport = yield* projections.getThreadRecords(input.callerThreadId, [
+        "messages",
+        "runs",
+      ]);
+      assert.isTrue(
+        afterReport.messages.some((message) => message.id === settled.report!.messageId),
+      );
+      assert.isTrue(
+        afterReport.runs.some((run) => run.userMessageId === settled.report!.messageId),
+      );
+      const done = yield* service.taskStatus(callerScope, taskId);
+      assert.strictEqual(done.status, "completed");
+      assert.isTrue(done.summary!.startsWith("Spectrum completed."));
+    }).pipe(Effect.provide(runtime)),
+);
+
+it.effect(
+  "a restart after persisting a usage-limit notice in the outbox still delivers the notice once on recovery",
+  () =>
+    Effect.gen(function* () {
+      yield* setup;
+      yield* initializeRecoveryHistory;
+      const sink = yield* Events.EventSinkV2;
+      const projections = yield* Projection.ProjectionStoreV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const state = yield* (yield* Launch.SpectrumLaunchService).register(agentStart);
+      const running = yield* (yield* Controller.SpectrumController).resume(state.threadId);
+      const blueSlot = running.round!.slots[0]!;
+      const blueThread = yield* projections.getThread(blueSlot.threadId);
+      const blueRun = (yield* projections.getThreadRecords(blueSlot.threadId, ["runs"])).runs.find(
+        (run) => run.id === blueSlot.runId,
+      )!;
+      const resetAt = IsoDateTime.make("2026-12-31T22:00:00.000Z");
+
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${blueRun.id}:crash-limit-failed`),
+            type: "run.updated",
+            threadId: blueRun.threadId,
+            occurredAt: NOW,
+            payload: { ...blueRun, status: "failed", completedAt: NOW },
+          },
+          {
+            id: EventId.make(`${blueRun.id}:crash-limit-error`),
+            type: "turn-item.updated",
+            threadId: blueRun.threadId,
+            runId: blueRun.id,
+            occurredAt: NOW,
+            payload: {
+              id: TurnItemId.make(`${blueRun.id}:crash-limit-error`),
+              type: "error",
+              threadId: blueRun.threadId,
+              runId: blueRun.id,
+              nodeId: blueRun.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "failed",
+              title: null,
+              startedAt: NOW,
+              completedAt: NOW,
+              updatedAt: NOW,
+              failure: {
+                class: "usage_limit",
+                code: null,
+                message: "Usage limit reached",
+                retryable: false,
+                resetAt,
+              },
+            },
+          },
+          {
+            id: EventId.make(`${blueRun.id}:crash-limit-recovery`),
+            type: "thread.metadata-updated",
+            threadId: blueRun.threadId,
+            occurredAt: NOW,
+            payload: {
+              ...blueThread,
+              limitRecovery: { runId: blueRun.id, resetAt, autoResume: true, snooze: false },
+            },
+          },
+        ],
+      });
+
+      // Simulate a crash right after the atomic outbox+dedup save, before dispatch runs.
+      const crashingOrchestrator = Layer.succeed(Orchestrator.OrchestratorV2, {
+        ...orchestrator,
+        dispatch: (command) =>
+          command.type === "message.dispatch" && command.commandId.includes(":recovery-notice:")
+            ? Effect.interrupt
+            : orchestrator.dispatch(command),
+      });
+      const crashed = yield* Effect.gen(function* () {
+        return yield* (yield* Controller.SpectrumController).resume(state.threadId);
+      }).pipe(
+        Effect.provide(Layer.fresh(Controller.layer).pipe(Layer.provide(crashingOrchestrator))),
+        Effect.exit,
+      );
+      assert.strictEqual(crashed._tag, "Failure");
+
+      // The notice is durably in the outbox alongside its deduplication key; nothing reached caller yet.
+      const persisted = yield* read(state.threadId);
+      assert.strictEqual((persisted.recoveryNotices ?? []).length, 1);
+      assert.strictEqual(persisted.outbox.length, 1);
+      assert.strictEqual(
+        (yield* projections.getThreadRecords(input.callerThreadId, ["messages"])).messages.filter(
+          (message) => message.role === "user",
+        ).length,
+        0,
+      );
+
+      // A fresh restarted controller drains the outbox and delivers the notice exactly once.
+      const recovered = yield* Effect.gen(function* () {
+        return yield* (yield* Controller.SpectrumController).resume(state.threadId);
+      }).pipe(Effect.provide(Layer.fresh(Controller.layer)));
+      assert.deepStrictEqual(recovered.outbox, []);
+      const afterRestart = (yield* projections.getThreadRecords(input.callerThreadId, [
+        "messages",
+      ])).messages.filter((message) => message.role === "user");
+      assert.strictEqual(afterRestart.length, 1);
+      assert.include(afterRestart[0]!.text, "Blue");
+      assert.include(afterRestart[0]!.text, resetAt);
+
+      // Another resume does not duplicate the notice.
+      yield* (yield* Controller.SpectrumController).resume(state.threadId);
+      assert.strictEqual(
+        (yield* projections.getThreadRecords(input.callerThreadId, ["messages"])).messages.filter(
+          (message) => message.role === "user",
+        ).length,
+        1,
+      );
     }).pipe(Effect.provide(runtime)),
 );

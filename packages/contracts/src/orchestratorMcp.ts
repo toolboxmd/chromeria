@@ -349,6 +349,15 @@ const OrchestratorMcpExecutedModel = Schema.NullOr(Schema.String).annotate({
     "Model the provider reported running, or null when unavailable. Can differ from the requested `model`.",
 });
 
+export const OrchestratorMcpRecoveryWait = Schema.Struct({
+  threadId: ThreadId,
+  label: Schema.String,
+  runId: RunId,
+  reason: Schema.Literals(["reset", "retry"]),
+  resetAt: Schema.NullOr(IsoDateTime),
+});
+export type OrchestratorMcpRecoveryWait = typeof OrchestratorMcpRecoveryWait.Type;
+
 export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   purpose: Schema.optional(ExecutionPurpose),
   latestTerminalPurpose: Schema.optional(ExecutionPurpose),
@@ -409,6 +418,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   waitTimedOut: Schema.Boolean.annotate({
     description: "True only on the timed-out wait call. The child keeps running.",
   }),
+  recoveryWaits: Schema.optional(Schema.Array(OrchestratorMcpRecoveryWait)),
   next: Schema.optional(OrchestratorMcpRunningTaskNext),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;

@@ -9,6 +9,7 @@ import {
   RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -25,7 +26,7 @@ import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Settings from "../serverSettings.ts";
 import * as Projection from "../orchestration-v2/ProjectionStore.ts";
 import { layer as serialization } from "../orchestration-v2/ThreadCommandExecutor.ts";
-import { initializeRecoveryHistory } from "../prism/RecoveryHistory.ts";
+import { initializeRecoveryHistory, writeRecoveryOutcome } from "../prism/RecoveryHistory.ts";
 import { reportsFence } from "../scheduledTaskChecks/handoff.ts";
 import { ensureCheckSchema, writeCheckState } from "../scheduledTaskChecks/store.ts";
 import * as Controller from "./Controller.ts";
@@ -37,7 +38,7 @@ import * as Launch from "./LaunchService.ts";
 import * as Round from "./RoundService.ts";
 import * as Transcript from "./TranscriptService.ts";
 import * as Reports from "./ReportService.ts";
-import { base, input, setup } from "./controllerTestkit.ts";
+import { base, input, setup, spareInstanceId } from "./controllerTestkit.ts";
 import { makeAssistantTurnItem, makeMessage, makeRun, NOW } from "./testFixtures.ts";
 import { readSpectrum } from "./store.ts";
 import { continueRestartedRun } from "../orchestration-v2/RestartContinuation.ts";
@@ -1516,4 +1517,231 @@ it.effect(
         "Additional detail without phase.",
       ]);
     }).pipe(Effect.provide(runtime)),
+);
+
+const failTerminally = Effect.fn("test.Spectrum.failTerminally")(function* (
+  run: OrchestrationV2Run,
+  message: string,
+) {
+  const sink = yield* Events.EventSinkV2;
+  yield* sink.write({
+    events: [
+      {
+        id: EventId.make(`${run.id}:failed`),
+        type: "run.updated",
+        threadId: run.threadId,
+        occurredAt: NOW,
+        payload: { ...run, status: "failed", completedAt: NOW },
+      },
+      {
+        id: EventId.make(`${run.id}:error`),
+        type: "turn-item.updated",
+        threadId: run.threadId,
+        runId: run.id,
+        occurredAt: NOW,
+        payload: {
+          id: TurnItemId.make(`${run.id}:error`),
+          type: "error",
+          threadId: run.threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "failed",
+          title: null,
+          startedAt: NOW,
+          completedAt: NOW,
+          updatedAt: NOW,
+          failure: {
+            class: "provider_error",
+            code: null,
+            message,
+            retryable: false,
+          },
+        },
+      },
+    ],
+  });
+  yield* writeRecoveryOutcome({
+    sourceRunId: run.id,
+    threadId: run.threadId,
+    status: "decided",
+    outcome: "not_retryable",
+    reason: "non_retryable",
+  });
+});
+
+it.effect(
+  "a started non-bare Color hitting a mid-run terminal failure advances to its slot fallback and completes the council",
+  () =>
+    Effect.gen(function* () {
+      yield* setup;
+      yield* initializeRecoveryHistory;
+      const codex = ProviderInstanceId.make("codex");
+      const primary = { instanceId: codex, model: "test-model" };
+      const spare = { instanceId: spareInstanceId, model: "test-model" };
+      const state = yield* (yield* Launch.SpectrumLaunchService).register({
+        ...input,
+        colors: [
+          { label: "Blue", selection: primary, fallbacks: [{ selection: spare }] },
+          { label: "Red", selection: primary },
+        ],
+      });
+      const controller = yield* Controller.SpectrumController;
+      const projections = yield* Projection.ProjectionStoreV2;
+
+      const running = yield* controller.resume(state.threadId);
+      const blueSlot = running.round!.slots[0]!;
+      const redSlot = running.round!.slots[1]!;
+      const blueRuns0 = (yield* projections.getThreadRecords(blueSlot.threadId, ["runs"])).runs;
+      const redRuns0 = (yield* projections.getThreadRecords(redSlot.threadId, ["runs"])).runs;
+      const blueRun0 = blueRuns0.find((run) => run.id === blueSlot.runId)!;
+      const redRun0 = redRuns0.find((run) => run.id === redSlot.runId)!;
+
+      // Red finishes; Blue hits a terminal mid-run failure (e.g. HTTP 402).
+      yield* finish(redRun0, "Red round 0.");
+      yield* failTerminally(blueRun0, "HTTP 402 Payment Required");
+
+      const recovered = yield* controller.resume(state.threadId);
+      assert.strictEqual(recovered.status, "active");
+      assert.isNull(recovered.report);
+      assert.strictEqual(recovered.round!.step, 0);
+      assert.deepStrictEqual(recovered.participants[0]!.selection, spare);
+      assert.deepStrictEqual(recovered.participants[0]!.fallbacks, []);
+      assert.deepStrictEqual(recovered.participants[0]!.attempted, [primary]);
+
+      const fallbackSlot = recovered.round!.slots[0]!;
+      assert.notStrictEqual(fallbackSlot.commandId, blueSlot.commandId);
+      assert.notStrictEqual(fallbackSlot.messageId, blueSlot.messageId);
+      assert.isNotNull(fallbackSlot.runId);
+      assert.notStrictEqual(fallbackSlot.runId, blueSlot.runId);
+      const preservedRedSlot = recovered.round!.slots[1]!;
+      assert.strictEqual(preservedRedSlot.runId, redRun0.id);
+      assert.deepStrictEqual(preservedRedSlot.replyIds, [MessageId.make(`${redRun0.id}:reply`)]);
+
+      const blueRecords = yield* projections.getThreadRecords(blueSlot.threadId, [
+        "runs",
+        "messages",
+      ]);
+      const fallbackRun = blueRecords.runs.find((run) => run.id === fallbackSlot.runId)!;
+      assert.strictEqual(fallbackRun.modelSelection.instanceId, spareInstanceId);
+      const originalPrompt = blueRecords.messages.find((m) => m.id === blueSlot.messageId)!;
+      const fallbackPrompt = blueRecords.messages.find((m) => m.id === fallbackSlot.messageId)!;
+      assert.strictEqual(fallbackPrompt.text, originalPrompt.text);
+
+      // Finish the fallback run and complete the remaining rounds through synthesis.
+      yield* finish(fallbackRun, "Blue round 0 via fallback.");
+      let current = yield* controller.resume(state.threadId);
+      while (current.status === "active") {
+        const open = current.round!.slots.find((slot) => slot.replyIds === null)!;
+        const run = (yield* projections.getThreadRecords(open.threadId, ["runs"])).runs.find(
+          (candidate) => candidate.id === open.runId,
+        )!;
+        yield* finish(run, `${current.round!.phase} reply`);
+        current = yield* controller.resume(state.threadId);
+      }
+      assert.strictEqual(current.status, "settled");
+      assert.isTrue(current.report!.text.startsWith("Spectrum completed."));
+    }).pipe(Effect.provide(runtime)),
+);
+
+it.effect(
+  "exhausted mid-run fallbacks fail visibly with exact cause and completed rounds report",
+  () =>
+    Effect.gen(function* () {
+      yield* setup;
+      yield* initializeRecoveryHistory;
+      const codex = ProviderInstanceId.make("codex");
+      const primary = { instanceId: codex, model: "test-model" };
+      const spare = { instanceId: spareInstanceId, model: "test-model" };
+      const state = yield* (yield* Launch.SpectrumLaunchService).register({
+        ...input,
+        colors: [
+          { label: "Blue", selection: primary, fallbacks: [{ selection: spare }] },
+          { label: "Red", selection: primary },
+        ],
+      });
+      const controller = yield* Controller.SpectrumController;
+      const projections = yield* Projection.ProjectionStoreV2;
+
+      // Complete round 0 cleanly.
+      let current = yield* controller.resume(state.threadId);
+      assert.strictEqual(current.round!.step, 0);
+      for (const slot of current.round!.slots) {
+        const run = (yield* projections.getThreadRecords(slot.threadId, ["runs"])).runs.find(
+          (candidate) => candidate.id === slot.runId,
+        )!;
+        yield* finish(run, `Round 0 answer from ${slot.threadId}.`);
+      }
+      current = yield* controller.resume(state.threadId);
+      assert.strictEqual(current.round!.step, 1);
+
+      // In round 1, Blue fails on primary -> falls back to spare -> fails again -> council fails visibly.
+      const blueSlot1 = current.round!.slots[0]!;
+      const blueRun1 = (yield* projections.getThreadRecords(blueSlot1.threadId, [
+        "runs",
+      ])).runs.find((candidate) => candidate.id === blueSlot1.runId)!;
+      yield* failTerminally(blueRun1, "HTTP 402 Payment Required");
+
+      const retried = yield* controller.resume(state.threadId);
+      assert.strictEqual(retried.status, "active");
+      assert.strictEqual(retried.round!.step, 1);
+      const fallbackSlot1 = retried.round!.slots[0]!;
+      const fallbackRun1 = (yield* projections.getThreadRecords(fallbackSlot1.threadId, [
+        "runs",
+      ])).runs.find((candidate) => candidate.id === fallbackSlot1.runId)!;
+      assert.strictEqual(fallbackRun1.modelSelection.instanceId, spareInstanceId);
+
+      yield* failTerminally(fallbackRun1, "Spare provider unavailable");
+      const failed = yield* controller.resume(state.threadId);
+      assert.strictEqual(failed.status, "retired");
+      assert.isNotNull(failed.report);
+      assert.include(
+        failed.report!.text,
+        "Spectrum could not finish: Blue's run failed: Spare provider unavailable. What the completed rounds said follows.",
+      );
+      assert.include(failed.report!.text, `Round 0 answer from ${blueSlot1.threadId}.`);
+    }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a Color run explicitly stopped does not trigger slot fallback", () =>
+  Effect.gen(function* () {
+    yield* setup;
+    yield* initializeRecoveryHistory;
+    const codex = ProviderInstanceId.make("codex");
+    const primary = { instanceId: codex, model: "test-model" };
+    const spare = { instanceId: spareInstanceId, model: "test-model" };
+    const state = yield* (yield* Launch.SpectrumLaunchService).register({
+      ...input,
+      colors: [
+        { label: "Blue", selection: primary, fallbacks: [{ selection: spare }] },
+        { label: "Red", selection: primary },
+      ],
+    });
+    const controller = yield* Controller.SpectrumController;
+    const projections = yield* Projection.ProjectionStoreV2;
+    const running = yield* controller.resume(state.threadId);
+    const blueSlot = running.round!.slots[0]!;
+    const blueRun = (yield* projections.getThreadRecords(blueSlot.threadId, ["runs"])).runs.find(
+      (candidate) => candidate.id === blueSlot.runId,
+    )!;
+    yield* (yield* Events.EventSinkV2).write({
+      events: [
+        {
+          id: EventId.make(`${blueRun.id}:stopped`),
+          type: "run.updated",
+          threadId: blueRun.threadId,
+          occurredAt: NOW,
+          payload: { ...blueRun, status: "interrupted", completedAt: NOW },
+        },
+      ],
+    });
+    const ended = yield* controller.resume(state.threadId);
+    assert.strictEqual(ended.status, "retired");
+    assert.deepStrictEqual(ended.participants[0]!.fallbacks, [spare]);
+    assert.include(ended.report!.text, "Blue's run was interrupted");
+  }).pipe(Effect.provide(runtime)),
 );
