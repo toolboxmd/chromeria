@@ -1003,6 +1003,7 @@ it.effect(
         SELECT notice_key FROM launch_notices
       `;
       expect(pending).toHaveLength(1);
+      expect(harness.getWaitCalls()).toBe(1);
 
       const groupCalls = harness.forwardedCalls.filter((entry) => entry.tool === "t3_thread_group");
       expect(groupCalls).toHaveLength(1);
@@ -1017,6 +1018,17 @@ it.effect(
         ),
         Stream.runHead,
       );
+
+      // A late retry after delivery deletes the pending row neither re-registers nor re-notifies.
+      yield* Effect.yieldNow;
+      const third = yield* harness.callLaunch(params);
+      expect(third.at(-1)?.isFailure).toBe(false);
+
+      const pendingAfter = yield* harness.sql<{ readonly notice_key: string }>`
+        SELECT notice_key FROM launch_notices
+      `;
+      expect(pendingAfter).toHaveLength(0);
+      expect(harness.getWaitCalls()).toBe(1);
 
       const { messages } = yield* harness.threads.getThreadRecords(harness.callerId, ["messages"]);
       const noticeMessages = messages.filter((message) => message.creationSource === "server");
