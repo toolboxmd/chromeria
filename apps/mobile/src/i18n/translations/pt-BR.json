@@ -6953,6 +6953,8 @@
   "22ac26b63f2b4ddf": ["Falha ao consultar ", { "i": 1, "v": "v" }],
   "06741e5845485a81": ["Consulta interrompida a ", { "i": 1, "v": "v" }],
   "ddda4a3be83868b6": ["Consultou ", { "i": 1, "v": "v" }],
+  "149b827d089116ca": ["Combinado com ", { "i": 1, "v": "v" }],
+  "a585753d354592e0": "Acordo cancelado",
   "83be7aade7ff6360": "Conectado",
   "ec21b232e0eacd4a": "Entrar",
   "fb0dd04bced1d557": "Mostrar menos",

@@ -6509,6 +6509,8 @@
   "22ac26b63f2b4ddf": ["Failed to consult ", { "i": 1, "v": "v" }],
   "06741e5845485a81": ["Stopped consulting ", { "i": 1, "v": "v" }],
   "ddda4a3be83868b6": ["Consulted ", { "i": 1, "v": "v" }],
+  "149b827d089116ca": ["Agreed with ", { "i": 1, "v": "v" }],
+  "a585753d354592e0": "Agreement cancelled",
   "83be7aade7ff6360": "Signed in",
   "ec21b232e0eacd4a": "Sign in",
   "fb0dd04bced1d557": "Show less",
