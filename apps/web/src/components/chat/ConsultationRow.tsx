@@ -132,13 +132,13 @@ function ConsultationText(props: {
     case "failed":
       return (
         <T>
-          Consultation with <Var>{title}</Var> failed
+          Failed to consult <Var>{title}</Var>
         </T>
       );
     case "stopped":
       return (
         <T>
-          Consultation with <Var>{title}</Var> stopped
+          Stopped consulting <Var>{title}</Var>
         </T>
       );
     case "unknown":

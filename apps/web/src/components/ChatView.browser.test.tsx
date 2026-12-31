@@ -1590,16 +1590,19 @@ it("/fork in an embedded side chat forks from its last completed response", asyn
   expect(readComposerDraftPrompt(sideChatRef)).toBe("");
 });
 
-/** `opener` consults a thread of the "docs" project in `sideChat`. */
-function consultationFixture() {
+/**
+ * `opener` consults a thread of the "docs" project in `sideChat`. The app keeps threads it read
+ * between tests, so `prefix` keeps the ids apart.
+ */
+function consultationFixture(prefix = "") {
   const docs = ProjectId.make("project-docs");
   const consulted: FakeThread = {
-    ...threadWithHistory("consulted", 1),
+    ...threadWithHistory(`${prefix}consulted`, 1),
     title: "Design system",
     shell: { projectId: docs },
   };
-  const history = threadWithHistory("side-chat", 1);
-  const opened = threadWithHistory("opener", 1);
+  const history = threadWithHistory(`${prefix}side-chat`, 1);
+  const opened = threadWithHistory(`${prefix}opener`, 1);
   const [question, answer] = opened.items;
   const opener: FakeThread = {
     ...opened,
@@ -1692,6 +1695,27 @@ it("follows a consultation of another project's thread and opens it beside the c
   await expect
     .element(page.getByRole("button", { name: /Consulted Design system/ }))
     .not.toBeInTheDocument();
+});
+
+it("says a consultation archived with its thread is archived, not deleted", async () => {
+  await page.viewport(1400, 900);
+  const { opener, consulted, sideChat, options } = consultationFixture("archived-");
+  const archivedAt = DateTime.makeUnsafe("2026-03-18T00:00:00.000Z");
+  const archived = sideChat({ archivedAt });
+  using _titles = answerRpc(ORCHESTRATION_V2_WS_METHODS.getThreadTitles, () =>
+    Effect.succeed({ [consulted.id]: consulted.title, [archived.id]: archived.title }),
+  );
+  using _environment = installFakeEnvironment(
+    [opener, { ...consulted, shell: { ...consulted.shell, archivedAt } }, archived],
+    options,
+  );
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${opener.id}`);
+  await page.getByRole("button", { name: /^Consulted Design system/ }).click();
+  await expect
+    .element(page.getByTestId("side-thread-pane").getByText(/^This side chat is archived/))
+    .toHaveTextContent(
+      "This side chat is archived with Design system. Unarchive that thread to bring it back.",
+    );
 });
 
 it("a model picked for an existing thread reaches the server before any message is sent", async () => {

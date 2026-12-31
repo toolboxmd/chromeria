@@ -1,6 +1,7 @@
 import { foldSearchText } from "@t3tools/shared/path";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { ContextMenuSource } from "@t3tools/contracts/ipc";
+import { isConsultation } from "@t3tools/contracts/consultation";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 
 import { settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
@@ -150,6 +151,8 @@ export function ArchivedThreadsPanel() {
     );
     const threads = archivedSnapshots.flatMap(({ environmentId, snapshot }) =>
       snapshot.threads.flatMap((thread) => {
+        // A consultation comes back with its thread, so it has no row of its own.
+        if (isConsultation(thread)) return [];
         const project = projectsByEnvironmentAndId.get(`${environmentId}:${thread.projectId}`);
         if (!project) return [];
         return [

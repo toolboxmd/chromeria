@@ -5299,14 +5299,20 @@ sources and reasons.
     "packages/contracts/src/orchestratorMcpConsult.ts"
   ],
   "upstreamFiles": [
+    "apps/mobile/src/features/archive/archivedThreadList.ts",
     "apps/server/src/orchestration-v2/ThreadForkService.ts",
     "apps/web/src/components/ChatView.browser.test.tsx",
+    "apps/web/src/components/chat/SideThreadPane.tsx",
+    "apps/web/src/components/settings/ArchivedThreadsPanel.tsx",
     "apps/web/src/session-logic.test.ts",
     "apps/web/test/fakeEnvironment.ts",
+    "packages/client-runtime/src/composerThreadItems.test.ts",
+    "packages/client-runtime/src/composerThreadItems.ts",
     "packages/client-runtime/src/work-log/t3ToolSentences.ts",
     "packages/shared/src/t3McpToolPresentationCopy.ts"
   ],
   "sharedFiles": [
+    "apps/mobile/src/components/ui/AppBar.tsx",
     "apps/mobile/src/features/threads/thread-work-log.tsx",
     "apps/server/src/childThreads/childRequestContext.ts",
     "apps/server/src/mcp/McpHttpServer.ts",
