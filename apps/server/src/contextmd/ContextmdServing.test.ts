@@ -3087,6 +3087,75 @@ describe("ContextMD Antigravity hooks", () => {
       }).pipe(Effect.scoped),
     ),
   );
+
+  it.effect("lifts a pointer deny on a whole read_file, never on a failed shell read", () =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const target = NodeFS.realpathSync(h.config.baseDir) + "/RULE.md";
+        NodeFS.writeFileSync(target, "# Rule\nAsk before pushing.\n");
+        NodeFS.writeFileSync(
+          NodePath.join(h.config.baseDir, "keys", "push.md"),
+          `---\nid: push-rule\ncommand: git push\nmust-know-before: true\ntarget: ${target}\n---\nA push rule.\n`,
+        );
+        const session = "agy-reads";
+        const hook = (name: string, args: Record<string, unknown>, extra = {}) =>
+          h
+            .moment("antigravity", session, {
+              conversationId: session,
+              cwd: h.config.baseDir,
+              toolCall: { id: `call-${name}`, name, args },
+              ...extra,
+            })
+            .pipe(
+              Effect.tap((d) =>
+                d.reply.status === 200 ? h.service.settle(d.delivery) : Effect.void,
+              ),
+              Effect.map((d) => d.reply),
+            );
+        const push = () =>
+          hook("run_command", { CommandLine: "git push" }, { hookEventName: "PreToolUse" });
+        const reads = () => h.db.prepare("SELECT kind FROM reads ORDER BY rowid").all();
+        const denied = yield* push();
+        assert.equal(denied.status, 200);
+        if (denied.status === 200) assert.include(JSON.parse(denied.body).reason, `Read ${target}`);
+        yield* hook(
+          "run_command",
+          { CommandLine: `bat ${target}` },
+          {
+            hookEventName: "PostToolUse",
+            error: "",
+            result: "Command exited with code 127.\nzsh: command not found: bat",
+          },
+        );
+        assert.deepStrictEqual(reads(), []);
+        assert.equal((yield* push()).status, 200);
+        // No `error` key at all: protojson omits the empty string.
+        yield* hook(
+          "read_file",
+          { Path: target },
+          {
+            hookEventName: "PostToolUse",
+            result: "Showing lines 1-2 of 2\n# Rule\nAsk before pushing.\n",
+          },
+        );
+        assert.deepStrictEqual(reads(), [{ kind: "read_tool" }]);
+        assert.equal((yield* push()).status, 204);
+        assert.deepStrictEqual(
+          h.db
+            .prepare("SELECT outcome, reason FROM candidates WHERE entry = 'push-rule' ORDER BY id")
+            .all()
+            .map((r) => [r.outcome, r.reason]),
+          [
+            ["injected", "pointer"],
+            ["injected", "pointer"],
+            ["lifted", "read"],
+            ["passed", "read"],
+          ],
+        );
+      }).pipe(Effect.scoped),
+    ),
+  );
 });
 
 describe("ContextMD bounded sweep and recovery", () => {

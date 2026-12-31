@@ -37,12 +37,12 @@ const EVENT_OUT: Partial<Record<MomentKind, string>> = {
   before_done: "Stop",
 };
 
-/**
- * A non-zero exit printed in the output (`cmd; echo "exit=$?"`, Antigravity's
- * "Command exited with code 1."), where the harness may still report success.
- */
+/** A non-zero exit the command printed itself (`cmd; echo "exit=$?"`), so the call succeeded. */
 const EXIT_PRINTED =
-  /\bexit(?:[ _-]?(?:code|status))?\s*[=:]\s*([1-9][0-9]{0,2})\b|\bexit[ _-]?(?:code|status)\s+([1-9][0-9]{0,2})\b|\bexited with (?:code|status)\s+([1-9][0-9]{0,2})\b/iu;
+  /\bexit(?:[ _-]?(?:code|status))?\s*[=:]\s*([1-9][0-9]{0,2})\b|\bexit[ _-]?(?:code|status)\s+([1-9][0-9]{0,2})\b/iu;
+
+/** The status line Antigravity puts first in a shell call's `result`; the command prints after it. */
+const SHELL_STATUS = /^Command exited with code (-?\d+)\./u;
 
 export class BadEvent extends Schema.TaggedError<BadEvent>()("ContextmdBadEvent", {
   reason: Schema.String,
@@ -434,11 +434,18 @@ export const identify = Effect.fn("contextmd.identify")(function* (
     } else if (harness.failureBy === "event") {
       failed = false;
     } else if (harness.failureBy === "error_field") {
+      // Protojson omits an empty `error`. A failed shell call leaves it empty and says so in its
+      // status line; a later "exited with code" is the command's own output.
       const error = at(raw, f.error);
-      if (typeof error === "string") {
-        failed = error.trim() !== "";
-        if (failed) kind = "tool_failure";
-      }
+      const result = at(raw, f.output);
+      const status =
+        harness.shellTools.includes(text(at(raw, f.tool)) ?? "") && typeof result === "string"
+          ? SHELL_STATUS.exec(result)
+          : null;
+      failed =
+        (typeof error === "string" && error.trim() !== "") ||
+        (status !== null && Number(status[1]) !== 0);
+      if (failed) kind = "tool_failure";
     } else if (harness.failureBy === "none") {
       // Codex may carry an explicit exit status inside tool_response; honor it when present (#87).
       const code = at(raw, [
@@ -493,7 +500,7 @@ export const select = Effect.fn("contextmd.select")(function* (
   const momentReads =
     kind === "tool_result" || kind === "tool_failure"
       ? // The whole event goes in: harnesses keep output and truncation marks in different fields.
-        yield* reads(tool ?? "", toolInput, cwd, harness.shellTools, raw)
+        yield* reads(tool ?? "", toolInput, cwd, harness.shellTools, raw, harness.name)
       : [];
 
   if (kind === "session_start") {
