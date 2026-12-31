@@ -274,8 +274,9 @@ export const HARNESSES: Readonly<Record<string, Harness>> = {
       context: { injectSteps: [{ systemMessage: { systemMessage: "{{text}}" } }] },
       deny: { decision: "deny", reason: "{{text}}" },
     },
-    // Unproven until a live hook's `toolCall.id` is matched to its projected item.
-    denyEvidence: "none",
+    // Live (2026-12-31): 503 of 503 hooks' `toolCall.id` matched the projected item's
+    // `nativeItemRef.nativeId`, whose `output` carried the deny reason whole.
+    denyEvidence: "projection",
     shownEvidence: "none",
   },
 };

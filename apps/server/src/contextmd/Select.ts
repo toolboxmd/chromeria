@@ -43,6 +43,8 @@ const EXIT_PRINTED =
 
 /** The status line Antigravity puts first in a shell call's `result`; the command prints after it. */
 const SHELL_STATUS = /^Command exited with code (-?\d+)\./u;
+/** agy keeps the tail of a long output, so its status line is gone. */
+const HEAD_CUT = /\[Earlier output truncated\]/u;
 
 export class BadEvent extends Schema.TaggedError<BadEvent>()("ContextmdBadEvent", {
   reason: Schema.String,
@@ -379,14 +381,26 @@ const denyCandidate = (e: Store.Entry, harness: Harness) => {
 /**
  * A pointer rule with its target's full text, so the deny itself is the full read. Null
  * keeps the read instruction: no proven room above `limitBytes`, or no whole readable text that fits.
+ * A project checkout's Library is repository content, so it may inline only files inside that checkout.
  */
 const denyInline = Effect.fn("contextmd.denyInline")(function* (e: Store.Entry, harness: Harness) {
   const limit = harness.denyLimitBytes ?? 0;
   if (!e.mustKnowBefore || e.long || e.target === null || limit <= harness.limitBytes) return null;
   const fs = yield* FileSystem.FileSystem;
-  const stat = yield* fs.stat(e.target).pipe(Effect.option);
+  let file = e.target;
+  if (e.inlineRoot !== null) {
+    const path = yield* Path.Path;
+    const real = yield* Effect.all([fs.realPath(e.inlineRoot), fs.realPath(e.target)]).pipe(
+      Effect.option,
+    );
+    if (Option.isNone(real)) return null;
+    const [root, target] = real.value;
+    if (!target.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) return null;
+    file = target;
+  }
+  const stat = yield* fs.stat(file).pipe(Effect.option);
   if (Option.isNone(stat) || stat.value.type !== "File" || stat.value.size > limit) return null;
-  const content = yield* fs.readFileString(e.target).pipe(Effect.option);
+  const content = yield* fs.readFileString(file).pipe(Effect.option);
   if (Option.isNone(content) || content.value.trim() === "") return null;
   // Leading indentation is Markdown; only the end is trimmed, as a harness may drop it too.
   return `${e.text}\nThis is ${e.target} in full; do not read it again:\n\n${content.value.trimEnd()}`;
@@ -456,6 +470,8 @@ export const identify = Effect.fn("contextmd.identify")(function* (
   const notes: Note[] = [];
   let kind = declared;
   let failed: boolean | null = kind === "tool_failure" ? true : null;
+  // A shell call whose result no longer says how it exited; only the projected exit code can.
+  let exitUnknown = false;
   if (kind === "tool_result") {
     if (harness.failureBy === "exit_code") {
       const code = at(raw, f.exitCode);
@@ -476,6 +492,12 @@ export const identify = Effect.fn("contextmd.identify")(function* (
         (typeof error === "string" && error.trim() !== "") ||
         (status !== null && Number(status[1]) !== 0);
       if (failed) kind = "tool_failure";
+      exitUnknown =
+        !failed &&
+        status === null &&
+        typeof result === "string" &&
+        harness.shellTools.includes(text(at(raw, f.tool)) ?? "") &&
+        HEAD_CUT.test(result);
     } else if (harness.failureBy === "none") {
       // Codex may carry an explicit exit status inside tool_response; honor it when present (#87).
       const code = at(raw, [
@@ -502,6 +524,7 @@ export const identify = Effect.fn("contextmd.identify")(function* (
     declared,
     kind,
     failed,
+    exitUnknown,
     session,
     toolUseId: text(at(raw, f.toolUseId)),
     source: text(at(raw, f.source)),

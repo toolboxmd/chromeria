@@ -2,7 +2,7 @@ import { isKeepWarmPingMessage } from "@t3tools/contracts/threadIdleMode";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Random from "effect/Random";
 import * as Exit from "effect/Exit";
-import { checkReads, readOwner, type HookSnapshot } from "./HookCapture.ts";
+import { callOwner, checkReads, readOwner, type HookSnapshot } from "./HookCapture.ts";
 import { toolId, tools } from "./KnowledgeQuery.ts";
 
 import { resolvePolicy } from "./Policy.ts";
@@ -93,6 +93,13 @@ const USER_MESSAGE_EXTRA_MS = 700;
 const STARTUP_TTL_SECONDS = 10;
 const STARTUP_LIMIT = 32;
 const STARTUP_BYTES = 4 * MAX_BODY_BYTES;
+/**
+ * agy projects a command's exit code just after its PostToolUse. A result whose output lost its
+ * status line waits this long for it, bounded like retained startups.
+ */
+const LATE_EXIT_SECONDS = 60;
+const LATE_LIMIT = 32;
+const LATE_BYTES = 4 * MAX_BODY_BYTES;
 /** Cue's window reads the last user messages, the replies between them and the work since the last one. */
 const TRANSCRIPT_USERS = 6;
 const TRANSCRIPT_REPLIES = 100;
@@ -128,6 +135,7 @@ type MomentPhase =
   | "satrapy_discovery"
   | "library_load"
   | "selection"
+  | "late_results"
   | "pointer_configured"
   | "pointer_prepare"
   | "deny_checks"
@@ -211,6 +219,18 @@ interface NativeForkRequest {
   readonly source: OrchestrationV2ProviderThread;
   readonly target: OrchestrationV2ProviderThread;
   readonly boundaryAt: DateTime.Utc;
+}
+
+/** An agy shell result held until its exit code is projected, then served as any other moment. */
+interface LateResult {
+  readonly session: string;
+  readonly join: Extract<RunJoin, { type: "run" }>;
+  readonly turn: string | null;
+  readonly call: string;
+  readonly request: MomentRequest;
+  readonly bytes: number;
+  readonly receivedAt: number;
+  replay?: Fiber.Fiber<MomentResponse>;
 }
 
 interface PendingStartup {
@@ -419,7 +439,10 @@ const make = Effect.gen(function* () {
   const configCache: Select.ConfigCache = new Map();
   const libraryDirCache = new Map<
     string,
-    { readonly value: string | null; readonly expiresAtMs: number }
+    {
+      readonly value: Effect.Success<ReturnType<typeof Store.projectLibrary>>;
+      readonly expiresAtMs: number;
+    }
   >();
   const headCommitCache = new Map<
     string,
@@ -474,7 +497,7 @@ const make = Effect.gen(function* () {
     const nowMs = clock.currentTimeMillisUnsafe();
     const hit = libraryDirCache.get(directory);
     if (hit !== undefined && nowMs < hit.expiresAtMs) return hit.value;
-    const value = yield* Store.libraryDir(directory);
+    const value = yield* Store.projectLibrary(directory);
     if (libraryDirCache.size >= 512) {
       const oldest = libraryDirCache.keys().next().value;
       if (oldest !== undefined) libraryDirCache.delete(oldest);
@@ -498,7 +521,10 @@ const make = Effect.gen(function* () {
     if (storeCacheTtlMs <= 0) return yield* Store.load(sources, new Map());
     const nowMs = clock.currentTimeMillisUnsafe();
     const key = sources
-      .map((s) => `${s.exactOnly ? "2" : s.registered ? "1" : "0"}:${s.directory}`)
+      .map(
+        (s) =>
+          `${s.exactOnly ? "2" : s.registered ? "1" : "0"}:${s.directory}\u0001${s.root ?? ""}`,
+      )
       .join("\0");
     const hit = storeCache.get(key);
     const fresh = hit && nowMs < hit.expiresAtMs;
@@ -533,6 +559,7 @@ const make = Effect.gen(function* () {
     return library;
   });
   const startups = new Map<string, PendingStartup>();
+  const lateResults = new Map<string, LateResult>();
   const recovering = new Map<
     string,
     { readonly runId: string; readonly ready: Deferred.Deferred<void> }
@@ -1006,6 +1033,7 @@ const make = Effect.gen(function* () {
             : Effect.void,
         ),
         Effect.andThen(pruneStore()),
+        Effect.andThen(Effect.suspend(() => settleLate())),
         Effect.repeat(Schedule.spaced("30 seconds")),
       );
     }),
@@ -1099,6 +1127,48 @@ const make = Effect.gen(function* () {
     Effect.orElseSucceed((): RunJoin => ({ type: "unjoined" })),
   );
 
+  /**
+   * The run a call's result belongs to: the one its PreToolUse came in at, while that run is still
+   * this session's. A call can outlive its run (a background command) and report during a newer one;
+   * `historical` then says the session runs another.
+   */
+  const callOrigin = Effect.fnUntraced(
+    function* (harness: string, session: string, call: string) {
+      let runs: ReadonlyArray<{ readonly runId: string; readonly threadId: string }> =
+        state.callRuns(harness, session, call);
+      // A PreToolUse cut before it joined (a slow Library load) names no run. The call's own
+      // projected item does, when it alone matches in this session's threads.
+      if (runs.length === 0) {
+        const [item] = yield* sql<{
+          readonly runs: number;
+          readonly runId: string | null;
+          readonly threadId: string | null;
+        }>`
+          SELECT count(DISTINCT run_id || char(0) || thread_id) AS runs,
+            min(run_id) AS runId, min(thread_id) AS threadId
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id IN (SELECT thread_id FROM orchestration_v2_projection_run_attempts
+              WHERE json_valid(payload_json) AND json_extract(payload_json, '$.nativeThreadId') = ${session})
+            AND ${sql.literal(tools)} AND json_valid(payload_json)
+            AND ${sql.literal(toolId)} = ${call} AND +run_id IS NOT NULL`;
+        if (item?.runs !== 1 || item.runId === null || item.threadId === null) return null;
+        runs = [{ runId: item.runId, threadId: item.threadId }];
+      }
+      if (runs.length !== 1) return null;
+      const { runId, threadId } = runs[0]!;
+      const [row] = yield* sql<{ readonly running: number | null }>`
+        SELECT max(status = 'running') AS running FROM orchestration_v2_projection_run_attempts
+        WHERE json_valid(payload_json) AND json_extract(payload_json, '$.nativeThreadId') = ${session}
+          AND run_id = ${runId} AND thread_id = ${threadId}`;
+      if (row?.running == null) return null;
+      return {
+        join: { type: "run", runId, threadId } as Extract<RunJoin, { type: "run" }>,
+        historical: row.running !== 1,
+      };
+    },
+    Effect.orElseSucceed(() => null),
+  );
+
   let startupWake = yield* Deferred.make<void>();
   const wakeStartupPruner = Effect.suspend(() => {
     const current = startupWake;
@@ -1145,23 +1215,28 @@ const make = Effect.gen(function* () {
 
   // Codex can send only the output. Use a unique projection already visible at the
   // hook, never wait for the command to be projected or borrow another attempt's exit.
-  const projectedFailure = (
+  // `pending`: no item, or one still running; `unknown`: finished without an exit code, or not unique.
+  const projectedExit = (
     join: Extract<RunJoin, { type: "run" }>,
     turn: string | null,
     call: string,
   ) =>
-    sql<{ readonly code: number | null }>`
-      SELECT json_extract(payload_json, '$.exitCode') AS code
+    sql<{ readonly code: number | null; readonly status: string }>`
+      SELECT json_extract(payload_json, '$.exitCode') AS code, status
       FROM orchestration_v2_projection_turn_items
       WHERE thread_id = ${join.threadId} AND run_id = ${join.runId}
         AND ${sql.literal(tools)} AND json_valid(payload_json)
         AND ${sql.literal(toolId)} = ${call} AND type = 'command_execution'
         AND (${turn} IS NULL OR provider_turn_id = ${turn})
       LIMIT 2`.pipe(
-      Effect.map(
-        (rows) => rows.length === 1 && typeof rows[0]!.code === "number" && rows[0]!.code !== 0,
-      ),
-      Effect.orElseSucceed(() => false),
+      Effect.map((rows): "failed" | "passed" | "pending" | "unknown" => {
+        const row = rows.length > 1 ? null : rows[0];
+        if (row === null) return "unknown";
+        if (row === undefined) return "pending";
+        if (typeof row.code === "number") return row.code === 0 ? "passed" : "failed";
+        return TERMINAL.has(row.status) ? "unknown" : "pending";
+      }),
+      Effect.orElseSucceed(() => "unknown" as const),
     );
 
   const threadDirectory = (threadId: string) =>
@@ -1444,7 +1519,8 @@ const make = Effect.gen(function* () {
           readonly type: "retained_startup";
           readonly runId: string;
           readonly receivedAt: number;
-        },
+        }
+      | { readonly type: "late_result"; readonly receivedAt: number },
   ) => Effect.Effect<MomentResponse> = Effect.fn("ContextmdServing.serveMoment")(
     function* (
       handoff: Handoff,
@@ -1455,7 +1531,8 @@ const make = Effect.gen(function* () {
             readonly type: "retained_startup";
             readonly runId: string;
             readonly receivedAt: number;
-          } = { type: "hook" },
+          }
+        | { readonly type: "late_result"; readonly receivedAt: number } = { type: "hook" },
     ) {
       let startup: PendingStartup | undefined;
       let waitedForRecovery = false;
@@ -1505,6 +1582,10 @@ const make = Effect.gen(function* () {
       let capture: HookSnapshot | null = null;
       let project: string | null = null;
       let owner: Effect.Success<ReturnType<typeof readOwner>> = null;
+      // The run came from the call's own PreToolUse, not the session's running attempt.
+      let originated = false;
+      // That run has ended while the session runs another.
+      let historical = false;
       const prepared = yield* Effect.gen(function* () {
         if (!(yield* during("authorization", request.authorized))) {
           yield* unserved("unauthorized");
@@ -1551,6 +1632,9 @@ const make = Effect.gen(function* () {
         if (Option.isSome(eventIdentity)) {
           const { kind, session, toolUseId, source } = eventIdentity.value;
           known = { kind, session, toolUseId, ...(kind === "session_start" ? { source } : {}) };
+          // A held agy result is served first, so its carry reaches this session's next model call.
+          if (mode.type === "hook" && lateResults.size > 0)
+            yield* during("late_results", settleLate(session));
         }
         const selected = yield* during(
           "config",
@@ -1564,6 +1648,17 @@ const make = Effect.gen(function* () {
               const join = yield* during(
                 "run_join",
                 Effect.gen(function* () {
+                  if (
+                    (identity.kind === "tool_result" || identity.kind === "tool_failure") &&
+                    identity.toolUseId !== null
+                  ) {
+                    const origin = yield* callOrigin(harness, identity.session, identity.toolUseId);
+                    if (origin !== null) {
+                      originated = true;
+                      historical = origin.historical;
+                      return origin.join;
+                    }
+                  }
                   let join = yield* resolveRun(identity.session, identity.kind);
                   if (
                     mode.type !== "hook" ||
@@ -1631,17 +1726,58 @@ const make = Effect.gen(function* () {
                   reason: undefined,
                 };
               }
-              if (identity.kind === "tool_result" || identity.kind === "tool_failure")
+              if (identity.kind === "tool_result" || identity.kind === "tool_failure") {
                 owner = yield* readOwner(sql, identity.session, join.runId, join.threadId);
-              if (
-                harness === "codex" &&
-                identity.kind === "tool_result" &&
-                identity.failed === null &&
-                identity.toolUseId !== null &&
-                (yield* projectedFailure(join, owner?.providerTurnId ?? null, identity.toolUseId))
-              ) {
+                // The active attempt can be a newer run's; the call's own projected command then owns it.
+                if (owner === null && originated && identity.toolUseId !== null)
+                  owner = yield* callOwner(
+                    sql,
+                    identity.session,
+                    join.runId,
+                    join.threadId,
+                    identity.toolUseId,
+                  );
+              }
+              // Codex may report no failure at all. Antigravity's head-truncated output drops
+              // its "Command exited with code N." status line while `error` stays empty; a printed
+              // exit may already have made it a failure whose reads still count.
+              const unreported =
+                harness === "codex"
+                  ? identity.kind === "tool_result" && identity.failed === null
+                  : harness === "antigravity" &&
+                    (identity.kind === "tool_result" || identity.kind === "tool_failure") &&
+                    identity.failed !== true;
+              const exit =
+                unreported && identity.toolUseId !== null
+                  ? yield* projectedExit(join, owner?.providerTurnId ?? null, identity.toolUseId)
+                  : null;
+              if (exit === "failed") {
                 identity = { ...identity, kind: "tool_failure", failed: true };
                 known = { ...known, kind: identity.kind };
+              } else if (
+                exit === "pending" &&
+                identity.exitUnknown &&
+                mode.type === "hook" &&
+                lateResults.size < LATE_LIMIT &&
+                [...lateResults.values()].reduce((sum, l) => sum + l.bytes, 0) +
+                  Buffer.byteLength(body, "utf8") <=
+                  LATE_BYTES
+              ) {
+                // agy shows a PostToolUse nothing, so it loses no reply while it waits.
+                lateResults.set(delivery, {
+                  session: identity.session,
+                  join,
+                  turn: owner?.providerTurnId ?? null,
+                  call: identity.toolUseId!,
+                  request: {
+                    ...request,
+                    authorized: Effect.succeed(true),
+                    body: Effect.succeed(body),
+                  },
+                  bytes: Buffer.byteLength(body, "utf8"),
+                  receivedAt,
+                });
+                return { type: "late" as const };
               }
               const capturePosition = (
                 stage: Stage1,
@@ -1654,7 +1790,9 @@ const make = Effect.gen(function* () {
                   epoch: state.currentEpoch(harness, identity.session),
                   ...(kind === "user_message"
                     ? { kind }
-                    : { kind, toolUseId: identity.toolUseId! }),
+                    : kind === "tool_failure" && historical
+                      ? { kind, toolUseId: identity.toolUseId!, run: join.runId }
+                      : { kind, toolUseId: identity.toolUseId! }),
                 });
                 if ("query_status" in position) stage.obs.count(position.query_status);
                 else if (position.thread === join.threadId && position.active.run === join.runId) {
@@ -1695,12 +1833,15 @@ const make = Effect.gen(function* () {
                 };
               }
               const directory = yield* during("project_directory", threadDirectory(join.threadId));
-              project =
+              const checkout =
                 directory === null
                   ? null
                   : yield* during("satrapy_discovery", cachedLibraryDir(directory));
+              project = checkout?.library ?? null;
               const sources = [
-                ...(project === null ? [] : [{ directory: project, registered: false }]),
+                ...(checkout === null
+                  ? []
+                  : [{ directory: checkout.library, registered: false, root: checkout.root }]),
                 ...config.exactKeys.map((directory) => ({
                   directory,
                   registered: true,
@@ -1752,6 +1893,7 @@ const make = Effect.gen(function* () {
               }),
           }),
         );
+        if (selected.type === "late") return { reply: { status: 204 } as const };
         if (selected.type !== "selected") {
           yield* unserved(selected.status, {
             ...known,
@@ -1926,10 +2068,11 @@ const make = Effect.gen(function* () {
         join,
         readChecks,
         readOwner: owner,
+        ...(historical ? { historical } : {}),
         cue,
         now,
         startedAt: receivedAt,
-        deliveryMode: mode.type,
+        deliveryMode: mode.type === "late_result" ? "hook" : mode.type,
       });
       startups.delete(delivery);
       if (reply.momentId !== undefined) {
@@ -1968,6 +2111,34 @@ const make = Effect.gen(function* () {
         ),
       );
     });
+
+  /**
+   * Serve the held agy results of `session` (every session, from the sweep) once their exit is
+   * projected or `LATE_EXIT_SECONDS` have passed. A replay runs in the service scope, so a hook cut
+   * by its budget while waiting for it does not cut the replay. Its reply was sent long ago, so the
+   * replay itself starts the deferred Stage 1 work, once, before it settles.
+   */
+  const settleLate = Effect.fnUntraced(function* (session?: string) {
+    const now = yield* nowSeconds;
+    for (const [delivery, late] of lateResults) {
+      if (session !== undefined && late.session !== session) continue;
+      if (
+        late.replay === undefined &&
+        now - late.receivedAt < LATE_EXIT_SECONDS &&
+        (yield* projectedExit(late.join, late.turn, late.call)) === "pending"
+      )
+        continue;
+      late.replay ??= yield* serveMoment(late.request, {
+        type: "late_result",
+        receivedAt: late.receivedAt,
+      }).pipe(
+        Effect.tap((reply) => Effect.sync(() => reply.afterReply?.run())),
+        Effect.ensuring(Effect.sync(() => lateResults.delete(delivery))),
+        Effect.forkIn(serviceScope),
+      );
+      yield* Fiber.await(late.replay);
+    }
+  });
 
   const recoverStartups: ContextmdServing["Service"]["nativeSessionRegistered"] = Effect.fn(
     "ContextmdServing.recoverStartups",

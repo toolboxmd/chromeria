@@ -150,9 +150,9 @@ const readerName = (word: string | undefined) =>
   (word ?? "").slice((word ?? "").lastIndexOf("/") + 1);
 
 /**
- * Split a simple command into `&&` / `;` steps without breaking inside quotes.
- * Returns null if any quote is unclosed or an unsafe operator (`||`, `|`, `&`, redirection,
- * subshell, newline) appears outside quotes.
+ * Split a simple command into `&&` steps without breaking inside quotes. Returns null if any
+ * quote is unclosed or a `;` appears outside quotes: a step after `;` runs even when the one
+ * before it failed, and the call still exits 0. Other unsafe operators fail each step's words.
  */
 const splitSafeSteps = (command: string): ReadonlyArray<string> | null => {
   const steps: string[] = [];
@@ -168,11 +168,7 @@ const splitSafeSteps = (command: string): ReadonlyArray<string> | null => {
       quote = ch;
       continue;
     }
-    if (ch === ";") {
-      steps.push(command.slice(start, i));
-      start = i + 1;
-      continue;
-    }
+    if (ch === ";") return null;
     if (ch === "&" && command[i + 1] === "&") {
       steps.push(command.slice(start, i));
       i += 1;
@@ -184,15 +180,21 @@ const splitSafeSteps = (command: string): ReadonlyArray<string> | null => {
   return steps;
 };
 
+interface StepWord {
+  readonly text: string;
+  /** The shell expands `~` only in an unquoted word. */
+  readonly quoted: boolean;
+}
+
 /**
  * Parse one simple step into literal words. Each word must be either entirely unquoted
  * (free of shell metacharacters and globs) or a single whole `'...'` or `"..."` literal
  * (free of expansion characters). Mixed adjacent quotes like `"a.md"-n` are rejected.
  */
-const safeStepWords = (step: string): ReadonlyArray<string> | null => {
+const safeStepWords = (step: string): ReadonlyArray<StepWord> | null => {
   const trimmed = step.replace(/\s+2>\/dev\/null\s*$/u, "").trim();
   if (trimmed === "") return null;
-  const out: string[] = [];
+  const out: StepWord[] = [];
   let i = 0;
   while (i < trimmed.length) {
     while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "\t")) i += 1;
@@ -208,14 +210,14 @@ const safeStepWords = (step: string): ReadonlyArray<string> | null => {
       if (ch === "'" ? SINGLE_QUOTED_UNSAFE.test(body) : DOUBLE_QUOTED_UNSAFE.test(body)) {
         return null;
       }
-      out.push(body);
+      out.push({ text: body, quoted: true });
       i = end + 1;
     } else {
       let end = i;
       while (end < trimmed.length && trimmed[end] !== " " && trimmed[end] !== "\t") end += 1;
       const token = trimmed.slice(i, end);
       if (UNQUOTED_SHELL_SYNTAX.test(token)) return null;
-      out.push(token);
+      out.push({ text: token, quoted: false });
       i = end;
     }
   }
@@ -223,7 +225,7 @@ const safeStepWords = (step: string): ReadonlyArray<string> | null => {
 };
 
 /**
- * The files of a command whose every `&&`/`;` step is either `cd <dir>` or a plain whole-file
+ * The files of a command whose every `&&` step is either `cd <dir>` or a plain whole-file
  * `<reader> [options] <files>` (including cleanly quoted literal paths, #87).
  */
 const fullRead = Effect.fn("contextmd.fullRead")(function* (command: string, cwd: string) {
@@ -233,21 +235,26 @@ const fullRead = Effect.fn("contextmd.fullRead")(function* (command: string, cwd
   if (steps === null || steps.length === 0) return null;
   let base = cwd;
   const allFiles: string[] = [];
+  // Absolute, so `existing` cannot expand a quoted `~` again.
+  const resolve = (w: StepWord) =>
+    path.resolve(base, w.quoted ? w.text : expandHomePath(w.text, home));
   for (const step of steps) {
-    const ws = safeStepWords(step);
-    if (ws === null) return null;
+    const parsed = safeStepWords(step);
+    if (parsed === null) return null;
+    const ws = parsed.map((w) => w.text);
     if (ws[0] === "cd") {
       if (ws.length !== 2 || UNSAFE_PATH.test(ws[1]!)) return null;
-      base = path.resolve(base, expandHomePath(ws[1]!, home));
+      base = resolve(parsed[1]!);
       continue;
     }
     const allowed = WHOLE_OPTIONS[readerName(ws[0])];
     if (allowed === undefined || ws.length < 2) return null;
-    const args = ws.slice(1);
-    if (args.some((a) => (a.startsWith("-") || a.startsWith("+")) && !allowed.has(a))) return null;
-    const operands = args.filter((a) => !a.startsWith("-"));
-    if (operands.length === 0 || operands.some((a) => UNSAFE_PATH.test(a))) return null;
-    const files = yield* existing(operands, base);
+    const args = parsed.slice(1);
+    if (args.some(({ text: a }) => (a.startsWith("-") || a.startsWith("+")) && !allowed.has(a)))
+      return null;
+    const operands = args.filter(({ text: a }) => !a.startsWith("-"));
+    if (operands.length === 0 || operands.some(({ text: a }) => UNSAFE_PATH.test(a))) return null;
+    const files = yield* existing(operands.map(resolve), base);
     // Every operand must be a file that exists: anything else is not a plain read.
     if (files.length !== operands.length) return null;
     for (const f of files) if (!allFiles.includes(f)) allFiles.push(f);

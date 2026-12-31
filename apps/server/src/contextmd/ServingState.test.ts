@@ -1442,6 +1442,20 @@ describe("ServingState epochs and carries", () => {
     },
   );
 
+  it("keeps Grok 1.0.122 prompt carries for PreToolUse past a tool result with its own context", () => {
+    const h = makeHarness();
+    const profile = { ...GROK, delivering: HARNESSES.grok!.delivering };
+    const [a, b] = ["a".repeat(1200), "b".repeat(1200)];
+    h.fire({ kind: "user_message", profile, candidates: [entry("a", a), entry("b", b)] });
+    const result = h.fire({ kind: "tool_result", profile, candidates: [entry("c", "own")] });
+    assert.strictEqual(h.text(result), "context-head\n\nown");
+    const first = h.text(h.fire({ kind: "pre_tool", profile }))!;
+    assert.include(first, a);
+    assert.notInclude(first, b);
+    assert.include(h.text(h.fire({ kind: "pre_tool", profile }))!, b);
+    assert.deepStrictEqual(h.outcomes("a"), ["carried", "injected"]);
+  });
+
   it("carries a Grok prompt to the next PreToolUse in the same run, then expires it with the run", () => {
     const h = makeHarness();
     assert.strictEqual(

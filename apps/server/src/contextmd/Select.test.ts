@@ -8,6 +8,7 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { extract, firstMatch, globRegex, hasCommand, normalizeError, words } from "./Matcher.ts";
 import { reads } from "./Reads.ts";
@@ -782,11 +783,7 @@ describe("reads", () => {
       ]) {
         assert.deepStrictEqual(yield* kind("Bash", { command }), ["shell_full"], command);
       }
-      for (const command of [
-        `cat ${f} && cat ${b}`,
-        `cat '${f}'; cat "${b}"`,
-        `cd ${d} && cat a.md && cat b.md`,
-      ]) {
+      for (const command of [`cat ${f} && cat '${b}'`, `cd ${d} && cat a.md && cat b.md`]) {
         assert.deepStrictEqual(
           yield* kind("Bash", { command }),
           ["shell_full", "shell_full"],
@@ -797,6 +794,39 @@ describe("reads", () => {
       assert.deepStrictEqual(yield* kind("Bash", { command: `grep -n x ${f}; cat ${f}` }), [
         "shell_partial",
       ]);
+      // `;` runs on after a failed step and the call still exits 0, so a chain proves nothing.
+      for (const command of [
+        `cat missing.md 2>/dev/null; cat ${f}`,
+        `cat ${f}; cat ${b}`,
+        `cat '${f}'; cat "${b}"`,
+      ]) {
+        assert.notInclude(yield* kind("Bash", { command }), "shell_full", command);
+      }
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("expand a home path only where the shell does, outside quotes", () =>
+    Effect.gen(function* () {
+      const home = tmp();
+      const dir = NodePath.join(home, "dir");
+      NodeFS.mkdirSync(dir);
+      const f = NodePath.join(dir, "a.md");
+      NodeFS.writeFileSync(f, "x\n");
+      const kind = (command: string) =>
+        reads("Bash", { command }, tmp(), ["Bash"]).pipe(
+          Effect.map((rs) => rs.map((x) => x.kind)),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+        );
+      for (const command of ["cat ~/dir/a.md", "cd ~/dir && cat a.md", "cd ~ && cat dir/a.md"])
+        assert.deepStrictEqual(yield* kind(command), ["shell_full"], command);
+      // `cat '~/dir/a.md'` names a file in a directory called `~`, not the home file.
+      for (const command of [
+        "cat '~/dir/a.md'",
+        'cat "~/dir/a.md"',
+        "cd '~/dir' && cat a.md",
+        'cd "~" && cat dir/a.md',
+      ])
+        assert.notInclude(yield* kind(command), "shell_full", command);
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 
@@ -943,6 +973,87 @@ describe("keys from files a shell command names (#234)", () => {
         "command:chromeria-v2.sqlite",
       );
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+});
+
+describe("deny inlining by Library trust", () => {
+  it.effect(
+    "a project Library inlines only targets inside its checkout; configured sources stay trusted",
+    () =>
+      Effect.gen(function* () {
+        const d = tmp();
+        const home = NodePath.join(d, "home");
+        const repo = NodePath.join(d, "repo");
+        const lib = NodePath.join(repo, "library");
+        const keys = NodePath.join(d, "keys");
+        for (const dir of [
+          home,
+          lib,
+          keys,
+          NodePath.join(repo, "docs"),
+          NodePath.join(d, "repo-other"),
+        ])
+          NodeFS.mkdirSync(dir, { recursive: true });
+        const write = (file: string, text: string) => (NodeFS.writeFileSync(file, text), file);
+        const inside = write(NodePath.join(repo, "docs", "RULE.md"), "Inside the checkout.\n");
+        const secret = write(NodePath.join(home, "secret.md"), "PRIVATE KEY MATERIAL\n");
+        const outside = write(NodePath.join(d, "outside.md"), "Outside the checkout.\n");
+        const sibling = write(NodePath.join(d, "repo-other", "RULE.md"), "A sibling checkout.\n");
+        NodeFS.symlinkSync(outside, NodePath.join(repo, "docs", "link.md"));
+        const rule = (dir: string, id: string, target: string) =>
+          entry(dir, id, `Rule ${id}.`, {
+            command: "deploy",
+            "must-know-before": "true",
+            target: JSON.stringify(target),
+          });
+        rule(lib, "inside", "../docs/RULE.md");
+        rule(lib, "home", "~/secret.md");
+        rule(lib, "parent", "../../outside.md");
+        rule(lib, "symlink", "../docs/link.md");
+        rule(lib, "sibling", "../../repo-other/RULE.md");
+        rule(keys, "configured", "../outside.md");
+        const config: ServingConfig = {
+          exactKeys: [keys],
+          sessionStart: [],
+          cue: [],
+          cueUrl: null,
+        };
+        const library = yield* Store.load(
+          [
+            { directory: lib, registered: false, root: repo },
+            { directory: keys, registered: true, exactOnly: true },
+          ],
+          new Map(),
+        ).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+        assert.deepStrictEqual(library.errors, []);
+        const pre = yield* select(
+          "claude",
+          {
+            hook_event_name: "PreToolUse",
+            session_id: "S",
+            cwd: repo,
+            tool_name: "Bash",
+            tool_input: { command: "deploy" },
+            tool_use_id: "toolu_1",
+          },
+          config,
+          library,
+        );
+        const byId = new Map(pre.candidates.map((c) => [c.entry, c]));
+        assert.include(byId.get("inside")!.deny_inline!, `This is ${inside} in full`);
+        assert.include(byId.get("configured")!.deny_inline!, "Outside the checkout.");
+        for (const [id, target] of [
+          ["home", secret],
+          ["parent", outside],
+          ["symlink", outside],
+          ["sibling", sibling],
+        ] as const) {
+          const c = byId.get(id)!;
+          assert.isNull(c.deny_inline, id);
+          // The pointer stays: the agent reads the file itself, through its own permissions.
+          assert.isTrue(c.deny_text!.startsWith(`Read ${target} in full`), id);
+        }
+      }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });
 
@@ -1556,7 +1667,7 @@ describe("select, Antigravity (agy 1.5.32 hook payloads, 2026-12-31)", () => {
         carry_to: "before_model_call",
         limit_bytes: 2000,
         session_start_limit_bytes: 9500,
-        deny_evidence: "none",
+        deny_evidence: "projection",
       });
       assert.deepStrictEqual(start.profile.templates, {
         context: { injectSteps: [{ systemMessage: { systemMessage: "{{text}}" } }] },

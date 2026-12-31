@@ -66,8 +66,8 @@ export interface Served {
 }
 
 export const RULE: Readonly<Record<Source, string>> = {
-  claude_request_replay: "claude-2",
-  codex_rollout: "codex-2",
+  claude_request_replay: "claude-3",
+  codex_rollout: "codex-3",
 };
 export const unknown = (
   source: Source | null,
@@ -270,6 +270,9 @@ const NON_TEXT = new Set([
   "compaction",
   "fallback",
   "browser_state",
+  // Claude Code mid-conversation-tool-changes-2026-07-01: tool list updates in a system message.
+  "tool_addition",
+  "tool_removal",
 ]);
 /** Only input text and tool-result text count, never arbitrary strings in metadata or unknown blocks. */
 const inputTexts = (content: unknown): ReadonlyArray<string> | null => {
@@ -664,7 +667,11 @@ export const decodeCodexLine = (line: string): CodexLine => {
       const p = item.payload;
       const passthrough = p.internal_chat_message_metadata_passthrough;
       const delivered = item.metadata?.delivered_assistant_message;
-      if (delivered !== undefined) {
+      // Codex 0.180.0 `send_message_to_user_async` puts its free-text message on its own
+      // tool output, which is input like any other `function_call_output`.
+      const sendOutput =
+        p.type === "function_call_output" && item.metadata?.compaction_output !== true;
+      if (delivered !== undefined && !sendOutput) {
         // Codex serializes Code Mode send confirmations as assistant messages.
         // They are retained context, never output from sampling the model.
         if (
