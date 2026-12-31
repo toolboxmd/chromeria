@@ -10,7 +10,7 @@ import {
 import { expectStep } from "../testkit/story/Actors.ts";
 import * as Story from "../testkit/story/Story.ts";
 
-const { Onboarding } = Story;
+const { Connection, Onboarding } = Story;
 
 const sentRenewalCommitment = (ref: ReturnType<typeof Story.Host.define>, sent: boolean) =>
   expectStep(
@@ -69,6 +69,53 @@ describe("Fork: pairing with the paired-session renewal store", () => {
       Story.Client.pair(host),
       Onboarding.expectStorage(host, { credential: { tag: credential } }),
       sentRenewalCommitment(host, credential === "BearerConnectionCredential"),
+    );
+  });
+
+  it.effect("redeems key-bound pairDirectly codes with DPoP on a Chromeria host", () => {
+    const lanOrigin = "http://192.168.1.44:3773";
+    const host = Story.Host.define("env-renewal-pair-directly", {
+      label: "Chromeria Direct Host",
+      httpBaseUrl: "https://chromeria-direct.example.test",
+      aliasOrigins: [lanOrigin],
+      dpopEnabled: true,
+      capabilities: {
+        repositoryIdentity: true,
+        connectionProbe: true,
+        accessTokenRenewal: true,
+        sessionKeyPairing: true,
+        githubIssues: true,
+      },
+    });
+    return Story.make({
+      name: "pair-directly-chromeria-with-renewal-store",
+      initialCloudAccount: { accountId: "account-1" },
+      hosts: [host],
+      extraLayer: layerStagingRenewal,
+    })(
+      Story.Relay.linkHost(host, { httpBaseUrl: "https://chromeria-direct.example.test" }),
+      Story.Client.registerRelay(host),
+      Story.Client.awaitConnected(host, { minGeneration: 1 }),
+      Connection.pushDiscovery(host, {
+        directEndpoints: [{ httpBaseUrl: lanOrigin, kind: "lan" }],
+      }),
+      Story.settle(12),
+      Onboarding.pairDirectly(host),
+      Onboarding.expectRoutes(host, { pairedOverConnect: true }),
+      Onboarding.expectStorage(host, {
+        credential: {
+          connectionId: `bearer:${host.environmentId}:${lanOrigin}`,
+          tag: "DpopConnectionCredential",
+        },
+      }),
+      expectStep(`DPoP proof sent on /oauth/token to ${lanOrigin}`, (state) => {
+        const directTokenRequests = state
+          .host(host)
+          .httpRequests.filter((request) => request.url === `${lanOrigin}/oauth/token`);
+        expect(directTokenRequests.length).toBeGreaterThan(0);
+        expect(directTokenRequests.at(-1)?.headers.dpop).toBeDefined();
+      }),
+      sentRenewalCommitment(host, false),
     );
   });
 });

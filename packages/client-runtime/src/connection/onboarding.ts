@@ -150,7 +150,7 @@ function differentMachineError(label: string) {
 
 const preparePairingRegistration = Effect.fn(
   "clientRuntime.connection.onboarding.preparePairingRegistration",
-)(function* (input: PairingConnectionInput) {
+)(function* (input: PairingConnectionInput, options?: { readonly keyBound?: boolean }) {
   const target = yield* resolvePairingTarget(input);
   const presentation = yield* ClientCapabilities.ClientPresentation;
   const descriptor = yield* fetchRemoteEnvironmentDescriptor({
@@ -189,12 +189,13 @@ const preparePairingRegistration = Effect.fn(
     return yield* compatibilityError;
   }
   const renewal = yield* Effect.serviceOption(SessionRenewal.SessionRenewal);
-  // Fork: with the renewal store, a Chromeria host (fork-only `githubIssues`, which implies
-  // `renewSession`) keeps bearer renewal, since older Chromeria clients read only bearer
-  // credentials. Elsewhere a host that renews gets a key-bound session; the proof is made before
-  // the one-time code is sent, so a device that cannot sign keeps the code for bearer.
+  // Fork: with the renewal store, ordinary pairing to a Chromeria host (`githubIssues`) keeps
+  // bearer renewal for older Chromeria clients. Key-bound codes (`pairDirectly`) and non-Chromeria
+  // hosts that renew still use the DPoP signer; signing happens before the code is sent.
   const signer =
-    Option.isNone(renewal) || descriptor.capabilities.githubIssues !== true
+    options?.keyBound === true ||
+    Option.isNone(renewal) ||
+    descriptor.capabilities.githubIssues !== true
       ? yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner)
       : Option.none<ManagedRelay.ManagedRelayDpopSigner["Service"]>();
   const dpopProof =
@@ -228,16 +229,17 @@ const preparePairingRegistration = Effect.fn(
       }),
     });
   }
-  const slot = Option.isSome(renewal)
-    ? yield* renewal.value
-        .stage({
-          key: connectionId,
-          environmentId: descriptor.environmentId,
-          origin: target.httpBaseUrl,
-          kind: "bearer",
-        })
-        .pipe(Effect.asSome)
-    : Option.none();
+  const slot =
+    options?.keyBound !== true && Option.isSome(renewal)
+      ? yield* renewal.value
+          .stage({
+            key: connectionId,
+            environmentId: descriptor.environmentId,
+            origin: target.httpBaseUrl,
+            kind: "bearer",
+          })
+          .pipe(Effect.asSome)
+      : Option.none();
   const issuedAt = yield* Clock.currentTimeMillis;
   const access = yield* bootstrapRemoteBearerSession({
     httpBaseUrl: target.httpBaseUrl,
@@ -374,11 +376,14 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
       )
       .pipe(Effect.ignore);
     // The code is redeemed only after the address answers as this environment.
-    const paired = yield* preparePairingRegistration({
-      host: learned.httpBaseUrl,
-      pairingCode: issued.credential,
-      expectedEnvironmentId: input.environmentId,
-    }).pipe(Effect.tapError(() => revokeUnusedCode));
+    const paired = yield* preparePairingRegistration(
+      {
+        host: learned.httpBaseUrl,
+        pairingCode: issued.credential,
+        expectedEnvironmentId: input.environmentId,
+      },
+      { keyBound: true },
+    ).pipe(Effect.tapError(() => revokeUnusedCode));
     if (paired.credential._tag !== "DpopConnectionCredential") {
       return yield* directPairingError(msg("This device could not sign the pairing request."));
     }
