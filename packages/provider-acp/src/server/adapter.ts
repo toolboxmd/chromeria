@@ -850,7 +850,7 @@ export interface AcpAdapterFlavor {
     readonly keepsLatestTurnId?: boolean;
     /**
      * The agent can fork from a finished turn while the source runs a later one, without
-     * disturbing it. Such forks always name the turn: the session head may be unfinished.
+     * disturbing it. Such forks must name the turn: the session head may be unfinished.
      */
     readonly supportsBusySource?: (
       initializeResult: AcpSessionRuntime.AcpSessionRuntimeStartResult["initializeResult"],
@@ -1222,8 +1222,8 @@ const STEER_DELIVERY_BOUND = "2 seconds";
 /**
  * `session/fork` `_meta` for a fork from `providerTurnId`: none for the session head,
  * the flavor's meta for a turn the agent named, or `null` when the agent can't fork there.
- * With `canForkWhileSourceRunning` the head is named too, and an active source is never
- * forked unnamed, because its head may hold a half-finished turn.
+ * With `canForkWhileSourceRunning` the head is named too when it can be, because the source may
+ * start a turn before the fork arrives. Callers fork a source they know is running only at a named turn.
  */
 function forkFromTurnMetaFor(input: {
   readonly driver: ProviderDriverKind;
@@ -1233,11 +1233,7 @@ function forkFromTurnMetaFor(input: {
   readonly forkInput: ProviderAdapter.ProviderAdapterForkThreadInput;
 }): NonNullable<EffectAcpSchema.ForkSessionRequest["_meta"]> | undefined | null {
   const { forkInput } = input;
-  const sessionHead =
-    input.canForkWhileSourceRunning && forkInput.sourceProviderThread.status === "active"
-      ? null
-      : undefined;
-  if (forkInput.providerTurnId === undefined) return sessionHead;
+  if (forkInput.providerTurnId === undefined) return undefined;
   const turns = (forkInput.sourceProviderTurns ?? []).filter(
     (turn) => turn.providerThreadId === forkInput.sourceProviderThread.id,
   );
@@ -1254,7 +1250,7 @@ function forkFromTurnMetaFor(input: {
     ref.strength !== "strong" ||
     ref.nativeId === null
   ) {
-    return isHead ? sessionHead : null;
+    return isHead ? undefined : null;
   }
   return input.flavor.forkFromTurn.forkMeta(ref.nativeId);
 }

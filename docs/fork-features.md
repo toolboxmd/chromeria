@@ -5247,13 +5247,14 @@ sources and reasons.
   "id": "antigravity-busy-forks",
   "purpose": "Fork Antigravity threads from an earlier finished turn (port of upstream pingdotgg/t3code#55302), and on agy 1.6.7 or newer from the last finished turn while the source still runs. Drop the port when upstream merges it; keep the busy-source gate until upstream has one.",
   "issues": ["https://github.com/toolboxmd/chromeria/issues/1600"],
-  "prs": ["https://github.com/toolboxmd/chromeria/compare/main...feat/1600-antigravity-busy-forks"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1605"],
   "newFiles": [],
   "upstreamFiles": ["apps/server/src/provider/acp/AntigravityAcpSupport.ts"],
   "sharedFiles": [
     "apps/server/src/orchestration-v2/Adapters/AntigravityAdapter.test.ts",
     "apps/server/src/orchestration-v2/Adapters/AntigravityAdapter.ts",
     "apps/server/src/orchestration-v2/Orchestrator.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
     "apps/server/src/orchestration-v2/ThreadFork.execution.test.ts",
     "packages/provider-acp/src/server/adapter.ts"
   ],

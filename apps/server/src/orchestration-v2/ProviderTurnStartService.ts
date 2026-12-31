@@ -3194,7 +3194,7 @@ export const layer: Layer.Layer<
               (!sourceBusy ||
                 canForkBusySourceNatively(
                   session.providerSession.capabilities,
-                  sourceProviderTurn?.nativeTurnRef != null,
+                  sourceProviderTurn?.nativeTurnRef?.strength === "strong",
                 )));
           if (!nativeForkable && projection.thread.bare !== undefined) {
             yield* settleStartFailure({
