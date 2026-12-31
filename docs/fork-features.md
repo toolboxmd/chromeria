@@ -5289,12 +5289,16 @@ sources and reasons.
 ```json
 {
   "id": "consultations",
-  "purpose": "Let an agent consult another thread in a side chat: one command opens it with its first message and the asking chat's line, t3_thread_consult and its guidance drive it, and clients hide it and its results except while it waits for the user.",
+  "purpose": "Let an agent consult another thread in a side chat: one command opens it with its first message and the asking chat's line, t3_thread_consult and its guidance drive it, clients hide it and its results except while it waits for the user, and t3_thread_send with consultationThreadId sends the agreement to the consulted thread and marks the asking chat's line.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/1594",
-    "https://github.com/toolboxmd/chromeria/issues/1601"
+    "https://github.com/toolboxmd/chromeria/issues/1601",
+    "https://github.com/toolboxmd/chromeria/issues/1602"
   ],
-  "prs": ["https://github.com/toolboxmd/chromeria/compare/main...feat/1601-consult-side-chat"],
+  "prs": [
+    "https://github.com/toolboxmd/chromeria/compare/main...feat/1601-consult-side-chat",
+    "https://github.com/toolboxmd/chromeria/compare/main...feat/1602-consult-agreement"
+  ],
   "newFiles": [
     "apps/mobile/src/features/threads/ThreadConsultationRow.tsx",
     "apps/server/src/consultation/*",
@@ -5362,6 +5366,7 @@ sources and reasons.
     "packages/client-runtime/src/work-log/threadFeed.ts",
     "packages/contracts/package.json",
     "packages/contracts/src/composerContext.ts",
+    "packages/contracts/src/orchestratorMcp.ts",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestrationV2ShellWire.ts",
     "packages/provider-core/src/server/orchestrationInstructions.ts",
@@ -5376,6 +5381,9 @@ sources and reasons.
     "openerThreadId",
     "isConsultation",
     "1601",
+    "1602",
+    "consultationThreadId",
+    "agreementLine",
     "ConsultationRow"
   ]
 }
