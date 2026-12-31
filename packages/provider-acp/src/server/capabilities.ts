@@ -1,6 +1,13 @@
 import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
 
 export const AcpProviderCapabilities = {
+  purposeEvidence: {
+    version: 1,
+    nativeInputs: "unsupported",
+    childSegments: "unsupported",
+    backgroundInventory: "unsupported",
+    nativeUsageFinality: "unavailable",
+  },
   sessions: {
     supportsMultipleProviderThreadsPerSession: false,
     supportsModelSwitchInSession: false,
