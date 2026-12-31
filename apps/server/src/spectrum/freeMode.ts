@@ -116,7 +116,7 @@ export function whiteInstruction(state: SpectrumState, phase: SpectrumRound["pha
   const progress = freeProgress(state);
   const budget = `This discussion is at Color turn ${progress.turns} of ${state.limit}.`;
   if (phase === "summary")
-    return `${budget} The discussion has ended. Write White's closing summary of it.`;
+    return `${budget} The discussion has ended. Write White's closing summary of it. Preserve any unresolved minority dissent, attributed by Color label.`;
   const labels = state.participants.map((color) => color.label).join(", ");
   const reask =
     progress.next.type === "moderation" && progress.next.reask

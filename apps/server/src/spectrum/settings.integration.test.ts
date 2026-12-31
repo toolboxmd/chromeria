@@ -28,6 +28,8 @@ import { makeRun, NOW } from "./testFixtures.ts";
 import { ensureCheckSchema } from "../scheduledTaskChecks/store.ts";
 import * as Settings from "../serverSettings.ts";
 import { base, input, setup, spareInstanceId } from "./controllerTestkit.ts";
+import { providerPromptExceedsInputLimit } from "../scheduledTaskChecks/runPrompt.ts";
+import { endingReport } from "./ending.ts";
 import * as Launch from "./LaunchService.ts";
 import { SpectrumToolkit, StartSpectrumInput, StartSpectrumResult, layer } from "./mcpToolkit.ts";
 import { readSpectrum } from "./store.ts";
@@ -159,6 +161,39 @@ it.effect(
       expect(replayed.threadId).toBe(id);
       expect(replayed).toEqual(started);
       expect(Option.getOrThrow(yield* readSpectrum(id))).toEqual(first);
+      const longMultiByteKey = "字".repeat(512);
+      const hashed = yield* call({ question: "Long key", clientRequestId: longMultiByteKey });
+      expect(hashed.threadId).toMatch(/^spectrum:sha256:[0-9a-f]{64}$/);
+      expect(
+        (yield* call({ question: "Long key replay", clientRequestId: longMultiByteKey })).threadId,
+      ).toBe(hashed.threadId);
+      const hashedState = Option.getOrThrow(yield* readSpectrum(hashed.threadId));
+      const report = endingReport(hashedState, { type: "completed" }, [
+        {
+          id: `spectrum:test:0:0:0:${hashedState.white!.threadId}:start:reply`,
+          text: "[White]\nCompact synthesis.",
+        },
+      ]);
+      expect(providerPromptExceedsInputLimit({ text: report })).toBe(false);
+      expect(report).toContain(hashed.threadId);
+      expect(report).toContain("[White]\nCompact synthesis.");
+      for (const oversizedKey of ["a".repeat(513), "字".repeat(7_000)]) {
+        const rejected = yield* toolkit
+          .handle("start_spectrum", { question: "Too long", clientRequestId: oversizedKey })
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.exit);
+        expect(rejected._tag).toBe("Success");
+        if (rejected._tag === "Success")
+          expect(rejected.value).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                isFailure: true,
+                encodedResult: expect.objectContaining({
+                  reason: expect.objectContaining({ _tag: "ToolParameterValidationError" }),
+                }),
+              }),
+            ]),
+          );
+      }
       yield* (yield* Settings.ServerSettingsService).updateSettings({
         projectSettingsOverrides: {
           [callerRecord.projectId]: { spectrum: { ...defaults, mode: "free", turnsPerColor: 2 } },
