@@ -42,6 +42,9 @@ function isThreadMessage(message: PromptMessage, opensThread: boolean) {
     !opensThread &&
     // t3_thread_read returns the stored text without attached composer records.
     !message.context?.records.length &&
+    // Fork: a consultation's agent may lack t3_thread_read (toolboxmd/chromeria#1602).
+    message.context?.agreement === undefined &&
+    message.context?.consultation === undefined &&
     message.createdBy === "agent" &&
     (message.senderThreadId !== undefined || message.linkedSender !== undefined) &&
     withMessageSenderNote(message, message.text) !== message.text
