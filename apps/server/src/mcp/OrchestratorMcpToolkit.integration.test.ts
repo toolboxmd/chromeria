@@ -1015,6 +1015,11 @@ describe("orchestrator MCP toolkit", () => {
             message: "And the spacing scale?",
             mode: "queue",
           }).pipe(Effect.flatMap((sent) => decodeThreadSendResult(sent.structuredContent)));
+          // The later round is waited for like the first one, never promoted into another run.
+          expect(later).toMatchObject({
+            next: expect.stringMatching(new RegExp(`t3_thread_wait.*"runId":"${later.runId}"`)),
+          });
+          expect(JSON.stringify(later)).not.toContain("t3_queue_promote_to_steer");
           expect(yield* wait(RunId.make(later.runId!), 30_000)).toMatchObject({
             status: "completed",
             timedOut: false,

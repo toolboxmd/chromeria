@@ -174,6 +174,11 @@ _Avoid_: chat
 A thread with no parent, opened by the user or launched on request.
 _Avoid_: new chat, separate host task
 
+**Consultation**:
+A side chat that an agent opens on another Top-level thread to ask that thread's
+agent a question. It starts from that thread's history and adds nothing to it.
+_Avoid_: agent chat, cross-thread message
+
 **Bare launch**:
 A launch that strips the context a harness can disable and adds only named content,
 with a receipt identifying planned controls, observed evidence and retained native content.

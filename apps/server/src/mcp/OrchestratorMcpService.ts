@@ -89,6 +89,7 @@ import {
   type OrchestratorMcpRunGroupResult,
   orchestratorMcpQueueSendNext,
 } from "@t3tools/contracts/orchestratorMcp";
+import { orchestratorMcpConsultNext } from "@t3tools/contracts/orchestratorMcpConsult";
 import { threadOwner } from "@t3tools/contracts/people";
 import {
   admitDelegateRole,
@@ -6656,11 +6657,18 @@ const make = Effect.gen(function* () {
         input.outputSchema === undefined &&
         input.threadId !== parent?.thread.id
           ? {
-              next: orchestratorMcpQueueSendNext(result.delivery, {
-                ...(scope.client?.linked === true ? { environmentId: scope.environmentId } : {}),
-                threadId: input.threadId,
-                queuedRunId: result.run.id,
-              }),
+              // Fork: promoting a consultation's round would merge it into another run.
+              next:
+                parent !== undefined &&
+                target.thread.lineage.consultation?.openerThreadId === parent.thread.id
+                  ? orchestratorMcpConsultNext({ threadId: input.threadId, runId: result.run.id })
+                  : orchestratorMcpQueueSendNext(result.delivery, {
+                      ...(scope.client?.linked === true
+                        ? { environmentId: scope.environmentId }
+                        : {}),
+                      threadId: input.threadId,
+                      queuedRunId: result.run.id,
+                    }),
             }
           : {}),
       } satisfies OrchestratorMcpThreadSendResult;

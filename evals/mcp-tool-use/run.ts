@@ -33,6 +33,7 @@ import {
   orchestratorMcpThreadReadOnly,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
 } from "@t3tools/contracts/orchestratorMcp";
+import { orchestratorMcpConsultNext } from "@t3tools/contracts/orchestratorMcpConsult";
 import {
   PreviewAutomationError,
   PreviewAutomationUnavailableError,
@@ -2301,6 +2302,13 @@ const withProductFields = (
     }
     case "t3_thread_read":
       return { ...value, thread: withReadOnly(linked(value.thread)) };
+    case "t3_thread_consult": {
+      const run = {
+        threadId: ThreadId.make(valueText(value.threadId)),
+        runId: RunId.make(valueText(value.runId)),
+      };
+      return { ...(linked(value) as object), next: orchestratorMcpConsultNext(run) };
+    }
     case "t3_thread_launch":
     case "t3_thread_send":
     case "run_scheduled_task_now":
