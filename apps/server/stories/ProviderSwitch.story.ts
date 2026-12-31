@@ -147,7 +147,8 @@ describe("Spec: Provider Switch & Context Handoff", () => {
       Story.emit(Provider.turnCompleted(t)),
       Story.turnStarts(t, /Delete these\?\nYes$/),
       Story.emit(Provider.turnCompleted(t)),
-      Story.turnStarts(t, "then summarize"),
+      // Fork: the stub's turns end with a reply, which this prompt quotes.
+      Story.turnStarts(t, /then summarize$/),
       Story.projection(t, ({ runs, messages }) => {
         const sessionOf = (prompt: RegExp) =>
           runs.find((run) =>
