@@ -28,7 +28,7 @@ import type { AntigravityAdapterOptions } from "./AntigravityAdapter.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
 /** Built into every `agy acp` session; a default agent advertises many more. */
-const NATIVE_COMMANDS = ["plan", "learn", "usage"] as const;
+const NATIVE_COMMANDS = ["compact", "plan", "learn", "usage"] as const;
 
 const refuse = (reason: string) =>
   new EffectAcpErrors.AcpRequestError({ code: -32602, errorMessage: reason });

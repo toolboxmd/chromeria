@@ -29,7 +29,7 @@ const instanceId = ProviderInstanceId.make("antigravity-bare-test");
 const threadId = ThreadId.make("thread-antigravity-bare");
 const providerSessionId = ProviderSessionId.make("provider-session-antigravity-bare");
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const NATIVE_COMMANDS = ["plan", "learn", "usage"];
+const NATIVE_COMMANDS = ["compact", "plan", "learn", "usage"];
 
 const openHarness = Effect.fn("openAntigravityBareHarness")(function* (options: {
   readonly bare?: ThreadBare;
@@ -158,7 +158,7 @@ describe("Antigravity bare sessions", () => {
         sessionId: "native-bare",
       });
       assert.include(encodeJson(receipt.planned.controls), input.bare!.agentName);
-      assert.include(receipt.knownRetained, "native commands: plan, learn, usage");
+      assert.include(receipt.knownRetained, "native commands: compact, plan, learn, usage");
       assert.deepEqual(
         receipt.evidence
           .filter(({ status }) => status !== "unobserved")
