@@ -1,6 +1,5 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts/orchestrationV2";
-import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 
 /** Fork: replaces the side chat framing in a consultation (toolboxmd/chromeria#1601). */
 export const consultationFraming = (openerThreadId: ThreadId) =>
@@ -11,14 +10,9 @@ export const consultationFraming = (openerThreadId: ThreadId) =>
  * the framing itself. Every other text stays as sent.
  */
 export const bareMessageText = (
-  message: Pick<
-    OrchestrationV2ConversationMessage,
-    "text" | "attachments" | "context" | "senderThreadId"
-  >,
+  message: Pick<OrchestrationV2ConversationMessage, "text" | "context" | "senderThreadId">,
   text = message.text,
 ) =>
-  message.context?.consultation === true &&
-  message.senderThreadId !== undefined &&
-  !isSlashCommand(message)
+  message.context?.consultation === true && message.senderThreadId !== undefined
     ? `${consultationFraming(message.senderThreadId)}\n\n${text}`
     : text;

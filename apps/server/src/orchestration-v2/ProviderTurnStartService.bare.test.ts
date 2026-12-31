@@ -70,6 +70,7 @@ function harness(
     steeringSender?: ThreadId;
     /** The thread is a consultation, and this agent or the user sent its messages. */
     consultedBy?: ThreadId | "user";
+    sentText?: string;
     /** A provider that cannot truncate, after its newest accepted prompt was rewound. */
     rewind?: { readonly keepsPrompt: boolean; readonly prewarmed: boolean };
   } = {},
@@ -307,7 +308,7 @@ function harness(
         runId,
         nodeId,
         role: "user",
-        text: "Run the task.",
+        text: options.sentText ?? "Run the task.",
         attachments: [],
         streaming: false,
         ...author,
@@ -855,6 +856,7 @@ it.effect.each(["before-carrier", "after-carrier"] as const)(
 );
 
 const OPENER = ThreadId.make("thread:opener");
+const ROUTE = "/health returned 503. Is this expected?";
 it.effect.each([
   { round: "first", options: { fork: "after-carrier" as const }, missed: [] },
   { round: "later", options: { accepted: true }, missed: [] },
@@ -863,11 +865,17 @@ it.effect.each([
     options: { missed: "user" as const, accepted: true, earlierDelivered: true },
     missed: ["Missed task exactly\n  keep spaces"],
   },
+  {
+    round: "first (route)",
+    options: { fork: "after-carrier" as const, sentText: ROUTE },
+    missed: [],
+  },
+  { round: "later (route)", options: { accepted: true, sentText: ROUTE }, missed: [] },
 ])(
   "a bare consultation frames each message its opener sends, $round round",
-  ({ options, missed }) =>
+  ({ options, missed }: { options: Parameters<typeof harness>[0]; missed: string[] }) =>
     Effect.gen(function* () {
-      const sent = [...missed, "Run the task."];
+      const sent = [...missed, options?.sentText ?? "Run the task."];
       const asked = harness({ ...options, consultedBy: OPENER });
       yield* asked.start;
       expect(asked.delivered.map((turn) => turn.message.text)).toEqual([

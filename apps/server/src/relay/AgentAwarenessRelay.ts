@@ -185,16 +185,6 @@ function agentAwarenessPublishIdentity(
   return JSON.stringify(id === null ? meaningfulState : [meaningfulState, id]);
 }
 
-/** Names one run's result; null for any other state. */
-function resultKey(
-  state: RelayAgentActivityState | null,
-  latestRunId: AgentAwarenessThread["latestRunId"] | undefined,
-): string | null {
-  return latestRunId != null && (state?.phase === "completed" || state?.phase === "failed")
-    ? `${state.phase}:${latestRunId}`
-    : null;
-}
-
 function remoteAwarenessPublishIdentity(
   state: RelayAgentActivityState,
   remoteWait: SubagentRequestAwareness,
@@ -656,9 +646,6 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
   const heartbeatDueByWorkingThread = new Map<ThreadId, boolean>();
   // A project rename emits no thread event, so the sweep re-reads waiting threads. The thread's time
   // can move without a new wait, so a rename keeps the published time and Android does not re-alert.
-  // Fork: the result last published, and whether a child's wait replaced it. Clearing that wait
-  // must not send the result again, because the relay alerts on a move from waiting to a result.
-  const publishedResultByThread = new Map<ThreadId, { key: string; waited: boolean }>();
   const publishedWaitByThread = new Map<
     ThreadId,
     { readonly identity: string; readonly updatedAt: string }
@@ -800,7 +787,6 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
     heldCompletions.clear();
     heartbeatDueByWorkingThread.clear();
     publishedWaitByThread.clear();
-    publishedResultByThread.clear();
     if (options?.clearSeedCache === true) {
       allRemoteChildrenSeeded = false;
       seededRemoteRootThreadIds.clear();
@@ -973,19 +959,12 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
         : Option.none<Project>();
 
       // Layer 1: main's local relay projection, unmodified, computed from main's own shadow state.
-      const projectedSnapshot = resolveAgentAwarenessRelayPublishSnapshot({
+      const mainSnapshot = resolveAgentAwarenessRelayPublishSnapshot({
         environmentId,
         thread,
         project,
         pendingSubagentRequest: yield* currentSubagentRequestFor(threadId),
       });
-      const publishedResult = publishedResultByThread.get(threadId);
-      const resultAlreadySent =
-        publishedResult?.waited === true &&
-        publishedResult.key === resultKey(projectedSnapshot.state, threadShell?.latestRunId);
-      const mainSnapshot = resultAlreadySent
-        ? { ...projectedSnapshot, state: null }
-        : projectedSnapshot;
       const mainPublishIdentity = agentAwarenessPublishIdentity(
         mainSnapshot.state,
         mainSnapshot.waitRequestId,
@@ -1298,23 +1277,12 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
       if (remoteLayerActive) {
         heartbeatDueByWorkingThread.delete(threadId);
         updateMainShadow();
-        if (publishedResult !== undefined) {
-          publishedResultByThread.set(threadId, { ...publishedResult, waited: true });
-        }
       } else {
         if (state !== null && mainChildWait !== null) {
           mainChildWait.child.alert = {
             requestId: mainChildWait.requestId,
             updatedAt: state.updatedAt,
           };
-        }
-        const sentResult = resultKey(state, threadShell?.latestRunId);
-        if (sentResult !== null) {
-          publishedResultByThread.set(threadId, { key: sentResult, waited: false });
-        } else if (mainChildWait !== null && publishedResult !== undefined) {
-          publishedResultByThread.set(threadId, { ...publishedResult, waited: true });
-        } else if (!resultAlreadySent) {
-          publishedResultByThread.delete(threadId);
         }
         if (isHeartbeatPhase(state?.phase)) {
           heartbeatDueByWorkingThread.set(threadId, false);

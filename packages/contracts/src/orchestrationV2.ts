@@ -911,17 +911,19 @@ export function withMessageSenderNote(
   text: string,
 ): string {
   const agent = message.createdBy === "agent";
+  const consultation = agent && message.context?.consultation === true;
   const note =
     agent && message.linkedSender !== undefined
       ? `[T3 Code: the agent in T3 thread ${JSON.stringify(message.linkedSender.threadId)} on linked environment ${JSON.stringify(message.linkedSender.environmentId)} sent this message, not the user. You are running on ${message.linkedSender.receiverLabel === undefined ? "the machine it was sent to" : JSON.stringify(message.linkedSender.receiverLabel)}, not on that environment.]`
       : agent && message.senderThreadId !== undefined
-        ? `[T3 Code: the agent in T3 thread ${JSON.stringify(message.senderThreadId)} sent this message, not the user.${message.context?.consultation === true ? ` ${CONSULTATION_MESSAGE_INSTRUCTION}` : ""}]`
+        ? `[T3 Code: the agent in T3 thread ${JSON.stringify(message.senderThreadId)} sent this message, not the user.${consultation ? ` ${CONSULTATION_MESSAGE_INSTRUCTION}` : ""}]`
         : message.scheduledTaskId !== undefined
           ? `[T3 Code: scheduled task ${JSON.stringify(message.scheduledTaskId)} sent this prompt, not the user typing in this chat.]`
           : agent && message.creationSource === "mcp"
             ? "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
             : undefined;
-  if (note === undefined || LEADING_COMMAND.test(text)) return text;
+  // Fork: a consultation's question is always text, even one that starts with a route.
+  if (note === undefined || (!consultation && LEADING_COMMAND.test(text))) return text;
   return text === "" ? note : `${note}\n\n${text}`;
 }
 

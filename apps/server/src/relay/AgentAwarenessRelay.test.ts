@@ -969,7 +969,11 @@ describe("AgentAwarenessRelay", () => {
     }),
   );
 
-  it.effect("alerts a consultation's approval through its parent, and no result after it", () =>
+  it.effect.each([
+    { child: "a consultation's approval", consultation: true, kind: "command" as const },
+    { child: "a consultation's question", consultation: true, kind: "user_input" as const },
+    { child: "a subagent's approval", consultation: false, kind: "command" as const },
+  ])("alerts $child through its parent, and no result of the child", ({ consultation, kind }) =>
     Effect.gen(function* () {
       const parent = shell({
         status: "completed",
@@ -987,102 +991,50 @@ describe("AgentAwarenessRelay", () => {
         yield* TestClock.adjust("5 seconds");
         yield* relay.drain;
       });
-      const consultation = (overrides: Partial<OrchestrationV2ThreadShell>) =>
+      const child = (overrides: Partial<OrchestrationV2ThreadShell>) =>
         waitingChild({
-          lineage: {
-            rootThreadId: THREAD_ID,
-            parentThreadId: THREAD_ID,
-            relationshipToParent: "fork",
-            sideChat: true,
-            consultation: { openerThreadId: SECOND_THREAD_ID },
-          },
-          latestRunId: RunId.make("consultation-run"),
+          ...(consultation
+            ? {
+                lineage: {
+                  rootThreadId: THREAD_ID,
+                  parentThreadId: THREAD_ID,
+                  relationshipToParent: "fork",
+                  sideChat: true,
+                  consultation: { openerThreadId: SECOND_THREAD_ID },
+                },
+              }
+            : {}),
+          latestRunId: RunId.make("child-run"),
           ...overrides,
         });
-      const phases = () => publications.map((publication) => publication.state?.phase ?? null);
-
+      const request = {
+        id: RuntimeRequestId.make("child-request"),
+        kind,
+        createdAt: DateTime.makeUnsafe(NOW),
+      };
       yield* publish(parent);
-      yield* publish(consultation({}));
-      assert.deepEqual(phases(), ["completed", "waiting_for_approval"]);
-      // The parent's result alerted before the approval, so clearing the approval only clears the card.
-      yield* publish(consultation({ pendingRuntimeRequest: null }));
+      yield* publish(child({ pendingRuntimeRequest: request }));
+      yield* publish(child({ pendingRuntimeRequest: request }));
+      yield* publish(child({ pendingRuntimeRequest: null }));
       yield* publish(
-        consultation({
+        child({
           pendingRuntimeRequest: null,
           activityRunStatus: null,
           status: "completed",
           latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:00:30.000Z"),
         }),
       );
-      assert.deepEqual(phases(), ["completed", "waiting_for_approval", null]);
-      // Its own next result still alerts.
-      yield* publish({ ...parent, latestRunId: RunId.make("parent-next-run") });
-      assert.deepEqual(phases(), ["completed", "waiting_for_approval", null, "completed"]);
-      assert.isTrue(
-        publications.every((publication) => publication.url.includes(`/threads/${THREAD_ID}/`)),
-      );
-    }),
-  );
-
-  it.effect("publishes a completion once when a child's request interrupts its hold", () =>
-    Effect.gen(function* () {
-      const parent = shell({
-        status: "completed",
-        latestRunId: RunId.make("parent-run"),
-        latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:00:01.000Z"),
-      });
-      const shells = yield* Ref.make(new Map([[THREAD_ID, parent]]));
-      const { relay, publications } = yield* makeTestRelay({
-        readShell: (threadId) =>
-          Ref.get(shells).pipe(Effect.map((current) => current.get(threadId) ?? null)),
-      });
-      const show = Effect.fnUntraced(function* (next: OrchestrationV2ThreadShell) {
-        yield* Ref.update(shells, (current) => new Map(current).set(next.id, next));
-        yield* relay.publishThread(next.id);
-      });
-      const settle = TestClock.adjust("5 seconds").pipe(Effect.andThen(relay.drain));
-      const phases = () => publications.map((publication) => publication.state?.phase ?? null);
-
-      yield* show(parent);
-      assert.deepEqual(phases(), []);
-      yield* show(waitingChild());
-      yield* settle;
-      assert.deepEqual(phases(), ["waiting_for_approval"]);
-      yield* show(waitingChild({ pendingRuntimeRequest: null }));
-      yield* settle;
-      assert.deepEqual(phases(), ["waiting_for_approval", "completed"]);
-      yield* show(parent);
-      yield* settle;
-      assert.deepEqual(phases(), ["waiting_for_approval", "completed"]);
-    }),
-  );
-
-  it.effect("does not publish a result again after a linked child's request clears", () =>
-    Effect.gen(function* () {
-      const { relay, currentShell, publications } = yield* makeTestRelay();
-      const parent = shell({
-        status: "completed",
-        latestRunId: RunId.make("parent-run"),
-        latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:00:01.000Z"),
-      });
-      const waiting = Object.assign(shell(parent), {
-        remotePendingRequests: [
-          { requestId: "linked-request", updatedAt: DateTime.makeUnsafe(NOW) },
-        ],
-      });
-      const publish = Effect.fnUntraced(function* (next: OrchestrationV2ThreadShell) {
-        yield* Ref.set(currentShell, next);
-        yield* relay.publishThread(THREAD_ID);
-        yield* TestClock.adjust("5 seconds");
-        yield* relay.drain;
-      });
-      yield* publish(parent);
-      yield* publish(waiting);
-      yield* publish(parent);
-      yield* publish({ ...parent, latestRunId: RunId.make("parent-next-run") });
+      // Clearing a request shows the parent's own state again, the same for both kinds of child.
       assert.deepEqual(
         publications.map((publication) => publication.state?.phase ?? null),
-        ["completed", "waiting_for_approval", null, "completed"],
+        [
+          "completed",
+          kind === "user_input" ? "waiting_for_input" : "waiting_for_approval",
+          "completed",
+        ],
+      );
+      assert.isTrue(
+        publications.every((publication) => publication.url.includes(`/threads/${THREAD_ID}/`)),
       );
     }),
   );

@@ -2089,69 +2089,72 @@ it.effect("the first fork of an ungrouped thread puts both in a new group", () =
   ),
 );
 
-it.effect("a consultation gets its own framing back after a compaction between rounds", () => {
-  const story = Story.make({ name: "consultation-compaction" });
-  const consulted = Thread.ref("consult-compact-consulted");
-  const opener = Thread.ref("consult-compact-opener");
-  const side = Thread.ref("consult-compact-side");
-  return story(
-    Story.runningTurn(consulted, "work on main task"),
-    Story.emit(Provider.turnCompleted(consulted)),
-    Story.runningTurn(opener, "ask the other thread"),
-    Story.emit(Provider.turnCompleted(opener)),
+it.effect.each(["", "/health returned 503. "])(
+  "a consultation gets its own framing back after a compaction between rounds, opening %j",
+  (opening) => {
+    const story = Story.make({ name: "consultation-compaction" });
+    const consulted = Thread.ref("consult-compact-consulted");
+    const opener = Thread.ref("consult-compact-opener");
+    const side = Thread.ref("consult-compact-side");
+    return story(
+      Story.runningTurn(consulted, "work on main task"),
+      Story.emit(Provider.turnCompleted(consulted)),
+      Story.runningTurn(opener, "ask the other thread"),
+      Story.emit(Provider.turnCompleted(opener)),
 
-    Story.when({
-      _tag: "CommandBuilder",
-      label: "consult",
-      threadId: side,
-      build: (ctx, sideChatId) =>
-        projectionOf(ctx.orchestrator, opener).pipe(
-          Effect.map(({ runs }) => ({
-            type: "thread.fork",
-            commandId: ctx.nextCommandId("consult"),
-            sourceThreadId: consulted,
-            targetThreadId: sideChatId,
-            sourcePoint: { type: "latest_stable" },
-            sideChat: true,
-            initialMessage: {
-              messageId: ctx.nextMessageId("consult"),
-              text: "first round",
-              openerThreadId: opener,
-              openerRunId: runs[0]!.id,
-              openerNodeId: runs[0]!.rootNodeId!,
-            },
-            createdBy: "agent",
-            creationSource: "mcp",
-          })),
-        ),
-    }),
-    Story.call(Provider.forkThread, { threadId: side }),
-    Story.succeed(Provider.forkThread),
-    Story.turnStarts(side, /first round/),
-    Story.emit(
-      Provider.turnItem(side, {
-        id: "consult-compaction",
-        type: "compaction",
-        driver: ProviderDriverKind.make("codex"),
-        status: "completed",
+      Story.when({
+        _tag: "CommandBuilder",
+        label: "consult",
+        threadId: side,
+        build: (ctx, sideChatId) =>
+          projectionOf(ctx.orchestrator, opener).pipe(
+            Effect.map(({ runs }) => ({
+              type: "thread.fork",
+              commandId: ctx.nextCommandId("consult"),
+              sourceThreadId: consulted,
+              targetThreadId: sideChatId,
+              sourcePoint: { type: "latest_stable" },
+              sideChat: true,
+              initialMessage: {
+                messageId: ctx.nextMessageId("consult"),
+                text: `${opening}first round`,
+                openerThreadId: opener,
+                openerRunId: runs[0]!.id,
+                openerNodeId: runs[0]!.rootNodeId!,
+              },
+              createdBy: "agent",
+              creationSource: "mcp",
+            })),
+          ),
       }),
-    ),
-    Story.emit(Provider.turnCompleted(side)),
+      Story.call(Provider.forkThread, { threadId: side }),
+      Story.succeed(Provider.forkThread),
+      Story.turnStarts(side, /to consult you\.[\s\S]*This is a consultation[\s\S]*first round/),
+      Story.emit(
+        Provider.turnItem(side, {
+          id: "consult-compaction",
+          type: "compaction",
+          driver: ProviderDriverKind.make("codex"),
+          status: "completed",
+        }),
+      ),
+      Story.emit(Provider.turnCompleted(side)),
 
-    Story.when(
-      Thread.send(side, "second round", {
-        createdBy: "agent",
-        creationSource: "mcp",
-        senderThreadId: opener,
-      }),
-    ),
-    Story.turnStarts(
-      side,
-      /^You are in a side chat beside the main thread, opened by the agent in T3 thread "thread:consult-compact-opener" to consult you\.[\s\S]*Edit no files[\s\S]*thread:consult-compact-consulted[\s\S]*second round/,
-    ),
-    Story.emit(Provider.turnCompleted(side)),
-  );
-});
+      Story.when(
+        Thread.send(side, `${opening}second round`, {
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: opener,
+        }),
+      ),
+      Story.turnStarts(
+        side,
+        /^You are in a side chat beside the main thread, opened by the agent in T3 thread "thread:consult-compact-opener" to consult you\.[\s\S]*Edit no files[\s\S]*thread:consult-compact-consulted[\s\S]*This is a consultation[\s\S]*second round/,
+      ),
+      Story.emit(Provider.turnCompleted(side)),
+    );
+  },
+);
 
 it.effect(
   "[#1598] re-asserts framing-only side-chat instructions after compaction and omits them on ordinary threads and after /clear",
