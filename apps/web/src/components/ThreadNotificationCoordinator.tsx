@@ -17,6 +17,11 @@ import type {
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
+import {
+  type CommandHealth,
+  commandTasksTurnedFailing,
+} from "@t3tools/client-runtime/scheduled-task-fork";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Option from "effect/Option";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import {
@@ -25,7 +30,6 @@ import {
   MessageCircleQuestionIcon,
   ShieldQuestionIcon,
 } from "lucide-react";
-
 import {
   getClientSettings,
   isClientSettingsHydrated,
@@ -36,6 +40,7 @@ import { resolveThreadOpenRoute } from "../lib/sideChatPane";
 import { isWindowsPlatform, randomUUID } from "../lib/utils";
 import { selectActiveRightPanelSurface, useRightPanelStore } from "../rightPanelStore";
 import { environmentSummaries, environmentUnreachableAtom } from "../state/presentation";
+import { serverEnvironment } from "../state/server";
 import { environmentShell } from "../state/shell";
 import { environmentThreadShells } from "../state/threads";
 import {
@@ -51,6 +56,7 @@ import {
   resolveThreadListStatus,
   type ThreadListStatus,
 } from "@t3tools/client-runtime/state/thread-status";
+import { presentScheduledCommandFailures } from "./ScheduledCommandNotifications";
 import {
   createThreadNotificationGate,
   isSnoozedForNotification,
@@ -130,7 +136,7 @@ export function startThreadNotifications(
     string,
     {
       environmentId: EnvironmentId;
-      threadId: ThreadId;
+      threadId: ThreadId | null;
       notification: PendingNotification;
       visitedAtMs: number;
     }
@@ -203,6 +209,22 @@ export function startThreadNotifications(
       notification.addEventListener?.("close", () => forgetNotification(tag, notification));
     }
   };
+  // Fork: a scheduled command's notification belongs to no thread.
+  const trackCommandNotification = (environmentId: EnvironmentId, notification: Notification) => {
+    const { tag } = notification;
+    pending.get(tag)?.notification.close();
+    pending.set(tag, {
+      environmentId,
+      threadId: null,
+      notification,
+      visitedAtMs: Number.NEGATIVE_INFINITY,
+    });
+    badged.add(tag);
+    setNotificationBadge(badged.size);
+    if (macDesktop) {
+      notification.addEventListener("close", () => forgetNotification(tag, notification));
+    }
+  };
   const closeVisitedPending = (environmentId: EnvironmentId, thread: EnvironmentThreadShell) => {
     const tag = threadNotificationTag(environmentId, thread.id);
     const entry = pending.get(tag);
@@ -211,7 +233,7 @@ export function startThreadNotifications(
     if (macDesktop) {
       if (
         (document.hasFocus() && isOnScreen(environmentId, thread)) ||
-        isThreadPopoutFocused(entry)
+        isThreadPopoutFocused({ environmentId, threadId: thread.id })
       )
         return;
     }
@@ -232,11 +254,31 @@ export function startThreadNotifications(
       openToasts.delete(key);
     }
   };
-  const closeMatchingNotifications = (shouldClose: (key: string) => boolean) => {
+  // Fork: a scheduled command's toast belongs to no thread, so only its environment can end it.
+  const commandToasts = new Map<ToastId, EnvironmentId>();
+  const closeCommandToasts = (shouldClose: (environmentId: EnvironmentId) => boolean) => {
+    for (const [toastId, environmentId] of commandToasts) {
+      if (!shouldClose(environmentId)) continue;
+      toastManager.close(toastId);
+      commandToasts.delete(toastId);
+    }
+  };
+  const closeMatchingNotifications = (
+    shouldClose: (key: string) => boolean,
+    // Fork: a scheduled command's notification has no thread, so only its environment can end it.
+    shouldCloseCommands: (environmentId: EnvironmentId) => boolean = () => false,
+  ) => {
     closeToasts(shouldClose);
+    closeCommandToasts(shouldCloseCommands);
     const count = badged.size;
     for (const [tag, entry] of pending) {
-      if (!shouldClose(threadKey(entry))) continue;
+      const { environmentId, threadId } = entry;
+      if (
+        threadId === null
+          ? !shouldCloseCommands(environmentId)
+          : !shouldClose(threadKey({ environmentId, threadId }))
+      )
+        continue;
       entry.notification.close();
       pending.delete(tag);
       badged.delete(tag);
@@ -288,7 +330,9 @@ export function startThreadNotifications(
         (scopedProjectKeys !== null && (!thread || !inSidebarScope(ref.environmentId, thread)))
       );
     };
-    closeMatchingNotifications(shouldClose);
+    closeMatchingNotifications(shouldClose, (environmentId) =>
+      excludedEnvironmentIds.has(environmentId),
+    );
   };
   const clearBadge = () => {
     badged.clear();
@@ -503,7 +547,12 @@ export function startThreadNotifications(
 
   function reconcileNativeNotifications(environmentId: EnvironmentId, entry: WatchedEnvironment) {
     for (const [tag, item] of pending) {
-      if (!item.notification.nativeId || item.environmentId !== environmentId) continue;
+      if (
+        !item.notification.nativeId ||
+        item.threadId === null ||
+        item.environmentId !== environmentId
+      )
+        continue;
       const raw =
         entry.previous.get(item.threadId)?.raw ?? entry.restingSideChats.get(item.threadId);
       if (
@@ -685,7 +734,25 @@ export function startThreadNotifications(
       environmentThreadShells.delegatedUnderParentAtom,
       reobserve,
     );
+    let commandHealth: CommandHealth | null = null;
+    const unsubscribeCommands = registry.subscribe(
+      serverEnvironment.scheduledTasksLive({ environmentId, input: {} }),
+      (result) => {
+        if (!AsyncResult.isSuccess(result)) return;
+        const { health, failing } = commandTasksTurnedFailing(commandHealth, result.value.tasks);
+        commandHealth = health;
+        if (excludedEnvironmentIds.has(environmentId)) return;
+        void presentScheduledCommandFailures(environmentId, failing, {
+          ...getClientSettings(),
+          open: () => void router.navigate({ to: "/scheduled-tasks", search: { environmentId } }),
+          onNotification: trackCommandNotification,
+          onToast: (id, toastId) => commandToasts.set(toastId, id),
+        });
+      },
+      { immediate: true },
+    );
     entry.unsubscribe = () => {
+      unsubscribeCommands();
       unsubscribeShell();
       unsubscribeRequests();
       unsubscribeDelegated();
@@ -697,7 +764,10 @@ export function startThreadNotifications(
   const syncEnvironments = () => {
     const { notificationMode, inAppNotificationsEnabled } = getClientSettings();
     const enabled = notificationMode !== "off" || inAppNotificationsEnabled;
-    if (!enabled) closeToasts(() => true);
+    if (!enabled) {
+      closeToasts(() => true);
+      closeCommandToasts(() => true);
+    }
     const environmentIds = enabled ? registry.get(environmentSummaries.environmentIdsAtom) : [];
     const activeIds = new Set(environmentIds);
     for (const [environmentId, entry] of watched) {
@@ -712,15 +782,12 @@ export function startThreadNotifications(
 
   const pruneRemovedEnvironments = () => {
     const activeIds = new Set(registry.get(environmentSummaries.environmentIdsAtom));
-    closeMatchingNotifications((key) => {
-      const { environmentId } = parseThreadKey(key);
-      if (activeIds.has(environmentId)) return false;
-      return (
-        !nativeNotifications ||
+    const isRemoved = (environmentId: EnvironmentId) =>
+      !activeIds.has(environmentId) &&
+      (!nativeNotifications ||
         watched.has(environmentId) ||
-        registry.get(environmentUnreachableAtom(environmentId))
-      );
-    });
+        registry.get(environmentUnreachableAtom(environmentId)));
+    closeMatchingNotifications((key) => isRemoved(parseThreadKey(key).environmentId), isRemoved);
   };
 
   // Listeners that only exist for some notification modes, rebuilt when the mode changes.
@@ -840,5 +907,6 @@ export function startThreadNotifications(
     watched.clear();
     stopModeListeners();
     closeToasts(() => true);
+    closeCommandToasts(() => true);
   };
 }

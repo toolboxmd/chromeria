@@ -29,7 +29,7 @@ function takeRemote<T extends object>(
  * then on, so a later server value that happens to match the user's does not release the group.
  * A kept group's `saved*` field still follows the server: it decides what the save sends.
  */
-function rebaseFields<T extends object>(
+export function rebaseFields<T extends object>(
   groups: ReadonlyArray<FieldGroup<T>>,
   session: RebasedDraft<T>,
   remote: T,
@@ -110,6 +110,8 @@ type MobileScheduleDraft = WebhookDedupeDraft & {
   readonly maxDeliveryAgeMinutes: unknown;
   readonly filters: ReadonlyArray<WebhookFilterDraft>;
   readonly savedFilters: ReadonlyArray<WebhookFilterDraft>;
+  /** Fork: a trigger only the fork has, saved back as loaded. */
+  readonly preserved?: unknown;
 };
 
 type MobileTaskDraft = {
@@ -130,6 +132,9 @@ type MobileTaskDraft = {
   readonly checkoutPath: unknown;
   readonly startFromOrigin: unknown;
   readonly schedule: MobileScheduleDraft;
+  /** Fork: Nitro's draft has neither. */
+  readonly purposeScope?: unknown;
+  readonly prismRole?: unknown;
 };
 
 /** The merge for the draft both mobile clients edit. `remote` is the draft of the updated task. */
@@ -147,6 +152,8 @@ export function rebaseMobileScheduledTaskDraft<T extends MobileTaskDraft>(
         ["sendMode"],
         ["gateScript"],
         ["modelSelection", "modelSelectionIsExplicit"],
+        ["purposeScope"],
+        ["prismRole"],
       ],
       destination: ["projectId", "threadId", "threadMode"],
       workspace: ["workspace", "baseRef", "checkoutPath", "startFromOrigin"],
@@ -167,6 +174,7 @@ export function rebaseMobileScheduledTaskDraft<T extends MobileTaskDraft>(
       ["coalesceKey", "savedCoalesceKey"],
       ["coalesceWindowSeconds", "savedCoalesceWindowSeconds"],
       ["filters", "savedFilters"],
+      ["preserved"],
     ],
     { base: session.base.schedule, draft: session.draft.schedule },
     remote.schedule,
