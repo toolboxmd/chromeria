@@ -185,7 +185,7 @@ export function AppBar(props: AppBarProps) {
     isDuoDevice(deviceType);
   if (props.embedded || props.sheet) return null;
   const { title, subtitle } =
-    props.titleMenu?.items.length && !groupTrailing
+    props.titleMenu && !groupTrailing
       ? iosThreadMenuTitle(
           props.title,
           props.subtitle ?? "",

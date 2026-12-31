@@ -352,6 +352,8 @@ export const OrchestrationMessageContext = Schema.Struct({
   guest: Schema.optional(GuestMessageAttribution),
   childRequest: Schema.optional(ChildRequestNoticeAttribution),
   outboundMessage: Schema.optional(OutboundMessageAttribution),
+  /** Fork: the opener's agent sent this to its consultation, set by the server (toolboxmd/chromeria#1601). */
+  consultation: Schema.optional(Schema.Literal(true)),
   records: Schema.Array(Schema.Unknown)
     .check(
       Schema.isMaxLength(COMPOSER_CONTEXT_MAX_RECORDS),

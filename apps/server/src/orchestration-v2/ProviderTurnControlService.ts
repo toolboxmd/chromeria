@@ -21,6 +21,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { bareMessageText } from "../consultation/consultationFraming.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PromachosVoiceStore from "../promachos/voice/PromachosVoiceStore.ts";
 import * as EventSink from "./EventSink.ts";
@@ -520,9 +521,11 @@ export const layer: Layer.Layer<
               message: {
                 messageId: message.id,
                 text:
-                  bare !== undefined || message.notification !== undefined
-                    ? steerText
-                    : withMessageSenderNote(message, steerText),
+                  bare !== undefined
+                    ? bareMessageText(message, steerText)
+                    : message.notification !== undefined
+                      ? steerText
+                      : withMessageSenderNote(message, steerText),
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,

@@ -14,6 +14,7 @@ const state = vi.hoisted(() => ({
   projection: null as unknown,
   commandSucceeds: false,
   relatedShells: [] as unknown[],
+  listedSideChats: [] as unknown[],
   remoteShells: new Map<string, { title: string }>(),
   connectedEnvironment: null as EnvironmentId | null,
   family: null as OrchestrationV2ThreadFamily | null,
@@ -78,6 +79,7 @@ vi.mock(import("../../state/entities"), () => ({
     state.projection === null
       ? []
       : [(state.projection as { thread: unknown }).thread, ...state.relatedShells]) as never,
+  useSideChats: (() => state.listedSideChats) as never,
   useProjects: (() => []) as never,
   useHiddenThreadKeys: (() => state.hiddenKeys) as never,
   useAnyEnvironmentHiding: (() => false) as never,
@@ -128,6 +130,7 @@ function setup() {
   useRightPanelStore.setState(useRightPanelStore.getInitialState());
   state.commandSucceeds = false;
   state.relatedShells = [];
+  state.listedSideChats = [];
   state.remoteShells.clear();
   state.connectedEnvironment = null;
   state.family = null;
@@ -197,6 +200,39 @@ it.each([["merge", "Could not merge back"]])(
     }
   },
 );
+
+it("lists a consultation among the side chats only while it waits for the user", async () => {
+  setup();
+  const sideChat = (id: string, title: string, consultation?: object) => ({
+    id,
+    title,
+    lineage: {
+      parentThreadId: threadId,
+      relationshipToParent: "fork",
+      sideChat: true,
+      ...(consultation ? { consultation } : {}),
+    },
+    forkedFrom: null,
+  });
+  const opener = { openerThreadId: ThreadId.make("opener") };
+  const waiting = sideChat("waiting", "Waiting consultation", opener);
+  const own = sideChat("own", "Own side chat");
+  state.relatedShells = [own, waiting, sideChat("quiet", "Quiet consultation", opener)];
+  state.archivedThreads = [sideChat("archived", "Archived consultation", opener)];
+  state.listedSideChats = [own, waiting];
+  await using screen = await render(
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={threadId}
+      showLineage
+      showSideChats
+    />,
+  );
+  await expect.element(screen.getByText("Own side chat", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("Waiting consultation", { exact: true })).toBeVisible();
+  expect(screen.container.textContent).not.toContain("Quiet consultation");
+  expect(screen.container.textContent).not.toContain("Archived consultation");
+});
 
 it("waits for the title lookup before showing a transfer whose thread has no shell", async () => {
   setup();

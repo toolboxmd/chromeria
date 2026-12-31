@@ -269,6 +269,13 @@ import {
   type GuestShareCommand,
 } from "./GuestShareDecider.ts";
 import { keepChildRequestAttribution } from "../childThreads/childRequestContext.ts";
+import {
+  consultationFirstMessage,
+  consultationLockOrder,
+  consultationTurnItem,
+  pendingConsultation,
+  withConsultationContext,
+} from "../consultation/ConsultationFork.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import {
   type RunGroupMember,
@@ -9168,6 +9175,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         targetThreadId: command.targetThreadId,
         ...(command.title === undefined ? {} : { title: command.title }),
         ...(command.sideChat ? { sideChat: true } : {}),
+        ...(command.initialMessage === undefined
+          ? {}
+          : { consultation: { openerThreadId: command.initialMessage.openerThreadId } }),
         ...(group === undefined ? {} : { group }),
         createdBy: command.createdBy,
         creationSource: command.creationSource,
@@ -10647,6 +10657,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             omitOlderCompletedRuns: "dispatch",
           },
     );
+    command = withConsultationContext(command, projection.thread);
     // An answer declined as a steer comes back as a follow-up of its stored message.
     const askedOn =
       options?.askingProviderThreadId ??
@@ -13221,6 +13232,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ...sideChatInheritedItems.flatMap((item) => ("unread" in item ? [] : [item])),
                 ...sideChatDigest.map(({ line }) => line),
               ],
+              consultation: projection.thread.lineage.consultation,
               createdAt: now,
             })
             .pipe(mapDispatchError(command));
@@ -16388,6 +16400,72 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: parentRun.providerInstanceId,
         occurredAt: now,
         payload: turnItem,
+      });
+    },
+  );
+
+  // Fork: the opener's line in the same commit as the side chat it names (toolboxmd/chromeria#1601).
+  const dispatchConsultationLine = Effect.fn("orchestrationV2.dispatch.consultationLine")(
+    function* (
+      command: Extract<OrchestrationV2Command, { readonly type: "thread.fork" }>,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    ) {
+      const opening = command.initialMessage;
+      if (opening === undefined) return;
+      const { openerThreadId, openerRunId, openerNodeId } = opening;
+      const opener = yield* projectionStore
+        .getRunProviderRecords(openerThreadId, openerRunId, openerNodeId)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: openerThreadId, cause }),
+          ),
+        );
+      const consulted = yield* projectionStore
+        .getThread(command.sourceThreadId)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.sourceThreadId, cause }),
+          ),
+        );
+      const openerRun = opener.runs.find((run) => run.id === openerRunId);
+      const pending = pendingConsultation(yield* Ref.get(events), command.targetThreadId);
+      if (
+        command.sideChat !== true ||
+        openerRun?.rootNodeId !== openerNodeId ||
+        pending === undefined
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause:
+            command.sideChat !== true
+              ? "Only a side chat can open with another thread's message."
+              : openerRun?.rootNodeId !== openerNodeId
+                ? `Node ${openerNodeId} is not the root of run ${openerRunId}.`
+                : `The consultation ${command.targetThreadId} started no run.`,
+        });
+      }
+      const now = yield* DateTime.now;
+      const item = consultationTurnItem({
+        id: idAllocator.derive.createdThreadTurnItem({ commandId: command.commandId }),
+        openerRun,
+        openerProviderTurnId: providerTurnForRun(opener, openerRun)?.id ?? null,
+        ordinal: yield* nextTurnItemOrdinal(opener),
+        consulted,
+        ...pending,
+        now,
+      });
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "turn-item.updated",
+        threadId: openerThreadId,
+        runId: openerRunId,
+        nodeId: openerNodeId,
+        providerInstanceId: openerRun.providerInstanceId,
+        occurredAt: now,
+        payload: item,
       });
     },
   );
@@ -24197,9 +24275,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.interrupt.unresponsive":
         yield* dispatchInterruptUnresponsive(command, events);
         break;
-      case "thread.fork":
+      case "thread.fork": {
         yield* dispatchThreadFork(command, events);
+        // Fork: a consultation commits with its first message and its opener's line.
+        const firstMessage = consultationFirstMessage(command);
+        if (firstMessage !== undefined) {
+          cancelUnsettledEffects = yield* dispatchMessage(firstMessage, events, effects, {
+            createsThread: true,
+          });
+          yield* dispatchConsultationLine(command, events);
+        }
         break;
+      }
       case "thread.merge_back":
         yield* dispatchThreadMergeBack(command, events);
         break;
@@ -25454,7 +25541,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         target !== null ||
         (command.sideChat === true && source.lineage.sideChat === true);
       if (skipsSourceLock) return yield* dispatch;
-      const locked = threadDispatch.withLock(command.sourceThreadId, dispatch);
+      // Fork: a consultation also writes its opener's line, whose place needs the opener's lock.
+      const openerId = command.initialMessage?.openerThreadId;
+      const opener = openerId === undefined ? null : yield* findThread(openerId);
+      const locked =
+        opener === null
+          ? threadDispatch.withLock(command.sourceThreadId, dispatch)
+          : consultationLockOrder(command.sourceThreadId, {
+              id: opener.id,
+              listed: isListedThreadLineage(opener.lineage),
+            }).reduceRight((inner, threadId) => threadDispatch.withLock(threadId, inner), dispatch);
       // A deleted source keeps its files only for its live forks, so none may be deleted meanwhile.
       return yield* command.sideChat === true ? locked : threadDispatch.withDeletionLock(locked);
     }

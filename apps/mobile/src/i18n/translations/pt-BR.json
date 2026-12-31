@@ -4448,6 +4448,9 @@
       { "completed": "Enviou para uma thread do T3", "declined": "Recusou-se a enviar para uma thread do T3", "failed": "Falha ao enviar para uma thread do T3", "inProgress": "Enviando para uma thread do T3", "other": "Enviando para uma thread do T3", "stopped": "Parou de enviar para uma thread do T3" }
     ]
   ],
+  "c00b7dbaf422d405": [
+    ["status", "select", { "completed": "Consultou uma thread do T3", "declined": "Recusou-se a consultar uma thread do T3", "failed": "Falha ao consultar uma thread do T3", "inProgress": "Consultando uma thread do T3", "other": "Consultando uma thread do T3", "stopped": "Parou de consultar uma thread do T3" }]
+  ],
   "3632732db1ce1416": [
     ["status", "select", { "completed": "Aguardou uma thread do T3", "declined": "Recusou-se a aguardar uma thread do T3", "failed": "Falha ao aguardar uma thread do T3", "inProgress": "Aguardando uma thread do T3", "other": "Aguardando uma thread do T3", "stopped": "Parou de aguardar uma thread do T3" }]
   ],
@@ -5133,6 +5136,7 @@
   "aa136a6a72e0aa8b": ["Novas tentativas no provedor interrompidas (", ["progress"], ")"],
   "dd4c9171aa1932db": "Contexto transferido",
   "93518930036bf744": "Thread ramificada",
+  "fc0fe9c9db115302": ["Consultou ", ["title"]],
   "680804065f42e3a9": "Thread criada",
   "804788512db53b4b": ["Vincular ", ["target"]],
   "3731506899160dae": "Chamada de ferramenta",
@@ -5313,6 +5317,7 @@
   "991645bf3b64de7e": "Listar threads do T3",
   "fd3ad10da61be23e": "Ler uma thread do T3",
   "a4ec28193a956093": "Enviar para uma thread do T3",
+  "7a09c3aeff25541d": "Consultar uma thread do T3",
   "aff5dac41c1f2c66": "Aguardar uma thread do T3",
   "6c0f36e93d8e8707": "Parar um workflow",
   "ad9eee7524568002": "Atualizar esperas em segundo plano",
@@ -6932,6 +6937,7 @@
   "dcdf040dcbb09692": "Tentar preparar o workspace novamente",
   "63023e9894d35df8": [["summary"], ": ", ["message"]],
   "7d74a624fd65f8a2": "Mantenha pressionado para copiar.",
+  "555b6cd70adc9a09": [["count", "plural", { "many": [["count"], " mensagens"], "one": [["count"], " mensagem"], "other": [["count"], " mensagens"] }]],
   "8657b4fbc05cc08e": "Verificar conta Google",
   "5bc8a1e94c73fec7": [["preview"], ", a chamada de ferramenta falhou"],
   "8c619cae0c6c6a08": [["preview"], ", conectado"],
@@ -6942,6 +6948,11 @@
   "6d105eb6d0655ea7": [["count", "plural", { "one": ["Toque duas vezes para ocultar ", ["count"], " chamada de ferramenta."], "other": ["Toque duas vezes para ocultar ", ["count"], " chamadas de ferramentas."] }]],
   "fb555d221dba261b": [["count", "plural", { "one": ["Toque duas vezes para mostrar ", ["count"], " chamada de ferramenta."], "other": ["Toque duas vezes para mostrar ", ["count"], " chamadas de ferramentas."] }]],
   "e7588632064e0364": "Copiado",
+  "0b6a1065ccce71d6": ["Consultando ", { "i": 1, "v": "v" }],
+  "23fb967975b0c13b": ["Perguntou a ", { "i": 1, "v": "v" }],
+  "22ac26b63f2b4ddf": ["Falha ao consultar ", { "i": 1, "v": "v" }],
+  "06741e5845485a81": ["Consulta interrompida a ", { "i": 1, "v": "v" }],
+  "ddda4a3be83868b6": ["Consultou ", { "i": 1, "v": "v" }],
   "83be7aade7ff6360": "Conectado",
   "ec21b232e0eacd4a": "Entrar",
   "fb0dd04bced1d557": "Mostrar menos",

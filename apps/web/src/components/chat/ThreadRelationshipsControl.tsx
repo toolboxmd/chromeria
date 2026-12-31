@@ -15,6 +15,7 @@ import {
   subagentIconDriver,
   subagentLatestResult,
 } from "@t3tools/client-runtime/state/subagentRuntime";
+import { isConsultation } from "@t3tools/contracts/consultation";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import { deriveProviderSubagentStatus } from "@t3tools/client-runtime/state/thread-execution";
 import {
@@ -79,6 +80,7 @@ import {
   useProjects,
   useQuietThreadProjection,
   useQuietThreadShellSelector,
+  useSideChats,
   useThreadOutline,
   useThreadRelationshipShells,
   useHiddenThreadKeys,
@@ -632,6 +634,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
   const selectedRemoteTask = projection?.subagents.find((task) => task.id === viewingRemoteTask);
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const relationshipShells = useThreadRelationshipShells(ref);
+  const listedSideChats = useSideChats(ref);
   const threadHasSubagents = useThreadHasSubagents(ref);
   const childShellsComplete = useSubagentChildShellsComplete(ref);
   const hiddenKeys = useHiddenThreadKeys();
@@ -763,6 +766,15 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
     hidingAnywhere &&
     getThreadRelationshipNode(graph, row.threadId, row.environmentId)?.missing === true &&
     (row.edge.kind !== "subagent" || isParentThreadRelationship(row.edge, props.threadId));
+  // The graph holds raw shells; the listed side chats know which consultations wait for the user.
+  const isUnlistedConsultation = (row: ThreadRelationshipWalkRow) => {
+    const thread = getThreadRelationshipNode(graph, row.threadId, row.environmentId)?.thread;
+    return (
+      thread != null &&
+      isConsultation(thread) &&
+      !listedSideChats.some((sideChat) => sideChat.id === row.threadId)
+    );
+  };
   const currentProject = projects.find((project) => project.id === currentThread?.projectId);
   const latestMergeBackRun = projection === null ? null : resolveLatestMergeBackRun(projection);
   const mergeTargetThreadId = resolveMergeBackTargetThreadId(projection);
@@ -774,7 +786,10 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
   })
     // The graph rebuilds missing parents from lineage, so filter the rows it returns.
     .filter(
-      (row) => !isHiddenRelation(row.threadId, row.environmentId) && !isHiddenUnloadedRelation(row),
+      (row) =>
+        !isHiddenRelation(row.threadId, row.environmentId) &&
+        !isHiddenUnloadedRelation(row) &&
+        !isUnlistedConsultation(row),
     )
     .map((row) => {
       const agent =

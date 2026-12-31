@@ -5276,3 +5276,100 @@ sources and reasons.
   "keywords": ["antigravityForkFromTurn", "supportsBusySource", "keepsLatestTurnId", "1600"]
 }
 ```
+
+## consultations
+
+```json
+{
+  "id": "consultations",
+  "purpose": "Let an agent consult another thread in a side chat: one command opens it with its first message and the asking chat's line, t3_thread_consult and its guidance drive it, and clients hide it and its results except while it waits for the user.",
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/1594",
+    "https://github.com/toolboxmd/chromeria/issues/1601"
+  ],
+  "prs": ["https://github.com/toolboxmd/chromeria/compare/main...feat/1601-consult-side-chat"],
+  "newFiles": [
+    "apps/mobile/src/features/threads/ThreadConsultationRow.tsx",
+    "apps/server/src/consultation/*",
+    "apps/web/src/components/chat/ConsultationRow.tsx",
+    "evals/mcp-tool-use/cases/consultations.ndjson",
+    "packages/client-runtime/src/state/consultation.test.ts",
+    "packages/client-runtime/src/state/consultation.ts",
+    "packages/contracts/src/consultation.ts",
+    "packages/contracts/src/orchestratorMcpConsult.ts"
+  ],
+  "upstreamFiles": [
+    "apps/mobile/src/features/archive/archivedThreadList.ts",
+    "apps/server/src/orchestration-v2/ContextHandoffDelivery.ts",
+    "apps/server/src/orchestration-v2/ThreadForkService.ts",
+    "apps/web/src/components/ChatView.browser.test.tsx",
+    "apps/web/src/components/chat/SideThreadPane.tsx",
+    "apps/web/src/components/settings/ArchivedThreadsPanel.tsx",
+    "apps/web/src/session-logic.test.ts",
+    "apps/web/test/fakeEnvironment.ts",
+    "packages/client-runtime/src/composerThreadItems.test.ts",
+    "packages/client-runtime/src/composerThreadItems.ts",
+    "packages/client-runtime/src/work-log/t3ToolSentences.ts",
+    "packages/shared/src/t3McpToolPresentationCopy.ts"
+  ],
+  "sharedFiles": [
+    "apps/mobile/src/components/ui/AppBar.tsx",
+    "apps/mobile/src/features/threads/thread-work-log.tsx",
+    "apps/server/src/childThreads/childRequestContext.ts",
+    "apps/server/src/mcp/McpHttpServer.ts",
+    "apps/server/src/mcp/McpToolAccess.ts",
+    "apps/server/src/mcp/OrchestratorMcpService.ts",
+    "apps/server/src/mcp/OrchestratorMcpToolkit.integration.test.ts",
+    "apps/server/src/mcp/toolkits/orchestrator/handlers.ts",
+    "apps/server/src/mcp/toolkits/orchestrator/tools.ts",
+    "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.test.ts",
+    "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts",
+    "apps/server/src/orchestration-v2/ContextHandoffService.ts",
+    "apps/server/src/orchestration-v2/Orchestrator.ts",
+    "apps/server/src/orchestration-v2/ProjectionStore.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnControlService.test.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnControlService.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnStartService.bare.test.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
+    "apps/server/src/orchestration-v2/ThreadFork.execution.test.ts",
+    "apps/server/src/orchestration-v2/ThreadManagementService.ts",
+    "apps/server/src/provider/agentContextBudget.json",
+    "apps/server/src/relay/AgentAwarenessRelay.test.ts",
+    "apps/server/src/relay/AgentAwarenessRelay.ts",
+    "apps/web/src/components/ChatView.tsx",
+    "apps/web/src/components/ThreadNotificationCoordinator.badge.browser.test.ts",
+    "apps/web/src/components/ThreadNotificationCoordinator.tsx",
+    "apps/web/src/components/chat/MessagesTimeline.logic.test.ts",
+    "apps/web/src/components/chat/MessagesTimeline.logic.ts",
+    "apps/web/src/components/chat/ThreadRelationshipsControl.browser.test.tsx",
+    "apps/web/src/components/chat/ThreadRelationshipsControl.tsx",
+    "apps/web/src/components/chat/TimelineV2EventRow.tsx",
+    "apps/web/src/components/chat/V2LifecycleRow.tsx",
+    "apps/web/src/session-logic.ts",
+    "apps/web/src/state/entities.ts",
+    "evals/mcp-tool-use/run.ts",
+    "packages/client-runtime/package.json",
+    "packages/client-runtime/src/state/threadShell.test.ts",
+    "packages/client-runtime/src/state/threadShell.ts",
+    "packages/client-runtime/src/work-log/threadFeed.test.ts",
+    "packages/client-runtime/src/work-log/threadFeed.ts",
+    "packages/contracts/package.json",
+    "packages/contracts/src/composerContext.ts",
+    "packages/contracts/src/orchestrationV2.ts",
+    "packages/contracts/src/orchestrationV2ShellWire.ts",
+    "packages/provider-core/src/server/orchestrationInstructions.ts",
+    "packages/shared/src/agentAwareness.test.ts",
+    "packages/shared/src/agentAwareness.ts",
+    "packages/shared/src/t3McpToolPresentation.ts",
+    "packages/shared/src/toolOutput.ts"
+  ],
+  "keywords": [
+    "t3_thread_consult",
+    "consultation",
+    "openerThreadId",
+    "isConsultation",
+    "1601",
+    "ConsultationRow"
+  ]
+}
+```

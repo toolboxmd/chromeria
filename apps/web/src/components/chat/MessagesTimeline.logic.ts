@@ -32,6 +32,7 @@ import {
   IDLE_COMPACTING_LABELS,
   IDLE_COMPACTION_TITLES,
 } from "@t3tools/client-runtime/user-message";
+import { isConsultationItem } from "@t3tools/client-runtime/state/consultation";
 import type { CutOffRun } from "@t3tools/client-runtime/state/thread-history-merge";
 import type { HandoffTimelineRun } from "@t3tools/client-runtime/handoff";
 import { renderCodexDirectivesForCopy } from "~/markdown/markdownText";
@@ -3159,7 +3160,8 @@ function timelineRowIsWorkLog(row: MessagesTimelineRow | undefined): boolean {
       row.kind === "thinking" ||
       (row.kind === "event" &&
         (row.projectedItem.item.type === "run_interrupt_result" ||
-          row.projectedItem.item.type === "subagent")))
+          row.projectedItem.item.type === "subagent" ||
+          isConsultationItem(row.projectedItem.item))))
   );
 }
 
@@ -3176,7 +3178,11 @@ function attachCreatedThreadSummaries(
         : entry.kind === "event"
           ? entry.projectedItem
           : undefined;
-    if (projectedItem?.item.type === "thread_created" && projectedItem.item.runId) {
+    if (
+      projectedItem?.item.type === "thread_created" &&
+      projectedItem.item.runId &&
+      !isConsultationItem(projectedItem.item)
+    ) {
       const runId = projectedItem.item.runId;
       const entries = createdByRun.get(runId) ?? [];
       entries.push({ kind: "event", id: entry.id, createdAt: entry.createdAt, projectedItem });
@@ -3192,7 +3198,11 @@ function attachCreatedThreadSummaries(
     }
   }
   return rows.flatMap((row, index): MessagesTimelineRow[] => {
-    if (row.kind === "event" && row.projectedItem.item.type === "thread_created") {
+    if (
+      row.kind === "event" &&
+      row.projectedItem.item.type === "thread_created" &&
+      !isConsultationItem(row.projectedItem.item)
+    ) {
       const runId = row.projectedItem.item.runId;
       const terminalIndex = runId === null ? undefined : terminalIndexes.get(runId);
       if (

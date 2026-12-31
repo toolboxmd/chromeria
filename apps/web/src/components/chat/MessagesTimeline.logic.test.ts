@@ -3158,6 +3158,32 @@ describe("linked timeline resources", () => {
       "summary:created",
       "assistant-meta:final",
     ]);
+
+    // Consultations stay where they happened, folded or not, and get no card after the answer.
+    const consultation = (id: string) => {
+      const entry = event(id, "thread_created");
+      return {
+        ...entry,
+        projectedItem: {
+          item: { ...entry.projectedItem.item, consultation: { threadId: "consulted" } },
+        } as OrchestrationV2ProjectedTurnItem,
+      };
+    };
+    const consulted = deriveMessagesTimelineRows({
+      ...common,
+      timelineEntries: [
+        timelineEntries[0]!,
+        consultation("first"),
+        consultation("second"),
+        timelineEntries[2]!,
+      ],
+    });
+    expect(consulted.map((row) => row.id)).toEqual([
+      "turn-fold:resource-run",
+      "first",
+      "second",
+      "final",
+    ]);
   });
 });
 

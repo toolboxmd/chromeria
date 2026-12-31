@@ -4810,6 +4810,9 @@
   ],
   "9361a5a94ab1a281": [["status", "select", { "completed": "Przeczytano wątek T3", "declined": "Odmówiono przeczytania wątku T3", "failed": "Nie udało się przeczytać wątku T3", "inProgress": "Czytanie wątku T3", "other": "Czytanie wątku T3", "stopped": "Zatrzymano czytanie wątku T3" }]],
   "6a0a61799496d235": [["status", "select", { "completed": "Wysłano do wątku T3", "declined": "Odmówiono wysłania do wątku T3", "failed": "Nie udało się wysłać do wątku T3", "inProgress": "Wysyłanie do wątku T3", "other": "Wysyłanie do wątku T3", "stopped": "Zatrzymano wysyłanie do wątku T3" }]],
+  "c00b7dbaf422d405": [
+    ["status", "select", { "completed": "Skonsultowano się z wątkiem T3", "declined": "Odmówiono konsultacji z wątkiem T3", "failed": "Nie udało się skonsultować z wątkiem T3", "inProgress": "Konsultowanie się z wątkiem T3", "other": "Konsultowanie się z wątkiem T3", "stopped": "Zatrzymano konsultację z wątkiem T3" }]
+  ],
   "3632732db1ce1416": [["status", "select", { "completed": "Oczekiwano na wątek T3", "declined": "Odmówiono oczekiwania na wątek T3", "failed": "Nie udało się doczekać na wątek T3", "inProgress": "Oczekiwanie na wątek T3", "other": "Oczekiwanie na wątek T3", "stopped": "Zatrzymano oczekiwanie na wątek T3" }]],
   "f4dc2a76137673b2": [["status", "select", { "completed": "Zażądano zatrzymania workflowa", "declined": "Odmówiono zatrzymania workflowa", "failed": "Nie udało się zatrzymać workflowa", "inProgress": "Zatrzymywanie workflowa", "other": "Zatrzymywanie workflowa", "stopped": "Zatrzymano zatrzymywanie workflowa" }]],
   "9570b80e9d58c1e2": [
@@ -5550,6 +5553,7 @@
   "aa136a6a72e0aa8b": ["Zatrzymano ponawianie dostawcy (", ["progress"], ")"],
   "dd4c9171aa1932db": "Kontekst przekazany",
   "93518930036bf744": "Wątek sforkowany",
+  "fc0fe9c9db115302": ["Skonsultowano się z ", ["title"]],
   "680804065f42e3a9": "Utworzono wątek",
   "804788512db53b4b": ["Podłącz ", ["target"]],
   "3731506899160dae": "Wywołanie narzędzia",
@@ -5730,6 +5734,7 @@
   "991645bf3b64de7e": "Wyświetl listę wątków T3",
   "fd3ad10da61be23e": "Przeczytaj wątek T3",
   "a4ec28193a956093": "Wyślij do wątku T3",
+  "7a09c3aeff25541d": "Skonsultuj się z wątkiem T3",
   "aff5dac41c1f2c66": "Czekaj na wątek T3",
   "6c0f36e93d8e8707": "Zatrzymaj workflowa",
   "ad9eee7524568002": "Zaktualizuj oczekiwania w tle",
@@ -7444,6 +7449,7 @@
   "dcdf040dcbb09692": "Ponów przygotowanie obszaru roboczego",
   "63023e9894d35df8": [["summary"], ": ", ["message"]],
   "7d74a624fd65f8a2": "Przytrzymaj, aby skopiować.",
+  "555b6cd70adc9a09": [["count", "plural", { "few": [["count"], " wiadomości"], "many": [["count"], " wiadomości"], "one": [["count"], " wiadomość"], "other": [["count"], " wiadomości"] }]],
   "8657b4fbc05cc08e": "Zweryfikuj konto Google",
   "5bc8a1e94c73fec7": [["preview"], ", wywołanie narzędzia nie powiodło się"],
   "8c619cae0c6c6a08": [["preview"], ", zalogowano"],
@@ -7471,6 +7477,11 @@
     ]
   ],
   "e7588632064e0364": "Skopiowano",
+  "0b6a1065ccce71d6": ["Trwa konsultacja z ", { "i": 1, "v": "v" }],
+  "23fb967975b0c13b": ["Zapytano ", { "i": 1, "v": "v" }],
+  "22ac26b63f2b4ddf": ["Nie powiodła się konsultacja z ", { "i": 1, "v": "v" }],
+  "06741e5845485a81": ["Zatrzymano konsultację z ", { "i": 1, "v": "v" }],
+  "ddda4a3be83868b6": ["Skonsultowano się z ", { "i": 1, "v": "v" }],
   "83be7aade7ff6360": "Zalogowano",
   "ec21b232e0eacd4a": "Zaloguj się",
   "fb0dd04bced1d557": "Pokaż mniej",

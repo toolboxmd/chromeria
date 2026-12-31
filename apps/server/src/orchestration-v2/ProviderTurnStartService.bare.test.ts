@@ -18,7 +18,10 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -46,6 +49,7 @@ import * as ContextmdServing from "../contextmd/ContextmdServing.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { consultationFraming } from "../consultation/consultationFraming.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import { layerDelegateLaunchesTest } from "../../testkit/DelegateLaunchesFixtures.ts";
 
@@ -64,6 +68,9 @@ function harness(
     bare?: boolean;
     sourceBusy?: boolean;
     steeringSender?: ThreadId;
+    /** The thread is a consultation, and this agent or the user sent its messages. */
+    consultedBy?: ThreadId | "user";
+    sentText?: string;
     /** A provider that cannot truncate, after its newest accepted prompt was rewound. */
     rewind?: { readonly keepsPrompt: boolean; readonly prewarmed: boolean };
   } = {},
@@ -176,6 +183,18 @@ function harness(
     startedAt: now,
     completedAt: now,
   };
+  const author: Pick<
+    OrchestrationV2ConversationMessage,
+    "createdBy" | "creationSource" | "senderThreadId" | "context"
+  > =
+    options.consultedBy === undefined || options.consultedBy === "user"
+      ? { createdBy: "user", creationSource: "web" }
+      : {
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: options.consultedBy,
+          context: { version: 1, records: [], consultation: true },
+        };
   const userItem = {
     id: TurnItemId.make("item:bare-history:missed"),
     threadId,
@@ -196,8 +215,7 @@ function harness(
     inputIntent: "turn_start" as const,
     text: "Missed task exactly\n  keep spaces",
     attachments: [],
-    createdBy: "user" as const,
-    creationSource: "web" as const,
+    ...author,
   };
   let projection: OrchestrationV2ThreadProjection = {
     thread: {
@@ -215,7 +233,16 @@ function harness(
       branch: null,
       worktreePath: null,
       activeProviderThreadId: providerThreadId,
-      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+      lineage:
+        options.consultedBy === undefined
+          ? { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId }
+          : {
+              parentThreadId: ThreadId.make("thread:bare-history:source"),
+              relationshipToParent: "fork",
+              rootThreadId: ThreadId.make("thread:bare-history:source"),
+              sideChat: true,
+              consultation: { openerThreadId: ThreadId.make("thread:opener") },
+            },
       forkedFrom: null,
       archivedAt: null,
       settledOverride: null,
@@ -281,11 +308,10 @@ function harness(
         runId,
         nodeId,
         role: "user",
-        text: "Run the task.",
+        text: options.sentText ?? "Run the task.",
         attachments: [],
         streaming: false,
-        createdBy: "user",
-        creationSource: "web",
+        ...author,
         createdAt: now,
         updatedAt: now,
       },
@@ -826,6 +852,38 @@ it.effect.each(["before-carrier", "after-carrier"] as const)(
         fork === "after-carrier" ? "Run the task." : "NAMED_BODY\n\nRun the task.",
       ]);
       for (const effect of Object.values(h.contextmd)) expect(effect).not.toHaveBeenCalled();
+    }),
+);
+
+const OPENER = ThreadId.make("thread:opener");
+const ROUTE = "/health returned 503. Is this expected?";
+it.effect.each([
+  { round: "first", options: { fork: "after-carrier" as const }, missed: [] },
+  { round: "later", options: { accepted: true }, missed: [] },
+  {
+    round: "retried",
+    options: { missed: "user" as const, accepted: true, earlierDelivered: true },
+    missed: ["Missed task exactly\n  keep spaces"],
+  },
+  {
+    round: "first (route)",
+    options: { fork: "after-carrier" as const, sentText: ROUTE },
+    missed: [],
+  },
+  { round: "later (route)", options: { accepted: true, sentText: ROUTE }, missed: [] },
+])(
+  "a bare consultation frames each message its opener sends, $round round",
+  ({ options, missed }: { options: Parameters<typeof harness>[0]; missed: string[] }) =>
+    Effect.gen(function* () {
+      const sent = [...missed, options?.sentText ?? "Run the task."];
+      const asked = harness({ ...options, consultedBy: OPENER });
+      yield* asked.start;
+      expect(asked.delivered.map((turn) => turn.message.text)).toEqual([
+        sent.map((text) => `${consultationFraming(OPENER)}\n\n${text}`).join("\n\n"),
+      ]);
+      const user = harness({ ...options, consultedBy: "user" });
+      yield* user.start;
+      expect(user.delivered.map((turn) => turn.message.text)).toEqual([sent.join("\n\n")]);
     }),
 );
 

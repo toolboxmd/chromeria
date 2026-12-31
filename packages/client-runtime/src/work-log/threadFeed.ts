@@ -1,6 +1,7 @@
 import type { ThreadPendingApproval, ThreadPendingUserInput } from "../state/threadRequests.ts";
 import { getProjectionArrayReplacementIndex } from "../state/orchestrationV2Projection.ts";
 import type { CutOffRun, ThreadHistoryRow } from "../state/threadHistoryMerge.ts";
+import { isConsultationItem } from "../state/consultation.ts";
 import { linkRequestTargetName } from "../linkRequest.ts";
 import {
   selectRetainedTurnFoldAssistantIds,
@@ -786,8 +787,9 @@ function itemIcon(item: OrchestrationV2TurnItem): ThreadFeedActivity["icon"] {
     case "compaction":
     case "handoff":
     case "fork":
-    case "thread_created":
       return "zap";
+    case "thread_created":
+      return isConsultationItem(item) ? "message" : "zap";
     case "secret_request":
       return "lock";
     case "feedback_request":
@@ -822,6 +824,10 @@ function itemSummary(
   if (item.type === "system_notice") return systemNoticeLabel(item.message, resolve);
   if (item.type === "compaction") return contextCompactionLabel(item, resolve, locale);
   if (item.type === "error") return providerErrorPresentation(item, resolve, locale).label;
+  if (isConsultationItem(item))
+    return resolve(
+      msg`Consulted ${{ title: item.title?.trim() || resolve(msg("Untitled thread")) }}`,
+    );
   const title =
     (item.type === "dynamic_tool"
       ? dynamicToolTitle(item.toolName, item.input, item.title, resolve)
@@ -960,8 +966,9 @@ function itemPreview(item: OrchestrationV2TurnItem, resolve: M, locale?: string)
     case "handoff":
       return item.summary ?? null;
     case "fork":
-    case "thread_created":
       return item.targetThreadId;
+    case "thread_created":
+      return isConsultationItem(item) ? null : item.targetThreadId;
     case "secret_request":
     case "link_request":
       return item.reason || null;
@@ -1286,6 +1293,7 @@ function toFeedActivity(
   const getCopyText = memoizeValue(() => {
     if (item.type === "proposed_plan") return `${item.markdown.trimEnd()}\n`;
     if (workEntry.questionAnswer) return getFullDetail() ?? "";
+    if (isConsultationItem(item)) return summary;
     return [summary, detail, getFullDetail()]
       .filter(
         (value, index, values): value is string =>

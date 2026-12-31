@@ -931,6 +931,67 @@ it.each([
   expect(TestNotification.sent.map((sent) => sent.title)).toEqual([title]);
 });
 
+it("alerts a consultation's approval and question once through its parent, but no result", async () => {
+  await using app = setup();
+  const at = (second: number) => `2026-09-13T07:00:0${second}.000Z`;
+  const show = (
+    request: "approval" | "user_input" | null,
+    consultationTurn: (typeof thread)["latestTurn"],
+    parentTurn = { turnId: "parent-turn", state: "completed", completedAt: at(1) },
+  ) => {
+    registry.set(noRequestsAtom, new Map(request === null ? [] : [["parent", request]]));
+    state.shells.set("one", {
+      status: "live",
+      snapshot: Option.some({
+        threads: [
+          toV2ThreadShell({ ...thread, id: "parent", title: "Consulted", latestTurn: parentTurn }),
+          {
+            ...toV2ThreadShell({
+              ...thread,
+              id: "consultation",
+              latestTurn: consultationTurn,
+              hasPendingApprovals: request === "approval",
+              hasPendingUserInput: request === "user_input",
+            }),
+            lineage: {
+              rootThreadId: "parent",
+              parentThreadId: "parent",
+              relationshipToParent: "fork",
+              sideChat: true,
+              consultation: { openerThreadId: "opener" },
+            },
+          },
+        ],
+      }),
+    });
+  };
+  const sent = () => TestNotification.sent.map(({ title, options }) => [title, options.body]);
+  const round = { turnId: "round-2", state: "running", completedAt: null };
+  app.setEnvironmentIds(["one"]);
+  show(null, thread.latestTurn);
+  app.start();
+  show(null, { turnId: "turn", state: "completed", completedAt: at(2) });
+  show("approval", round);
+  show("approval", round);
+  await vi.waitFor(() => expect(sent()).toEqual([["Approval needed", "Consulted"]]));
+  show(null, round);
+  show("user_input", round);
+  await vi.waitFor(() => expect(sent()).toHaveLength(2));
+  show(null, { turnId: "round-2", state: "error", completedAt: at(3) });
+  // Only the parent's own next result alerts after that.
+  show(
+    null,
+    { turnId: "round-2", state: "error", completedAt: at(3) },
+    { turnId: "parent-next", state: "completed", completedAt: at(4) },
+  );
+  await vi.waitFor(() => expect(TestNotification.sent.length).toBeGreaterThan(2));
+  expect(sent()).toEqual([
+    ["Approval needed", "Consulted"],
+    ["Input needed", "Consulted"],
+    ["Thread completed", "Consulted"],
+  ]);
+});
+
 it.each(["macOS notification", "toast"])(
   "closes a side chat's %s when its parent opens with it in the panel",
   async (surface) => {

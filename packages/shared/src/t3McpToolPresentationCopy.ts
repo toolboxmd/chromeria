@@ -46,6 +46,7 @@ const DISPLAY_NAMES: ReadonlyMap<string, string> = new Map([
   ["List T3 threads", msg("List T3 threads")],
   ["Read a T3 thread", msg("Read a T3 thread")],
   ["Send to a T3 thread", msg("Send to a T3 thread")],
+  ["Consult a T3 thread", msg("Consult a T3 thread")],
   ["Wait for a T3 thread", msg("Wait for a T3 thread")],
   ["Stop a workflow", msg("Stop a workflow")],
   ["Update background waits", msg("Update background waits")],

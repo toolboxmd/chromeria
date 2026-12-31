@@ -177,8 +177,12 @@ export function withCreationProvenance(
       } = command;
       return { ...message, ...provenance };
     }
+    case "thread.fork": {
+      // Fork: only the server opens a consultation.
+      const { initialMessage: _initialMessage, ...fork } = command;
+      return { ...fork, ...provenance };
+    }
     case "runtime-request.respond":
-    case "thread.fork":
     case "thread.merge_back":
     case "delegated_task.request":
     case "queued-message.promote-to-steer":

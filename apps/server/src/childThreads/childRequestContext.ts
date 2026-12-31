@@ -5,13 +5,19 @@ export function keepChildRequestAttribution<
   C extends { readonly context?: OrchestrationMessageContext | undefined },
 >(next: C, original: OrchestrationMessageContext | undefined): C {
   if (next.context === undefined) return next;
-  const { childRequest: _claimed, outboundMessage: _mail, ...context } = next.context;
+  const {
+    childRequest: _claimed,
+    outboundMessage: _mail,
+    consultation: _consultation,
+    ...context
+  } = next.context;
   const childRequest = original?.childRequest;
   return {
     ...next,
     context: {
       ...context,
       ...(childRequest === undefined ? {} : { childRequest }),
+      ...(original?.consultation === undefined ? {} : { consultation: original.consultation }),
       ...(original?.outboundMessage === undefined
         ? {}
         : { outboundMessage: original.outboundMessage }),

@@ -1,4 +1,10 @@
 import { RemoteSecretDestination } from "./remoteSecret.ts";
+import {
+  CONSULTATION_MESSAGE_INSTRUCTION,
+  ConsultationInitialMessage,
+  ConsultationMark,
+  ConsultationOpener,
+} from "./consultation.ts";
 import { ThreadTools, ThreadToolsRequest } from "./threadTools.ts";
 import { NativeInputEvidence, NativeExecutionSegment, UsageClosure } from "./nativeExecution.ts";
 import { PeerTaskObservation, PeerTaskResult, PeerTaskSnapshot, PeerTaskStop } from "./peerTask.ts";
@@ -326,6 +332,8 @@ export const OrchestrationV2AppThreadLineage = Schema.Struct({
   relationshipToParent: Schema.NullOr(Schema.Literals(["fork", "subagent"])),
   rootThreadId: ThreadId,
   sideChat: Schema.optional(Schema.Boolean),
+  /** Fork: another thread's agent opened this side chat to consult its parent (toolboxmd/chromeria#1601). */
+  consultation: Schema.optional(ConsultationOpener),
   /** On a regular fork of a side chat, the thread that supplied the side chat's context. */
   sideChatContextThreadId: Schema.optional(ThreadId),
   /** An agent step of a workflow run, which the thread's `workflowRun` names. */
@@ -898,21 +906,24 @@ export function withMessageSenderNote(
     readonly scheduledTaskId?: ScheduledTaskId | undefined;
     readonly senderThreadId?: ThreadId | undefined;
     readonly linkedSender?: OrchestrationV2LinkedSender | undefined;
+    readonly context?: { readonly consultation?: true | undefined } | undefined;
   },
   text: string,
 ): string {
   const agent = message.createdBy === "agent";
+  const consultation = agent && message.context?.consultation === true;
   const note =
     agent && message.linkedSender !== undefined
       ? `[T3 Code: the agent in T3 thread ${JSON.stringify(message.linkedSender.threadId)} on linked environment ${JSON.stringify(message.linkedSender.environmentId)} sent this message, not the user. You are running on ${message.linkedSender.receiverLabel === undefined ? "the machine it was sent to" : JSON.stringify(message.linkedSender.receiverLabel)}, not on that environment.]`
       : agent && message.senderThreadId !== undefined
-        ? `[T3 Code: the agent in T3 thread ${JSON.stringify(message.senderThreadId)} sent this message, not the user.]`
+        ? `[T3 Code: the agent in T3 thread ${JSON.stringify(message.senderThreadId)} sent this message, not the user.${consultation ? ` ${CONSULTATION_MESSAGE_INSTRUCTION}` : ""}]`
         : message.scheduledTaskId !== undefined
           ? `[T3 Code: scheduled task ${JSON.stringify(message.scheduledTaskId)} sent this prompt, not the user typing in this chat.]`
           : agent && message.creationSource === "mcp"
             ? "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
             : undefined;
-  if (note === undefined || LEADING_COMMAND.test(text)) return text;
+  // Fork: a consultation's question is always text, even one that starts with a route.
+  if (note === undefined || (!consultation && LEADING_COMMAND.test(text))) return text;
   return text === "" ? note : `${note}\n\n${text}`;
 }
 
@@ -2831,6 +2842,8 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       targetRunId: Schema.NullOr(RunId),
       targetProviderInstanceId: ProviderInstanceId,
       targetModel: TrimmedNonEmptyString,
+      /** Fork: the target is a consultation, and `title` is the consulted thread's title. */
+      consultation: Schema.optional(ConsultationMark),
     }),
     Schema.Struct({
       ...base,
@@ -3239,6 +3252,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   goal: Schema.optional(Schema.NullOr(OrchestrationV2ProviderGoal)),
   itemCount: NonNegativeInt,
   visibleItemCount: NonNegativeInt,
+  /** Fork: a consultation's own user and assistant messages. Absent on every other thread. */
+  consultationMessageCount: Schema.optional(NonNegativeInt),
   createdAt: Schema.DateTimeUtc,
   updatedAt: Schema.DateTimeUtc,
   archivedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -3344,6 +3359,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   goal: OrchestrationV2ThreadShell.fields.goal,
   itemCount: Schema.optionalKey(OrchestrationV2ThreadShell.fields.itemCount),
   visibleItemCount: Schema.optionalKey(OrchestrationV2ThreadShell.fields.visibleItemCount),
+  consultationMessageCount: OrchestrationV2ThreadShell.fields.consultationMessageCount,
   createdAt: Schema.optionalKey(OrchestrationV2ThreadShell.fields.createdAt),
   updatedAt: Schema.optionalKey(OrchestrationV2ThreadShell.fields.updatedAt),
   archivedAt: Schema.optionalKey(OrchestrationV2ThreadShell.fields.archivedAt),
@@ -4605,6 +4621,8 @@ export const OrchestrationV2Command = Schema.Union([
     sourcePoint: OrchestrationV2ThreadForkSourcePoint,
     title: Schema.optional(TrimmedNonEmptyString),
     sideChat: Schema.optional(Schema.Boolean),
+    /** Fork: only the server sets this. The side chat commits with its first message and the opener's line. */
+    initialMessage: Schema.optional(ConsultationInitialMessage),
     createdAt: Schema.optional(Schema.DateTimeUtc),
   }),
   Schema.Struct({

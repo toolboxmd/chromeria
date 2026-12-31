@@ -309,6 +309,11 @@ export function useChildThreadInputs(ref: ScopedThreadRef | null) {
   );
 }
 
+/** The thread's listed side chats: a consultation only while it waits for the user. */
+export function useSideChats(ref: ScopedThreadRef) {
+  return useAtomValue(environmentThreadShells.sideChatsAtom(ref));
+}
+
 export function useThreadProjection(ref: ScopedThreadRef | null): EnvironmentThread | null {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_PROJECTION_ATOM : environmentThreadDetails.threadAtom(ref),

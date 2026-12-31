@@ -1,4 +1,5 @@
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { isConsultation } from "@t3tools/contracts/consultation";
 import {
   isListedThreadLineage,
   isProviderNativeSubagentThread,
@@ -55,10 +56,33 @@ export function requestOutlivesRun(
   );
 }
 
+type RequestingThread = Pick<
+  OrchestrationV2ThreadShell,
+  "activityRunStatus" | "creationSource" | "lineage"
+>;
+
+/**
+ * Fork: whether a child's request alerts through its parent. A subagent's coordinator answers its
+ * questions; nobody but the user answers a consultation's (toolboxmd/chromeria#1601).
+ */
+export function requestAlertsParent(
+  thread: RequestingThread,
+  request: { readonly kind: string; readonly userOnly?: boolean | undefined },
+): boolean {
+  if (request.kind === "auth_refresh") return false;
+  if (isConsultation(thread)) return true;
+  return (
+    thread.lineage.relationshipToParent === "subagent" &&
+    !isProviderNativeSubagentThread(thread) &&
+    (request.kind !== "user_input" || request.userOnly === true)
+  );
+}
+
 /**
  * What a T3 subagent or side chat waits on the user for, keyed so each wait alerts once. The
  * coordinator answers child questions, but not user-only cards. A wait only the user can end
- * has no card and outlives the run, so it skips the live-run gate; it is all a side chat sends.
+ * has no card and outlives the run, so it skips the live-run gate; it is all a side chat sends,
+ * unless it is a consultation.
  */
 export function subagentUserWait(
   thread: Pick<
@@ -76,10 +100,8 @@ export function subagentUserWait(
   if (!subagent && thread.lineage.sideChat !== true) return null;
   const request = thread.pendingRuntimeRequest;
   if (
-    subagent &&
     request !== null &&
-    request.kind !== "auth_refresh" &&
-    (request.kind !== "user_input" || request.userOnly === true) &&
+    requestAlertsParent(thread, request) &&
     // The activity run stays set when a follow-up is queued behind a blocked run.
     (thread.activityRunStatus != null || requestOutlivesRun(thread))
   ) {
@@ -184,6 +206,8 @@ export function projectThreadAwarenessV2(
   input: ProjectThreadAwarenessV2Input,
 ): AgentAwarenessState | null {
   const { environmentId, project, thread } = input;
+  // A consultation's results alert nobody; its waits reach the user through the consulted thread.
+  if (isConsultation(thread)) return null;
   const sideChat = thread.lineage.sideChat === true;
   if (!sideChat && !isListedThreadLineage(thread.lineage)) return null;
   const subagentRequest = input.pendingSubagentRequest ?? null;

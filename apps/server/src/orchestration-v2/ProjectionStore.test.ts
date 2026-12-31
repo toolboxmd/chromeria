@@ -12170,6 +12170,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const exactCutoffId = ThreadId.make("thread:awareness-catchup:exact-cutoff");
         const recentCompletedId = ThreadId.make("thread:awareness-catchup:recent-completed");
         const recentSideChatId = ThreadId.make("thread:awareness-catchup:recent-side-chat");
+        const liveConsultationId = ThreadId.make("thread:awareness-catchup:live-consultation");
+        const doneConsultationId = ThreadId.make("thread:awareness-catchup:done-consultation");
         const runningParentId = ThreadId.make("thread:awareness-catchup:running-parent");
         const liveChildId = ThreadId.make("thread:awareness-catchup:live-child");
         const idleChildId = ThreadId.make("thread:awareness-catchup:idle-child");
@@ -12185,6 +12187,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             readonly relationshipToParent: "fork" | "subagent" | null;
             readonly rootThreadId: ThreadId;
             readonly sideChat?: boolean;
+            readonly consultation?: { readonly openerThreadId: ThreadId };
           },
         ) =>
           store.apply(
@@ -12250,6 +12253,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           sideChat: true,
         });
         yield* createRun(recentSideChatId, "completed", afterCutoff);
+
+        // A consultation reaches its parent like a subagent: while it works, never for its result.
+        for (const id of [liveConsultationId, doneConsultationId]) {
+          yield* createThread(id, afterCutoff, {
+            parentThreadId: runningParentId,
+            relationshipToParent: "fork",
+            rootThreadId: runningParentId,
+            sideChat: true,
+            consultation: { openerThreadId: idleOldId },
+          });
+        }
+        yield* createRun(liveConsultationId, "running", null);
+        yield* createRun(doneConsultationId, "completed", afterCutoff);
 
         yield* createThread(liveChildId, beforeCutoff, {
           parentThreadId: runningParentId,
@@ -12573,6 +12589,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             recentSideChatId,
             runningParentId,
             liveChildId,
+            liveConsultationId,
             remoteApprovalParentId,
             remoteStaleInputParentId,
             remoteSideChatId,
@@ -12681,7 +12698,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           );
         assert.deepEqual(
           new Set(rootChildren.threads.map((thread) => thread.id)),
-          new Set([liveChildId, remoteSideChatId]),
+          new Set([liveChildId, liveConsultationId, remoteSideChatId]),
         );
         const [rootCandidateQuery, rootCandidateParams] = rootStatements.find(
           ([statement]) =>

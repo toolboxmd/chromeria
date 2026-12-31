@@ -969,6 +969,76 @@ describe("AgentAwarenessRelay", () => {
     }),
   );
 
+  it.effect.each([
+    { child: "a consultation's approval", consultation: true, kind: "command" as const },
+    { child: "a consultation's question", consultation: true, kind: "user_input" as const },
+    { child: "a subagent's approval", consultation: false, kind: "command" as const },
+  ])("alerts $child through its parent, and no result of the child", ({ consultation, kind }) =>
+    Effect.gen(function* () {
+      const parent = shell({
+        status: "completed",
+        latestRunId: RunId.make("parent-run"),
+        latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:00:01.000Z"),
+      });
+      const shells = yield* Ref.make(new Map([[THREAD_ID, parent]]));
+      const { relay, publications } = yield* makeTestRelay({
+        readShell: (threadId) =>
+          Ref.get(shells).pipe(Effect.map((current) => current.get(threadId) ?? null)),
+      });
+      const publish = Effect.fnUntraced(function* (next: OrchestrationV2ThreadShell) {
+        yield* Ref.update(shells, (current) => new Map(current).set(next.id, next));
+        yield* relay.publishThread(next.id);
+        yield* TestClock.adjust("5 seconds");
+        yield* relay.drain;
+      });
+      const child = (overrides: Partial<OrchestrationV2ThreadShell>) =>
+        waitingChild({
+          ...(consultation
+            ? {
+                lineage: {
+                  rootThreadId: THREAD_ID,
+                  parentThreadId: THREAD_ID,
+                  relationshipToParent: "fork",
+                  sideChat: true,
+                  consultation: { openerThreadId: SECOND_THREAD_ID },
+                },
+              }
+            : {}),
+          latestRunId: RunId.make("child-run"),
+          ...overrides,
+        });
+      const request = {
+        id: RuntimeRequestId.make("child-request"),
+        kind,
+        createdAt: DateTime.makeUnsafe(NOW),
+      };
+      yield* publish(parent);
+      yield* publish(child({ pendingRuntimeRequest: request }));
+      yield* publish(child({ pendingRuntimeRequest: request }));
+      yield* publish(child({ pendingRuntimeRequest: null }));
+      yield* publish(
+        child({
+          pendingRuntimeRequest: null,
+          activityRunStatus: null,
+          status: "completed",
+          latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:00:30.000Z"),
+        }),
+      );
+      // Clearing a request shows the parent's own state again, the same for both kinds of child.
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase ?? null),
+        [
+          "completed",
+          kind === "user_input" ? "waiting_for_input" : "waiting_for_approval",
+          "completed",
+        ],
+      );
+      assert.isTrue(
+        publications.every((publication) => publication.url.includes(`/threads/${THREAD_ID}/`)),
+      );
+    }),
+  );
+
   it.effect("still publishes a completion when the thread settles during the hold", () =>
     Effect.gen(function* () {
       const { relay, currentShell, publications } = yield* makeTestRelay();

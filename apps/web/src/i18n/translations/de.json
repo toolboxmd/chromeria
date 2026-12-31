@@ -1622,6 +1622,9 @@
       { "completed": "An einen T3-Thread gesendet", "declined": "Senden an einen T3-Thread abgelehnt", "failed": "Senden an einen T3-Thread fehlgeschlagen", "inProgress": "Wird an einen T3-Thread gesendet", "other": "Wird an einen T3-Thread gesendet", "stopped": "Senden an einen T3-Thread abgebrochen" }
     ]
   ],
+  "c00b7dbaf422d405": [
+    ["status", "select", { "completed": "T3-Thread konsultiert", "declined": "Konsultation eines T3-Threads abgelehnt", "failed": "Konsultation eines T3-Threads fehlgeschlagen", "inProgress": "T3-Thread wird konsultiert", "other": "T3-Thread wird konsultiert", "stopped": "Konsultation eines T3-Threads abgebrochen" }]
+  ],
   "3632732db1ce1416": [
     ["status", "select", { "completed": "Auf einen T3-Thread gewartet", "declined": "Warten auf einen T3-Thread abgelehnt", "failed": "Warten auf einen T3-Thread fehlgeschlagen", "inProgress": "Wartet auf einen T3-Thread", "other": "Wartet auf einen T3-Thread", "stopped": "Warten auf einen T3-Thread abgebrochen" }]
   ],
@@ -2343,6 +2346,7 @@
   "257edec5a125ff6e": "Anbieterfehler",
   "dd4c9171aa1932db": "Kontext übergeben",
   "93518930036bf744": "Thread geforkt",
+  "fc0fe9c9db115302": [["title"], " konsultiert"],
   "680804065f42e3a9": "Thread erstellt",
   "40a7e6fe2f6fce24": "Feedback für das T3-Team",
   "fd895c390f33d87d": "Diesen Thread verschieben",
@@ -2489,6 +2493,7 @@
   "991645bf3b64de7e": "T3-Threads auflisten",
   "fd3ad10da61be23e": "T3-Thread lesen",
   "a4ec28193a956093": "An einen T3-Thread senden",
+  "7a09c3aeff25541d": "T3-Thread konsultieren",
   "aff5dac41c1f2c66": "Auf einen T3-Thread warten",
   "6c0f36e93d8e8707": "Workflow stoppen",
   "ad9eee7524568002": "Hintergrund-Wartevorgänge aktualisieren",
@@ -4784,6 +4789,12 @@
   "5c40f1cc9782862d": "Klicken, um das Konto anzuzeigen",
   "e8077c880effb48e": "Klicken, um das Konto auszublenden",
   "6df4c22a9ae17336": "Nutzung verwalten",
+  "555b6cd70adc9a09": [["count", "plural", { "one": [["count"], " Nachricht"], "other": [["count"], " Nachrichten"] }]],
+  "0b6a1065ccce71d6": ["Konsultiert ", { "i": 1, "v": "v" }],
+  "23fb967975b0c13b": [{ "i": 1, "v": "v" }, " gefragt"],
+  "22ac26b63f2b4ddf": ["Fehlgeschlagen: Konsultation mit ", { "i": 1, "v": "v" }],
+  "06741e5845485a81": ["Gestoppt: Konsultation mit ", { "i": 1, "v": "v" }],
+  "ddda4a3be83868b6": [{ "i": 1, "v": "v" }, " konsultiert"],
   "afdcf9a76edcdcff": [["additions"], " Hinzufügungen, ", ["deletions"], " Löschungen"],
   "4c363d865e9f082e": "Projekt wählen",
   "348af08b0abfeedd": "Projekt hinzufügen",
@@ -5410,6 +5421,8 @@
   "89dbdb4e59a009c0": [{ "i": 1, "v": "v" }, " fehlgeschlagen"],
   "df5fdc7a4d8c2be3": ["auf ", { "i": 1, "v": "v" }],
   "3237699bd13dd4bb": "Subagent stoppen",
+  "75b1a0f0a2c6dd57": "Dieser Nebenchat ist mit seinem Thread archiviert. Hole den Thread aus dem Archiv, um ihn wiederherzustellen.",
+  "c5aaa0f2c4329cd7": ["Dieser Nebenchat ist mit ", { "i": 1, "v": "v" }, " archiviert. Hole den Thread aus dem Archiv, um ihn wiederherzustellen."],
   "075398ac562d74b0": "Agentensitzung trennen",
   "dc702d4d869058ac": [["name"], " konnte nicht hinzugefügt werden"],
   "e1aa7836151aae97": ["Repository ", ["name"]],

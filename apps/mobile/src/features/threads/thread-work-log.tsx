@@ -4,6 +4,7 @@ import { Button } from "../../components/ui/Button";
 import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
 import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { ProposedPlanCard } from "./ProposedPlanCard";
+import { ThreadConsultationRow } from "./ThreadConsultationRow";
 import {
   WorkLogLabel,
   WorkLogBlock,
@@ -67,6 +68,7 @@ import { useAtomValue } from "@effect/atom-react";
 import * as Atom from "effect/reactivity/Atom";
 import * as DateTime from "effect/DateTime";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { isConsultationItem } from "@t3tools/client-runtime/state/consultation";
 import { workspacePreparationRetryRunIds } from "@t3tools/client-runtime/state/turn-item-presentation";
 import { serverEnvironment } from "../../state/server";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
@@ -614,6 +616,20 @@ export function ThreadWorkLog(props: ThreadWorkLogProps) {
           props.renderReasoning(text, { sourceId: MessageId.make(plan.id) })
         }
       />
+    );
+  }
+
+  const consultation = props.activities[0];
+  if (consultation !== undefined && isConsultationItem(consultation.projectedItem.item)) {
+    return (
+      <WorkLogBlock continues={props.continuesWorkLog}>
+        <ThreadConsultationRow
+          environmentId={props.environmentId}
+          item={consultation.projectedItem.item}
+          copied={props.copiedRowId === consultation.id}
+          onCopy={() => handleCopyRow({ row: consultation, fetchedItem: null, isRead: false })}
+        />
+      </WorkLogBlock>
     );
   }
 

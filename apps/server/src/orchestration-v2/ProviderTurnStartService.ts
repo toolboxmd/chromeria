@@ -40,6 +40,7 @@ import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+import { bareMessageText } from "../consultation/consultationFraming.ts";
 import { providerPromptExceedsInputLimit } from "../scheduledTaskChecks/runPrompt.ts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -2480,7 +2481,7 @@ export const layer: Layer.Layer<
       // Fork: app notices name their source in their own header, so they get no sender note.
       const messageText =
         projection.thread.bare !== undefined
-          ? promptMessage.text
+          ? bareMessageText(promptMessage)
           : promptMessage.notification !== undefined
             ? composedText
             : withMessageSenderNote(promptMessage, composedText);
@@ -4363,6 +4364,7 @@ export const layer: Layer.Layer<
                 ? ContextHandoffService.makeSideChatContext({
                     parentThreadId: projection.thread.lineage.parentThreadId,
                     digest: [],
+                    consultation: projection.thread.lineage.consultation,
                   })
                 : activeSideChatHandoff.summaryText;
           // Record inline handoffs before startTurn so an immediate dropped terminal can restore them.
@@ -4765,7 +4767,7 @@ export const layer: Layer.Layer<
         });
         const missedText = missedBareItems
           .filter((item) => item.type === "user_message")
-          .map((item) => item.text)
+          .map((item) => bareMessageText(item))
           .join("\n\n");
         // This is the final adapter-facing boundary, after recovery selected the native thread.
         deliverySession = makeDeliverySession(session, (turnInput, compact) =>

@@ -133,6 +133,7 @@ export const THREAD_SHELL_WIRE_POLICY = {
   purposeSelection: "keep",
   purposeDeliveries: "keep",
   forkSpectrumRunning: "keep",
+  consultationMessageCount: "keep",
   owner: "keep",
   prismRole: "keep",
   coOwners: "keep",

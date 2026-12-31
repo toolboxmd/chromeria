@@ -139,6 +139,38 @@ describe("projectThreadAwarenessV2", () => {
     ).toBeNull();
   });
 
+  it.each([
+    ["command", false],
+    ["user_input", true],
+  ] as const)("sends a consultation's %s to its parent, and never a result", (kind, input) => {
+    const lineage = {
+      rootThreadId: "parent" as ThreadId,
+      parentThreadId: "parent" as ThreadId,
+      relationshipToParent: "fork" as const,
+      sideChat: true,
+      consultation: { openerThreadId: "opener" as ThreadId },
+    };
+    const id = RuntimeRequestId.make("consultation-request");
+    expect(
+      subagentUserWait({
+        creationSource: "mcp",
+        ...v2Thread({
+          lineage,
+          activityRunStatus: "running",
+          pendingRuntimeRequest: { id, kind, createdAt: updatedAt },
+        }),
+      }),
+    ).toEqual({ id, waitsForInput: input });
+    for (const status of ["completed", "failed"] as const)
+      expect(
+        projectThreadAwarenessV2({
+          environmentId: "env-1" as EnvironmentId,
+          project,
+          thread: v2Thread({ status, lineage }),
+        }),
+      ).toBeNull();
+  });
+
   it("keeps what outlives a subagent's run waiting on the user after that run ends", () => {
     const finishedChild = (userOnly: boolean, runningSubagentCount?: number) =>
       subagentUserWait({

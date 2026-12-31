@@ -87,9 +87,11 @@ import {
   OrchestrationV2AppThreadLineage,
 } from "@t3tools/contracts/orchestrationV2";
 import { isStrictIsoDateTime, PeerTaskSnapshotRequest } from "@t3tools/contracts/peerTask";
+import { isConsultation } from "@t3tools/contracts/consultation";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
 import { isKeepWarmPingMessage } from "@t3tools/contracts/threadIdleMode";
+import { consultationMessageCount } from "../consultation/consultationMessageCount.ts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
 import { keepContinuationSource } from "../prism/continuationProjection.ts";
 import { mergeRestartCut, RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
@@ -2106,6 +2108,7 @@ type ShellThreadRow = {
   readonly payload_json: string;
   readonly updated_at: string;
   readonly inherits_history: number;
+  readonly consultation_message_count: number | null;
   readonly worktree_path: string | null;
   readonly latest_run_id: string | null;
   readonly latest_run_status: string | null;
@@ -3264,6 +3267,9 @@ export function threadShellFromProjection(
     ),
     itemCount: activeLocalTurnItems(projection).length,
     visibleItemCount: projection.visibleTurnItems.length,
+    ...(projection.thread.lineage.consultation === undefined
+      ? {}
+      : { consultationMessageCount: consultationMessageCount(projection, isSilentPrompt) }),
     createdAt: projection.thread.createdAt,
     updatedAt: projection.thread.updatedAt,
     archivedAt: projection.thread.archivedAt,
@@ -3433,6 +3439,7 @@ function isActivityRunForShell(
 }
 
 type ShellThreadState = {
+  readonly consultationMessageCount: number | null;
   readonly thread: OrchestrationV2ThreadProjection["thread"];
   readonly latestRunId: RunId | null;
   readonly latestRunStatus: OrchestrationV2ShellThreadStatus;
@@ -3573,6 +3580,9 @@ function shellFromState(input: {
     goal: input.state.goal,
     itemCount: input.state.itemCount,
     visibleItemCount: input.visibleItemCount,
+    ...(input.state.consultationMessageCount === null
+      ? {}
+      : { consultationMessageCount: input.state.consultationMessageCount }),
     createdAt: input.state.thread.createdAt,
     updatedAt: input.state.updatedAt,
     archivedAt: input.state.thread.archivedAt,
@@ -14101,6 +14111,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     )`;
     const latestUserMessageAt = latestUserMessage(false);
     const latestUserAuthoredMessageAt = latestUserMessage(true);
+    // Fork: matches consultationMessageCount for the in-memory shell. Other threads read no messages.
+    const consultationMessageCountSql = sql`CASE
+      WHEN json_type(t.payload_json, '$.lineage.consultation') = 'object' THEN (
+        SELECT COUNT(*) FROM orchestration_v2_projection_messages message
+        LEFT JOIN orchestration_v2_projection_runs message_run
+          ON message_run.run_id = message.run_id
+        WHERE message.thread_id = t.thread_id
+          AND message.role IN ('user', 'assistant')
+          AND message_run.status IS NOT 'rolled_back'
+          AND json_type(message.payload_json, '$.notification') IS NULL
+          AND NOT ${isSilentPromptMessage("message")}
+      ) END`;
     const linkReplyAt = sql`CASE WHEN EXISTS (
       SELECT 1 FROM orchestration_v2_projection_turn_items link
         INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
@@ -14132,6 +14154,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               t.payload_json,
               t.updated_at,
               ${inheritsShellHistory} AS inherits_history,
+              ${awarenessOnly ? sql`NULL` : consultationMessageCountSql} AS consultation_message_count,
               json_extract(t.payload_json, '$.worktreePath') AS worktree_path,
               presented.run_id AS latest_run_id,
               presented.status AS latest_run_status,
@@ -15171,6 +15194,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             providerThreadsByThreadId.get(thread.id) ?? [],
             thread.activeProviderThreadId,
           ),
+          consultationMessageCount: row.consultation_message_count,
           itemCount,
           updatedAt: thread.updatedAt,
         } satisfies ShellThreadState;
@@ -15534,8 +15558,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       )
     `;
 
+    // Fork: the side chat test comes first, so only side chats read their payload.
+    const isConsultationSql = sql`(${indexedField("$.lineage.sideChat")} IS 1
+      AND ${indexedField("$.lineage.consultation", "json_type")} IS 'object')`;
+
     const isRelevantRootChildAwareness = (thread: AgentAwarenessThread): boolean => {
-      if (thread.lineage.relationshipToParent === "subagent") {
+      if (thread.lineage.relationshipToParent === "subagent" || isConsultation(thread)) {
         const runStatus = thread.activityRunStatus ?? thread.status;
         return (
           runStatus === "queued" ||
@@ -16093,9 +16121,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             }>`
                 -- One active index walk for listed threads, subagents, and recently completed
                 -- side chats, so the live-work lists are built once.
-                SELECT t.thread_id, ${indexedField("$.lineage.relationshipToParent")} IS 'subagent' AS is_child,
+                -- Fork: a live consultation is a child here, and a finished one is nobody's news.
+                SELECT t.thread_id,
+                  ${indexedField("$.lineage.relationshipToParent")} IS 'subagent'
+                    OR ${isConsultationSql} AS is_child,
                   ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'
-                    AND ${indexedField("$.lineage.sideChat")} IS 1 AS is_side_chat
+                    AND ${indexedField("$.lineage.sideChat")} IS 1
+                    AND NOT ${isConsultationSql} AS is_side_chat
                 FROM orchestration_v2_projection_threads t
                   INDEXED BY orchestration_v2_projection_threads_active_shell_idx
                 WHERE t.deleted_at IS NULL
@@ -16105,6 +16137,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       (
                         ${indexedField("$.lineage.relationshipToParent")} IS 'subagent'
                         OR ${indexedField("$.lineage.sideChat")} IS NOT 1
+                        OR ${isConsultationSql}
                       )
                       AND (${mayBeLiveSql})
                     )
@@ -16121,6 +16154,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                           AND (r.completed_at IS NULL) = 0
                           AND r.completed_at > ${completedAfter}
                       )
+                      AND NOT ${isConsultationSql}
                     )
                   )
                 UNION ALL

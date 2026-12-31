@@ -24,7 +24,12 @@ const quoteSlashCommands = (text: string) => text.replace(QUOTED_SLASH_COMMAND, 
 export const isSlashCommandMessage = (message: {
   readonly role: string;
   readonly text: string;
-}): boolean => message.role === "user" && SLASH_COMMAND.test(message.text);
+  readonly context?: { readonly consultation?: true | undefined } | undefined;
+}): boolean =>
+  message.role === "user" &&
+  // Fork: a consultation's question is always text and needs its context at once.
+  message.context?.consultation !== true &&
+  SLASH_COMMAND.test(message.text);
 
 /** `git/hello` for `/git/hello WORLD`. A path has the same shape, so check the name against the provider's commands. */
 export const groupedCommandName = (text: string): string | undefined =>

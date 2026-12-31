@@ -601,6 +601,18 @@ describe("V2 session presentation", () => {
     if (threadCreatedEntry?.kind === "work") {
       expect(threadCreatedEntry.entry.projectedItem?.item.type).toBe("thread_created");
     }
+    // A consultation is its own row, so it never joins a "Created N threads" group.
+    expect(
+      deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: [
+          {
+            ...visibleTurnItems[6]!,
+            item: { ...threadCreatedItem, consultation: { threadId: ThreadId.make("consulted") } },
+          },
+        ],
+        optimisticMessages: [],
+      }).map((entry) => entry.kind),
+    ).toEqual(["event"]);
     expect(
       deriveTimelineEntriesFromVisibleTurnItems({
         visibleTurnItems: [

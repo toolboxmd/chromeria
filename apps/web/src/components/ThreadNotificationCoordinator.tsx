@@ -14,6 +14,7 @@ import type {
   DesktopThreadNotification,
   DesktopThreadNotificationTarget,
 } from "@t3tools/contracts/ipc";
+import { isConsultation } from "@t3tools/contracts/consultation";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
@@ -582,6 +583,8 @@ export function startThreadNotifications(
     const changed: Array<[ThreadNotificationObservation | undefined, NotificationState]> = [];
     let restingCount = 0;
     for (const rawThread of threads) {
+      // Fork: a consultation never alerts itself; its requests alert through the consulted thread.
+      if (isConsultation(rawThread)) continue;
       const sideChat = rawThread.lineage.sideChat === true;
       if (
         !sideChat &&

@@ -22,6 +22,7 @@ import {
 import {
   type SubagentRequestAwareness,
   projectThreadAwarenessV2,
+  requestAlertsParent,
   subagentUserWait,
   turnItemCanChangeUserWait,
   isExpiredAgentActivityState,
@@ -398,13 +399,8 @@ function durableLocalTimeIsLive(
 function hasAnyLocalChildWait(thread: AgentAwarenessThread | null): boolean {
   if (thread === null || thread.archivedAt !== null) return false;
   if (waitingUser(thread) !== null) return true;
-  const subagent =
-    thread.lineage.relationshipToParent === "subagent" && !isProviderNativeSubagentThread(thread);
-  if (!subagent || thread.activityRunStatus == null) return false;
-  return localRuntimeWaitsOf(thread).some(
-    (wait) =>
-      wait.kind !== "auth_refresh" && (wait.kind !== "user_input" || wait.userOnly === true),
-  );
+  if (thread.activityRunStatus == null) return false;
+  return localRuntimeWaitsOf(thread).some((wait) => requestAlertsParent(thread, wait));
 }
 
 // Local state is live if ANY local wait on the parent (every pending runtime request, secret/link
@@ -430,10 +426,9 @@ function durableLocalChildWaitIsLive(thread: AgentAwarenessThread, nowMs: number
   const subagent =
     thread.lineage.relationshipToParent === "subagent" && !isProviderNativeSubagentThread(thread);
   if (!subagent && thread.lineage.sideChat !== true) return false;
-  if (subagent && thread.activityRunStatus != null) {
+  if (thread.activityRunStatus != null) {
     for (const wait of localRuntimeWaitsOf(thread)) {
-      if (wait.kind === "auth_refresh") continue;
-      if (wait.kind === "user_input" && wait.userOnly !== true) continue;
+      if (!requestAlertsParent(thread, wait)) continue;
       if (durableLocalTimeIsLive(wait.durableCreatedAt, wait.kind === "user_input", nowMs)) {
         return true;
       }

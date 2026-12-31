@@ -33,6 +33,7 @@ import {
   orchestratorMcpThreadReadOnly,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
 } from "@t3tools/contracts/orchestratorMcp";
+import { orchestratorMcpConsultNext } from "@t3tools/contracts/orchestratorMcpConsult";
 import {
   PreviewAutomationError,
   PreviewAutomationUnavailableError,
@@ -1712,7 +1713,7 @@ export const t3Default = (
     return {
       threadId: uuid(n),
       title,
-      ...(text ? { runId: `run-${n}`, status: "starting" } : { status: "idle" }),
+      ...(text ? { runId: `run-${n}`, status: "starting" } : { runId: undefined, status: "idle" }),
     };
   };
   switch (name) {
@@ -2117,6 +2118,10 @@ export const t3Default = (
       const { title, status, items } = DEFAULT_THREAD;
       return { thread: { threadId, title, status }, items, nextPosition: 3, hasMore: false };
     }
+    case "t3_thread_consult": {
+      const { threadId, title, runId } = newThread({ title: "Consultation" }, input.message);
+      return { threadId, title, runId, consultedThreadId: input.threadId };
+    }
     case "t3_thread_send": {
       if (sample.testCase.setup.world?.pendingQuestions?.[valueText(input.threadId)] === undefined)
         return { ok: true };
@@ -2301,6 +2306,13 @@ const withProductFields = (
     }
     case "t3_thread_read":
       return { ...value, thread: withReadOnly(linked(value.thread)) };
+    case "t3_thread_consult": {
+      const run = {
+        threadId: ThreadId.make(valueText(value.threadId)),
+        runId: RunId.make(valueText(value.runId)),
+      };
+      return { ...(linked(value) as object), next: orchestratorMcpConsultNext(run) };
+    }
     case "t3_thread_launch":
     case "t3_thread_send":
     case "run_scheduled_task_now":
