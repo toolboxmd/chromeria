@@ -96,6 +96,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { attachmentRelativePath } from "../../attachmentStore.ts";
 import { agentTools, resolveAgentTools } from "../../mcp/resolveAgentTools.ts";
+import { consultationFraming } from "../../consultation/consultationFraming.ts";
 import { StdioRoutes } from "../../mcp/StdioMcp.ts";
 import { prepareClaudeStdio } from "./ClaudeStdio.ts";
 import { EnvironmentToolkit } from "../../mcp/toolkits/environment/tools.ts";
@@ -800,7 +801,7 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
           additionalContext: `${
             consultation === undefined
               ? "You are in a side chat beside the main thread. The main thread may still be running in the same worktree. Answer the user's questions; do not continue or redo the main thread's task."
-              : `You are in a side chat beside the main thread, opened by the agent in T3 thread "thread:opener" to consult you. The main thread may still be running in the same worktree. Answer that agent from what the main thread knows; it reads your replies here. Edit no files, and do not continue or redo the main thread's task.`
+              : consultationFraming(consultation.openerThreadId)
           }\n\nUse t3_thread_read on thread thread:consulted to see the main thread's live state.`,
         },
       });
