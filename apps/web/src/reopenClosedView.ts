@@ -176,6 +176,10 @@ function reopenPanelTab(
       break;
     case "workflow-run":
       return false;
+    // Fork: an Issue opened beside the thread (toolboxmd/t3code#40).
+    case "github-issue":
+      panels.openGitHubIssue(ref, surface);
+      break;
     default:
       panels.open(ref, surface.kind);
   }
