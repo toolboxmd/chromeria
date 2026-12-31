@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, harness TEXT N
   stage TEXT NOT NULL, status INTEGER NOT NULL, body TEXT, run_id TEXT, serve_bytes INTEGER NOT NULL DEFAULT 0,
   deny_bytes INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, expires_at REAL NOT NULL, settled_at REAL);
 CREATE INDEX IF NOT EXISTS deliveries_reserved ON deliveries(expires_at) WHERE stage = 'reserved';
+CREATE INDEX IF NOT EXISTS deliveries_applying ON deliveries(created_at) WHERE stage = 'applying';
 CREATE TABLE IF NOT EXISTS claims (delivery TEXT NOT NULL, kind TEXT NOT NULL, harness TEXT NOT NULL,
   session TEXT NOT NULL, epoch INTEGER NOT NULL, run_id TEXT, entry TEXT NOT NULL, version TEXT NOT NULL,
   rule TEXT, whole INTEGER NOT NULL, settled INTEGER NOT NULL DEFAULT 0, candidate_id INTEGER NOT NULL,
@@ -148,7 +149,7 @@ export interface SessionInstructions {
 }
 
 interface NativeForkInput {
-  readonly harness: "codex" | "claude";
+  readonly harness: "codex" | "claude" | "opencode";
   readonly source: string;
   readonly target: string;
   readonly threadId: string;
@@ -378,7 +379,7 @@ export const PRUNE_OLD_SQL = {
      SELECT c.id FROM candidates c
      JOIN moments m ON m.id = c.moment_id
      WHERE m.received_at < ?
-       AND c.matcher != 'great_library'
+       AND (c.matcher != 'great_library' OR c.stage = 'expired')
        AND (c.stage IS NULL OR c.stage NOT IN ('reserved', 'applying'))
      LIMIT ?
    )`,
@@ -673,12 +674,15 @@ export class ServingState {
     });
   }
 
-  /** Release every reservation past its settle deadline, as `delivery_unverified`. */
+  /** Release overdue reservations and expire abandoned pointer saves. */
   releaseStale(now: number) {
     this.tx(() => {
+      // OpenCode can save a pointer well past the hook deadline. Allow a day for confirmation.
       const stale = this.all<{ delivery: string }>(
-        "SELECT delivery FROM deliveries WHERE stage = 'reserved' AND expires_at < ?",
+        `SELECT delivery FROM deliveries WHERE stage = 'reserved' AND expires_at < ?
+         UNION ALL SELECT delivery FROM deliveries WHERE stage = 'applying' AND created_at < ?`,
         now,
+        now - 86_400,
       );
       for (const { delivery } of stale) this.release(delivery, now, "expired");
       this.expireChecks(now);
@@ -731,12 +735,18 @@ export class ServingState {
       serve_bytes: number;
       deny_bytes: number;
       moment_id: number;
+      stage: string;
     }>(
-      "SELECT run_id, serve_bytes, deny_bytes, moment_id FROM deliveries WHERE delivery = ?",
+      "SELECT run_id, serve_bytes, deny_bytes, moment_id, stage FROM deliveries WHERE delivery = ?",
       delivery,
     );
     if (!d) return;
-    this.run("UPDATE deliveries SET stage = 'released' WHERE delivery = ?", delivery);
+    const expiredPointer = d.stage === "applying" && state === "expired";
+    this.run(
+      "UPDATE deliveries SET stage = ? WHERE delivery = ?",
+      expiredPointer ? "expired" : "released",
+      delivery,
+    );
     if (d.run_id !== null) {
       this.run(
         "UPDATE budgets SET serve_used = serve_used - ?, deny_used = deny_used - ? WHERE run_id = ?",
@@ -751,6 +761,13 @@ export class ServingState {
     }
     this.run("DELETE FROM claims WHERE delivery = ?", delivery);
     this.run("UPDATE carries SET state = 'waiting', delivery = NULL WHERE delivery = ?", delivery);
+    if (expiredPointer) {
+      this.run(
+        "UPDATE candidates SET stage = 'expired', outcome = 'expired' WHERE delivery = ?",
+        delivery,
+      );
+      return;
+    }
     this.run(
       `UPDATE candidates SET stage = 'released', outcome = 'delivery_unverified'
        WHERE moment_id = ? AND stage = 'reserved'

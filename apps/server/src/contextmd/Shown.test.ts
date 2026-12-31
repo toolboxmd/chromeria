@@ -282,6 +282,27 @@ describe("Claude native request receipt", () => {
     assert.equal(reason(decideClaude(claude(message))), expected);
   });
 
+  it("checks a shorter post-compaction chain from slot zero only after the prior response", () => {
+    const reset = request("request-one", 1001, ["rule"], { base: null, keep: 0 });
+    assert.equal(reason(decideClaude(claude(undefined, reset))), "shown");
+    const tied = [
+      ...prefix().slice(0, 2),
+      attachment(),
+      blob("rule", { role: "system", content: INNER }),
+      response("prior-request", 1001),
+      reset,
+      response(),
+    ];
+    assert.equal(reason(decideClaude(tied)), "request_unverifiable");
+    // Its successor retains the rule only in the prefix and cannot prove an earlier omission.
+    const later = [
+      ...tied,
+      request("later", 1003, ["assistant", "start"], { base: "request-one", keep: 1 }),
+      response("later", 1004),
+    ];
+    assert.equal(reason(decideClaude(later)), "request_unverifiable");
+  });
+
   it("excludes repeated, rewritten and restored older prefix copies, but allows content after the bound", () => {
     const p = prefix();
     const older = blob("start", { role: "user", content: INNER });
@@ -474,15 +495,15 @@ const item = (payload: unknown, time = 1001, extra: Record<string, unknown> = {}
   payload,
   ...extra,
 });
-const hook = () =>
+const hook = (role = "developer", kind = "hooks.additional_context") =>
   item(
     {
       type: "message",
-      role: "developer",
+      role,
       id: "hook-message",
       internal_chat_message_metadata_passthrough: {
         turn_id: "turn-one",
-        content_item_kinds: ["plain", "hooks.additional_context"],
+        content_item_kinds: ["plain", kind],
       },
       content: [
         { type: "input_text", text: "other input" },
@@ -520,6 +541,26 @@ const decideCodex = (
   );
 
 describe("Codex typed hook receipt", () => {
+  it("admits SessionStart developer hook input at startup and after compaction without a prompt", () => {
+    const start = { ...delivery, event: "SessionStart", call: null };
+    const meta = {
+      type: "session_meta",
+      timestamp: at(980),
+      payload: { id: "public-session", cli_version: "0.180.0" },
+    };
+    const compacted = { type: "compacted", timestamp: at(999) };
+    for (const prefix of [[meta], [meta, compacted]]) {
+      assert.equal(reason(decideCodex([...prefix, hook()], start)), "no_model_response");
+      assert.equal(reason(decideCodex([...prefix, hook(), output()], start)), "shown");
+    }
+    for (const invalid of [hook("user"), hook("developer", "plain")])
+      assert.equal(reason(decideCodex([meta, invalid, output()], start)), "not_found");
+    assert.equal(
+      reason(decideCodex([meta, hook(), output()], { ...start, createdAt: 900, settledAt: 900 })),
+      "not_found",
+    );
+  });
+
   it("proves unified exec and prompt receipt with native slot, turn and consumption identity", () => {
     const rows = [...codexPrefix(), hook(), output()];
     const shown = decideCodex(rows);

@@ -658,6 +658,115 @@ const fixtureScore = (card = true) =>
   }));
 
 describe("ContextMD Stage 1 handoff", () => {
+  it.effect("skips Stage 1 capture on keep-warm runs without dropping the hook log", () =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* stageCue("serve");
+        const stage = h.service.stage1!;
+        using capture = vi.spyOn(stage.hooks, "capture");
+        using plan = vi.spyOn(stage, "plan");
+        using _score = fixtureScore();
+        using _deck = vi.spyOn(stage, "procedures").mockImplementation((lib) => lib.cue);
+        yield* h.sql`UPDATE orchestration_v2_projection_runs
+          SET payload_json=json_set(payload_json,'$.userMessageId','keep-warm:thread:0:3600000')
+          WHERE run_id='run'`;
+        yield* h.service.nativeSessionRegistered({ nativeSessionId: "current", runId: "run" });
+        yield* h.hook("UserPromptSubmit");
+        yield* h.hook("PreToolUse");
+        yield* h.hook("PostToolUseFailure");
+        assert.equal(h.db.prepare("SELECT count(*) n FROM moments WHERE status='ok'").get()?.n, 3);
+        assert.equal(capture.mock.calls.length, 0);
+        assert.equal(plan.mock.calls.length, 0);
+        assert.deepEqual(h.observation(), []);
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect("persists a partial build without a query or a scored snapshot", () =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* stageCue("serve");
+        const stage = h.service.stage1!;
+        using _deck = vi.spyOn(stage, "procedures").mockImplementation((lib) => lib.cue);
+        using _build = vi
+          .spyOn(stage.hooks, "build")
+          .mockReturnValue({ query: null, query_status: "partial" });
+        yield* h.hook("UserPromptSubmit");
+        const [row] = h.observation();
+        assert.equal(row?.query_status, "partial");
+        assert.equal(row?.cue_status, "not_called");
+        assert.isNull(row?.query_hash);
+        assert.isNull(row?.snapshot_fingerprint);
+        assert.equal(stage.obs.counters.get("partial"), 1);
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect(
+    "uses only an already projected Codex command failure for this turn before capture",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          const h = yield* stageCue("serve");
+          using _deck = vi
+            .spyOn(Stage1.prototype, "procedures")
+            .mockImplementation((lib) => lib.cue);
+          using _score = fixtureScore();
+          using decide = vi.spyOn(ServingState.prototype, "decide");
+          const post = Effect.fnUntraced(function* (tool_response: unknown) {
+            yield* h.moment(
+              "codex",
+              "current",
+              {
+                tool_input: { command: "echo ignored" },
+                tool_response,
+              },
+              false,
+            );
+            const { kind, failed, output, event } = decide.mock.calls.at(-1)![0].selection.moment;
+            return { kind, failed, output, event };
+          });
+          const ordinary = {
+            kind: "tool_result",
+            failed: null,
+            output: null,
+            event: "PostToolUse",
+          } as const;
+          assert.deepEqual(yield* post("no projection yet"), ordinary);
+          const [query, params] = h.denyChecks[0]!;
+          const plan = yield* h.sql.unsafe<{ detail: string }>(
+            `EXPLAIN QUERY PLAN ${query}`,
+            params,
+          );
+          assert.match(plan[0]!.detail, /SEARCH .*contextmd_tool_anchor/);
+          assert.deepEqual(yield* post("exit=1"), {
+            ...ordinary,
+            kind: "tool_failure",
+            output: "exit=1",
+          });
+          yield* h.sql`INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id, thread_id, run_id, provider_thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json)
+          VALUES ('command','thread','run','shared','turn-old',2,'command_execution','completed','now',
+            '{"nativeItemRef":{"nativeId":"tool-one"},"exitCode":3,"startedAt":"1970-01-01T00:00:00.050Z"}')`;
+          assert.deepEqual(yield* post("old attempt"), ordinary);
+          yield* h.sql`UPDATE orchestration_v2_projection_turn_items SET provider_turn_id='turn-current'
+          WHERE turn_item_id='command'`;
+          assert.deepEqual(yield* post({ exit_code: 0 }), { ...ordinary, failed: false });
+          using capture = vi.spyOn(h.service.stage1!.hooks, "capture");
+          assert.deepEqual(yield* post("permission denied"), {
+            ...ordinary,
+            kind: "tool_failure",
+            failed: true,
+            output: "permission denied",
+          });
+          assert.equal(capture.mock.calls[0]?.[0].kind, "tool_failure");
+          yield* h.sql`UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.exitCode',0)
+          WHERE turn_item_id='command'`;
+          assert.deepEqual(yield* post("success"), ordinary);
+        }).pipe(Effect.scoped),
+      ),
+  );
+
   it.effect.each([
     { mode: "log", event: "UserPromptSubmit" },
     { mode: "log", event: "PreToolUse" },
@@ -2860,6 +2969,77 @@ describe("ContextMD shown service and harness seams", () => {
       ),
   );
 
+  it.effect.each(["before stat", "before open"])(
+    "proves Codex SessionStart from a rollout archived %s",
+    (when) =>
+      withNode(
+        Effect.gen(function* () {
+          const h = yield* startupHarness((fs) => ({
+            ...fs,
+            stream: (name, options) => {
+              if (when === "before open" && name === path)
+                NodeFS.renameSync(path, NodePath.join(archive, file));
+              return fs.stream(name, options);
+            },
+          }));
+          const session = "codex-start";
+          const file = `rollout-date-${session}.jsonl`;
+          const path = NodePath.join(h.config.baseDir, "sessions", "2026", "12", "31", file);
+          const archive = NodePath.join(h.config.baseDir, "archived_sessions");
+          NodeFS.mkdirSync(archive);
+          const d = yield* h.moment("codex", session, {
+            hook_event_name: "SessionStart",
+            source: "compact",
+            transcript_path: path,
+          });
+          if (d.reply.status !== 200) return assert.fail("expected startup context");
+          const text = decodeBody(d.reply.body).hookSpecificOutput.additionalContext;
+          assert.include(text, "Public startup instructions.");
+          NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true });
+          NodeFS.writeFileSync(
+            when === "before stat" ? NodePath.join(archive, file) : path,
+            jsonl(codexRows(session, text, d.now)),
+          );
+          yield* h.service.settle(d.delivery);
+          yield* TestClock.adjust("1 second");
+          yield* h.service.checkShown;
+          assert.equal(h.fact(d.delivery)!.shown, "shown");
+        }),
+      ),
+  );
+
+  it.effect("never substitutes a Codex archive for a live file, invalid layout or symlink", () =>
+    withNode(
+      Effect.gen(function* () {
+        const reads: string[] = [];
+        const h = yield* makeHarness((fs) => ({
+          ...fs,
+          stream: (file, options) => {
+            reads.push(file);
+            return fs.stream(file, options);
+          },
+        }));
+        const archive = NodePath.join(h.config.baseDir, "archived_sessions");
+        NodeFS.mkdirSync(archive);
+        const live = NodePath.join(h.config.baseDir, "sessions");
+        NodeFS.mkdirSync(live);
+        for (const session of ["present", "elsewhere", "symlink", "invalid"]) {
+          const file = `rollout-date-${session === "invalid" ? "wrong" : session}.jsonl`;
+          const path = NodePath.join(session === "elsewhere" ? h.config.baseDir : live, file);
+          const d = yield* h.moment("codex", session, { transcript_path: path });
+          if (d.reply.status !== 200) return assert.fail("expected context");
+          if (session === "present") NodeFS.writeFileSync(path, "{}\n");
+          const target = NodePath.join(archive, file);
+          if (session === "symlink") NodeFS.symlinkSync(h.configPath, target);
+          else NodeFS.writeFileSync(target, "{}\n");
+          yield* h.service.settle(d.delivery);
+        }
+        yield* h.service.checkShown;
+        assert.deepEqual(reads, [NodePath.join(live, "rollout-date-present.jsonl")]);
+      }),
+    ),
+  );
+
   it.effect("promotes a waiting Codex row after completed output is appended", () =>
     withNode(
       Effect.gen(function* () {
@@ -2966,11 +3146,8 @@ describe("ContextMD shown service and harness seams", () => {
       withNode(
         Effect.gen(function* () {
           const h = yield* makeHarness();
-          let d = yield* h.moment(harness);
-          if (harness === "grok") {
-            assert.equal(d.reply.status, 204);
-            d = yield* h.moment(harness, "public-session", { hook_event_name: "PreToolUse" });
-          }
+          // Grok 1.0.122 delivers the post-tool reply directly, but has no receipt parser.
+          const d = yield* h.moment(harness);
           assert.equal(d.reply.status, 200);
           yield* h.service.settle(d.delivery);
           yield* h.service.checkShown;
@@ -3348,7 +3525,7 @@ describe("ContextMD bounded sweep and recovery", () => {
           .run(
             JSON.stringify({
               ...previous,
-              seen: String(previous.seen).replace("claude-1", "claude-0"),
+              seen: String(previous.seen).replace("claude-2", "claude-1"),
             }),
           );
         yield* h.service.checkShown;

@@ -8,9 +8,7 @@ import { transaction } from "./KnowledgeDatabase.ts";
 import { statement } from "./KnowledgeQuery.ts";
 import type { ReadOwner } from "./ServingState.ts";
 
-// Carry ids are local to the source database. Archives can contain multiple hosts.
-const observations = (archive: boolean) => `
-CREATE TABLE IF NOT EXISTS obs_moment (
+const momentColumns = `
   obs_id TEXT PRIMARY KEY,
   moment_id INTEGER,
   source_kind TEXT NOT NULL CHECK (source_kind IN ('hook','voice')),
@@ -37,16 +35,52 @@ CREATE TABLE IF NOT EXISTS obs_moment (
     (cancel_reason IS NOT NULL AND query_status IS NULL AND query_hash IS NULL
       AND snapshot_fingerprint IS NULL AND cand_blob IS NULL)
     OR (cancel_reason IS NULL AND query_builder_version IS NOT NULL
-      AND query_status IS NOT NULL AND query_status IN ('no_window','no_current','build_failed')
+      AND query_status IS NOT NULL AND query_status IN ('no_window','no_current','build_failed','partial')
       AND query_hash IS NULL AND snapshot_fingerprint IS NULL AND cand_blob IS NULL)
     OR (cancel_reason IS NULL AND query_builder_version IS NOT NULL
       AND query_status IS NOT NULL AND query_status IN ('ok','partial') AND query_hash IS NOT NULL
       AND query_chars IS NOT NULL AND snapshot_fingerprint IS NOT NULL AND embedder_id IS NOT NULL
       AND dense_degraded IS NOT NULL AND k IS NOT NULL AND matched_source IS NOT NULL
       AND cand_codec IS NOT NULL AND cand_count IS NOT NULL AND cand_blob IS NOT NULL),
-    0)));
+    0))`;
+
+const momentIndexes = `
 CREATE INDEX IF NOT EXISTS obs_moment_time ON obs_moment(received_at);
 CREATE INDEX IF NOT EXISTS obs_moment_mid ON obs_moment(moment_id) WHERE moment_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS obs_moment_snapshot ON obs_moment(snapshot_fingerprint);`;
+
+// Older sinks only allowed partial with a query. Rebuild the CHECK atomically;
+// disabling cascades during the swap preserves deliveries and carries.
+function migratePartial(db: NodeSqlite.DatabaseSync) {
+  const sql = db.prepare("SELECT sql FROM sqlite_schema WHERE name='obs_moment'").get()?.sql;
+  if (
+    typeof sql !== "string" ||
+    !sql.includes("query_status IN ('no_window','no_current','build_failed')")
+  )
+    return;
+  const foreignKeys = db.prepare("PRAGMA foreign_keys").get()?.foreign_keys;
+  if (foreignKeys) db.exec("PRAGMA foreign_keys=OFF");
+  try {
+    transaction(db, () => {
+      db.exec(`
+        CREATE TABLE obs_moment_new (${momentColumns});
+        INSERT INTO obs_moment_new SELECT * FROM obs_moment;
+        DROP TABLE obs_moment;
+        ALTER TABLE obs_moment_new RENAME TO obs_moment;
+        ${momentIndexes}
+      `);
+      if (db.prepare("PRAGMA foreign_key_check").get())
+        throw new Error("Invalid observation reference");
+    });
+  } finally {
+    if (foreignKeys) db.exec("PRAGMA foreign_keys=ON");
+  }
+}
+
+// Carry ids are local to the source database. Archives can contain multiple hosts.
+const observations = (archive: boolean) => `
+CREATE TABLE IF NOT EXISTS obs_moment (${momentColumns});
+${momentIndexes}
 CREATE TABLE IF NOT EXISTS obs_snapshot (
   snapshot_fingerprint TEXT PRIMARY KEY, created_at REAL NOT NULL, docs_blob BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS obs_delivery (
@@ -77,7 +111,6 @@ CREATE TABLE IF NOT EXISTS obs_read (
   PRIMARY KEY (harness, session_id, path, read_at));
 CREATE INDEX IF NOT EXISTS obs_carry_origin ON obs_carry(obs_id);
 CREATE INDEX IF NOT EXISTS obs_carry_print ON obs_carry(print_moment_id) WHERE state='reserved';
-CREATE INDEX IF NOT EXISTS obs_moment_snapshot ON obs_moment(snapshot_fingerprint);
 CREATE INDEX IF NOT EXISTS obs_delivery_document ON obs_delivery(canonical_id) WHERE settlement_state='settled';
 CREATE INDEX IF NOT EXISTS obs_read_time ON obs_read(read_at);
 `;
@@ -172,6 +205,7 @@ export class ObsSink {
     this.db = new NodeSqlite.DatabaseSync(path);
     try {
       this.db.exec(schema);
+      migratePartial(this.db);
     } catch (error) {
       this.db.close();
       throw error;
@@ -760,6 +794,7 @@ export async function ingestSanitizedExport(file: string, destination: NodeSqlit
     throw new Error("Unsafe observation export");
   }
   await scanExport(file, new Set(["obs_read_pending"]));
+  migratePartial(destination);
   const source = NodeURL.pathToFileURL(file);
   source.search = "?mode=ro&immutable=1";
   destination.prepare("ATTACH ? AS sanitized").run(source.href);

@@ -66,8 +66,8 @@ export interface Served {
 }
 
 export const RULE: Readonly<Record<Source, string>> = {
-  claude_request_replay: "claude-1",
-  codex_rollout: "codex-1",
+  claude_request_replay: "claude-2",
+  codex_rollout: "codex-2",
 };
 export const unknown = (
   source: Source | null,
@@ -505,7 +505,10 @@ export const claudeEvidence = (
       return "unverifiable";
     const previous = responses.findLast((p) => p.at <= r.at && p.requestRef !== r.id);
     let bound = 0;
-    if (previous !== undefined) {
+    if (previous !== undefined && r.base === null && r.keep === 0) {
+      // A fresh chain after compaction shares no positions with the preceding request.
+      if (r.at <= previous.at) return "unverifiable";
+    } else if (previous !== undefined) {
       const q = previous.requestRef === null ? undefined : requests.get(previous.requestRef);
       if (q === undefined) return "unverifiable";
       const length = q.keep + q.tail.length;
@@ -525,9 +528,8 @@ export const claudeEvidence = (
     }
     return "absent";
   };
-  let absent = false,
-    unverifiable = false,
-    unrecorded = false;
+  let firstMiss: UnknownReason | undefined;
+  let unrecorded = false;
   for (const m of responses) {
     if (m.at < a.at) continue;
     const r = m.requestRef === null ? undefined : requests.get(m.requestRef);
@@ -545,18 +547,11 @@ export const claudeEvidence = (
         record,
         consumed: { id: m.messageId, call: m.firstToolUseId, at: m.at, request: r.id },
       };
-    absent ||= eligibility === "absent";
-    unverifiable ||= eligibility === "unverifiable";
+    // A later suffix cannot establish absence from an earlier unverifiable request.
+    if (eligibility === "unverifiable") firstMiss ??= "request_unverifiable";
+    if (eligibility === "absent") firstMiss ??= "absent_from_request";
   }
-  return u(
-    absent
-      ? "absent_from_request"
-      : unverifiable
-        ? "request_unverifiable"
-        : unrecorded
-          ? "final_input_unrecorded"
-          : "no_model_response",
-  );
+  return u(firstMiss ?? (unrecorded ? "final_input_unrecorded" : "no_model_response"));
 };
 
 type CodexLine =
@@ -801,6 +796,7 @@ const admitsCodex = (lines: ReadonlyArray<CodexLine>, index: number, slot: numbe
     !l.slots.some((s) => s.slot === slot && s.text === d.text)
   )
     return false;
+  if (d.event === "SessionStart") return true;
   if (d.event === "UserPromptSubmit") {
     for (let i = index - 1; i >= 0; i--) {
       const previous = lines[i]!;

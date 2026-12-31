@@ -363,11 +363,7 @@ export class Stage1 {
         const { query, query_status } = p.build();
         if (!query) {
           if (query_status === "partial") obs.count("partial");
-          return fail(
-            query_status === "no_current" || query_status === "no_window"
-              ? query_status
-              : "build_failed",
-          );
+          return fail(query_status === "ok" ? "build_failed" : query_status);
         }
         const { ranked, entries, hits, source } = await this.shortlist(
           query,

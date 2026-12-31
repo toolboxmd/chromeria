@@ -238,6 +238,64 @@ describe("W4 hook snapshots", () => {
     q.register(dispatch);
     expect(capture().query).toBe("prompt");
   });
+  it.each([false, true])(
+    "builds only the dispatched notification from projected text (indexed: %s)",
+    (indexed) => {
+      using f = setup();
+      const { db, q, add } = f;
+      const messageId = MessageId.make("wake:monitor/#42");
+      const ref = derive.userTurnItem({ messageId });
+      db.exec(`CREATE TABLE orchestration_v2_projection_messages (thread_id, message_id TEXT PRIMARY KEY, payload_json);
+      UPDATE ${runs} SET payload_json=json_set(payload_json,'$.userMessageId','${messageId}')`);
+      add("other", 1, "notification", { turn: null });
+      add(ref, 3, "notification", {
+        turn: null,
+        body: { messageId: undefined, text: undefined, summary: "Not the prompt" },
+      });
+      add("late", 4);
+      if (indexed) prepareKnowledgeQueryIndexes(db);
+      const capture = () => {
+        q.register({ ...dispatch, messageId });
+        return q.capture(user);
+      };
+      expect(capture()).toMatchObject({ query_status: "no_current" });
+      db.prepare(`INSERT INTO orchestration_v2_projection_messages VALUES ('thread',?,?)`).run(
+        messageId,
+        JSON.stringify({ text: "Checks passed" }),
+      );
+      const snap = capture();
+      expect(snap).toMatchObject({ c: { ref, ordinal: 4, ts_ms: 4 } });
+      expect(q.build(snap)).toEqual({ query_status: "ok", query: "Checks passed" });
+      add("goal", 2);
+      db.exec(
+        `UPDATE orchestration_v2_projection_messages SET payload_json='{"text":"Updated token=secret"}'`,
+      );
+      expect(q.build(snap)).toEqual({ query_status: "ok", query: "goal\n\nUpdated [redacted]" });
+      add(ref, 3, "notification", { turn: null, node: "another-root" });
+      expect(q.build(snap)).toMatchObject({ query_status: "no_current" });
+      expect(capture()).toMatchObject({ query_status: "no_current" });
+    },
+  );
+
+  it("scopes user capture to the active attempt and freezes historical owners for build", () => {
+    using f = setup();
+    const { db, add } = f;
+    foreignCommands(f, 80);
+    add("goal", 1);
+    add("prompt", 100);
+    prepareKnowledgeQueryIndexes(db);
+    let elapsed = 0;
+    const q = new KnowledgeQuery(db, db, () => elapsed++);
+    q.register(dispatch);
+    const snap = q.capture(user);
+    if ("query_status" in snap) throw new Error(snap.query_status);
+    expect(snap.identities.byId.size).toBe(1);
+    expect(snap.history).toBeDefined();
+    expect(f.q.build(snap)).toEqual({ query_status: "ok", query: "goal\n\nprompt" });
+    add("goal", 1, "user_message", { turn: "t" });
+    expect(f.q.build(snap)).toEqual({ query_status: "partial", query: "prompt" });
+  });
+
   it("resolves a projected turn by attempt, accepting a turnless start but not a turnless steer", () => {
     using f = setup();
     const { db, q, add } = f;

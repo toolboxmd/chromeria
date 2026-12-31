@@ -1,5 +1,7 @@
 import type * as NodeSqlite from "node:sqlite";
+import { MessageId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
 
 import { contextBoundaryOrdinal } from "../orchestration-v2/contextBoundary.ts";
 import { goalPlusLatest, messageText } from "./KnowledgeQueryText.ts";
@@ -543,7 +545,7 @@ function owner(ids: Identities, item: ItemMetadata) {
   const a =
     item.turn !== null
       ? turnOwner(ids, item.turn)
-      : item.type === "user_message"
+      : item.type === "user_message" || item.type === "notification"
         ? ids.roots.get(JSON.stringify([item.run, item.node]))
         : null;
   if (!a?.session || a.run !== item.run || a.provider !== item.provider) return;
@@ -606,8 +608,15 @@ function current(db: NodeSqlite.DatabaseSync, snapshot: Snapshot, dispatch: Disp
     db,
     `SELECT ${itemColumns} FROM ${items}
     WHERE thread_id=? AND type IN ('user_message','assistant_message') AND json_valid(payload_json)
-    AND json_extract(payload_json,'$.messageId')=? AND type='user_message' LIMIT 2`,
-  ).all(snapshot.thread, dispatch.messageId) as Item[];
+    AND json_extract(payload_json,'$.messageId')=? AND type='user_message'
+    UNION ALL SELECT ${itemColumns} FROM ${items}
+    WHERE thread_id=? AND turn_item_id=? AND type='notification' LIMIT 2`,
+  ).all(
+    snapshot.thread,
+    dispatch.messageId,
+    snapshot.thread,
+    derive.userTurnItem({ messageId: MessageId.make(dispatch.messageId) }),
+  ) as Item[];
   const item = matches[0];
   if (
     matches.length !== 1 ||
@@ -618,8 +627,28 @@ function current(db: NodeSqlite.DatabaseSync, snapshot: Snapshot, dispatch: Disp
     (dispatch.kind === "steer" && item.turn !== dispatch.turn)
   )
     return;
+  // Scoped capture only loaded the invoking attempt. A turnless root must still be unique.
+  if (
+    item.turn === null &&
+    snapshot.history &&
+    statement(
+      db,
+      `SELECT 1 FROM ${attempts} WHERE thread_id=? AND run_id=? AND root_node_id=? AND attempt_id<>? LIMIT 1`,
+    ).get(snapshot.thread, a.run, a.root, a.id)
+  )
+    return;
   const body = payload(item);
-  if (typeof body.text !== "string" || body.textOmitted) return;
+  // notificationTurnItem strips messageId and text. Only the dispatched wake is a prompt.
+  const wake = item.type === "notification";
+  const message = wake
+    ? statement(
+        db,
+        `SELECT json_extract(payload_json,'$.text') text, json_extract(payload_json,'$.textOmitted') textOmitted
+        FROM ${projection}messages WHERE thread_id=? AND message_id=?
+        AND json_valid(payload_json) AND json_type(payload_json,'$.text')='text'`,
+      ).get(snapshot.thread, dispatch.messageId)
+    : body;
+  if (typeof message?.text !== "string" || message.textOmitted) return;
   const ts = timestamp(body);
   if (
     ts === null ||
@@ -628,7 +657,11 @@ function current(db: NodeSqlite.DatabaseSync, snapshot: Snapshot, dispatch: Disp
     ts > snapshot.captured_at
   )
     return;
-  return { ts_ms: ts + 1, ordinal: item.ordinal + 1, ref: item.ref };
+  return {
+    c: { ts_ms: ts + 1, ordinal: item.ordinal + 1, ref: item.ref },
+    item,
+    wakeText: wake ? message.text : undefined,
+  };
 }
 
 const ownerKey = (item: ItemMetadata) =>
@@ -679,7 +712,7 @@ const anchors = `${registrationItem} INDEXED BY contextmd_tool_anchor
 const arrivals = `${registrationItem} INDEXED BY contextmd_arrival
   WHERE thread_id=? AND ${visibleRun}
     AND (EXISTS (${verifiedTurn} AND ${nativeSession}=?)
-      OR (provider_turn_id IS NULL AND type='user_message' AND EXISTS (
+      OR (provider_turn_id IS NULL AND type IN ('user_message','notification') AND EXISTS (
         SELECT 1 FROM ${attempts} a WHERE a.thread_id=i.thread_id AND a.run_id=i.run_id
           AND a.root_node_id=i.node_id AND a.provider_thread_id=i.provider_thread_id AND ${nativeSession}=?
           AND NOT ${changedSession}
@@ -736,8 +769,8 @@ function capture(
   check: Check,
   dispatch?: Dispatch,
 ): CaptureResult {
-  const indexed = hook.kind !== "user_message" && hasRegistrationIndexes(db);
-  const scoped = hook.kind === "pre_tool" && indexed;
+  const indexed = hasRegistrationIndexes(db);
+  const scoped = (hook.kind === "pre_tool" || hook.kind === "user_message") && indexed;
   const running = statement(
     db,
     `SELECT attempt_id, thread_id FROM ${attempts}
@@ -782,6 +815,7 @@ function capture(
     context_boundary_run_ordinal: boundary,
     clear_floor_ms: Number(floor?.clear_floor_ms ?? 0),
     captured_at: hook.arrival_ms,
+    ...(scoped ? { history: freezeHistory(db, thread) } : {}),
   };
   if (hook.kind === "user_message") {
     if (
@@ -793,8 +827,10 @@ function capture(
       (dispatch.kind === "start" ? dispatch.messageId !== run.userMessageId : !dispatch.turn)
     )
       return noCurrent;
-    const c = current(db, snapshot, dispatch);
-    return c ? { ...snapshot, c, dispatch, cutoff_source: "user_message" } : noCurrent;
+    const match = current(db, snapshot, dispatch);
+    if (!match) return noCurrent;
+    owners.set(match.item.ref, ownerKey(match.item));
+    return { ...snapshot, c: match.c, dispatch, cutoff_source: "user_message" };
   }
   if (!active.turn || !hook.toolUseId) return noCurrent;
   let anchor: ItemMetadata | undefined;
@@ -821,7 +857,6 @@ function capture(
     c,
     cutoff_source,
     ...(anchor ? { anchorRef: anchor.ref } : {}),
-    ...(scoped ? { history: freezeHistory(db, thread) } : {}),
   });
   if (anchor && time != null)
     return finish({ ts_ms: time, ordinal: anchor.ordinal, ref: anchor.ref }, "tool_item");
@@ -895,15 +930,32 @@ function build(db: NodeSqlite.DatabaseSync, snapshot: Capture, check: Check): Re
     )
       return noCurrent;
   }
+  const positions: { ts: number; ordinal: number; ref: string; type: string }[] = [];
+  let wakeText: string | undefined;
   if (dispatch) {
     const same = current(db, snapshot, dispatch);
-    if (!same || same.ref !== c.ref || same.ts_ms !== c.ts_ms || same.ordinal !== c.ordinal)
+    if (
+      !same ||
+      same.c.ref !== c.ref ||
+      same.c.ts_ms !== c.ts_ms ||
+      same.c.ordinal !== c.ordinal ||
+      ownerKey(same.item) !== snapshot.owners.get(same.item.ref) ||
+      owner(latest, same.item)?.id !== active.id
+    )
       return noCurrent;
+    if (same.wakeText !== undefined) {
+      wakeText = messageText(same.wakeText);
+      positions.push({
+        ts: c.ts_ms - 1,
+        ordinal: same.item.ordinal,
+        ref: same.item.ref,
+        type: "user_message",
+      });
+    }
   }
 
   // Read only completed message rows in this transaction. Do not sort JSON or
   // materialize all texts: keep compact positions and seek needed bodies by id.
-  const positions: { ts: number; ordinal: number; ref: string; type: string }[] = [];
   const indexed = db
     .prepare("SELECT 1 FROM sqlite_master WHERE name='contextmd_message_position'")
     .get();
@@ -949,6 +1001,7 @@ function build(db: NodeSqlite.DatabaseSync, snapshot: Capture, check: Check): Re
   });
   const clean = (ref: string) => {
     check();
+    if (ref === c.ref && wakeText !== undefined) return wakeText;
     const row = byRef.get(thread, ref) as Item;
     return messageText(payload(row).text!);
   };

@@ -1,3 +1,4 @@
+import { isKeepWarmPingMessage } from "@t3tools/contracts/threadIdleMode";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Random from "effect/Random";
 import * as Exit from "effect/Exit";
@@ -729,7 +730,10 @@ const make = Effect.gen(function* () {
     "ContextmdServing.recordNativeFork",
   )(
     function* (fork) {
-      if ((fork.driver !== "codex" && fork.driver !== "claudeAgent") || !(yield* canServe()))
+      if (
+        (fork.driver !== "codex" && fork.driver !== "claudeAgent" && fork.driver !== "opencode") ||
+        !(yield* canServe())
+      )
         return;
       const harness = fork.driver === "claudeAgent" ? "claude" : fork.driver;
       const source = fork.source.nativeThreadRef?.nativeId;
@@ -801,6 +805,19 @@ const make = Effect.gen(function* () {
         : Shown.nextCheck(evidence, checkedAt - check.createdAt, checkedAt),
     );
   };
+  // Derive the home from this rollout, not the server's environment: provider instances
+  // can have separate homes. Never search ancestor directories for a matching basename.
+  const archivedRollout = Effect.fnUntraced(function* (original: string, session: string) {
+    if (path.normalize(original) !== original) return;
+    const sessions = path.dirname(original).replace(/[/\\]\d{4}[/\\]\d{2}[/\\]\d{2}$/u, "");
+    if (path.basename(sessions) !== "sessions") return;
+    const dir = path.join(path.dirname(sessions), "archived_sessions");
+    const file = path.join(dir, path.basename(original));
+    if (!Shown.validPath("codex_rollout", file, session, path)) return;
+    if ((yield* fileSystem.lstat(dir)).type !== "Directory") return;
+    const stat = yield* fileSystem.lstat(file);
+    return stat.type === "File" ? { file, stat } : undefined;
+  });
   const checkShown = Effect.gen(function* () {
     const now = yield* nowSeconds;
     const groups = new Map<string, ShownCheck[]>();
@@ -824,21 +841,30 @@ const make = Effect.gen(function* () {
         return false;
       });
       if (checks.length === 0) continue;
-      const file = checks[0]!.path!;
-      const stat = yield* fileSystem.stat(file).pipe(Effect.option);
-      if (Option.isNone(stat) || stat.value.type !== "File") {
+      const original = checks[0]!.path!;
+      const archive =
+        source === "codex_rollout"
+          ? archivedRollout(original, checks[0]!.session)
+          : Effect.undefined;
+      const transcript = yield* fileSystem.stat(original).pipe(
+        Effect.map((stat) => ({ file: original, stat })),
+        Effect.catchReason("PlatformError", "NotFound", () => archive),
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (!transcript || transcript.stat.type !== "File") {
         for (const check of checks)
           recordEvidence(check, Shown.unknown(source, "transcript_unreadable"), now);
         continue;
       }
-      const size = Number(stat.value.size);
+      const { file, stat } = transcript;
+      const size = Number(stat.size);
       if (size > maxRead) {
         for (const check of checks)
           recordEvidence(check, Shown.unknown(source, "transcript_too_large"), now);
         continue;
       }
-      const stamp = Option.isSome(stat.value.mtime)
-        ? `${Shown.RULE[source]}:${size}:${stat.value.mtime.value.getTime()}`
+      const stamp = Option.isSome(stat.mtime)
+        ? `${Shown.RULE[source]}:${size}:${stat.mtime.value.getTime()}`
         : undefined;
       const changed = checks.filter((check) => {
         const seen = check.shownJson === null ? Option.none() : decodeSeen(check.shownJson);
@@ -855,7 +881,19 @@ const make = Effect.gen(function* () {
         const lines: string[] = [];
         let pending = "";
         let bytes = 0;
-        yield* fileSystem.stream(file, { bytesToRead: size, chunkSize: 1024 * 1024 }).pipe(
+        const stream = (name: string) =>
+          fileSystem.stream(name, { bytesToRead: size, chunkSize: 1024 * 1024 });
+        yield* stream(file).pipe(
+          // A move between stat and open may reuse this reservation, never a partial read.
+          Stream.catchReason("PlatformError", "NotFound", (reason) =>
+            Stream.unwrap(
+              Effect.gen(function* () {
+                const moved = file === original && bytes === 0 ? yield* archive : undefined;
+                if (!moved || Number(moved.stat.size) !== size) return yield* reason;
+                return stream(moved.file);
+              }),
+            ),
+          ),
           Stream.runForEach((chunk) =>
             Effect.gen(function* () {
               bytes += chunk.byteLength;
@@ -1097,6 +1135,34 @@ const make = Effect.gen(function* () {
       }),
     ),
   );
+
+  const isKeepWarm = (runId: string) =>
+    sql<{ readonly id: string | null }>`SELECT json_extract(payload_json, '$.userMessageId') AS id
+        FROM orchestration_v2_projection_runs WHERE run_id = ${runId}`.pipe(
+      Effect.map(([row]) => typeof row?.id === "string" && isKeepWarmPingMessage({ id: row.id })),
+      Effect.orElseSucceed(() => false),
+    );
+
+  // Codex can send only the output. Use a unique projection already visible at the
+  // hook, never wait for the command to be projected or borrow another attempt's exit.
+  const projectedFailure = (
+    join: Extract<RunJoin, { type: "run" }>,
+    turn: string | null,
+    call: string,
+  ) =>
+    sql<{ readonly code: number | null }>`
+      SELECT json_extract(payload_json, '$.exitCode') AS code
+      FROM orchestration_v2_projection_turn_items
+      WHERE thread_id = ${join.threadId} AND run_id = ${join.runId}
+        AND ${sql.literal(tools)} AND json_valid(payload_json)
+        AND ${sql.literal(toolId)} = ${call} AND type = 'command_execution'
+        AND (${turn} IS NULL OR provider_turn_id = ${turn})
+      LIMIT 2`.pipe(
+      Effect.map(
+        (rows) => rows.length === 1 && typeof rows[0]!.code === "number" && rows[0]!.code !== 0,
+      ),
+      Effect.orElseSucceed(() => false),
+    );
 
   const threadDirectory = (threadId: string) =>
     sql<{ readonly directory: string | null }>`
@@ -1476,13 +1542,14 @@ const make = Effect.gen(function* () {
           yield* unserved("bad_event", { reason: "json" });
           return { reply: { status: 204 } as const };
         }
+        if (Select.ignoreEvent(harness, raw.value)) return { reply: { status: 204 } as const };
         // Known before any file is read; an event it rejects is reported by selection below.
-        const identity = yield* during(
+        const eventIdentity = yield* during(
           "identity",
           Effect.option(Select.identify(harness, raw.value)),
         );
-        if (Option.isSome(identity)) {
-          const { kind, session, toolUseId, source } = identity.value;
+        if (Option.isSome(eventIdentity)) {
+          const { kind, session, toolUseId, source } = eventIdentity.value;
           known = { kind, session, toolUseId, ...(kind === "session_start" ? { source } : {}) };
         }
         const selected = yield* during(
@@ -1491,7 +1558,9 @@ const make = Effect.gen(function* () {
         ).pipe(
           Effect.flatMap((config) =>
             Effect.gen(function* () {
-              const identity = yield* Select.identify(harness, raw.value);
+              let identity = Option.isSome(eventIdentity)
+                ? eventIdentity.value
+                : yield* Select.identify(harness, raw.value);
               const join = yield* during(
                 "run_join",
                 Effect.gen(function* () {
@@ -1564,6 +1633,16 @@ const make = Effect.gen(function* () {
               }
               if (identity.kind === "tool_result" || identity.kind === "tool_failure")
                 owner = yield* readOwner(sql, identity.session, join.runId, join.threadId);
+              if (
+                harness === "codex" &&
+                identity.kind === "tool_result" &&
+                identity.failed === null &&
+                identity.toolUseId !== null &&
+                (yield* projectedFailure(join, owner?.providerTurnId ?? null, identity.toolUseId))
+              ) {
+                identity = { ...identity, kind: "tool_failure", failed: true };
+                known = { ...known, kind: identity.kind };
+              }
               const capturePosition = (
                 stage: Stage1,
                 kind: "user_message" | "tool_failure" | "pre_tool",
@@ -1587,7 +1666,8 @@ const make = Effect.gen(function* () {
                 stage1 &&
                 config.cueUrl &&
                 (identity.kind === "user_message" ||
-                  (identity.kind === "tool_failure" && identity.toolUseId !== null))
+                  (identity.kind === "tool_failure" && identity.toolUseId !== null)) &&
+                !(yield* isKeepWarm(join.runId))
               )
                 capturePosition(stage1, identity.kind);
               // Registration returns before recovery. The first subsequent hook waits here,
@@ -1604,7 +1684,7 @@ const make = Effect.gen(function* () {
               if (identity.kind === "before_done" || identity.kind === "before_model_call") {
                 const selection = yield* during(
                   "selection",
-                  Select.select(harness, raw.value, config, EMPTY_LIBRARY),
+                  Select.select(harness, raw.value, config, EMPTY_LIBRARY, identity),
                 );
                 return {
                   type: "selected" as const,
@@ -1634,7 +1714,8 @@ const make = Effect.gen(function* () {
                 config.cueUrl &&
                 config.cuePreTool &&
                 identity.kind === "pre_tool" &&
-                identity.toolUseId !== null
+                identity.toolUseId !== null &&
+                !(yield* isKeepWarm(join.runId))
               ) {
                 const beforeCapture = clock.monotonicTimeNanosUnsafe();
                 try {
@@ -1647,7 +1728,7 @@ const make = Effect.gen(function* () {
               }
               const selection = yield* during(
                 "selection",
-                Select.select(harness, raw.value, config, library),
+                Select.select(harness, raw.value, config, library, identity),
               );
               return { type: "selected" as const, selection, config, library, join };
             }),
