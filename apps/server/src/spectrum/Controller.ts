@@ -46,6 +46,16 @@ export class SpectrumController extends Context.Service<
   }
 >()("t3/spectrum/Controller/SpectrumController") {}
 
+const isRecoveryNoticeCommand = (
+  state: Pick<SpectrumState, "threadId" | "callerThreadId" | "report">,
+  command: SpectrumState["outbox"][number],
+): boolean =>
+  command.type === "message.dispatch" &&
+  command.threadId === state.callerThreadId &&
+  command.commandId !== state.report?.commandId &&
+  command.commandId.startsWith(`spectrum:${state.threadId}:`) &&
+  command.commandId.includes(":recovery-notice:");
+
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const locks = yield* ThreadCommandExecutor;
@@ -276,9 +286,28 @@ const make = Effect.gen(function* () {
       } else if (state.report?.commandId === command.commandId) {
         if (state.status !== "retired" || (yield* ownedWorkDrained(id))) yield* reports.deliver(id);
       } else if (command.type === "message.dispatch") {
-        const ended = yield* refusedRound(id, rounds.dispatch(id, command.commandId));
-        // Ending replaced the outbox with the round's cancellations and the report.
-        if (ended !== null) queue.splice(0, queue.length, ...ended.outbox);
+        if (isRecoveryNoticeCommand(state, command)) {
+          if (state.status === "active") {
+            // Best-effort one-shot notice: idempotent by commandId, never blocks the Spectrum.
+            yield* orchestrator.dispatch(command).pipe(Effect.ignore);
+          }
+          state = yield* read(id);
+          if (state.outbox.some((pending) => pending.commandId === command.commandId)) {
+            yield* save(
+              state,
+              {
+                ...state,
+                revision: state.revision + 1,
+                outbox: state.outbox.filter((pending) => pending.commandId !== command.commandId),
+              },
+              `${command.commandId}:drained`,
+            );
+          }
+        } else {
+          const ended = yield* refusedRound(id, rounds.dispatch(id, command.commandId));
+          // Ending replaced the outbox with the round's cancellations and the report.
+          if (ended !== null) queue.splice(0, queue.length, ...ended.outbox);
+        }
       }
       state = yield* read(id);
     }
@@ -347,30 +376,28 @@ const make = Effect.gen(function* () {
                 reason: end.pendingRecovery.reason,
                 resetAt: end.pendingRecovery.resetAt,
               });
+              const noticeCommand: Extract<OrchestrationV2Command, { type: "message.dispatch" }> = {
+                type: "message.dispatch",
+                commandId: noticeCommandId,
+                messageId: MessageId.make(`${noticeCommandId}:message`),
+                threadId: state.callerThreadId,
+                senderThreadId: id,
+                createdBy: "system",
+                creationSource: "server",
+                attachments: [],
+                dispatchMode: { type: "queue_after_active" },
+                text,
+              };
               state = yield* save(
                 state,
                 {
                   ...state,
                   revision: state.revision + 1,
                   recoveryNotices: [...(state.recoveryNotices ?? []), noticeKey],
+                  outbox: [...state.outbox, noticeCommand],
                 },
-                `${noticeCommandId}:record`,
+                `${noticeCommandId}:enqueue`,
               );
-              // Best-effort notice so callers see multi-hour quota waits; never fails the Spectrum.
-              yield* orchestrator
-                .dispatch({
-                  type: "message.dispatch",
-                  commandId: noticeCommandId,
-                  messageId: MessageId.make(`${noticeCommandId}:message`),
-                  threadId: state.callerThreadId,
-                  senderThreadId: id,
-                  createdBy: "system",
-                  creationSource: "server",
-                  attachments: [],
-                  dispatchMode: { type: "queue_after_active" },
-                  text,
-                })
-                .pipe(Effect.ignore);
               accepted = true;
               break;
             }

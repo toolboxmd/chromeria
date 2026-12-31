@@ -1607,6 +1607,9 @@ it.effect(
       assert.notStrictEqual(fallbackSlot.messageId, blueSlot.messageId);
       assert.isNotNull(fallbackSlot.runId);
       assert.notStrictEqual(fallbackSlot.runId, blueSlot.runId);
+      const preservedRedSlot = recovered.round!.slots[1]!;
+      assert.strictEqual(preservedRedSlot.runId, redRun0.id);
+      assert.deepStrictEqual(preservedRedSlot.replyIds, [MessageId.make(`${redRun0.id}:reply`)]);
 
       const blueRecords = yield* projections.getThreadRecords(blueSlot.threadId, [
         "runs",
