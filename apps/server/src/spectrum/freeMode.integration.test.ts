@@ -1,14 +1,22 @@
 import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
 import { assert, it } from "@effect/vitest";
-import { CommandId, EventId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  ContextHandoffId,
+  EventId,
+  MessageId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Events from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as Projection from "../orchestration-v2/ProjectionStore.ts";
+import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import { layer as serialization } from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { initializeRecoveryHistory, writeRecoveryOutcome } from "../prism/RecoveryHistory.ts";
 import * as Controller from "./Controller.ts";
@@ -683,4 +691,298 @@ it.effect(
         ),
       );
     }).pipe(Effect.provide(runtime)),
+);
+
+const say = (state: SpectrumState, key: string, text: string) =>
+  Effect.gen(function* () {
+    yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make(key),
+      messageId: MessageId.make(key),
+      threadId: state.threadId,
+      text,
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "start_immediately" },
+    });
+  });
+
+const freeInstruction = "Respond to the discussion and improve the answer.";
+const opening = `Discussion:\n[User]\n${input.question}`;
+const discussionOf = (prompt: string) => prompt.slice(prompt.search(/^(New d|D)iscussion/m));
+
+it.effect("each member is sent the question once and then only what it has not seen", () =>
+  Effect.gen(function* () {
+    yield* boot;
+    let state = yield* register({
+      ...free(["Blue", "Red"], 9),
+      colors: ["Blue", "Red"].map((label) => ({ label, selection, instructions: `Be ${label}.` })),
+    });
+    const prompts: string[] = [];
+    for (const text of [
+      "Blue opens.",
+      "Red opens.",
+      "Red, go deeper.\nNEXT: Red",
+      "Red goes deeper.",
+      "NEXT: Blue",
+      "Blue again.",
+      "We have enough.\nDONE",
+      "Closing summary.",
+    ]) {
+      const step = yield* answer(state, { text });
+      prompts.push(step.prompt);
+      state = step.next;
+    }
+    assert.strictEqual(state.status, "settled");
+    assert.strictEqual(prompts[0], `Be Blue.\n\n${freeInstruction}\n\n${opening}`);
+    assert.strictEqual(
+      prompts[1],
+      `Be Red.\n\n${freeInstruction}\n\n${opening}\n\n[Blue]\nBlue opens.`,
+    );
+    assert.strictEqual(
+      discussionOf(prompts[2]!),
+      `${opening}\n\n[Blue]\nBlue opens.\n\n[Red]\nRed opens.`,
+    );
+    assert.strictEqual(
+      prompts[3],
+      `${freeInstruction}\n\nNew discussion entries:\n[White]\nRed, go deeper.`,
+    );
+    assert.include(prompts[4]!, "turn 3 of 9");
+    assert.strictEqual(
+      discussionOf(prompts[4]!),
+      "New discussion entries:\n[Red]\nRed goes deeper.",
+    );
+    assert.strictEqual(
+      prompts[5],
+      `${freeInstruction}\n\nNew discussion entries:\n[Red]\nRed opens.\n\n[White]\nRed, go deeper.\n\n[Red]\nRed goes deeper.`,
+    );
+    assert.strictEqual(discussionOf(prompts[6]!), "New discussion entries:\n[Blue]\nBlue again.");
+    // White already holds everything, its own last message included.
+    assert.include(prompts[7]!, "Write White's closing summary of it.");
+    assert.notInclude(prompts[7]!, "iscussion entries");
+    assert.isFalse(prompts.some((prompt) => prompt.includes("Question:")));
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a user message sent during a Color's turn reaches that Color's next turn", () =>
+  Effect.gen(function* () {
+    yield* boot;
+    let state = yield* register(free(["Blue", "Red"], 9));
+    for (const text of ["Blue opens.", "Red opens.", "NEXT: Red"])
+      state = (yield* answer(state, { text })).next;
+    // It lands in the transcript before the reply Red is still writing.
+    yield* say(state, "user:mid-turn", "Consider cost too.");
+    for (const text of ["Red goes deeper.", "NEXT: Red"])
+      state = (yield* answer(state, { text })).next;
+    assert.strictEqual(
+      (yield* currentRun(state)).prompt,
+      `${freeInstruction}\n\nNew discussion entries:\nConsider cost too.`,
+    );
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a White call that failed or was malformed is asked again with the same entries", () =>
+  Effect.gen(function* () {
+    yield* boot;
+    let state = yield* register(free(["Blue", "Red"], 9));
+    const moderations: string[] = [];
+    for (const outcome of [
+      { text: "Blue opens." },
+      { text: "Red opens." },
+      { failed: true as const },
+      { text: "Red, go deeper.\nNEXT: Red" },
+      { text: "Red goes deeper." },
+      { failed: true as const },
+      { text: "Who is next?" },
+      { text: "NEXT: Blue" },
+      { text: "Blue again." },
+      { text: "DONE" },
+    ]) {
+      const step = yield* answer(state, outcome);
+      if (step.spoke === "moderation:White") moderations.push(discussionOf(step.prompt));
+      state = step.next;
+    }
+    const whole = `${opening}\n\n[Blue]\nBlue opens.\n\n[Red]\nRed opens.`;
+    const unseen = "New discussion entries:\n[Red]\nRed goes deeper.";
+    assert.deepStrictEqual(moderations, [
+      whole,
+      whole,
+      unseen,
+      unseen,
+      unseen,
+      "New discussion entries:\n[Blue]\nBlue again.",
+    ]);
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a fallback provider and a rolled back turn get the whole discussion again", () =>
+  Effect.gen(function* () {
+    yield* boot;
+    const spare = { ...selection, instanceId: spareInstanceId };
+    let state = yield* register({
+      ...free(["Blue", "Red"], 9),
+      colors: [
+        { label: "Blue", selection },
+        { label: "Red", selection, fallbacks: [{ selection: spare }] },
+      ],
+    });
+    for (const text of ["Blue opens.", "Red opens.", "Red, go on.\nNEXT: Red"])
+      state = (yield* answer(state, { text })).next;
+    assert.strictEqual(
+      (yield* currentRun(state)).prompt,
+      `${freeInstruction}\n\nNew discussion entries:\n[White]\nRed, go on.`,
+    );
+    // Red's provider dies on a partial prompt, which alone would tell its replacement little.
+    state = (yield* answer(state, { failed: true })).next;
+    const fallback = yield* currentRun(state);
+    assert.strictEqual(fallback.run.providerInstanceId, spareInstanceId);
+    const whole = `${opening}\n\n[Blue]\nBlue opens.\n\n[Red]\nRed opens.\n\n[White]\nRed, go on.`;
+    assert.strictEqual(discussionOf(fallback.prompt), whole);
+    for (const text of ["Red on its spare.", "Once more.\nNEXT: Red"])
+      state = (yield* answer(state, { text })).next;
+    const warm = yield* currentRun(state);
+    assert.strictEqual(
+      warm.prompt,
+      `${freeInstruction}\n\nNew discussion entries:\n[White]\nOnce more.`,
+    );
+    state = (yield* answer(state, { text: "Red once more." })).next;
+    // Someone rolls Red's thread back past the turn its cursor stands on.
+    yield* (yield* Events.EventSinkV2).write({
+      events: [
+        {
+          id: EventId.make(`${warm.run.id}:rolled-back`),
+          type: "run.updated",
+          threadId: warm.run.threadId,
+          occurredAt: NOW,
+          payload: { ...warm.run, status: "rolled_back", completedAt: NOW },
+        },
+      ],
+    });
+    state = (yield* answer(state, { text: "NEXT: Red" })).next;
+    assert.strictEqual(
+      discussionOf((yield* currentRun(state)).prompt),
+      `${whole}\n\n[Red]\nRed on its spare.\n\n[White]\nOnce more.\n\n[Red]\nRed once more.`,
+    );
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a reopened discussion goes on from what each member's thread still holds", () =>
+  Effect.gen(function* () {
+    yield* boot;
+    let state = yield* register(free(["Blue", "Red"], 4));
+    for (const text of ["Blue opens.", "Red opens.", "DONE", "Closing summary."])
+      state = (yield* answer(state, { text })).next;
+    assert.strictEqual(state.status, "settled");
+    const projections = yield* Projection.ProjectionStoreV2;
+    const caller = yield* projections.getThreadRecords(input.callerThreadId, ["runs"]);
+    yield* end(
+      caller.runs.find((run) => run.userMessageId === state.report!.messageId)!,
+      {
+        text: "Thanks.",
+      },
+    );
+    yield* say(state, "user:reopen", "What about cost?");
+    state = yield* resume(state.threadId);
+    assert.strictEqual(state.cycle, 1);
+    const blue = yield* currentRun(state);
+    assert.strictEqual(blue.label, "Blue");
+    assert.strictEqual(
+      discussionOf(blue.prompt),
+      "New discussion entries:\n[Red]\nRed opens.\n\n[White]\nClosing summary.\n\nWhat about cost?",
+    );
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a Color whose later start is refused hands its fallback the whole discussion", () =>
+  Effect.gen(function* () {
+    yield* boot;
+    const spare = { ...selection, instanceId: spareInstanceId };
+    let state = yield* register({
+      ...free(["Blue", "Red"], 9),
+      colors: [
+        { label: "Blue", selection },
+        { label: "Red", selection, fallbacks: [{ selection: spare }] },
+      ],
+    });
+    for (const text of ["Blue opens.", "Red opens."]) state = (yield* answer(state, { text })).next;
+    const { projectId } = yield* (yield* Projection.ProjectionStoreV2).getThread(state.threadId);
+    // Red's provider is switched off for this project before White hands Red the floor.
+    const driver = ProviderDriverKind.make("codex");
+    const gate = Layer.fresh(Threads.layer).pipe(
+      Layer.provideMerge(
+        Settings.layerTest({
+          providerInstances: {
+            [selection.instanceId]: { driver, enabled: true },
+            [spareInstanceId]: { driver, enabled: true },
+          },
+          projectSettingsOverrides: {
+            [projectId]: { providerInstances: { [selection.instanceId]: { enabled: false } } },
+          },
+        }),
+      ),
+    );
+    const step = yield* answer(state, { text: "Red, go on.\nNEXT: Red" }).pipe(
+      Effect.provide(Layer.fresh(Round.layer).pipe(Layer.provideMerge(gate))),
+    );
+    const red = yield* currentRun(step.next);
+    assert.strictEqual(red.label, "Red");
+    assert.strictEqual(red.run.providerInstanceId, spareInstanceId);
+    assert.strictEqual(
+      discussionOf(red.prompt),
+      `${opening}\n\n[Blue]\nBlue opens.\n\n[Red]\nRed opens.\n\n[White]\nRed, go on.`,
+    );
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("White's re-ask is whole when its session was rebuilt from a summary meanwhile", () =>
+  Effect.gen(function* () {
+    yield* boot;
+    let state = yield* register(free(["Blue", "Red"], 9));
+    for (const text of ["Blue opens.", "Red opens.", "NEXT: Red", "Red goes deeper."])
+      state = (yield* answer(state, { text })).next;
+    const { run, prompt } = yield* currentRun(state);
+    assert.strictEqual(discussionOf(prompt), "New discussion entries:\n[Red]\nRed goes deeper.");
+    // White's session could not resume, so this run started from a summary of its thread.
+    yield* (yield* Events.EventSinkV2).write({
+      events: [
+        {
+          id: EventId.make(`${run.id}:handoff`),
+          type: "turn-item.updated",
+          threadId: run.threadId,
+          runId: run.id,
+          occurredAt: NOW,
+          payload: {
+            id: TurnItemId.make(`${run.id}:handoff`),
+            type: "handoff",
+            threadId: run.threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            providerThreadId: run.providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: "Recovered context",
+            startedAt: NOW,
+            completedAt: NOW,
+            updatedAt: NOW,
+            contextHandoffId: ContextHandoffId.make("handoff:white"),
+            fromProviderThreadIds: [run.providerThreadId!],
+            toProviderThreadId: run.providerThreadId!,
+            fromProviderInstanceIds: [run.providerInstanceId],
+            toProviderInstanceId: run.providerInstanceId,
+            strategy: "full_thread_summary",
+            summary: "A short summary.",
+          },
+        },
+      ],
+    });
+    state = (yield* answer(state, { text: "Who is next?" })).next;
+    assert.strictEqual(
+      discussionOf((yield* currentRun(state)).prompt),
+      `${opening}\n\n[Blue]\nBlue opens.\n\n[Red]\nRed opens.\n\n[Red]\nRed goes deeper.`,
+    );
+  }).pipe(Effect.provide(runtime)),
 );

@@ -1,8 +1,13 @@
+import type { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
+
 import {
+  memberOf,
   whiteOf,
+  withMember,
   type FreeProgress,
   type Participant,
   type SpectrumRound,
+  type SpectrumSlot,
   type SpectrumState,
 } from "./state.ts";
 
@@ -70,12 +75,17 @@ export function parseModeration(state: SpectrumState, text: string): Moderation 
 /**
  * Advances progress for an accepted reply. `transcript` is the text that joins
  * the discussion: control lines, malformed moderation and re-asks never do.
+ * `malformed` moderation leaves its entries undelivered, so the re-ask repeats them.
  */
 export function acceptFreeReply(
   state: SpectrumState,
   phase: SpectrumRound["phase"],
   text: string,
-): { readonly free: FreeProgress; readonly transcript: string | null } {
+): {
+  readonly free: FreeProgress;
+  readonly transcript: string | null;
+  readonly malformed?: true;
+} {
   const progress = freeProgress(state);
   if (phase === "free") {
     const turns = progress.turns + 1;
@@ -88,6 +98,7 @@ export function acceptFreeReply(
     return {
       free: { ...progress, next: reasked ? summary : { ...moderation, reask: true } },
       transcript: null,
+      malformed: true,
     };
   }
   const next: Next =
@@ -98,6 +109,30 @@ export function acceptFreeReply(
     free: { ...progress, next },
     transcript: parsed.message.length === 0 ? null : parsed.message,
   };
+}
+
+/**
+ * Moves a member's cursor over what its answered prompt covered. The bound comes from the prompt,
+ * never from the reply's place in the transcript: a user message sent meanwhile sits before it.
+ */
+export function markDelivered(
+  state: SpectrumState,
+  slot: SpectrumSlot,
+  answer: {
+    readonly reply: MessageId;
+    readonly runId: RunId;
+    /** The run started from a handed-over summary instead of the thread's own session. */
+    readonly summarized: boolean;
+  },
+): Pick<SpectrumState, "participants" | "white"> {
+  const { delivered: _, ...member } = memberOf(state, slot.threadId)!;
+  // A summary may have dropped the entries before a partial prompt, so the next one is whole.
+  if (slot.covers === undefined || (answer.summarized && slot.covers.from > 0))
+    return withMember(state, member);
+  return withMember(state, {
+    ...member,
+    delivered: { entries: slot.covers.to, reply: answer.reply, runId: answer.runId },
+  });
 }
 
 /** A failed White call gets one retry; null means it already had it. */

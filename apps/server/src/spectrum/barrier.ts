@@ -6,7 +6,7 @@ import type {
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 
-import { memberOf, whiteOf, type SpectrumRound, type SpectrumState } from "./state.ts";
+import { memberOf, whiteOf, withMember, type SpectrumRound, type SpectrumState } from "./state.ts";
 import { runOutcome } from "../orchestration-v2/RestartBackgroundNote.ts";
 import { freeSpeaker } from "./freeMode.ts";
 
@@ -116,16 +116,16 @@ function advanceParticipant(state: SpectrumState, threadId: ThreadId) {
   const participant = memberOf(state, threadId);
   const [next, ...rest] = participant?.fallbacks ?? [];
   if (participant === undefined || next === undefined) return null;
-  const replacement = {
-    ...participant,
-    selection: next,
-    fallbacks: rest,
-    attempted: [...participant.attempted, participant.selection],
-  };
+  // Another provider holds at most a summary of the discussion, so nothing counts as delivered.
+  const { delivered: _, ...kept } = participant;
   return {
     next,
-    participants: state.participants.map((color) => (color === participant ? replacement : color)),
-    ...(state.white === participant ? { white: replacement } : {}),
+    members: withMember(state, {
+      ...kept,
+      selection: next,
+      fallbacks: rest,
+      attempted: [...participant.attempted, participant.selection],
+    }),
   };
 }
 
@@ -145,8 +145,7 @@ export function fallBack(state: SpectrumState, commandId: CommandId): SpectrumSt
   return {
     ...state,
     revision: state.revision + 1,
-    participants: advanced.participants,
-    ...(advanced.white === undefined ? {} : { white: advanced.white }),
+    ...advanced.members,
     round: {
       ...state.round,
       slots: state.round.slots.map((slot) =>
@@ -204,8 +203,7 @@ export function fallBackStartedSlot(
   return {
     ...state,
     revision: state.revision + 1,
-    participants: advanced.participants,
-    ...(advanced.white === undefined ? {} : { white: advanced.white }),
+    ...advanced.members,
     round: {
       ...state.round,
       slots: state.round.slots.map((current) =>

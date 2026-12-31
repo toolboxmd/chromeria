@@ -33,7 +33,7 @@ import * as Rounds from "./RoundService.ts";
 import * as Transcript from "./TranscriptService.ts";
 import { spectrumPlan } from "./spectrumPlan.ts";
 import { lifecycleEvents, lifecyclePlan } from "./lifecycle.ts";
-import { acceptFreeReply, isWhiteCall, retryWhiteCall } from "./freeMode.ts";
+import { acceptFreeReply, isWhiteCall, markDelivered, retryWhiteCall } from "./freeMode.ts";
 import { endingReport, failedRunCause, noSynthesisCause, type SpectrumEnding } from "./ending.ts";
 import { questionEntryId, replyEntryId } from "./roundInput.ts";
 import { formatRecoveryCallerNotice, spectrumTaskUpdate } from "./delegatedTask.ts";
@@ -418,7 +418,7 @@ const make = Effect.gen(function* () {
             runIds: [runId],
             messageRunIds: [runId],
             turnItemRunIds: [runId],
-            turnItemTypes: ["assistant_message"],
+            turnItemTypes: ["assistant_message", "handoff"],
           },
         );
         const run = records.runs.find((candidate) => candidate.id === runId);
@@ -456,7 +456,21 @@ const make = Effect.gen(function* () {
                     attachments: prompt.attachments.filter(Schema.is(ChatAttachment)),
                   });
             if (fallback !== null) {
-              state = yield* save(state, fallback, `${slot.commandId}:mid-run-fallback`, [
+              const planned = yield* rounds
+                .replan(fallback, CommandId.make(`${slot.commandId}:fallback`))
+                .pipe(
+                  Effect.catchTags({
+                    SpectrumRoundRefused: (error) => Effect.succeed({ refused: error.cause }),
+                  }),
+                );
+              if ("refused" in planned)
+                return yield* fail(
+                  state,
+                  `spectrum:${id}:${state.generation}:failed:${slot.commandId}`,
+                  { type: "failed", cause: planned.refused, round: state.round },
+                  [completion],
+                );
+              state = yield* save(state, planned, `${slot.commandId}:mid-run-fallback`, [
                 completion,
               ]);
               accepted = true;
@@ -547,6 +561,13 @@ const make = Effect.gen(function* () {
             round: council.type === "answer" ? reply.round : { ...reply.round, continued: true },
             outbox: said === null ? [] : [command],
             ...(free === null ? {} : { free: free.free }),
+            ...(free === null || free.malformed
+              ? {}
+              : markDelivered(state, slot, {
+                  reply: command.messageId,
+                  runId: run.id,
+                  summarized: records.turnItems.some((item) => item.type === "handoff"),
+                })),
           },
           `${key}:enqueue`,
           [completion],

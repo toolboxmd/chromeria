@@ -67,6 +67,7 @@ function councilInstruction(state: SpectrumState, round: SpectrumRound): string 
 /**
  * Each slot's input, planned while `state.round` is still the previous round. Members' threads keep
  * their earlier turns (a provider switch hands them over), so later turns carry only what is new.
+ * In free mode that is every entry past the member's `delivered` cursor; without one, all of them.
  */
 export function roundInputs(
   state: SpectrumState,
@@ -104,8 +105,11 @@ export function roundInputs(
     const participant = memberOf(state, slot.threadId)!;
     const free = state.mode === "free";
     const relay = round.phase === "relay";
+    const delivered = free ? participant.delivered : undefined;
+    const covers = { from: delivered?.entries ?? 0, to: state.transcript.length };
+    const unseen = new Set(state.transcript.slice(covers.from));
     const entries = free
-      ? transcript
+      ? transcript.filter((entry) => unseen.has(entry.id) && entry.id !== delivered?.reply)
       : transcript.filter(
           (entry) =>
             previous.has(entry.id) &&
@@ -119,14 +123,18 @@ export function roundInputs(
       const asked = relay ? entries.findIndex((entry) => entry.id === questionsId) : -1;
       const discussion = parts.filter((_, index) => index !== asked).join("\n\n");
       const join = (...sections: string[]) =>
-        [relay ? "" : participant.instructions, ...sections].filter(Boolean).join("\n\n");
+        [relay || delivered ? "" : participant.instructions, ...sections]
+          .filter(Boolean)
+          .join("\n\n");
       if (free)
         return join(
           round.phase === "free"
             ? "Respond to the discussion and improve the answer."
             : whiteInstruction(state, round.phase),
-          prompt,
-          discussion ? `Discussion:\n${discussion}` : "",
+          // The discussion opens with the question.
+          discussion
+            ? `${delivered ? "New discussion entries" : "Discussion"}:\n${discussion}`
+            : "",
         );
       if (round.phase === "independent")
         return join("Answer independently before reading other Colors.", prompt, user);
@@ -211,7 +219,7 @@ export function roundInputs(
         }
       }
     }
-    return { slot, label: participant.label, text, files };
+    return { slot: free ? { ...slot, covers } : slot, label: participant.label, text, files };
   });
 }
 
