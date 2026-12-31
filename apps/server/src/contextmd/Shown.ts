@@ -146,6 +146,12 @@ type BlobText =
   | { readonly kind: "none" | "unrecognized" };
 type ClaudeLine =
   | {
+      readonly kind: "compact";
+      readonly at: number;
+      readonly session: string;
+      readonly sidechain: boolean;
+    }
+  | {
       readonly kind: "attachment";
       readonly uuid: string;
       readonly at: number;
@@ -194,6 +200,10 @@ type ClaudeLine =
   | { readonly kind: "malformed" };
 
 const NativeCommon = { sessionId: Ident, timestamp: Schema.String };
+const CompactSchema = Schema.Struct({
+  ...NativeCommon,
+  isSidechain: Schema.optional(Schema.Boolean),
+});
 const AttachmentSchema = Schema.Struct({
   ...NativeCommon,
   uuid: Ident,
@@ -305,6 +315,16 @@ export const decodeClaudeLine = (line: string): ClaudeLine => {
     if (Option.isNone(value) || typeof value.value.type !== "string") return { kind: "malformed" };
     const raw = value.value;
     switch (raw.type) {
+      case "system": {
+        if (raw.subtype !== "compact_boundary") break;
+        const c = decode(CompactSchema, raw);
+        return {
+          kind: "compact",
+          at: seconds(c.timestamp),
+          session: c.sessionId,
+          sidechain: c.isSidechain ?? false,
+        };
+      }
       case "attachment": {
         const type = decode(
           Schema.Struct({ attachment: Schema.Struct({ type: Schema.String }) }),
@@ -447,6 +467,7 @@ export const claudeEvidence = (
 
   const requests = new Map<string, Request>();
   const blobs = new Map<string, BlobText>();
+  const compactions: number[] = [];
   const responses: Array<Response & { readonly index: number }> = [];
   for (const [index, line] of lines.entries()) {
     if (!("session" in line) || line.session !== d.session) continue;
@@ -462,6 +483,7 @@ export const claudeEvidence = (
       blobs.set(line.hash, line.text);
     } else if (line.kind === "response" && !line.sidechain && !line.synthetic)
       responses.push({ ...line, index });
+    else if (line.kind === "compact" && !line.sidechain) compactions.push(line.at);
   }
   responses.sort((x, y) => x.at - y.at || x.index - y.index);
 
@@ -505,8 +527,13 @@ export const claudeEvidence = (
       return "unverifiable";
     const previous = responses.findLast((p) => p.at <= r.at && p.requestRef !== r.id);
     let bound = 0;
-    if (previous !== undefined && r.base === null && r.keep === 0) {
-      // A fresh chain after compaction shares no positions with the preceding request.
+    // A resume also starts a fresh chain, but replays the old prefix unless Claude compacted.
+    if (
+      previous !== undefined &&
+      r.base === null &&
+      r.keep === 0 &&
+      compactions.some((at) => at >= previous.at && at <= r.at)
+    ) {
       if (r.at <= previous.at) return "unverifiable";
     } else if (previous !== undefined) {
       const q = previous.requestRef === null ? undefined : requests.get(previous.requestRef);

@@ -79,6 +79,13 @@ const response = (
   },
   ...extra,
 });
+const compact = (time: number, extra: Record<string, unknown> = {}) => ({
+  type: "system",
+  subtype: "compact_boundary",
+  sessionId: "public-session",
+  timestamp: at(time),
+  ...extra,
+});
 const prefix = () => [
   blob("start", { role: "user", content: "A public prompt" }),
   request("prior-request", 990, ["start", "prior-system"], { keep: 0, base: undefined }),
@@ -282,14 +289,60 @@ describe("Claude native request receipt", () => {
     assert.equal(reason(decideClaude(claude(message))), expected);
   });
 
-  it("checks a shorter post-compaction chain from slot zero only after the prior response", () => {
+  it("excludes stale prefix copies on a non-compacted Claude resume", () => {
+    const resume = (tail: string[]) =>
+      reason(
+        decideClaude([
+          blob("start", { role: "user", content: INNER }),
+          ...prefix().slice(1),
+          blob("assistant", { role: "assistant", content: "prior response" }),
+          blob("new-prompt", { role: "user", content: "new prompt" }),
+          blob("fresh", { role: "system", content: INNER }),
+          request("request-one", 1001, ["start", "prior-system", ...tail], { base: null, keep: 0 }),
+          response(),
+        ]),
+      );
+    assert.equal(resume(["assistant", "new-prompt"]), "absent_from_request");
+    assert.equal(resume(["assistant", "fresh"]), "shown");
+    assert.equal(resume([]), "request_unverifiable");
+    assert.equal(resume(["fresh"]), "request_unverifiable");
+  });
+
+  it("resets a fresh chain only at a main-session boundary between response and request", () => {
     const reset = request("request-one", 1001, ["rule"], { base: null, keep: 0 });
-    assert.equal(reason(decideClaude(claude(undefined, reset))), "shown");
+    const check = (boundary: unknown, content = INNER) =>
+      reason(
+        decideClaude([
+          ...prefix(),
+          boundary,
+          blob("rule", { role: "system", content }),
+          reset,
+          response(),
+        ]),
+      );
+    // The attachment at 1000 can precede the compact boundary by a few milliseconds.
+    assert.equal(check(compact(1000.1)), "shown");
+    assert.equal(check(compact(1000.1), "ordinary text"), "absent_from_request");
+    assert.equal(check(compact(995)), "shown");
+    assert.equal(check(compact(1001, { isSidechain: false })), "shown");
+    for (const boundary of [
+      compact(994),
+      compact(1001.1),
+      compact(1000.1, { isSidechain: true }),
+      compact(1000.1, { sessionId: "other-session" }),
+      compact(1000.1, { subtype: "turn_duration" }),
+    ])
+      assert.equal(check(boundary), "request_unverifiable");
+  });
+
+  it("cannot prove a fresh chain tied with the prior response even at a compact boundary", () => {
+    const reset = request("request-one", 1001, ["rule"], { base: null, keep: 0 });
     const tied = [
       ...prefix().slice(0, 2),
       attachment(),
       blob("rule", { role: "system", content: INNER }),
       response("prior-request", 1001),
+      compact(1001),
       reset,
       response(),
     ];
