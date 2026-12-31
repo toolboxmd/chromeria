@@ -492,7 +492,12 @@ export const McpToolUseCase = Schema.Struct({
     ),
     /** The thread is a side chat's first turn: T3 puts the parent's digest ahead of `prompt`. */
     sideChat: Schema.optional(
-      Schema.Struct({ parentThreadId: Schema.String, digest: Schema.Array(Schema.String) }),
+      Schema.Struct({
+        parentThreadId: Schema.String,
+        digest: Schema.Array(Schema.String),
+        /** Fork: the thread whose agent consults this one; `prompt` is its first message. */
+        openerThreadId: Schema.optional(Schema.String),
+      }),
     ),
   }),
   /** Empty to resume a top-level thread without side-chat context after its last tool result. */
@@ -1461,12 +1466,15 @@ export const buildMessages = (sample: Sample) => {
       `${testCase.id}: Empty-prompt replay requires a top-level thread without side-chat context.`,
     );
   }
+  const openerThreadId =
+    sideChat?.openerThreadId === undefined ? undefined : ThreadId.make(sideChat.openerThreadId);
   const sideChatContext =
     sideChat === undefined
       ? undefined
       : makeSideChatContext({
           parentThreadId: ThreadId.make(sideChat.parentThreadId),
           digest: sideChat.digest,
+          ...(openerThreadId === undefined ? {} : { consultation: { openerThreadId } }),
         });
   const native = role === "native-subagent";
   const notes = [
@@ -1531,7 +1539,17 @@ export const buildMessages = (sample: Sample) => {
   const scheduled = testCase.setup.precedingScheduledResponse;
   const prompt = withInlineContext(
     sideChatContext ?? (scheduled === undefined ? "" : scheduledResponseContext(scheduled)),
-    userText,
+    openerThreadId === undefined
+      ? userText
+      : withMessageSenderNote(
+          {
+            createdBy: "agent",
+            creationSource: "mcp",
+            senderThreadId: openerThreadId,
+            context: { consultation: true },
+          },
+          userText,
+        ),
   );
   const childPrompt = () => {
     const task = taskPrompt({ task: prompt, role: delegateRole, prismRole: delegatePrismRole });
