@@ -3169,6 +3169,7 @@ export function makeClaudeQueryOptions(input: {
   readonly onElicitation?: ClaudeQueryOptions["onElicitation"];
   readonly onStop?: HookCallback;
   readonly sideChatParentThreadId?: ThreadId;
+  readonly consultation?: OrchestrationV2AppThread["lineage"]["consultation"];
   readonly supportedDialogKinds?: ClaudeQueryOptions["supportedDialogKinds"];
   readonly allowDangerouslySkipPermissions?: boolean;
   readonly appendSystemPromptFileText?: string;
@@ -3367,6 +3368,7 @@ export function makeClaudeQueryOptions(input: {
                               additionalContext: makeSideChatContext({
                                 parentThreadId: input.sideChatParentThreadId!,
                                 digest: [],
+                                consultation: input.consultation,
                               }),
                             },
                           }),
@@ -18458,6 +18460,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             onElicitation,
             onStop,
             ...(sideChatParentThreadId === undefined ? {} : { sideChatParentThreadId }),
+            consultation: turnInput.appThread.lineage.consultation,
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),

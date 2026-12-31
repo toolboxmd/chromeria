@@ -228,6 +228,7 @@ interface ClaudeTurnOptions {
   readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
   readonly providerThread?: OrchestrationV2ProviderThread;
   readonly appThread?: Partial<OrchestrationV2AppThread>;
+  readonly sideChatParentThreadId?: ThreadId;
   readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
   readonly inlineContextLength?: number;
   readonly createdBy?: ProviderAdapter.ProviderAdapterTurnMessage["createdBy"];
@@ -342,6 +343,9 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
       };
       return {
         appThread,
+        ...(opts.sideChatParentThreadId === undefined
+          ? {}
+          : { sideChatParentThreadId: opts.sideChatParentThreadId }),
         threadId: appThread.id,
         runId,
         runOrdinal: ordinal,
@@ -766,6 +770,42 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
       ClaudeAdapter.claudeEffectiveQueryPolicyKey(queryPolicy, {}),
     );
   });
+
+  it.effect.each([
+    { chat: "a consultation", consultation: { openerThreadId: ThreadId.make("thread:opener") } },
+    { chat: "an ordinary side chat", consultation: undefined },
+  ])("gives $chat its own framing back inside the turn that compacts", ({ consultation }) =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness();
+      const parentThreadId = ThreadId.make("thread:consulted");
+      yield* h.startTurn("Which token names are final?", {
+        sideChatParentThreadId: parentThreadId,
+        appThread: {
+          lineage: {
+            parentThreadId,
+            relationshipToParent: "fork",
+            rootThreadId: parentThreadId,
+            sideChat: true,
+            ...(consultation === undefined ? {} : { consultation }),
+          },
+        },
+      });
+      const hook = h.claude.latestOptions()?.hooks?.SessionStart?.[0]?.hooks[0];
+      const output = yield* Effect.promise(() =>
+        hook!({} as never, undefined, { signal: new AbortController().signal }),
+      );
+      assert.deepEqual(output, {
+        hookSpecificOutput: {
+          hookEventName: "SessionStart",
+          additionalContext: `${
+            consultation === undefined
+              ? "You are in a side chat beside the main thread. The main thread may still be running in the same worktree. Answer the user's questions; do not continue or redo the main thread's task."
+              : `You are in a side chat beside the main thread, opened by the agent in T3 thread "thread:opener" to consult you. The main thread may still be running in the same worktree. Answer that agent from what the main thread knows; it reads your replies here. Edit no files, and do not continue or redo the main thread's task.`
+          }\n\nUse t3_thread_read on thread thread:consulted to see the main thread's live state.`,
+        },
+      });
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
 
   it("passes workspace folders and every --add-dir and --plugin-dir launch directory to Claude", () => {
     const options = ClaudeAdapter.makeClaudeQueryOptions({

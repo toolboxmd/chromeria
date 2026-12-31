@@ -4363,6 +4363,7 @@ export const layer: Layer.Layer<
                 ? ContextHandoffService.makeSideChatContext({
                     parentThreadId: projection.thread.lineage.parentThreadId,
                     digest: [],
+                    consultation: projection.thread.lineage.consultation,
                   })
                 : activeSideChatHandoff.summaryText;
           // Record inline handoffs before startTurn so an immediate dropped terminal can restore them.
