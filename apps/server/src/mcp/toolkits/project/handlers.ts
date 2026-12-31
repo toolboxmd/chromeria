@@ -317,14 +317,6 @@ const agentProjectRow = ({
   ...(archivedAt == null ? {} : { archivedAt }),
 });
 
-/** The linked environment a call names, or nothing for this one. */
-const remoteTarget = (input: { readonly environmentId?: EnvironmentId | undefined }) =>
-  McpInvocationContext.McpInvocationContext.pipe(
-    Effect.map((scope) => ({
-      scope,
-      target: PeerForwarding.remoteTarget(scope, input.environmentId),
-    })),
-  );
 /** A linked environment gets no `next`: its own caller may be a thread, which can be woken. */
 const withOutsideNext = (
   scope: McpInvocationContext.McpInvocationScope,
@@ -347,7 +339,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
     (input) => input,
     (input, { runtimeMode, interactionMode, linkOrigin: origin }) =>
       Effect.gen(function* () {
-        const { scope, target } = yield* remoteTarget(input);
+        const scope = yield* McpInvocationContext.McpInvocationContext;
         const linkOrigin =
           origin !== undefined &&
           scope.client?.linked &&
@@ -355,57 +347,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           scope.taskId !== undefined
             ? { ...origin, taskId: scope.taskId }
             : origin;
-        if (target !== undefined) {
-          if (input.delegatedFrom !== undefined) {
-            return yield* new OrchestratorMcpFailure({
-              code: "invalid_request",
-              message: "Only recorded remote delegations can supply delegatedFrom.",
-            });
-          }
-          // The call carries the caller's modes, so omitted modes inherit
-          // them there too, capped by the link's access.
-          const forwarding = yield* PeerForwarding.PeerForwarding;
-          const launched = yield* forwarding.call(
-            scope,
-            ProjectToolkit.tools.t3_thread_launch,
-            target,
-            input,
-          );
-          const launchedRunId = launched.runId;
-          if (input.notifyOnCompletion === true && launchedRunId !== null)
-            yield* Effect.gen(function* () {
-              const { caller } = yield* loadCaller();
-              if (caller === undefined) return;
-              yield* (yield* LaunchNotices.LaunchNotices).watch({
-                callerId: caller.id,
-                environmentId: target,
-                threadId: launched.threadId,
-                projectId: launched.projectId,
-                runId: launchedRunId,
-                link: launched.link ?? null,
-              });
-            }).pipe(Effect.ignore);
-          // A workflow step there belongs to its run here, not to a group.
-          if (input.workflowRun !== undefined) return launched;
-          // The machine there refuses while its Thread groups is off, and an older one has no such tool.
-          return yield* Effect.gen(function* () {
-            const { threads, caller } = yield* loadCaller();
-            if (caller === undefined) return launched;
-            yield* SpawnGroup.groupSpawnedThread(
-              scope,
-              threads,
-              caller.id,
-              (group) =>
-                forwarding.call(scope, ThreadToolkit.tools.t3_thread_group, target, {
-                  threadId: launched.threadId,
-                  action: "group",
-                  group,
-                }),
-              `${target}:${launched.threadId}`,
-            );
-            return launched;
-          }).pipe(Effect.orElseSucceed(() => launched));
-        }
         const context = yield* readCaller();
         const { caller } = context;
         if (input.reviewPullRequest !== undefined && !scope.capabilities.has("pull-requests")) {
@@ -1001,7 +942,43 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         });
       }).pipe(Effect.provide(Prism.layer)),
     "stamped",
-    (launched, scope, { environmentId }) => withOutsideNext(scope, launched, environmentId),
+    (launched, scope, input, environmentId) =>
+      Effect.gen(function* () {
+        const { threads, caller } = yield* loadCaller();
+        const forwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
+        if (input.notifyOnCompletion === true && caller !== undefined && launched.runId !== null)
+          yield* (yield* LaunchNotices.LaunchNotices).watch({
+            callerId: caller.id,
+            environmentId,
+            threadId: launched.threadId,
+            projectId: launched.projectId,
+            runId: launched.runId,
+            link: launched.link ?? null,
+          });
+        // A task, workflow step, or contextThreadId launch is owned/grouped there, not here.
+        if (
+          caller === undefined ||
+          Option.isNone(forwarding) ||
+          input.contextThreadId !== undefined ||
+          input.delegatedFrom !== undefined ||
+          input.workflowRun !== undefined
+        )
+          return withOutsideNext(scope, launched, environmentId);
+        // The machine there refuses while its Thread groups is off, and an older one has no such tool.
+        yield* SpawnGroup.groupSpawnedThread(
+          scope,
+          threads,
+          caller.id,
+          (group) =>
+            forwarding.value.call(scope, ThreadToolkit.tools.t3_thread_group, environmentId, {
+              threadId: launched.threadId,
+              action: "group",
+              group,
+            }),
+          `${environmentId}:${launched.threadId}`,
+        );
+        return launched;
+      }).pipe(Effect.orElseSucceed(() => withOutsideNext(scope, launched, environmentId))),
   ),
   t3_thread_import: McpToolAccess.startsThreads(
     (input) => input,

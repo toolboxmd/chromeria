@@ -2615,6 +2615,7 @@ sources and reasons.
     "apps/server/src/http.test.ts",
     "apps/server/src/device/DeviceHubProxy.stream.test.ts",
     "apps/server/src/observability/OtlpEndpointCheck.test.ts",
+    "apps/server/src/mcp/LaunchNotices.ts",
     "apps/server/src/mcp/McpInvocationContext.ts",
     "apps/server/src/mcp/McpToolAccess.test.ts",
     "apps/server/src/mcp/McpToolAccess.ts",

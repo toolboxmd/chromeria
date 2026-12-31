@@ -207,205 +207,209 @@ const capabilityFor = (name: string): Invocation.McpCapability | undefined =>
             ? undefined
             : "orchestration";
 
-/** What the calling agent here is shown of a linked environment's result. */
-export type Forwarded<A, P = unknown> = (
+/** What the calling agent here is shown or records of a linked environment's result. */
+export type Forwarded<A, P = unknown, E = never, R = never> = (
   result: A,
   scope: Invocation.McpInvocationScope,
   params: P,
-) => A;
+  environmentId: EnvironmentId,
+) => A | Effect.Effect<A, E, R>;
 
 /** Called only after the declaration's access check and before its local handler. */
-const invokeRouted: <P, A, E, R>(
+const invokeRouted: <P, A, E, R, E2 = never, R2 = never>(
   params: P,
   handle: (params: P) => Effect.Effect<A, E, R>,
-  forwarded?: Forwarded<A, P>,
-) => Effect.Effect<A, E | OrchestratorMcpFailure, R> = Effect.fn("McpRouting.invokeRouted")(
-  function* <P, A, E, R>(
-    params: P,
-    handle: (params: P) => Effect.Effect<A, E, R>,
-    forwarded?: Forwarded<A, P>,
-  ) {
-    const here = Effect.suspend(() => {
-      if (typeof params !== "object" || params === null) return handle(params);
-      const {
-        environmentId: _environment,
-        contextThreadId: _thread,
-        contextCapabilities: _capabilities,
-        ...local
-      } = params as Record<string, unknown>;
-      // Only routing metadata is removed from the paired input schema.
-      return handle(local as P);
-    });
-    const tool = yield* CurrentTool;
-    // Link operations name a local subject, not a dispatch destination.
-    if (tool?.name === "t3_environment_link" || tool?.name === "t3_environment_unlink")
-      return yield* handle(params);
-    const decoded = target(params);
-    if (tool === undefined || Option.isNone(decoded)) return yield* here;
-    const scopeOption = yield* Effect.serviceOption(Invocation.McpInvocationContext);
-    if (Option.isNone(scopeOption)) return yield* here;
-    const scope = scopeOption.value;
-    const environmentId = PeerForwarding.remoteTarget(scope, decoded.value.environmentId);
-    if (environmentId !== undefined) {
-      const failure = yield* ToolFailures.ToolCallFailure;
-      if (failure !== undefined) failure.linked = true;
-      if (scope.linkedEnvironments === false)
-        return yield* denied(PeerForwarding.linkedEnvironmentsOff.message);
-    }
-    // The machine a move suggests is its subject: the calling thread and its card are here.
-    if (tool.name === "t3_thread_handoff" && environmentId !== undefined)
-      return yield* handle(params);
-    if ((tool.name === "web_read" || tool.name === "web_search") && environmentId !== undefined)
-      return yield* new OrchestratorMcpFailure({
-        code: "invalid_request",
-        message: "Select the research host with webResearch.host instead of environmentId.",
-      });
-    if (tool.name === "request_secret" && environmentId !== undefined) {
-      if (decoded.value.contextThreadId !== undefined)
-        return yield* denied(
-          "Remote secrets use the originating run, not a destination context thread.",
-        );
-      return yield* handle(params);
-    }
-    if (tool.name === "delegate_task" && decoded.value.environmentId !== undefined) {
-      const input = yield* decodeDelegate(params).pipe(Effect.mapError(unavailable));
-      if (
-        input.target?.environmentId !== undefined &&
-        input.target.environmentId !== decoded.value.environmentId
-      )
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message: "environmentId and target.environmentId must name the same destination.",
-        });
-      if (environmentId === undefined) return yield* here;
-      if (!scope.capabilities.has("orchestration"))
-        return yield* denied("This credential cannot delegate tasks.");
-      // Delegation records ownership and report-back here; only its child launches there.
-      // Both destination spellings use the existing RemoteDelegation service path.
-      return yield* handle({ ...input, target: { ...input.target, environmentId } } as P);
-    }
-    if (environmentId === undefined) return yield* here;
-    const capability = capabilityFor(tool.name);
-    if (capability !== undefined && !scope.capabilities.has(capability))
-      return yield* denied("This credential cannot use this tool's capability.");
-    const forwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
-    if (Option.isNone(forwarding)) return yield* unavailable();
-    if (tool.name === "t3_thread_wait") {
-      const input = yield* decodeWait(params).pipe(Effect.mapError(unavailable));
-      return (yield* forwarding.value.waitForThread(scope, environmentId, input)) as A;
-    }
-    if (
-      tool.name === "t3_thread_launch" &&
-      typeof params === "object" &&
-      params !== null &&
-      "delegatedFrom" in params &&
-      (params as { readonly delegatedFrom?: unknown }).delegatedFrom !== undefined
-    ) {
-      return yield* new OrchestratorMcpFailure({
-        code: "invalid_request",
-        message: "Only recorded remote delegations can supply delegatedFrom.",
-      });
-    }
-    const result = yield* forwarding.value.call(scope, tool, environmentId, {
-      ...(params as object),
-      contextCapabilities: peerCapabilities(scope.capabilities),
-    });
-    if (tool.name === "html_render") {
-      const document = yield* decodePreparedDocument(result).pipe(Effect.mapError(unavailable));
-      const { thread } = yield* Invocation.requireThreadScope(scope, "html_render");
-      const render = yield* Effect.serviceOption(HtmlRender.HtmlRender);
-      if (Option.isNone(render)) return yield* unavailable();
-      const reference = yield* render.value
-        .publishPrepared({
-          threadId: thread.threadId,
-          html: document.preparedHtml,
-          title: document.title,
-          height: document.height,
-        })
-        .pipe(
-          Effect.mapError((error) =>
-            error._tag === "OrchestratorMcpFailure" ? error : unavailable(),
-          ),
-        );
-      return {
-        htmlRender: reference,
-        message:
-          "Shown to the reader above your reply. Don't mention or describe the page; reply with only what it doesn't already say.",
-      } as A;
-    }
-    // PeerForwarding decodes the paired toolkit's success schema before returning.
-    return forwarded === undefined ? (result as A) : forwarded(result as A, scope, params);
-  },
-);
-
-/** Identity spans routing and destination-owned execution, including source HTML publication. */
-export const invoke: <P, A, E, R>(
+  forwarded?: Forwarded<A, P, E2, R2>,
+) => Effect.Effect<A, E | E2 | OrchestratorMcpFailure, R | R2> = Effect.fn(
+  "McpRouting.invokeRouted",
+)(function* <P, A, E, R, E2 = never, R2 = never>(
   params: P,
   handle: (params: P) => Effect.Effect<A, E, R>,
-  forwarded?: Forwarded<A, P>,
-) => Effect.Effect<A, E | OrchestratorMcpFailure, R> = Effect.fn("McpRouting.invoke")(function* <
-  P,
-  A,
-  E,
-  R,
->(params: P, handle: (params: P) => Effect.Effect<A, E, R>, forwarded?: Forwarded<A, P>) {
+  forwarded?: Forwarded<A, P, E2, R2>,
+) {
+  const here = Effect.suspend(() => {
+    if (typeof params !== "object" || params === null) return handle(params);
+    const {
+      environmentId: _environment,
+      contextThreadId: _thread,
+      contextCapabilities: _capabilities,
+      ...local
+    } = params as Record<string, unknown>;
+    // Only routing metadata is removed from the paired input schema.
+    return handle(local as P);
+  });
   const tool = yield* CurrentTool;
-  const effect = yield* CurrentEffect;
-  const scope = yield* Effect.serviceOption(Invocation.McpInvocationContext);
-  const receipts = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
-  const run = invokeRouted(params, handle, forwarded).pipe(
-    Effect.provideService(
-      RequestReceipts.CurrentOperation,
-      tool !== undefined &&
-        effect === "external-unknown" &&
-        (Option.isSome(receipts) ||
-          (Option.isSome(scope) && peerRequestOwner(scope.value) !== undefined)) &&
-        typeof params === "object" &&
-        params !== null &&
-        "clientRequestId" in params &&
-        typeof params.clientRequestId === "string" &&
-        (Option.isNone(scope) ||
-          scope.value.client?.linked !== true ||
-          peerRequestOwner(scope.value) !== undefined)
-        ? { tool: tool.name, input: params }
-        : undefined,
-    ),
-  );
+  // Link operations name a local subject, not a dispatch destination.
+  if (tool?.name === "t3_environment_link" || tool?.name === "t3_environment_unlink")
+    return yield* handle(params);
+  const decoded = target(params);
+  if (tool === undefined || Option.isNone(decoded)) return yield* here;
+  const scopeOption = yield* Effect.serviceOption(Invocation.McpInvocationContext);
+  if (Option.isNone(scopeOption)) return yield* here;
+  const scope = scopeOption.value;
+  const environmentId = PeerForwarding.remoteTarget(scope, decoded.value.environmentId);
+  if (environmentId !== undefined) {
+    const failure = yield* ToolFailures.ToolCallFailure;
+    if (failure !== undefined) failure.linked = true;
+    if (scope.linkedEnvironments === false)
+      return yield* denied(PeerForwarding.linkedEnvironmentsOff.message);
+  }
+  // The machine a move suggests is its subject: the calling thread and its card are here.
+  if (tool.name === "t3_thread_handoff" && environmentId !== undefined)
+    return yield* handle(params);
+  if ((tool.name === "web_read" || tool.name === "web_search") && environmentId !== undefined)
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "Select the research host with webResearch.host instead of environmentId.",
+    });
+  if (tool.name === "request_secret" && environmentId !== undefined) {
+    if (decoded.value.contextThreadId !== undefined)
+      return yield* denied(
+        "Remote secrets use the originating run, not a destination context thread.",
+      );
+    return yield* handle(params);
+  }
+  if (tool.name === "delegate_task" && decoded.value.environmentId !== undefined) {
+    const input = yield* decodeDelegate(params).pipe(Effect.mapError(unavailable));
+    if (
+      input.target?.environmentId !== undefined &&
+      input.target.environmentId !== decoded.value.environmentId
+    )
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "environmentId and target.environmentId must name the same destination.",
+      });
+    if (environmentId === undefined) return yield* here;
+    if (!scope.capabilities.has("orchestration"))
+      return yield* denied("This credential cannot delegate tasks.");
+    // Delegation records ownership and report-back here; only its child launches there.
+    // Both destination spellings use the existing RemoteDelegation service path.
+    return yield* handle({ ...input, target: { ...input.target, environmentId } } as P);
+  }
+  if (environmentId === undefined) return yield* here;
+  const capability = capabilityFor(tool.name);
+  if (capability !== undefined && !scope.capabilities.has(capability))
+    return yield* denied("This credential cannot use this tool's capability.");
+  const forwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
+  if (Option.isNone(forwarding)) return yield* unavailable();
+  if (tool.name === "t3_thread_wait") {
+    const input = yield* decodeWait(params).pipe(Effect.mapError(unavailable));
+    return (yield* forwarding.value.waitForThread(scope, environmentId, input)) as A;
+  }
   if (
-    tool !== undefined &&
-    effect !== "read" &&
-    Option.isSome(scope) &&
-    Option.isNone(receipts) &&
+    tool.name === "t3_thread_launch" &&
     typeof params === "object" &&
     params !== null &&
-    "clientRequestId" in params &&
-    typeof params.clientRequestId === "string" &&
-    peerRequestOwner(scope.value) !== undefined
-  )
+    "delegatedFrom" in params &&
+    (params as { readonly delegatedFrom?: unknown }).delegatedFrom !== undefined
+  ) {
     return yield* new OrchestratorMcpFailure({
-      code: "capability_denied",
-      message: "Durable keyed requests are unavailable in this environment.",
+      code: "invalid_request",
+      message: "Only recorded remote delegations can supply delegatedFrom.",
     });
-  if (
-    tool === undefined ||
-    effect === "read" ||
-    Option.isNone(scope) ||
-    Option.isNone(receipts) ||
-    typeof params !== "object" ||
-    params === null ||
-    !("clientRequestId" in params) ||
-    typeof params.clientRequestId !== "string"
-  )
-    return yield* run;
-  const identity = yield* receipts.value.identify(
-    scope.value,
-    tool.name,
-    params,
-    params.clientRequestId,
-  );
-  const index = yield* Ref.make(0);
-  return yield* run.pipe(
-    Effect.provideService(RequestReceipts.CurrentRequest, identity),
-    Effect.provideService(RequestReceipts.CommandIndex, index),
-  );
+  }
+  const result = yield* forwarding.value.call(scope, tool, environmentId, {
+    ...(params as object),
+    contextCapabilities: peerCapabilities(scope.capabilities),
+  });
+  if (tool.name === "html_render") {
+    const document = yield* decodePreparedDocument(result).pipe(Effect.mapError(unavailable));
+    const { thread } = yield* Invocation.requireThreadScope(scope, "html_render");
+    const render = yield* Effect.serviceOption(HtmlRender.HtmlRender);
+    if (Option.isNone(render)) return yield* unavailable();
+    const reference = yield* render.value
+      .publishPrepared({
+        threadId: thread.threadId,
+        html: document.preparedHtml,
+        title: document.title,
+        height: document.height,
+      })
+      .pipe(
+        Effect.mapError((error) =>
+          error._tag === "OrchestratorMcpFailure" ? error : unavailable(),
+        ),
+      );
+    return {
+      htmlRender: reference,
+      message:
+        "Shown to the reader above your reply. Don't mention or describe the page; reply with only what it doesn't already say.",
+    } as A;
+  }
+  // PeerForwarding decodes the paired toolkit's success schema before returning.
+  if (forwarded === undefined) return result as A;
+  const handled = forwarded(result as A, scope, params, environmentId);
+  return Effect.isEffect(handled) ? yield* handled : handled;
 });
+
+/** Identity spans routing and destination-owned execution, including source HTML publication. */
+export const invoke: <P, A, E, R, E2 = never, R2 = never>(
+  params: P,
+  handle: (params: P) => Effect.Effect<A, E, R>,
+  forwarded?: Forwarded<A, P, E2, R2>,
+) => Effect.Effect<A, E | E2 | OrchestratorMcpFailure, R | R2> = Effect.fn("McpRouting.invoke")(
+  function* <P, A, E, R, E2 = never, R2 = never>(
+    params: P,
+    handle: (params: P) => Effect.Effect<A, E, R>,
+    forwarded?: Forwarded<A, P, E2, R2>,
+  ) {
+    const tool = yield* CurrentTool;
+    const effect = yield* CurrentEffect;
+    const scope = yield* Effect.serviceOption(Invocation.McpInvocationContext);
+    const receipts = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
+    const run = invokeRouted(params, handle, forwarded).pipe(
+      Effect.provideService(
+        RequestReceipts.CurrentOperation,
+        tool !== undefined &&
+          effect === "external-unknown" &&
+          (Option.isSome(receipts) ||
+            (Option.isSome(scope) && peerRequestOwner(scope.value) !== undefined)) &&
+          typeof params === "object" &&
+          params !== null &&
+          "clientRequestId" in params &&
+          typeof params.clientRequestId === "string" &&
+          (Option.isNone(scope) ||
+            scope.value.client?.linked !== true ||
+            peerRequestOwner(scope.value) !== undefined)
+          ? { tool: tool.name, input: params }
+          : undefined,
+      ),
+    );
+    if (
+      tool !== undefined &&
+      effect !== "read" &&
+      Option.isSome(scope) &&
+      Option.isNone(receipts) &&
+      typeof params === "object" &&
+      params !== null &&
+      "clientRequestId" in params &&
+      typeof params.clientRequestId === "string" &&
+      peerRequestOwner(scope.value) !== undefined
+    )
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: "Durable keyed requests are unavailable in this environment.",
+      });
+    if (
+      tool === undefined ||
+      effect === "read" ||
+      Option.isNone(scope) ||
+      Option.isNone(receipts) ||
+      typeof params !== "object" ||
+      params === null ||
+      !("clientRequestId" in params) ||
+      typeof params.clientRequestId !== "string"
+    )
+      return yield* run;
+    const identity = yield* receipts.value.identify(
+      scope.value,
+      tool.name,
+      params,
+      params.clientRequestId,
+    );
+    const index = yield* Ref.make(0);
+    return yield* run.pipe(
+      Effect.provideService(RequestReceipts.CurrentRequest, identity),
+      Effect.provideService(RequestReceipts.CommandIndex, index),
+    );
+  },
+);

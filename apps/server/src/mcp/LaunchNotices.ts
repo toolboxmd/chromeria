@@ -203,20 +203,29 @@ const make = Effect.gen(function* () {
 
   const watch: LaunchNotices["Service"]["watch"] = Effect.fn("LaunchNotices.watch")(
     function* (notice) {
+      const key = noticeKey(notice);
+      const delivered = yield* threads
+        .hasReceipt(CommandId.make(`server:launch-notice:${key}`))
+        .pipe(Effect.orElseSucceed(() => false));
+      if (delivered) return;
       const expiresAt = DateTime.formatIso(DateTime.addDuration(yield* DateTime.now, NOTICE_WAIT));
-      yield* sql`
+      const inserted = yield* sql<{ readonly notice_key: string }>`
         INSERT INTO launch_notices (
           notice_key, caller_thread_id, environment_id, thread_id, project_id, run_id, link,
           expires_at
         ) VALUES (
-          ${noticeKey(notice)}, ${notice.callerId}, ${notice.environmentId}, ${notice.threadId},
+          ${key}, ${notice.callerId}, ${notice.environmentId}, ${notice.threadId},
           ${notice.projectId}, ${notice.runId}, ${notice.link}, ${expiresAt}
         )
         ON CONFLICT (notice_key) DO NOTHING
+        RETURNING notice_key
       `.pipe(
         // The launch already happened, so it is not failed for this; only a restart loses the notice.
-        Effect.ignoreCause({ log: true }),
+        Effect.map((rows) => rows.length > 0),
+        Effect.tapError((cause) => Effect.logWarning("Storing a launch notice failed", { cause })),
+        Effect.orElseSucceed(() => true),
       );
+      if (!inserted) return;
       yield* follow({ ...notice, expiresAt });
     },
   );
