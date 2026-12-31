@@ -1885,6 +1885,115 @@ describe("AntigravityAdapter work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect("names a continuation's turn by the last step of a reply buffered before it", () =>
+    Effect.gen(function* () {
+      const agy = yield* openRunningCommand({ IsDaemon: true, WaitMsBeforeAsync: 500 });
+      assert.equal((yield* agy.thread.turn("chart")).terminal.status, "completed");
+
+      yield* agy.send(u.cmdDone(agy.command));
+      for (const messageId of ["step-6", "step-8"]) {
+        yield* agy.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: messageId },
+          messageId,
+        });
+      }
+      yield* agy.send(AGY_USAGE);
+      yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+      const cont = yield* agy.thread.startTurn("chart", agy.continuation);
+      yield* TestClock.adjust("3 seconds");
+      const { providerTurnId } = yield* cont.awaitTerminal();
+      assert.deepInclude(
+        agy.harness.providerTurns().find((turn) => turn.id === providerTurnId)?.nativeTurnRef,
+        { nativeId: "step-8", strength: "strong" },
+      );
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect.each([
+    { version: "1.5.27", fromTurn: false, busy: false },
+    { version: "1.5.28", fromTurn: true, busy: false },
+    { version: "1.6.6", fromTurn: true, busy: false },
+    { version: "1.6.7", fromTurn: true, busy: true },
+  ])(
+    "agy $version forks from a turn: $fromTurn, and while the source runs: $busy",
+    ({ version, fromTurn, busy }) =>
+      Effect.gen(function* () {
+        const forks: Array<unknown> = [];
+        let step = 1;
+        const agy = yield* openAgyHarness({
+          runtime: {
+            initializeResult: agyInit(version, {
+              agentCapabilities: {
+                loadSession: true,
+                sessionCapabilities: { resume: {}, fork: {} },
+              },
+            }),
+            onPrompt: Effect.fn("forkable.onPrompt")(function* (_payload, _options, ctrl) {
+              step += 2;
+              yield* ctrl.emitSessionUpdate({
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "done" },
+                messageId: `step-${step}`,
+              });
+              return END_TURN;
+            }),
+            onForkSession: (id, _activation, meta) => {
+              forks.push(meta);
+              return Effect.succeed(agyStartResult(`${id}-fork-${forks.length}`, { version }));
+            },
+          },
+        });
+        const { threads, turns } = agy.harness.session.providerSession.capabilities;
+        assert.isTrue(threads.canForkThread);
+        assert.equal(threads.canForkFromTurn, fromTurn);
+        assert.equal(threads.canForkWhileSourceRunning ?? false, busy);
+        assert.equal(turns.exposesNativeTurnId, busy);
+
+        const source = agy.thread.currentProviderThread();
+        yield* agy.thread.turn("one");
+        yield* agy.thread.turn("two");
+        const [first, second] = ["step-3", "step-5"].map((nativeId) =>
+          agy.harness
+            .providerTurns()
+            .findLast((turn) => turn.nativeTurnRef?.nativeId === nativeId)!,
+        );
+        const fork = (
+          turn: typeof first,
+          sourceProviderTurns: ReadonlyArray<NonNullable<typeof first>>,
+          status: "idle" | "active" = "idle",
+        ) =>
+          agy.harness.session
+            .forkThread({
+              sourceProviderThread: { ...source, status },
+              targetThreadId: ThreadId.make("thread-antigravity-fork"),
+              providerTurnId: turn!.id,
+              sourceProviderTurns,
+            })
+            .pipe(Effect.exit);
+        const at = (messageId: string) => ({ jetbrains: { air: { fork: { messageId } } } });
+
+        const earlier = yield* fork(first, [first!, second!]);
+        assert.equal(Exit.isSuccess(earlier), fromTurn);
+        assert.deepEqual(forks.splice(0), fromTurn ? [at("step-3")] : []);
+
+        // The session head may be a turn that started after this list was read.
+        assert.isTrue(Exit.isSuccess(yield* fork(second, [first!, second!])));
+        assert.deepEqual(forks.splice(0), [busy ? at("step-5") : undefined]);
+
+        const unnamed = {
+          ...second!,
+          nativeTurnRef: { ...second!.nativeTurnRef!, strength: "weak" as const },
+        };
+        assert.isTrue(Exit.isSuccess(yield* fork(unnamed, [first!, unnamed])));
+        assert.deepEqual(forks.splice(0), [undefined]);
+        if (busy) {
+          assert.isTrue(Exit.isFailure(yield* fork(unnamed, [first!, unnamed], "active")));
+          assert.lengthOf(forks, 0);
+        }
+      }).pipe(Effect.provide(layerSession)),
+  );
+
   const abortAfter = (reason: string) =>
     `E1218 09:20:17.230196  80 errorreport.go:271] write /private/session: ${reason}\nSIGABRT: abort\n` +
     "x".repeat(180000);

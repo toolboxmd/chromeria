@@ -97,6 +97,7 @@ const order = [
   "plain-text-copy",
   "preview-stream-quality",
   "cli-archive-libatomic",
+  "antigravity-busy-forks",
   "fork-maintenance",
 ];
 

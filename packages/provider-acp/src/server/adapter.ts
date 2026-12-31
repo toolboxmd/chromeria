@@ -846,6 +846,15 @@ export interface AcpAdapterFlavor {
     readonly forkMeta: (
       nativeTurnId: string,
     ) => NonNullable<EffectAcpSchema.ForkSessionRequest["_meta"]>;
+    /** Keep the last id `nativeTurnId` reads, for agents that fork after the turn holding it. */
+    readonly keepsLatestTurnId?: boolean;
+    /**
+     * The agent can fork from a finished turn while the source runs a later one, without
+     * disturbing it. Such forks always name the turn: the session head may be unfinished.
+     */
+    readonly supportsBusySource?: (
+      initializeResult: AcpSessionRuntime.AcpSessionRuntimeStartResult["initializeResult"],
+    ) => boolean;
   };
   /**
    * Compacts with the agent's own request, for agents that answer a `/compact` prompt as chat.
@@ -1213,21 +1222,29 @@ const STEER_DELIVERY_BOUND = "2 seconds";
 /**
  * `session/fork` `_meta` for a fork from `providerTurnId`: none for the session head,
  * the flavor's meta for a turn the agent named, or `null` when the agent can't fork there.
+ * With `canForkWhileSourceRunning` the head is named too, and an active source is never
+ * forked unnamed, because its head may hold a half-finished turn.
  */
 function forkFromTurnMetaFor(input: {
   readonly driver: ProviderDriverKind;
   readonly flavor: Pick<AcpAdapterFlavor, "forkFromTurn">;
   readonly canForkFromTurn: boolean;
+  readonly canForkWhileSourceRunning: boolean;
   readonly forkInput: ProviderAdapter.ProviderAdapterForkThreadInput;
 }): NonNullable<EffectAcpSchema.ForkSessionRequest["_meta"]> | undefined | null {
   const { forkInput } = input;
-  if (forkInput.providerTurnId === undefined) return undefined;
+  const sessionHead =
+    input.canForkWhileSourceRunning && forkInput.sourceProviderThread.status === "active"
+      ? null
+      : undefined;
+  if (forkInput.providerTurnId === undefined) return sessionHead;
   const turns = (forkInput.sourceProviderTurns ?? []).filter(
     (turn) => turn.providerThreadId === forkInput.sourceProviderThread.id,
   );
   const target = turns.find((turn) => turn.id === forkInput.providerTurnId);
   if (target === undefined) return null;
-  if (turns.every((turn) => turn.ordinal <= target.ordinal)) return undefined;
+  const isHead = turns.every((turn) => turn.ordinal <= target.ordinal);
+  if (isHead && !input.canForkWhileSourceRunning) return undefined;
   const ref = target.nativeTurnRef;
   if (
     input.flavor.forkFromTurn === undefined ||
@@ -1237,7 +1254,7 @@ function forkFromTurnMetaFor(input: {
     ref.strength !== "strong" ||
     ref.nativeId === null
   ) {
-    return null;
+    return isHead ? sessionHead : null;
   }
   return input.flavor.forkFromTurn.forkMeta(ref.nativeId);
 }
@@ -1256,6 +1273,7 @@ function negotiatedCapabilities(
   started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
   modelOptionArrivesLate: boolean,
   forksFromTurn: boolean,
+  forksBusySource: boolean,
   steersWithPrompt: boolean,
 ): OrchestrationV2ProviderCapabilities {
   const agent = started.initializeResult.agentCapabilities ?? {};
@@ -1276,9 +1294,12 @@ function negotiatedCapabilities(
       canReadThreadSnapshot: canLoad,
       canForkThread: canFork,
       canForkFromTurn: canFork && forksFromTurn,
+      ...(canFork && forksFromTurn && forksBusySource ? { canForkWhileSourceRunning: true } : {}),
     },
     turns: {
       ...base.turns,
+      // Busy forks need a turn the agent named, which this makes the fork policy check.
+      ...(canFork && forksFromTurn && forksBusySource ? { exposesNativeTurnId: true } : {}),
       supportsActiveSteering: base.turns.supportsActiveSteering || steersWithPrompt,
     },
     tools: {
@@ -2363,6 +2384,8 @@ interface ActiveAcpTurn {
   replyOpen: boolean;
   /** The agent's own id for this turn's prompt, from `forkFromTurn.nativeTurnId`. */
   nativePromptId: string | undefined;
+  /** A live update, not the drained wake buffer, set `nativePromptId`. */
+  nativePromptIdIsLive?: boolean;
   /** Clock millis of the prompt's last progress. */
   lastProgressAt: number;
   lastBackgroundProgressTokens: ReadonlyArray<string> | undefined;
@@ -11122,6 +11145,27 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
         });
 
+        // Also reads replies buffered while no turn was active, as their continuation drains them.
+        // They precede every live update, so their ids never replace one a live update set.
+        const noteNativePromptId = Effect.fnUntraced(function* (
+          notification: EffectAcpSchema.SessionNotification,
+          buffered = false,
+        ) {
+          const nativePromptId = flavor.forkFromTurn?.nativeTurnId(notification);
+          if (nativePromptId === undefined) return;
+          const context = yield* Ref.get(activeTurn);
+          if (context === null || context.nativeThreadId !== notification.sessionId) return;
+          if (flavor.forkFromTurn?.keepsLatestTurnId !== true) {
+            if (!buffered) context.nativePromptId ??= nativePromptId;
+            return;
+          }
+          // A finalized turn drops late replies, so their ids must not move its fork boundary.
+          if (context.finalized) return;
+          if (buffered && context.nativePromptIdIsLive === true) return;
+          if (!buffered) context.nativePromptIdIsLive = true;
+          context.nativePromptId = nativePromptId;
+        });
+
         // Only the flavor's own start marker counts: agents also send late
         // updates for the previous prompt (Kiro's context usage) and echoes
         // that arrive before they would honor a cancel.
@@ -11199,13 +11243,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 return;
               }
               yield* notePromptProgress(rawNotification);
-              const nativePromptId = flavor.forkFromTurn?.nativeTurnId(rawNotification);
-              if (nativePromptId !== undefined) {
-                const context = yield* Ref.get(activeTurn);
-                if (context !== null && context.nativeThreadId === rawNotification.sessionId) {
-                  context.nativePromptId ??= nativePromptId;
-                }
-              }
+              yield* noteNativePromptId(rawNotification);
               const injectedSteerId = flavor.steering?.injectedSteerId?.(rawNotification);
               if (injectedSteerId !== undefined) {
                 yield* Deferred.succeed(steerInjection(injectedSteerId), undefined);
@@ -12423,6 +12461,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           started,
           flavor.modelOptionArrivesLate === true,
           flavor.forkFromTurn?.supported(started.initializeResult) === true,
+          flavor.forkFromTurn?.supportsBusySource?.(started.initializeResult) === true,
           steersWithPrompt,
         );
         const canLoadSession = started.initializeResult.agentCapabilities?.loadSession === true;
@@ -15122,6 +15161,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 reports: new Map([...reports].filter(([key]) => !offered.has(key))),
                 offered: noWakeReports.offered,
               }));
+              const drainWakeNotification = (notification: EffectAcpSchema.SessionNotification) =>
+                noteNativePromptId(notification, true).pipe(
+                  Effect.andThen(handleSessionUpdate(notification)),
+                );
               const takeWakeBuffer = Ref.modify(wakeBuffer, (current) => {
                 const next: Array<EffectAcpSchema.SessionNotification> = [];
                 return [
@@ -15134,7 +15177,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   Effect.gen(function* () {
                     const liveWork = agentWork;
                     const liveBackgroundWork = agentBackgroundWork;
-                    yield* Effect.forEach(yield* takeWakeBuffer, handleSessionUpdate, {
+                    yield* Effect.forEach(yield* takeWakeBuffer, drainWakeNotification, {
                       discard: true,
                     });
                     // An idle state an earlier turn already settled on is not this run's outcome.
@@ -15151,7 +15194,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               }
               const drainedWakeCount = yield* takeWakeBuffer.pipe(
                 Effect.tap((drained) =>
-                  Effect.forEach(drained, handleSessionUpdate, {
+                  Effect.forEach(drained, drainWakeNotification, {
                     concurrency: 1,
                     discard: true,
                   }),
@@ -16901,6 +16944,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     driver,
                     flavor,
                     canForkFromTurn: capabilities.threads.canForkFromTurn,
+                    canForkWhileSourceRunning:
+                      capabilities.threads.canForkWhileSourceRunning === true,
                     forkInput,
                   });
                   if (forkMeta === null) {
