@@ -1016,7 +1016,7 @@ export function NewTaskDraftScreen(props: {
             contentInsetAdjustmentBehavior="never"
             contentContainerClassName="grow items-center"
             contentContainerStyle={{ paddingVertical: 24 }}
-            keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+            keyboardDismissMode={Platform.OS === "ios" ? "none" : "on-drag"}
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
             style={{ flex: 1 }}
