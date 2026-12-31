@@ -1196,3 +1196,8 @@ apps/server/src/environment/DirectEndpoints.test.ts
 # Web eager bundle splitting (#1508)
 apps/web/src/components/pullRequest/pullRequestDetail.logic.ts
 apps/server/src/provider/acp/AntigravityAcpSupport.ts
+
+# Agents consult another thread (#1601)
+apps/server/src/orchestration-v2/ThreadForkService.ts
+packages/client-runtime/src/work-log/t3ToolSentences.ts
+packages/shared/src/t3McpToolPresentationCopy.ts

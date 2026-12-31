@@ -99,6 +99,7 @@ const order = [
   "preview-stream-quality",
   "cli-archive-libatomic",
   "antigravity-busy-forks",
+  "consultations",
   "fork-maintenance",
 ];
 
