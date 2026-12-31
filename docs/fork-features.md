@@ -4107,7 +4107,8 @@ sources and reasons.
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/572",
     "https://github.com/toolboxmd/chromeria/issues/943",
-    "https://github.com/toolboxmd/chromeria/issues/1304"
+    "https://github.com/toolboxmd/chromeria/issues/1304",
+    "https://github.com/toolboxmd/chromeria/issues/1613"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/585"],
   "newFiles": [
@@ -4119,6 +4120,10 @@ sources and reasons.
     "apps/web/src/browser/previewRuntime.test.ts"
   ],
   "upstreamFiles": [
+    "apps/desktop/src/preview/WebviewPreferences.test.ts",
+    "apps/desktop/src/preview/WebviewPreferences.ts",
+    "apps/desktop/src/window/DesktopWindow.test.ts",
+    "apps/desktop/src/window/DesktopWindow.ts",
     "apps/server/src/htmlRender/headlessChrome.ts",
     "apps/server/src/preview/PreviewBrowser.test.ts",
     "apps/server/src/preview/PreviewBrowser.ts",

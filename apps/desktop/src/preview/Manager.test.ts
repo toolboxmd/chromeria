@@ -1314,6 +1314,23 @@ describe("PreviewManager", () => {
         expect(
           openWindow({
             ...detailsBase,
+            url: "https://accounts.google.com/o/oauth2/auth",
+            disposition: "new-window",
+          }),
+        ).toMatchObject({
+          action: "allow",
+          overrideBrowserWindowOptions: {
+            webPreferences: {
+              contextIsolation: true,
+              nodeIntegration: false,
+              sandbox: true,
+              disableBlinkFeatures: "FedCm",
+            },
+          },
+        });
+        expect(
+          openWindow({
+            ...detailsBase,
             url: "http://localhost:5173/submit",
             disposition: "foreground-tab",
             postBody: {

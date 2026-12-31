@@ -551,4 +551,44 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
       });
     },
   );
+
+  it.skipIf(!testChromium)(
+    "disables FedCM so identity credential requests reject instead of hanging",
+    async () => {
+      await withPool("fedcm", async (pool) => {
+        const context = await pool.contextFor(INCOGNITO_BROWSER_PROFILE_ID);
+        const page = await context.newPage();
+        await page.goto(origin);
+        const result = await page.evaluate<{
+          readonly identityCredential: string;
+          readonly identityProvider: string;
+          readonly outcome: string;
+        }>(`(async () => {
+          const outcome = await navigator.credentials
+            .get({
+              identity: {
+                providers: [
+                  {
+                    configURL: "https://accounts.google.com/gsi/fedcm.json",
+                    clientId: "test",
+                  },
+                ],
+              },
+            })
+            .then(
+              () => "resolved",
+              (error) => error.name + ":" + error.message,
+            );
+          return {
+            identityCredential: typeof window.IdentityCredential,
+            identityProvider: typeof window.IdentityProvider,
+            outcome,
+          };
+        })()`);
+        expect(result.identityCredential).toBe("undefined");
+        expect(result.identityProvider).toBe("undefined");
+        expect(result.outcome).toContain("NotSupportedError");
+      });
+    },
+  );
 });

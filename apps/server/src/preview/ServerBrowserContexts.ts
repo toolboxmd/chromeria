@@ -67,6 +67,9 @@ const WEBAUTHN_BLOCK_FEATURE = `WebAuthenticationFilter:json/${encodeURIComponen
   JSON.stringify({ filters: [{ rp_id: "*", action: "block" }] }),
 )}`;
 const WIN_WEBAUTHN_FEATURE = "WebAuthenticationUseNativeWinApi";
+// Headless Chrome for Testing draws no native FedCM account chooser, so active
+// navigator.credentials.get({ identity }) calls hang instead of falling back to a popup.
+const FEDCM_FEATURE = "FedCm";
 
 // Playwright appends options.args without merging feature flags, and Chromium keeps only the last
 // switch value; append to Playwright's defaults so flags like CDPScreenshotNewSurface stay active.
@@ -598,12 +601,14 @@ export class ServerBrowserContexts {
         "--disable-blink-features=AutomationControlled",
         ...mergePlaywrightFeatureFlags(chromium, {
           enable: [WEBAUTHN_BLOCK_FEATURE],
-          disable:
-            this.options.host.platform === "win32"
+          disable: [
+            FEDCM_FEATURE,
+            ...(this.options.host.platform === "win32"
               ? [WIN_WEBAUTHN_FEATURE]
               : this.options.host.platform === "linux"
                 ? [WASM_TRAP_FEATURE]
-                : [],
+                : []),
+          ],
         }),
         // New headless picks a hardware GL backend on its own on macOS; Linux needs Vulkan named.
         ...(this.options.host.platform === "linux" ? ["--use-angle=vulkan"] : []),

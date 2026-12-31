@@ -467,6 +467,7 @@ const POPUP_WINDOW_OPTIONS = {
     contextIsolation: true,
     nodeIntegration: false,
     sandbox: true,
+    disableBlinkFeatures: "FedCm",
   },
 } satisfies Electron.BrowserWindowConstructorOptions;
 

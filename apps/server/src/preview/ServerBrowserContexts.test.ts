@@ -197,7 +197,9 @@ describe("ServerBrowserContexts", () => {
     const { args } = launches.launch.mock.calls[0]![0]!;
     // Fork: one list carries Playwright's features and ours, because Chromium keeps only the last.
     const features = args!.filter((arg) => arg.startsWith("--disable-features="));
-    expect(features).toEqual([expect.stringMatching(/\bTranslate\b.*\bWebAssemblyTrapHandler\b/)]);
+    expect(features).toEqual([
+      expect.stringMatching(/\bTranslate\b.*\bFedCm\b.*\bWebAssemblyTrapHandler\b/),
+    ]);
     await pool.close();
   });
 

@@ -197,7 +197,9 @@ describe("ServerBrowserContexts", () => {
     const macEnable = macArgs.find((arg) => arg.startsWith("--enable-features="));
     expect(macEnable).toContain("CDPScreenshotNewSurface");
     expect(macEnable).toContain("WebAuthenticationFilter:json/");
-    expect(macArgs.find((arg) => arg.startsWith("--disable-features="))).toBeUndefined();
+    const macDisable = macArgs.find((arg) => arg.startsWith("--disable-features="));
+    expect(macDisable).toContain("FedCm");
+    expect(macDisable).toContain("ThirdPartyStoragePartitioning");
     await macPool.close();
 
     const winPool = new ServerBrowserContexts({
@@ -208,6 +210,7 @@ describe("ServerBrowserContexts", () => {
     await winPool.contextFor("default", "agent");
     const winArgs = launches.launch.mock.calls[1]?.[0]?.args ?? [];
     const winDisable = winArgs.find((arg) => arg.startsWith("--disable-features="));
+    expect(winDisable).toContain("FedCm");
     expect(winDisable).toContain("WebAuthenticationUseNativeWinApi");
     expect(winDisable).toContain("ThirdPartyStoragePartitioning");
     await winPool.close();
