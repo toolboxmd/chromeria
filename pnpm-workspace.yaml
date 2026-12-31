@@ -314,6 +314,9 @@ patchedDependencies:
   "@react-navigation/native-stack@7.21.0": patches/@react-navigation%2Fnative-stack@7.21.0.patch
   dbus-next@0.10.2: patches/dbus-next@0.10.2.patch
   # Bounds page snapshots inside the page, so a large one is not serialized and sent to be cut.
+  # Skip CDP Runtime.enable on Chromium frames/workers so pages cannot detect CDP via console
+  # serialization; resolve contexts lazily via DOM.describeNode/DOM.resolveNode and capture
+  # console API entries through Console.enable. Adapted from rebrowser-patches v1.1.3 (MIT).
   playwright-core@1.64.1: patches/playwright-core@1.64.1.patch
   node-pty@1.2.0-beta.15: patches/node-pty@1.2.0-beta.15.patch
   react-native-gesture-handler@3.5.0: patches/react-native-gesture-handler@3.5.0.patch
@@ -378,6 +381,7 @@ patchedDependencies:
   nitro-ui-runtime@0.6.1: patches/nitro-ui-runtime@0.6.1.patch
   # The SDK spawns the CLI itself. The hook reports that process, so an agent scope can hold and reap it.
   "@microsoft/copilot-sdk@2.0.16": patches/@microsoft__copilot-sdk@2.0.16.patch
+  vitest@5.1.2: patches/vitest@5.1.2.patch
   # Clamps the caret to the live DOM: dictation can shorten the text before ProseMirror reads the edit,
   # and Selection.collapse then throws and takes down the app. 1.45.0 still throws.
   prosemirror-view@1.42.3: patches/prosemirror-view@1.42.3.patch
