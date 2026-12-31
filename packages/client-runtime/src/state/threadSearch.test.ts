@@ -10,11 +10,13 @@ import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it } from "vite-plus/test";
 
+import { threadKey } from "./entities.ts";
 import { searchThreadList } from "./threadList.ts";
 
 import {
   createThreadSearchResultsAtomFamily,
   makeThreadOpenLedger,
+  filterPaletteThreads,
   filterSearchableThreads,
   groupProjectIdsByEnvironment,
   makeThreadSearchKey,
@@ -299,6 +301,23 @@ it("filters out subagents, remote delegates, side chats, workflow steps, archive
     environmentId: row.id === "moved-here" ? envB : envA,
   }));
   expect(filterSearchableThreads(threads).map((thread) => thread.id)).toEqual(["ok", "moved-here"]);
+  // Fork: thread-list search keeps delegated and remote tasks.
+  expect(
+    filterSearchableThreads(threads, { keepDelegated: true }).map((thread) => thread.id),
+  ).toEqual(["ok", "remote-delegate", "moved-here"]);
+  // Fork: palettes keep a remote child unless the client lists it under its parent.
+  expect(filterPaletteThreads(threads, new Set()).map((thread) => thread.id)).toEqual([
+    "ok",
+    "remote-delegate",
+    "moved-here",
+  ]);
+  const underParent = new Set([
+    threadKey({ environmentId: envA, threadId: ThreadId.make("remote-delegate") }),
+  ]);
+  expect(filterPaletteThreads(threads, underParent).map((thread) => thread.id)).toEqual([
+    "ok",
+    "moved-here",
+  ]);
 });
 
 it("skips environments outside projectIdsByEnvironment", () => {

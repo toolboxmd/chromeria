@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
+import * as ServerSettings from "../../../serverSettings.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as Preview from "../../../preview/Manager.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -44,7 +45,11 @@ it.effect("list and close require the preview capability before closing a tab", 
       ),
     );
     const tab = yield* manager.open({ threadId, url: "http://localhost:3000" });
+    const settings = yield* ServerSettings.ServerSettingsService.pipe(
+      Effect.provide(ServerSettings.layerTest({ enableAgentBrowserAccess: true })),
+    );
     const layerBase = Layer.mergeAll(
+      Layer.succeed(ServerSettings.ServerSettingsService, settings),
       PreviewAutomationBroker.layer.pipe(
         Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       ),
@@ -87,6 +92,15 @@ it.effect("list and close require the preview capability before closing a tab", 
       sessions: [tab],
       nextCursor: null,
     });
+    yield* settings.updateSettings({ enableAgentBrowserAccess: false });
+    for (const result of [
+      yield* call("t3_preview_list", {}, ["preview"]),
+      yield* call("t3_preview_close", { tabId: tab.tabId }, ["preview"]),
+    ]) {
+      expect(result).toMatchObject({ code: "capability_denied" });
+    }
+    expect((yield* manager.list({ threadId })).sessions).toEqual([tab]);
+    yield* settings.updateSettings({ enableAgentBrowserAccess: true });
     expect(yield* call("t3_preview_close", { tabId: tab.tabId }, ["preview"])).toEqual({});
     expect((yield* manager.list({ threadId })).sessions).toEqual([]);
   }),
