@@ -4387,6 +4387,8 @@
   "22ac26b63f2b4ddf": ["Det gick inte att rådfråga ", { "i": 1, "v": "v" }],
   "06741e5845485a81": ["Slutade rådfråga ", { "i": 1, "v": "v" }],
   "ddda4a3be83868b6": ["Rådfrågade ", { "i": 1, "v": "v" }],
+  "149b827d089116ca": ["Överenskommet med ", { "i": 1, "v": "v" }],
+  "a585753d354592e0": "Överenskommelse avbruten",
   "afdcf9a76edcdcff": [["additions"], " tillägg, ", ["deletions"], " borttagningar"],
   "4c363d865e9f082e": "Välj ett projekt",
   "348af08b0abfeedd": "Lägg till ett projekt",

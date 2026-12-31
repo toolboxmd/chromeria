@@ -5170,6 +5170,8 @@
   "22ac26b63f2b4ddf": ["Nie powiodła się konsultacja z ", { "i": 1, "v": "v" }],
   "06741e5845485a81": ["Zatrzymano konsultację z ", { "i": 1, "v": "v" }],
   "ddda4a3be83868b6": ["Skonsultowano się z ", { "i": 1, "v": "v" }],
+  "149b827d089116ca": ["Uzgodniono z ", { "i": 1, "v": "v" }],
+  "a585753d354592e0": "Uzgodnienie anulowane",
   "afdcf9a76edcdcff": [["additions"], " dodanych, ", ["deletions"], " usuniętych"],
   "4c363d865e9f082e": "Wybierz projekt",
   "348af08b0abfeedd": "Dodaj projekt",

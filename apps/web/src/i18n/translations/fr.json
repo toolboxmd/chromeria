@@ -4654,6 +4654,8 @@
   "22ac26b63f2b4ddf": ["Échec de la consultation de ", { "i": 1, "v": "v" }],
   "06741e5845485a81": ["Arrêt de la consultation de ", { "i": 1, "v": "v" }],
   "ddda4a3be83868b6": [{ "i": 1, "v": "v" }, " consulté"],
+  "149b827d089116ca": ["Accord conclu avec ", { "i": 1, "v": "v" }],
+  "a585753d354592e0": "Accord annulé",
   "afdcf9a76edcdcff": [["additions"], " ajouts, ", ["deletions"], " suppressions"],
   "4c363d865e9f082e": "Choisir un projet",
   "348af08b0abfeedd": "Ajouter un projet",

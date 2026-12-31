@@ -26,6 +26,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadLaunchInput,
 } from "@t3tools/contracts/orchestrationV2";
+import { agreementMessageText } from "@t3tools/contracts/consultation";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
@@ -1694,6 +1695,88 @@ it("follows a consultation of another project's thread and opens it beside the c
   await expect.element(page.getByText("Consulted Design system")).toBeVisible();
   await expect
     .element(page.getByRole("button", { name: /Consulted Design system/ }))
+    .not.toBeInTheDocument();
+});
+
+it("says in the asking chat what became of the agreement", async () => {
+  await page.viewport(1400, 900);
+  for (const [state, line] of [
+    ["agreed", "Agreed with Design system"],
+    ["cancelled", "Agreement cancelled"],
+  ] as const) {
+    const { opener, consulted, sideChat, runId, options } = consultationFixture(`${state}-`);
+    const items = opener.items.map((item) =>
+      item.type === "thread_created"
+        ? {
+            ...item,
+            consultation: {
+              threadId: consulted.id,
+              agreement: { state, runId, delivery: "queued" as const },
+            },
+          }
+        : item,
+    );
+    using _environment = installFakeEnvironment(
+      [{ ...opener, items }, consulted, sideChat({ status: "completed" })],
+      options,
+    );
+    await using _app = await openApp(`/${ENVIRONMENT_ID}/${opener.id}`);
+    await page.getByRole("button", { name: line, exact: true }).click();
+    await expect
+      .element(page.getByTestId("side-thread-pane").getByText("Use the success token."))
+      .toBeVisible();
+  }
+});
+
+it("draws a delivered agreement as one line with its outcome, also once the side chat is deleted", async () => {
+  await page.viewport(1400, 900);
+  const { opener, consulted, sideChat, options } = consultationFixture("consulted-line-");
+  const outcome = ["Ship the green badge.", ...Array.from({ length: 40 }, (_, n) => `Step ${n}`)];
+  const agreed: FakeThread = {
+    ...consulted,
+    items: consulted.items.map((item) =>
+      item.type === "user_message"
+        ? {
+            ...item,
+            text: agreementMessageText(outcome.join("\n\n")),
+            createdBy: "agent",
+            senderThreadId: opener.id,
+            inputIntent: "promoted_queued_to_steer",
+            context: {
+              version: 1,
+              records: [],
+              agreement: { consultationThreadId: sideChat({}).id, askingTitle: "Site rebuild" },
+            },
+          }
+        : item,
+    ),
+  };
+  const expectLine = async () => {
+    await expect.element(page.getByText("Agreed with Site rebuild")).toBeVisible();
+    await expect.element(page.getByText("Ship the green badge.")).toBeVisible();
+    await expect.element(page.getByText(`Answer 0 for ${consulted.id}.`)).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Show full message" })).toBeVisible();
+    await expect.element(page.getByText("in a side chat:")).not.toBeInTheDocument();
+  };
+  {
+    using _environment = installFakeEnvironment(
+      [opener, agreed, sideChat({ status: "completed" })],
+      options,
+    );
+    await using _app = await openApp(`/${ENVIRONMENT_ID}/${agreed.id}`);
+    await expectLine();
+    await page.getByRole("button", { name: "Agreed with Site rebuild" }).click();
+    await expect
+      .element(page.getByTestId("side-thread-pane").getByText("Use the success token."))
+      .toBeVisible();
+  }
+
+  using _titles = answerRpc(ORCHESTRATION_V2_WS_METHODS.getThreadTitles, () => Effect.succeed({}));
+  using _deleted = installFakeEnvironment([opener, agreed], options);
+  await using _reloaded = await openApp(`/${ENVIRONMENT_ID}/${agreed.id}`);
+  await expectLine();
+  await expect
+    .element(page.getByRole("button", { name: "Agreed with Site rebuild" }))
     .not.toBeInTheDocument();
 });
 
