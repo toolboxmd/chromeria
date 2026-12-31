@@ -14154,7 +14154,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               t.payload_json,
               t.updated_at,
               ${inheritsShellHistory} AS inherits_history,
-              ${consultationMessageCountSql} AS consultation_message_count,
+              ${awarenessOnly ? sql`NULL` : consultationMessageCountSql} AS consultation_message_count,
               json_extract(t.payload_json, '$.worktreePath') AS worktree_path,
               presented.run_id AS latest_run_id,
               presented.status AS latest_run_status,
