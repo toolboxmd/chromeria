@@ -1018,7 +1018,7 @@ describe("ServingState unread targets inlined in a deny (#1592)", () => {
   const FULL = "Full procedure. ".repeat(250); // 4,000 bytes
   const rule = (id = "vc", target = "/repo/vc.md", text = FULL): Candidate => ({
     ...pointer(id, target),
-    deny_inline: text,
+    deny_inline: { full: text, beside: `rule ${id}, text above` },
   });
   const denied = (h: ReturnType<typeof makeHarness>, ...candidates: Candidate[]) =>
     h.text(h.fire({ kind: "pre_tool", profile: CLAUDE, candidates }));
@@ -1100,6 +1100,24 @@ describe("ServingState unread targets inlined in a deny (#1592)", () => {
         candidates: [entry(id, "C".repeat(1_900))],
       });
     assert.notInclude(denied(spent, rule())!, "Full procedure.");
+  });
+
+  it("keeps the turn within 10,000 bytes when first pointers overspent the deny budget", () => {
+    const h = makeHarness();
+    for (const id of ["one", "two", "three", "four"])
+      denied(h, pointer(id, `/repo/${id}.md`, id.padEnd(1_500, "P")));
+    const before = used(h) as { serve_used: number; deny_used: number };
+    assert.isAbove(before.deny_used, 2_000);
+    assert.isAbove(before.serve_used + before.deny_used + Buffer.byteLength(FULL), 10_000);
+    assert.strictEqual(denied(h, rule()), "deny-head\n\nrule vc\nRead /repo/vc.md");
+  });
+
+  it("never tells the agent to read a target the same deny carries", () => {
+    const h = makeHarness();
+    const reason = denied(h, rule("a"), rule("b"))!;
+    assert.strictEqual(reason, `deny-head\n\n${FULL}\n\nrule b, text above`);
+    check(h, reason);
+    assert.isNull(denied(h, rule("a"), rule("b")));
   });
 });
 

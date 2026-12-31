@@ -377,7 +377,11 @@ const denyInline = Effect.fn("contextmd.denyInline")(function* (e: Store.Entry, 
   if (Option.isNone(stat) || stat.value.type !== "File" || stat.value.size > limit) return null;
   const content = yield* fs.readFileString(e.target).pipe(Effect.option);
   if (Option.isNone(content) || content.value.trim() === "") return null;
-  return `${e.text}\nThis is ${e.target} in full; do not read it again:\n\n${content.value.trim()}`;
+  return {
+    // Leading indentation is Markdown; only the end is trimmed, as a harness may drop it too.
+    full: `${e.text}\nThis is ${e.target} in full; do not read it again:\n\n${content.value.trimEnd()}`,
+    beside: `${e.text}\nThis message holds ${e.target} in full; do not read it again.`,
+  };
 });
 
 /** A path relative to the repository holding it, else the absolute path. */

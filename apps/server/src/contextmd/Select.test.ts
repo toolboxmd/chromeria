@@ -996,9 +996,21 @@ describe("select, per harness (shapes captured inside Chromeria, 2026-10-12)", (
         ),
       );
       // Only a harness whose deny proved room for it carries the target's text.
-      const content = NodeFS.readFileSync(target, "utf8").trim();
-      assert.isTrue(pre.candidates[0]!.deny_inline!.startsWith("A push rule applies.\n"));
-      assert.isTrue(pre.candidates[0]!.deny_inline!.endsWith(`\n\n${content}`));
+      const indented = '    { "example": true }\n\nText.\n';
+      const original = NodeFS.readFileSync(target, "utf8");
+      NodeFS.writeFileSync(target, indented);
+      const inlined = yield* sel("claude", {
+        ...base,
+        hook_event_name: "PreToolUse",
+        tool_name: "Bash",
+        tool_input: { command: "git push" },
+      });
+      NodeFS.writeFileSync(target, original);
+      const { full, beside } = inlined.candidates[0]!.deny_inline!;
+      assert.isTrue(full.startsWith("A push rule applies.\n"));
+      assert.isTrue(full.endsWith('\n\n    { "example": true }\n\nText.'));
+      assert.isTrue(beside.startsWith("A push rule applies.\n"));
+      assert.notInclude(beside, "Text.");
       for (const harness of ["codex", "grok"]) {
         const other = yield* sel(harness, {
           ...base,

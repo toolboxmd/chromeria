@@ -2492,22 +2492,24 @@ export class ServingState {
       (sel.greatLibraryBytes ?? 0) -
       INLINE_KEEPS_SERVE_BYTES -
       utf8(sel.profile.heads.deny);
-    const inlined = new Set<string>();
+    // A first rule may overspend the deny budget; that comes off the room, so the turn total holds.
+    const overspent = () => Math.max(0, out.budgetBytes() - left.deny);
+    /** Targets this deny already names, and whether it carries their text. */
+    const named = new Map<string, boolean>();
     const claims: Claim[] = [];
     queue.forEach((c, i) => {
-      const full = c.rule === "pointer" ? (c.deny_inline ?? null) : null;
+      const target = c.rule === "pointer" ? c.target : null;
+      const full = c.deny_inline?.full ?? null;
       const inline =
         full !== null &&
-        c.target !== null &&
-        utf8(full) + 2 <= inlineRoom &&
+        target !== null &&
+        utf8(full) + 2 <= inlineRoom - overspent() &&
         !out.overLimit(full, true) &&
-        !inlined.has(c.target) &&
-        !this.inlinedBefore(harness, sel.moment.session, epoch, c.target);
-      if (inline) {
-        inlineRoom -= utf8(full) + 2;
-        inlined.add(c.target);
-      }
-      const text = inline ? full : (c.deny_text ?? c.text);
+        !named.has(target) &&
+        !this.inlinedBefore(harness, sel.moment.session, epoch, target);
+      if (inline) inlineRoom -= utf8(full) + 2;
+      const beside = target !== null && named.get(target) === true ? c.deny_inline?.beside : null;
+      const text = inline ? full : (beside ?? c.deny_text ?? c.text);
       const rule = inline ? "inline" : c.rule;
       let part = text;
       let whole = true;
@@ -2565,6 +2567,7 @@ export class ServingState {
       };
       out.add(part, claim, inline);
       claims.push(claim);
+      if (target !== null && !named.has(target)) named.set(target, inline);
       // A deny counts toward the cap once shown (on settle or projection evidence), so
       // outstanding and dropped deliveries never spend it and parallel calls stay denied.
       this.run(
