@@ -910,6 +910,10 @@ apps/desktop/src/app/DesktopCliShim.test.ts
 
 # ACP mock agent request log writes complete lines (#886)
 apps/server/scripts/acp-mock-agent.ts
+
+# Diff panel reopen test waits for its scroll (#1610)
+apps/web/src/components/DiffPanel.browser.test.tsx
+
 apps/server/src/feedback/FeedbackReport.ts
 apps/server/src/cli/doctor.test.ts
 apps/server/src/cloud/bootService.test.ts

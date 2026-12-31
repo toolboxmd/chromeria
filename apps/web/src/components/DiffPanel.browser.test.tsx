@@ -1120,11 +1120,16 @@ it("reopens a sheet at the line it was left on in a file past the first batch", 
   };
   {
     await using _screen = await render(panel());
+    let reportedTop: number | null = null;
     await vi.waitFor(() => {
+      const viewport = scroller();
+      viewport.onscroll = () => (reportedTop = viewport.scrollTop);
       const offset = lineOffset();
-      if (offset === null) scroller().scrollTop = scroller().scrollHeight;
-      else if (offset !== -40) scroller().scrollTop += offset + 40;
+      if (offset === null) viewport.scrollTop = viewport.scrollHeight;
+      else if (offset !== -40) viewport.scrollTop += offset + 40;
       expect(offset).toBe(-40);
+      // The panel saves the position its last scroll event reported, which can lag a busy renderer.
+      expect(reportedTop).toBe(viewport.scrollTop);
     });
   }
   await using _reopened = await render(panel());
