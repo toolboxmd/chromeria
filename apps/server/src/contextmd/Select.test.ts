@@ -12,7 +12,7 @@ import * as Effect from "effect/Effect";
 import { extract, firstMatch, globRegex, hasCommand, normalizeError, words } from "./Matcher.ts";
 import { reads } from "./Reads.ts";
 import { tooLateAfterAction } from "./Selection.ts";
-import { select, type ServingConfig } from "./Select.ts";
+import { ignoreEvent, select, type ServingConfig } from "./Select.ts";
 import * as Store from "./Store.ts";
 
 const tmp = () =>
@@ -1368,6 +1368,41 @@ describe("select, per harness (shapes captured inside Chromeria, 2026-10-12)", (
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 
+  it("ignores Grok Stop outside end_turn but keeps legacy events without a reason", () => {
+    for (const hook_event_name of ["Stop", "stop"]) {
+      assert.isTrue(ignoreEvent("grok", { hook_event_name, reason: "shutdown" }));
+      assert.isFalse(ignoreEvent("grok", { hook_event_name, reason: "end_turn" }));
+      assert.isFalse(ignoreEvent("grok", { hook_event_name }));
+      assert.isFalse(ignoreEvent("claude", { hook_event_name, reason: "shutdown" }));
+    }
+    assert.isFalse(ignoreEvent("grok", { hook_event_name: "PostToolUse", reason: "shutdown" }));
+  });
+
+  it.effect("matches Grok 1.0.122 failure keys from the top-level error without a toolResult", () =>
+    Effect.gen(function* () {
+      const { ws, sel } = setup();
+      const error = "Permission denied (publickey)";
+      const failure = yield* sel("grok", {
+        hook_event_name: "PostToolUseFailure",
+        session_id: "S",
+        cwd: ws,
+        tool_name: "run_terminal_command",
+        tool_input: { command: "git fetch" },
+        error,
+      });
+      assert.include(failure.moment, { kind: "tool_failure", failed: true, output: error });
+      assert.deepStrictEqual(
+        failure.candidates.map((c) => c.entry),
+        ["err"],
+      );
+      assert.deepStrictEqual(failure.profile.delivering, [
+        "pre_tool",
+        "tool_result",
+        "tool_failure",
+      ]);
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   it.effect("reads OpenCode plugin events", () =>
     Effect.gen(function* () {
       const { ws, target, sel } = setup();
@@ -1389,6 +1424,18 @@ describe("select, per harness (shapes captured inside Chromeria, 2026-10-12)", (
         output: { metadata: { exit: 1 }, output: "" },
       });
       assert.strictEqual(after.moment.kind, "tool_failure");
+      const error = "Permission denied (publickey)";
+      const thrown = yield* sel("opencode", {
+        hook: "tool.execute.after",
+        directory: ws,
+        input: { tool: "bash", sessionID: "ses_1", callID: "err", args: { command: "git fetch" } },
+        output: { metadata: { exit: 1 }, output: error, error },
+      });
+      assert.include(thrown.moment, { kind: "tool_failure", failed: true, output: error });
+      assert.deepStrictEqual(
+        thrown.candidates.map((c) => c.entry),
+        ["err"],
+      );
       // A read OpenCode cut at 2000 lines or 50 KB, as the plugin posts it: no offset or limit
       // in the args, the footer at the end of the forwarded output.
       const readOf = (output: string, metadata: Record<string, unknown> = { exit: undefined }) =>

@@ -79,6 +79,13 @@ const response = (
   },
   ...extra,
 });
+const compact = (time: number, extra: Record<string, unknown> = {}) => ({
+  type: "system",
+  subtype: "compact_boundary",
+  sessionId: "public-session",
+  timestamp: at(time),
+  ...extra,
+});
 const prefix = () => [
   blob("start", { role: "user", content: "A public prompt" }),
   request("prior-request", 990, ["start", "prior-system"], { keep: 0, base: undefined }),
@@ -282,6 +289,73 @@ describe("Claude native request receipt", () => {
     assert.equal(reason(decideClaude(claude(message))), expected);
   });
 
+  it("excludes stale prefix copies on a non-compacted Claude resume", () => {
+    const resume = (tail: string[]) =>
+      reason(
+        decideClaude([
+          blob("start", { role: "user", content: INNER }),
+          ...prefix().slice(1),
+          blob("assistant", { role: "assistant", content: "prior response" }),
+          blob("new-prompt", { role: "user", content: "new prompt" }),
+          blob("fresh", { role: "system", content: INNER }),
+          request("request-one", 1001, ["start", "prior-system", ...tail], { base: null, keep: 0 }),
+          response(),
+        ]),
+      );
+    assert.equal(resume(["assistant", "new-prompt"]), "absent_from_request");
+    assert.equal(resume(["assistant", "fresh"]), "shown");
+    assert.equal(resume([]), "request_unverifiable");
+    assert.equal(resume(["fresh"]), "request_unverifiable");
+  });
+
+  it("resets a fresh chain only at a main-session boundary between response and request", () => {
+    const reset = request("request-one", 1001, ["rule"], { base: null, keep: 0 });
+    const check = (boundary: unknown, content = INNER) =>
+      reason(
+        decideClaude([
+          ...prefix(),
+          boundary,
+          blob("rule", { role: "system", content }),
+          reset,
+          response(),
+        ]),
+      );
+    // The attachment at 1000 can precede the compact boundary by a few milliseconds.
+    assert.equal(check(compact(1000.1)), "shown");
+    assert.equal(check(compact(1000.1), "ordinary text"), "absent_from_request");
+    assert.equal(check(compact(995)), "shown");
+    assert.equal(check(compact(1001, { isSidechain: false })), "shown");
+    for (const boundary of [
+      compact(994),
+      compact(1001.1),
+      compact(1000.1, { isSidechain: true }),
+      compact(1000.1, { sessionId: "other-session" }),
+      compact(1000.1, { subtype: "turn_duration" }),
+    ])
+      assert.equal(check(boundary), "request_unverifiable");
+  });
+
+  it("cannot prove a fresh chain tied with the prior response even at a compact boundary", () => {
+    const reset = request("request-one", 1001, ["rule"], { base: null, keep: 0 });
+    const tied = [
+      ...prefix().slice(0, 2),
+      attachment(),
+      blob("rule", { role: "system", content: INNER }),
+      response("prior-request", 1001),
+      compact(1001),
+      reset,
+      response(),
+    ];
+    assert.equal(reason(decideClaude(tied)), "request_unverifiable");
+    // Its successor retains the rule only in the prefix and cannot prove an earlier omission.
+    const later = [
+      ...tied,
+      request("later", 1003, ["assistant", "start"], { base: "request-one", keep: 1 }),
+      response("later", 1004),
+    ];
+    assert.equal(reason(decideClaude(later)), "request_unverifiable");
+  });
+
   it("excludes repeated, rewritten and restored older prefix copies, but allows content after the bound", () => {
     const p = prefix();
     const older = blob("start", { role: "user", content: INNER });
@@ -474,15 +548,15 @@ const item = (payload: unknown, time = 1001, extra: Record<string, unknown> = {}
   payload,
   ...extra,
 });
-const hook = () =>
+const hook = (role = "developer", kind = "hooks.additional_context") =>
   item(
     {
       type: "message",
-      role: "developer",
+      role,
       id: "hook-message",
       internal_chat_message_metadata_passthrough: {
         turn_id: "turn-one",
-        content_item_kinds: ["plain", "hooks.additional_context"],
+        content_item_kinds: ["plain", kind],
       },
       content: [
         { type: "input_text", text: "other input" },
@@ -520,6 +594,26 @@ const decideCodex = (
   );
 
 describe("Codex typed hook receipt", () => {
+  it("admits SessionStart developer hook input at startup and after compaction without a prompt", () => {
+    const start = { ...delivery, event: "SessionStart", call: null };
+    const meta = {
+      type: "session_meta",
+      timestamp: at(980),
+      payload: { id: "public-session", cli_version: "0.180.0" },
+    };
+    const compacted = { type: "compacted", timestamp: at(999) };
+    for (const prefix of [[meta], [meta, compacted]]) {
+      assert.equal(reason(decideCodex([...prefix, hook()], start)), "no_model_response");
+      assert.equal(reason(decideCodex([...prefix, hook(), output()], start)), "shown");
+    }
+    for (const invalid of [hook("user"), hook("developer", "plain")])
+      assert.equal(reason(decideCodex([meta, invalid, output()], start)), "not_found");
+    assert.equal(
+      reason(decideCodex([meta, hook(), output()], { ...start, createdAt: 900, settledAt: 900 })),
+      "not_found",
+    );
+  });
+
   it("proves unified exec and prompt receipt with native slot, turn and consumption identity", () => {
     const rows = [...codexPrefix(), hook(), output()];
     const shown = decideCodex(rows);

@@ -412,6 +412,20 @@ const repoRelative = Effect.fn("contextmd.repoRelative")(function* (
   }
 });
 
+/** Grok also fires Stop on shutdown, outside any turn. Older versions omit the reason. */
+export const ignoreEvent = (harnessName: string, raw: unknown): boolean => {
+  if (harnessName !== "grok") return false;
+  const harness = HARNESSES.grok!;
+  const event = at(raw, harness.fields.event);
+  const reason = at(raw, "reason");
+  return (
+    typeof event === "string" &&
+    harness.events[event] === "before_done" &&
+    reason !== undefined &&
+    reason !== "end_turn"
+  );
+};
+
 /**
  * What a hook event says about itself, read before any file is touched: the harness, the moment's
  * kind (a reported or printed failure turns a result into `tool_failure`), the session and the call.
@@ -501,9 +515,10 @@ export const select = Effect.fn("contextmd.select")(function* (
   raw: unknown,
   config: ServingConfig,
   library: Store.Library,
+  identity?: Effect.Success<ReturnType<typeof identify>>,
 ) {
   const { harness, declared, kind, failed, session, toolUseId, source, output, notes } =
-    yield* identify(harnessName, raw);
+    identity ?? (yield* identify(harnessName, raw));
   const f = harness.fields;
   const tool = text(at(raw, f.tool));
   const cwd = text(at(raw, f.cwd));

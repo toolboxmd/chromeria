@@ -782,6 +782,7 @@ describe("contextmd routes", () => {
   it.live.each([
     { harness: "codex", driver: "codex" },
     { harness: "claude", driver: "claudeAgent" },
+    { harness: "opencode", driver: "opencode" },
   ] as const)(
     "$harness fork ownership filters projected compactions by source, boundary and rollback",
     ({ harness, driver }) =>
@@ -790,16 +791,27 @@ describe("contextmd routes", () => {
           insertAttempt({ attempt: "a", run: "run-1", status: "running", native: "source" }),
           { greatLibrary: true },
         );
-        const reply = yield* s.moment(
-          { hook_event_name: "UserPromptSubmit", session_id: "source", cwd: "/tmp" },
-          { harness, delivery: "source-pointer" },
-        );
+        const prompt = (session: string, delivery: string) =>
+          harness === "opencode"
+            ? s.moment(
+                { hook: "chat.message", directory: "/tmp", input: { sessionID: session } },
+                { harness, delivery, pointerDelivery: delivery + "-pointer" },
+              )
+            : s.moment(
+                { hook_event_name: "UserPromptSubmit", session_id: session, cwd: "/tmp" },
+                { harness, delivery },
+              );
+        const reply = yield* prompt("source", "source-prompt");
         assert.equal(reply.status, 200);
-        assert.equal(yield* s.settle("source-pointer"), 204);
+        const settled =
+          harness === "opencode"
+            ? yield* s.postDelivery("pointer/settle", "source-prompt-pointer")
+            : yield* s.settle("source-prompt");
+        assert.equal(settled, 204);
         const db = new NodeSqlite.DatabaseSync(s.sqlitePath, { readOnly: true });
         try {
           const row = db
-            .prepare("SELECT received_at FROM moments WHERE delivery = 'source-pointer'")
+            .prepare("SELECT received_at FROM moments WHERE delivery = 'source-prompt'")
             .get()!;
           const received = Number(row.received_at);
           const at = (seconds: number) => DateTime.formatIso(DateTime.makeUnsafe(seconds * 1000));
@@ -864,25 +876,20 @@ describe("contextmd routes", () => {
             status: "running",
             native: "target-inherited",
           }).pipe(Effect.provide(s.database));
-          assert.strictEqual(
-            (yield* s.moment(
-              {
-                hook_event_name: "SessionStart",
-                source: "resume",
-                session_id: "target-inherited",
-                cwd: "/tmp",
-              },
-              { harness },
-            )).status,
-            204,
-          );
-          assert.strictEqual(
-            (yield* s.moment(
-              { hook_event_name: "UserPromptSubmit", session_id: "target-inherited", cwd: "/tmp" },
-              { harness },
-            )).status,
-            204,
-          );
+          if (harness !== "opencode")
+            assert.strictEqual(
+              (yield* s.moment(
+                {
+                  hook_event_name: "SessionStart",
+                  source: "resume",
+                  session_id: "target-inherited",
+                  cwd: "/tmp",
+                },
+                { harness },
+              )).status,
+              204,
+            );
+          assert.strictEqual((yield* prompt("target-inherited", "inherited-prompt")).status, 204);
           assert.deepStrictEqual(
             db
               .prepare(
@@ -905,10 +912,7 @@ describe("contextmd routes", () => {
             status: "running",
             native: "target-compacted",
           }).pipe(Effect.provide(s.database));
-          const fresh = yield* s.moment(
-            { hook_event_name: "UserPromptSubmit", session_id: "target-compacted", cwd: "/tmp" },
-            { harness, delivery: "fresh-pointer" },
-          );
+          const fresh = yield* prompt("target-compacted", "fresh-prompt");
           assert.strictEqual(fresh.status, 200);
           assert.include(fresh.body, "The Great Library holds knowledge shared across projects");
           NodeFS.writeFileSync(NodePath.join(s.config.stateDir, "contextmd", "off"), "");
@@ -1322,7 +1326,10 @@ describe("contextmd routes", () => {
         );
         assert.notStrictEqual(response.status, 401, pascal);
       }
+      assert.strictEqual((yield* call("Stop", { reason: "shutdown" })).status, 204);
+      assert.strictEqual((yield* call("Stop", { reason: "end_turn" })).status, 204);
       const rows = s.log();
+      assert.strictEqual(rows.filter((row) => row.kind === "before_done").length, 2);
       assert.strictEqual(rows.filter((row) => row.status === "bad_event").length, 0);
       assert.strictEqual(rows.filter((row) => row.kind === "pre_tool").length, 2);
       assert.ok(rows.every((row) => row.status === "ok"));

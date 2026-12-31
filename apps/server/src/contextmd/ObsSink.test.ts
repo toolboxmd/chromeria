@@ -88,7 +88,7 @@ it("admits only the three disjoint moment shapes, including when SQLite would re
       expect(() => insert({ ...valid, ...invalid })).toThrow(/CHECK/);
     }
   }
-  for (const query_status of ["no_window", "no_current", "build_failed"]) {
+  for (const query_status of ["no_window", "no_current", "build_failed", "partial"]) {
     const valid = { ...moment, query_status, query_builder_version: "1" };
     insert(valid);
     for (const invalid of [
@@ -112,6 +112,44 @@ it("admits only the three disjoint moment shapes, including when SQLite would re
   ]) {
     expect(() => insert(invalid)).toThrow(/CHECK/);
   }
+});
+
+it("upgrades the partial check without losing linked observations", () => {
+  using tmp = NodeFS.mkdtempDisposableSync("obs-");
+  const file = NodePath.join(tmp.path, "obs.sqlite");
+  const partial = {
+    ...moment,
+    obs_id: "timeout",
+    query_builder_version: "1",
+    query_status: "partial",
+  };
+  {
+    using first = new ObsSink(file);
+    const sql = String(
+      first.db.prepare("SELECT sql FROM sqlite_schema WHERE name='obs_moment'").get()?.sql,
+    );
+    first.db.exec(
+      "DROP TABLE obs_moment; " + sql.replace("'build_failed','partial'", "'build_failed'"),
+    );
+    first.insertMoment(ok, snapshot);
+    first.createCarry("one", 10, 2, 1, "doc", "12", true, 7, 1);
+    first.insertMoment(partial);
+    expect(first.counters.get("obs_error")).toBe(1);
+  }
+  using next = new ObsSink(file);
+  next.insertMoment(partial);
+  expect(next.db.prepare("SELECT query_status FROM obs_moment ORDER BY obs_id").all()).toEqual([
+    { query_status: "ok" },
+    { query_status: "partial" },
+  ]);
+  expect(next.db.prepare("PRAGMA foreign_keys").get()?.foreign_keys).toBe(1);
+  expect(
+    next.db.prepare("SELECT obs_id FROM obs_carry JOIN obs_delivery USING(obs_id)").all(),
+  ).toEqual([{ obs_id: "one" }]);
+  next.db.exec("DELETE FROM obs_moment");
+  expect(
+    next.db.prepare("SELECT 1 FROM obs_carry UNION ALL SELECT 1 FROM obs_delivery").get(),
+  ).toBeUndefined();
 });
 
 it("settles only the original observation across release, retry and compaction; no credit until after settlement", () => {

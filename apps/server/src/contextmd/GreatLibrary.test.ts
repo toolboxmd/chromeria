@@ -279,6 +279,24 @@ describe("Great Library serving ownership", () => {
     }
   });
 
+  it("delivers Codex SessionStart files whole within 2000 bytes", () => {
+    const h = make();
+    try {
+      const file = { ...ordinary, matcher: "session_start", text: "é".repeat(950) };
+      const start = h.fire("codex", "session_start", {
+        source: "startup",
+        ordinary: [file, { ...file, entry: "over", text: "é".repeat(50) }],
+      });
+      assert.strictEqual(h.text(start), file.text);
+      assert.strictEqual(profile("codex").session_start_limit_bytes, 2000);
+      assert.deepStrictEqual(h.rows("SELECT outcome FROM candidates WHERE entry = 'over'"), [
+        { outcome: "cut_budget" },
+      ]);
+    } finally {
+      h.db.close();
+    }
+  });
+
   it("keeps the Claude compact pointer first and whole within the startup cap", () => {
     const h = make();
     try {
@@ -376,6 +394,37 @@ describe("Great Library serving ownership", () => {
       assert.isTrue(h.state.settlePointer("P2", 1000));
       assert.isTrue(h.state.settlePointer("P2", 1001));
       assert.isFalse(h.state.releasePointer("P2", "turn_ended"));
+    } finally {
+      h.db.close();
+    }
+  });
+
+  it("expires an abandoned OpenCode pointer after a day and prunes only its failed receipt", () => {
+    const h = make();
+    try {
+      const deadline = 100 + 86_400;
+      h.fire("opencode", "user_message", { pointerDelivery: "P" });
+      assert.isTrue(h.state.markPointerApplying("P", 100));
+      h.state.releaseStale(deadline);
+      assert.isFalse(h.state.greatLibraryOwed("opencode", "S", 0));
+      assert.strictEqual(h.used(), H);
+      h.state.releaseStale(deadline + 1);
+      assert.isTrue(h.state.greatLibraryOwed("opencode", "S", 0));
+      assert.isFalse(h.state.settlePointer("P", deadline + 1));
+      assert.strictEqual(h.used(), 0);
+      assert.deepStrictEqual(h.rows("SELECT stage FROM deliveries WHERE delivery = 'P'"), [
+        { stage: "expired" },
+      ]);
+      assert.deepStrictEqual(h.rows("SELECT stage, outcome FROM candidates WHERE delivery = 'P'"), [
+        { stage: "expired", outcome: "expired" },
+      ]);
+      h.fire("opencode", "user_message", { pointerDelivery: "retry", now: deadline + 2 });
+      assert.isTrue(h.state.settlePointer("retry", deadline + 2));
+      h.state.releaseStale(deadline + 3);
+      assert.strictEqual(h.used(), H);
+      h.state.pruneOld(deadline + 15 * 86_400);
+      assert.deepStrictEqual(h.rows("SELECT delivery FROM candidates"), [{ delivery: "retry" }]);
+      assert.deepStrictEqual(h.rows("SELECT delivery FROM deliveries"), [{ delivery: "retry" }]);
     } finally {
       h.db.close();
     }

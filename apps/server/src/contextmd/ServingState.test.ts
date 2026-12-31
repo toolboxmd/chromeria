@@ -8,6 +8,7 @@ import * as NodeSqlite from "node:sqlite";
 import { assert, describe, it } from "@effect/vitest";
 
 import type { Candidate, MomentKind, Profile, Selection } from "./Selection.ts";
+import { HARNESSES } from "./Harnesses.ts";
 import { cueCandidate } from "./Select.ts";
 import { ObsSink } from "./ObsSink.ts";
 import { resolvePolicy } from "./Policy.ts";
@@ -53,10 +54,11 @@ const PROFILE: Profile = {
   heads: { deny: "deny-head", context: "context-head" },
 };
 
+// Keep a pre-tool-only fixture for carry lifecycle tests predating Grok 1.0.122.
 const GROK: Profile = {
   ...PROFILE,
   harness: "grok",
-  delivering: ["pre_tool", "before_done"],
+  delivering: ["pre_tool"],
   carry_to: "pre_tool",
 };
 
@@ -1428,16 +1430,28 @@ describe("ServingState epochs and carries", () => {
     assert.strictEqual(h.fire({ kind: "tool_result", candidates: [entry("a", "A")] }).status, 200);
   });
 
-  it("carries a Grok serve to the next PreToolUse in the same run, then expires it with the run", () => {
+  it.each(["tool_result", "tool_failure"] as const)(
+    "delivers Grok 1.0.122 %s in-turn instead of carrying it to the next tool",
+    (kind) => {
+      const h = makeHarness();
+      const profile = { ...GROK, delivering: HARNESSES.grok!.delivering };
+      const direct = h.fire({ kind, profile, candidates: [entry("a", "serve now")] });
+      assert.include(h.text(direct)!, "serve now");
+      assert.deepStrictEqual(h.outcomes("a"), ["injected"]);
+      assert.strictEqual(h.fire({ kind: "pre_tool", profile }).status, 204);
+    },
+  );
+
+  it("carries a Grok prompt to the next PreToolUse in the same run, then expires it with the run", () => {
     const h = makeHarness();
     assert.strictEqual(
-      h.fire({ kind: "tool_result", profile: GROK, candidates: [entry("a", "carry me")] }).status,
+      h.fire({ kind: "user_message", profile: GROK, candidates: [entry("a", "carry me")] }).status,
       204,
     );
     const printed = h.fire({ kind: "pre_tool", profile: GROK });
     assert.include(h.text(printed)!, "carry me");
     assert.deepStrictEqual(h.outcomes("a"), ["carried", "injected"]);
-    h.fire({ kind: "tool_result", profile: GROK, candidates: [entry("b", "later")] });
+    h.fire({ kind: "user_message", profile: GROK, candidates: [entry("b", "later")] });
     h.fire({ kind: "pre_tool", profile: GROK, run: "run-2" });
     assert.deepStrictEqual(h.outcomes("b"), ["carry_expired"]);
   });

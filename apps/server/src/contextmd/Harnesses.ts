@@ -122,8 +122,9 @@ export const HARNESSES: Readonly<Record<string, Harness>> = {
     // Reasons of 5,013 to 20,014 characters arrived whole (Claude Code 2.1.358, 2026-12-31).
     denyLimitBytes: 20_000,
   },
-  // A failed command fires PostToolUse with the output only, no exit code; context over
-  // 2,500 tokens is cut in the middle. A denied call leaves no projected item.
+  // Codex 0.180.0 canary C1: SessionStart delivered 2 KB and 8 KB intact; context over
+  // 2,500 tokens is cut in the middle. PostToolUse can omit a failed command's exit code.
+  // A denied call leaves no projected item.
   codex: {
     name: "codex",
     events: {
@@ -143,17 +144,24 @@ export const HARNESSES: Readonly<Record<string, Harness>> = {
     failureBy: "none",
     newEpochSources: ["compact", "clear"],
     shellTools: ["Bash", "shell", "exec_command", "local_shell", "unified_exec"],
-    delivering: ["user_message", "pre_tool", "tool_result", "tool_failure", "before_done"],
+    delivering: [
+      "session_start",
+      "user_message",
+      "pre_tool",
+      "tool_result",
+      "tool_failure",
+      "before_done",
+    ],
     carryTo: null,
     limitBytes: 2000,
     settleWithinMs: 2000,
-    sessionStartLimitBytes: 0,
+    sessionStartLimitBytes: 2000,
     templates: HOOK_OUTPUT,
     denyEvidence: "none",
     shownEvidence: "codex_rollout",
   },
-  // Prompt-hook and post-tool output are discarded; PreToolUse context arrives with the
-  // tool result; context is clipped at 10,000 characters; hooks fail open at 5 s.
+  // Grok 1.0.122 canary (2026-12-31): pre-tool and both post-tool hooks deliver in-turn,
+  // clipped at 10,000 characters. UserPromptSubmit still discards output.
   // Stdin carries both names: `hookEventName` is snake_case and `hook_event_name` is
   // Claude's PascalCase. The reply echoes `hook_event_name`, the name the canary proved.
   grok: {
@@ -176,13 +184,14 @@ export const HARNESSES: Readonly<Record<string, Harness>> = {
     },
     fields: {
       ...COMMAND_HOOK_FIELDS,
+      error: "error",
       exitCode: "toolResult.exit_code",
       output: "toolResult.output_for_prompt",
     },
     failureBy: "exit_code",
     newEpochSources: [],
     shellTools: ["run_terminal_command"],
-    delivering: ["pre_tool", "before_done"],
+    delivering: ["pre_tool", "tool_result", "tool_failure"],
     carryTo: "pre_tool",
     limitBytes: 2000,
     settleWithinMs: 2000,
@@ -193,8 +202,8 @@ export const HARNESSES: Readonly<Record<string, Harness>> = {
     denyLimitBytes: 256,
     denyHead: "The user's own ContextMD rule stopped this call:",
   },
-  // The plugin adds served text to the user message (rule text in tool output was doubted,
-  // obedience test 2026-10-12) and throws to deny; OpenCode has no before-done hook.
+  // OpenCode 2.3.2: ContextMD 1.12.0 forwards thrown errors as exit 1 with the same text
+  // in output.output and output.error. Read it once, just like ordinary tool output.
   opencode: {
     name: "opencode",
     events: {
@@ -232,7 +241,7 @@ export const HARNESSES: Readonly<Record<string, Harness>> = {
   // Canary 2026-12-31 (agy 1.5.32): SessionStart and PreInvocation deliver `injectSteps`;
   // PreInvocation fires before every model call, `invocationNum` restarting at 0 each turn.
   // PreToolUse shows only a deny and PostToolUse nothing, so their context waits for the next
-  // model call. A failed shell call leaves `error` empty: `result` ends "Command exited with code N."
+  // model call. A failed shell call leaves `error` empty: `result` starts with "Command exited with code N."
   antigravity: {
     name: "antigravity",
     events: {
