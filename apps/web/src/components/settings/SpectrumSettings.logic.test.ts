@@ -33,6 +33,10 @@ it("refuses to save a Color named White, in any case", () => {
   }
   expect(spectrumSaveError(renameSpectrumSlot(configured, 1, "Whitehall"))).toBeNull();
 });
+it("saves one reply round and refuses none", () => {
+  expect(spectrumSaveError({ ...configured, relayRounds: 1 })).toBeNull();
+  expect(spectrumSaveError({ ...configured, relayRounds: 0 })).toMatch(/at least one reply round/);
+});
 it("keeps White separate from slot edits and allocates unique labels", () => {
   expect(removeSpectrumSlot(configured, 1).white).toEqual(white);
   expect(addSpectrumSlot(configured, primary).white).toEqual(white);

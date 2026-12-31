@@ -20,7 +20,14 @@ import * as Sink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as Projections from "../orchestration-v2/ProjectionStore.ts";
 import { followRunDetailed, runEndUnchanged } from "../scheduledTaskChecks/handoff.ts";
-import { acceptReply, barrierComplete, fallBackStartedSlot, nextRound } from "./barrier.ts";
+import {
+  acceptReply,
+  barrierComplete,
+  continueQuestions,
+  fallBackStartedSlot,
+  nextRound,
+  whiteMayContinue,
+} from "./barrier.ts";
 import { ownedActiveRuns, spectrumCancellationPlan } from "./cancellationPlan.ts";
 import * as Reports from "./ReportService.ts";
 import * as Rounds from "./RoundService.ts";
@@ -506,7 +513,10 @@ const make = Effect.gen(function* () {
         const label = memberOf(state, slot.threadId)!.label;
         const text = reply.messages.map((message) => message.text).join("\n\n");
         const free = state.mode === "free" ? acceptFreeReply(state, state.round.phase, text) : null;
-        const said = free === null ? text : free.transcript;
+        const questions = whiteMayContinue(state, state.round) ? continueQuestions(text) : null;
+        // The transcript keeps White's questions, never the control word that carried them.
+        const said =
+          free !== null ? free.transcript : questions === null ? text : questions || null;
         const command: SpectrumTranscriptAppend = {
           type: "spectrum.transcript.append",
           commandId: CommandId.make(key),
@@ -522,7 +532,7 @@ const make = Effect.gen(function* () {
           {
             ...state,
             revision,
-            round: reply.round,
+            round: questions === null ? reply.round : { ...reply.round, continued: true },
             outbox: said === null ? [] : [command],
             ...(free === null ? {} : { free: free.free }),
           },

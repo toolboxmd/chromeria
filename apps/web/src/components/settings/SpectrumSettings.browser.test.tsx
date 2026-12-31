@@ -106,7 +106,7 @@ it("retains an edited draft when the displayed environment ignores the setting",
   await screen.rerender(<SpectrumSettings />);
   const rounds = container.querySelector<HTMLInputElement>("#spectrum-rounds")!;
   await act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(rounds, "3");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(rounds, "1");
     rounds.dispatchEvent(new Event("input", { bubbles: true }));
   });
   const save = [...container.querySelectorAll("button")].find(
@@ -117,10 +117,11 @@ it("retains an edited draft when the displayed environment ignores the setting",
   expect(state.persist).toHaveBeenCalled();
   // White is saved as its own Colors alongside the edited limit.
   expect(state.persist.mock.calls[0]![0].input.patch.spectrum).toMatchObject({
-    relayRounds: 3,
+    relayRounds: 1,
     white: { primary: { model: "judge" }, fallbacks: [] },
   });
-  expect(rounds.value).toBe("3");
+  expect(rounds.min).toBe("1");
+  expect(rounds.value).toBe("1");
   expect(save.disabled).toBe(false);
   expect(container.querySelector('[role="alert"]')?.textContent).toContain("one");
 });

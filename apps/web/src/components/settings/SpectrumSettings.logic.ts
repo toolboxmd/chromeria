@@ -24,7 +24,7 @@ export function spectrumSaveError(
   return decodeUnknownExitSpectrumSettings(settings)._tag === "Failure"
     ? resolve(
         msg(
-          "Use two to eight Colors with unique names, a primary model for every Color and for White, at least two reply rounds and one to twelve turns per Color.",
+          "Use two to eight Colors with unique names, a primary model for every Color and for White, at least one reply round and one to twelve turns per Color.",
         ),
       )
     : null;

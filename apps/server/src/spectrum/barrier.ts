@@ -10,40 +10,63 @@ import { memberOf, whiteOf, type SpectrumRound, type SpectrumState } from "./sta
 import { runOutcome } from "../orchestration-v2/RestartBackgroundNote.ts";
 import { freeSpeaker } from "./freeMode.ts";
 
+/** Relay rounds a council round counts. Rounds saved before White's gate ran one relay per step. */
+export const relaysOf = (round: SpectrumRound): number =>
+  round.relays ?? (round.phase === "synthesis" ? round.step - 1 : round.step);
+
+/** Whether White may still ask for another relay round, rather than having to synthesize. */
+export const whiteMayContinue = (state: SpectrumState, round: SpectrumRound): boolean =>
+  round.phase === "synthesis" && relaysOf(round) < state.limit;
+
+/** White's questions when its reply asks for another relay round; null makes it the synthesis. */
+export const continueQuestions = (text: string): string | null =>
+  /^\s*CONTINUE:([\s\S]*)$/i.exec(text)?.[1]?.trim() ?? null;
+
+/** The council round after `previous`, or null once White has written the synthesis. */
+function councilRound(
+  state: SpectrumState,
+): Omit<SpectrumRound, "generation" | "step" | "slots"> | null {
+  const previous = state.round;
+  if (previous === null) return { phase: "independent" };
+  if (previous.phase === "independent") return { phase: "relay", relays: 1 };
+  if (previous.phase === "relay")
+    return {
+      phase: "synthesis",
+      relays: relaysOf(previous),
+      answers: previous.slots,
+      whiteSeen: state.transcript.length,
+    };
+  if (previous.continued !== true) return null;
+  return {
+    phase: "relay",
+    relays: relaysOf(previous) + 1,
+    ...(previous.whiteSeen === undefined ? {} : { whiteSeen: previous.whiteSeen }),
+  };
+}
+
 /** Plans one round; dispatch and persistence belong to the serialized controller. */
 export function nextRound(state: SpectrumState): SpectrumRound | null {
   if (state.status !== "active" || state.outbox.length > 0) return null;
-  if (state.mode === "council" && state.limit < 2) {
-    throw new RangeError("Council requires at least two relay rounds.");
+  if (state.mode === "council" && state.limit < 1) {
+    throw new RangeError("Council requires at least one relay round.");
   }
   const previous = state.round;
   if (previous !== null && previous.generation !== state.generation) return null;
   if (previous !== null && !barrierComplete(previous)) return null;
   const step = previous === null ? 0 : previous.step + 1;
   const speaker = state.mode === "free" ? freeSpeaker(state) : null;
-  if (
-    (state.mode === "free" && speaker === null) ||
-    (state.mode === "council" && step > state.limit + 1)
-  )
-    return null;
-  const phase =
-    speaker !== null
-      ? speaker.phase
-      : step === 0
-        ? "independent"
-        : step === state.limit + 1
-          ? "synthesis"
-          : "relay";
+  const plan = state.mode === "free" ? speaker && { phase: speaker.phase } : councilRound(state);
+  if (plan === null) return null;
   const participants =
     speaker !== null
       ? [speaker.member]
-      : phase === "synthesis"
+      : plan.phase === "synthesis"
         ? [whiteOf(state)]
         : state.participants;
   return {
     generation: state.generation,
     step,
-    phase,
+    ...plan,
     slots: participants.map((participant) => {
       const key = `spectrum:${state.threadId}:${state.generation}:${state.cycle}:${step}:${participant.threadId}`;
       return {

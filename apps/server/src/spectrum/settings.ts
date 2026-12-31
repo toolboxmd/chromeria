@@ -116,11 +116,11 @@ export function resolveSpectrumStart(input: SpectrumStartRequest, settings: Spec
       message:
         "Spectrum limits must meet the mode minimum; explicit legacy limit cannot exceed 100.",
     });
-  if (limit < (mode === "council" ? 2 : colors.length))
+  if (limit < (mode === "council" ? 1 : colors.length))
     throw new SpectrumStartValidationError({
       message:
         mode === "council"
-          ? "Council requires at least two relay rounds."
+          ? "Council requires at least one relay round."
           : "The free-mode cap cannot be below the number of Colors.",
     });
   const { moderator: _moderator, ...start } = input;

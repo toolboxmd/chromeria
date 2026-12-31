@@ -207,6 +207,7 @@ it.effect(
         white: { selection: { ...primary, instanceId: spareInstanceId } },
       });
       for (const [key, preferences, expected] of [
+        ["single-relay", { ...defaults, relayRounds: 1 }, 1],
         ["large-council", { ...defaults, relayRounds: 101 }, 101],
         ["large-free", { ...defaults, mode: "free" as const, turnsPerColor: 12 }, 24],
       ] as const) {
@@ -303,11 +304,11 @@ it.effect("start_spectrum rejects invalid values before persisting a Spectrum", 
     const persistedBefore =
       yield* sql`SELECT thread_id,payload_json FROM fork_spectra ORDER BY thread_id`;
     for (const [patch, message] of [
-      [{ limit: 1 }, /at least two relay rounds/],
+      [{ limit: 0 }, /limit/],
       [{ mode: "free", limit: 1 }, /cap cannot be below the number of Colors/],
       [{ white: "Red", moderator: 0 }, /different Colors/],
       [{ white: { ...primary }, moderator: 0 }, /not both/],
-      [{ relayRounds: 1 }, /relayRounds/],
+      [{ relayRounds: 0 }, /relayRounds/],
       [{ turnsPerColor: 0 }, /turnsPerColor/],
       [{ white: "Missing" }, /White/],
       [
@@ -348,7 +349,9 @@ it.effect("start_spectrum rejects invalid values before persisting a Spectrum", 
             expect.objectContaining({
               isFailure: true,
               encodedResult:
-                "relayRounds" in patch || "turnsPerColor" in patch
+                "relayRounds" in patch ||
+                "turnsPerColor" in patch ||
+                ("limit" in patch && patch.limit === 0)
                   ? expect.objectContaining({
                       reason: expect.objectContaining({
                         _tag: "ToolParameterValidationError",

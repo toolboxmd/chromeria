@@ -350,7 +350,7 @@ function SpectrumEditor({
               <Input
                 id="spectrum-rounds"
                 type="number"
-                min={2}
+                min={1}
                 step={1}
                 value={draft.relayRounds}
                 disabled={disabled || saving}
@@ -359,7 +359,8 @@ function SpectrumEditor({
               <p className="text-xs text-muted-foreground">
                 <T>
                   After every Color answers on its own, each Color reads the others' answers and
-                  replies this many times before White writes the final answer. At least 2.
+                  replies up to this many times. After each round White writes the final answer, or
+                  asks for another round if a real dispute remains. At least 1.
                 </T>
               </p>
             </div>

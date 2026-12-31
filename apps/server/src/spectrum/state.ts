@@ -47,6 +47,14 @@ export const SpectrumRound = Schema.Struct({
   step: NonNegativeInt,
   phase: Schema.Literals(["independent", "relay", "synthesis", "free", "moderation", "summary"]),
   slots: Schema.Array(SpectrumSlot),
+  /** Council relay rounds run so far, this one included. Older saved rounds lack it: see `relaysOf`. */
+  relays: Schema.optionalKey(NonNegativeInt),
+  /** On White's council turn: the relay it reads, whose answers also open the next relay. */
+  answers: Schema.optionalKey(Schema.Array(SpectrumSlot)),
+  /** Transcript entries White's thread holds after its latest council turn in this cycle. */
+  whiteSeen: Schema.optionalKey(NonNegativeInt),
+  /** White asked for another relay round instead of writing the synthesis. */
+  continued: Schema.optionalKey(Schema.Literal(true)),
 });
 export type SpectrumRound = typeof SpectrumRound.Type;
 

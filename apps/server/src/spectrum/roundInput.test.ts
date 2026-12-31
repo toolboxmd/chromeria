@@ -125,6 +125,33 @@ describe("roundInputs", () => {
       lacks: ["round 2 answer", "round 1 answer", "round 0 answer"],
     },
     {
+      row: "White's first gate, with rounds left",
+      text: () => inputFor(before(2), { ...roundAt(2, "synthesis", false), relays: 1 }, "Red"),
+      contains: ["reply round 1 of at most 3", "CONTINUE:", base.question, "round 1 answer"],
+      lacks: ["round 0 answer"],
+    },
+    {
+      row: "relay round White asked for without naming a question",
+      text: () =>
+        inputFor(
+          before(2, {
+            round: {
+              ...roundAt(2, "synthesis", true),
+              answers: roundAt(1, "relay", true).slots,
+              continued: true,
+            },
+          }),
+          { ...roundAt(3, "relay", false), relays: 2 },
+          "Blue",
+        ),
+      contains: [
+        "Respond to the other Colors",
+        "round 1 answer from Red",
+        "round 1 answer from Green",
+      ],
+      lacks: ["White's questions", "undefined", "round 1 answer from Blue"],
+    },
+    {
       row: "White's free-mode closing summary",
       text: () =>
         inputFor(
