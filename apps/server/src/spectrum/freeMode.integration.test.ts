@@ -21,7 +21,7 @@ import * as Transcript from "./TranscriptService.ts";
 import * as Reports from "./ReportService.ts";
 import * as Settings from "../serverSettings.ts";
 import { base, input, setup, spareInstanceId } from "./controllerTestkit.ts";
-import { NOW } from "./testFixtures.ts";
+import { makeAssistantTurnItem, makeMessage, NOW } from "./testFixtures.ts";
 import { memberOf, type SpectrumState } from "./state.ts";
 import { readSpectrum } from "./store.ts";
 
@@ -563,4 +563,124 @@ it.effect("Stop during a moderation call cancels it and settles failed-summary",
       ),
     );
   }).pipe(Effect.provide(runtime)),
+);
+
+it.effect(
+  "excludes commentary while preserving Free-mode White NEXT and multi-message DONE replies",
+  () =>
+    Effect.gen(function* () {
+      yield* boot;
+      let state = yield* register(free(["Blue", "Red"], 4));
+      for (const text of ["Blue opens.", "Red opens."])
+        state = (yield* answer(state, { text })).next;
+      assert.strictEqual(state.round!.phase, "moderation");
+
+      // White emits commentary before its substantive moderation + NEXT directive.
+      const mod1 = yield* currentRun(state);
+      const mod1Commentary = makeMessage(mod1.run, "Reviewing both openings.", {
+        id: MessageId.make(`${mod1.run.id}:m1`),
+      });
+      const mod1Decision = makeMessage(mod1.run, "Red, expand on your tradeoff.\nNEXT: Red", {
+        id: MessageId.make(`${mod1.run.id}:m2`),
+      });
+      yield* (yield* Events.EventSinkV2).write({
+        events: [
+          {
+            id: EventId.make(`${mod1.run.id}:end`),
+            type: "run.updated",
+            threadId: mod1.run.threadId,
+            occurredAt: NOW,
+            payload: { ...mod1.run, status: "completed", completedAt: NOW },
+          },
+          ...[
+            { message: mod1Commentary, ordinal: 1, phase: "commentary" as const },
+            { message: mod1Decision, ordinal: 2, phase: "final_answer" as const },
+          ].flatMap(({ message, ordinal, phase }) => [
+            {
+              id: EventId.make(`${message.id}:msg`),
+              type: "message.updated" as const,
+              threadId: mod1.run.threadId,
+              occurredAt: NOW,
+              payload: message,
+            },
+            {
+              id: EventId.make(`${message.id}:item`),
+              type: "turn-item.updated" as const,
+              threadId: mod1.run.threadId,
+              occurredAt: NOW,
+              payload: makeAssistantTurnItem(message, { ordinal, phase }),
+            },
+          ]),
+        ],
+      });
+      state = yield* resume(state.threadId);
+      assert.strictEqual(state.round!.phase, "free");
+      assert.strictEqual((yield* currentRun(state)).label, "Red");
+
+      state = (yield* answer(state, { text: "Red expands on the tradeoff." })).next;
+      assert.strictEqual(state.round!.phase, "moderation");
+
+      // White emits commentary plus two phaseless substantive messages ending with DONE.
+      const mod2 = yield* currentRun(state);
+      const mod2Commentary = makeMessage(mod2.run, "Checking whether we covered everything.", {
+        id: MessageId.make(`${mod2.run.id}:m1`),
+      });
+      const mod2Note = makeMessage(mod2.run, "Both positions are now clear.", {
+        id: MessageId.make(`${mod2.run.id}:m2`),
+      });
+      const mod2Done = makeMessage(mod2.run, "DONE", {
+        id: MessageId.make(`${mod2.run.id}:m3`),
+      });
+      yield* (yield* Events.EventSinkV2).write({
+        events: [
+          {
+            id: EventId.make(`${mod2.run.id}:end`),
+            type: "run.updated",
+            threadId: mod2.run.threadId,
+            occurredAt: NOW,
+            payload: { ...mod2.run, status: "completed", completedAt: NOW },
+          },
+          ...[
+            { message: mod2Commentary, ordinal: 1, phase: "commentary" as const },
+            { message: mod2Note, ordinal: 2, phase: undefined },
+            { message: mod2Done, ordinal: 3, phase: undefined },
+          ].flatMap(({ message, ordinal, phase }) => [
+            {
+              id: EventId.make(`${message.id}:msg`),
+              type: "message.updated" as const,
+              threadId: mod2.run.threadId,
+              occurredAt: NOW,
+              payload: message,
+            },
+            {
+              id: EventId.make(`${message.id}:item`),
+              type: "turn-item.updated" as const,
+              threadId: mod2.run.threadId,
+              occurredAt: NOW,
+              payload: makeAssistantTurnItem(message, {
+                ordinal,
+                ...(phase === undefined ? {} : { phase }),
+              }),
+            },
+          ]),
+        ],
+      });
+      state = yield* resume(state.threadId);
+      assert.strictEqual(state.round!.phase, "summary");
+
+      const transcript = yield* transcriptTexts(state.threadId);
+      assert.includeMembers(transcript, [
+        "[White]\nRed, expand on your tradeoff.",
+        "[White]\nBoth positions are now clear.",
+      ]);
+      assert.isFalse(
+        transcript.some(
+          (text) =>
+            text.includes("Reviewing both openings.") ||
+            text.includes("Checking whether we covered everything.") ||
+            text.includes("NEXT:") ||
+            text.includes("DONE"),
+        ),
+      );
+    }).pipe(Effect.provide(runtime)),
 );

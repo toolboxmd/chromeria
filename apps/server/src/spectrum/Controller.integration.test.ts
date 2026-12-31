@@ -38,7 +38,7 @@ import * as Round from "./RoundService.ts";
 import * as Transcript from "./TranscriptService.ts";
 import * as Reports from "./ReportService.ts";
 import { base, input, setup } from "./controllerTestkit.ts";
-import { makeRun, NOW } from "./testFixtures.ts";
+import { makeAssistantTurnItem, makeMessage, makeRun, NOW } from "./testFixtures.ts";
 import { readSpectrum } from "./store.ts";
 import { continueRestartedRun } from "../orchestration-v2/RestartContinuation.ts";
 import { attemptOutcome, REPORT_STOPPED, reportAdmission, reportNeedsYou } from "./reportPolicy.ts";
@@ -1372,4 +1372,137 @@ it.effect("Stop reconciles a Color launch committed after its cancellation snaps
     });
     assert.strictEqual((yield* read(state.threadId)).status, "active");
   }).pipe(Effect.provide(runtime)),
+);
+
+it.effect(
+  "excludes commentary turn items from Spectrum transcript while keeping child thread verbatim and falling back on all-commentary runs",
+  () =>
+    Effect.gen(function* () {
+      yield* setup;
+      yield* initializeRecoveryHistory;
+      const state = yield* (yield* Launch.SpectrumLaunchService).register(input);
+      const controller = yield* Controller.SpectrumController;
+      const projections = yield* Projection.ProjectionStoreV2;
+      const sink = yield* Events.EventSinkV2;
+      const running = yield* controller.resume(state.threadId);
+      const [blueSlot, redSlot] = running.round!.slots;
+      const blueRun = (yield* projections.getThreadRecords(blueSlot!.threadId, ["runs"])).runs.find(
+        (run) => run.id === blueSlot!.runId,
+      )!;
+      const redRun = (yield* projections.getThreadRecords(redSlot!.threadId, ["runs"])).runs.find(
+        (run) => run.id === redSlot!.runId,
+      )!;
+
+      const blueCommentary = makeMessage(blueRun, "Checking the codebase before answering.", {
+        id: MessageId.make(`${blueRun.id}:m1`),
+      });
+      const blueFinal = makeMessage(blueRun, "Main recommendation.", {
+        id: MessageId.make(`${blueRun.id}:m2`),
+      });
+      const blueFollowUp = makeMessage(blueRun, "Additional detail without phase.", {
+        id: MessageId.make(`${blueRun.id}:m3`),
+      });
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${blueRun.id}:complete`),
+            type: "run.updated",
+            threadId: blueRun.threadId,
+            occurredAt: NOW,
+            payload: { ...blueRun, status: "completed", completedAt: NOW },
+          },
+          ...[
+            { message: blueCommentary, ordinal: 1, phase: "commentary" as const },
+            { message: blueFinal, ordinal: 2, phase: "final_answer" as const },
+            { message: blueFollowUp, ordinal: 3, phase: undefined },
+          ].flatMap(({ message, ordinal, phase }) => [
+            {
+              id: EventId.make(`${message.id}:msg`),
+              type: "message.updated" as const,
+              threadId: blueRun.threadId,
+              occurredAt: NOW,
+              payload: message,
+            },
+            {
+              id: EventId.make(`${message.id}:item`),
+              type: "turn-item.updated" as const,
+              threadId: blueRun.threadId,
+              occurredAt: NOW,
+              payload: makeAssistantTurnItem(message, {
+                ordinal,
+                ...(phase === undefined ? {} : { phase }),
+              }),
+            },
+          ]),
+        ],
+      });
+
+      const redCommentary1 = makeMessage(redRun, "Looking into it now.", {
+        id: MessageId.make(`${redRun.id}:m1`),
+      });
+      const redCommentary2 = makeMessage(redRun, "Here is what I found.", {
+        id: MessageId.make(`${redRun.id}:m2`),
+      });
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${redRun.id}:complete`),
+            type: "run.updated",
+            threadId: redRun.threadId,
+            occurredAt: NOW,
+            payload: { ...redRun, status: "completed", completedAt: NOW },
+          },
+          ...[
+            { message: redCommentary1, ordinal: 1 },
+            { message: redCommentary2, ordinal: 2 },
+          ].flatMap(({ message, ordinal }) => [
+            {
+              id: EventId.make(`${message.id}:msg`),
+              type: "message.updated" as const,
+              threadId: redRun.threadId,
+              occurredAt: NOW,
+              payload: message,
+            },
+            {
+              id: EventId.make(`${message.id}:item`),
+              type: "turn-item.updated" as const,
+              threadId: redRun.threadId,
+              occurredAt: NOW,
+              payload: makeAssistantTurnItem(message, { ordinal, phase: "commentary" }),
+            },
+          ]),
+        ],
+      });
+
+      const advanced = yield* controller.resume(state.threadId);
+      assert.strictEqual(advanced.status, "active");
+      assert.strictEqual(advanced.round!.step, 1);
+      assert.strictEqual(advanced.round!.phase, "relay");
+
+      const transcript = (yield* projections.getThreadRecords(state.threadId, [
+        "messages",
+      ])).messages.map((message) => message.text);
+      assert.includeMembers(transcript, [
+        "[Blue]\nMain recommendation.\n\nAdditional detail without phase.",
+        "[Red]\nLooking into it now.\n\nHere is what I found.",
+      ]);
+      assert.isFalse(
+        transcript.some((text) => text.includes("Checking the codebase before answering.")),
+      );
+
+      // Child thread keeps all verbatim messages unchanged, including commentary.
+      const blueChildMessages = (yield* projections.getThreadRecords(
+        blueRun.threadId,
+        ["messages"],
+        {
+          messageRunIds: [blueRun.id],
+          messageRoles: ["assistant"],
+        },
+      )).messages.map((message) => message.text);
+      assert.deepStrictEqual(blueChildMessages, [
+        "Checking the codebase before answering.",
+        "Main recommendation.",
+        "Additional detail without phase.",
+      ]);
+    }).pipe(Effect.provide(runtime)),
 );

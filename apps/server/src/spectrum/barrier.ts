@@ -2,6 +2,7 @@ import { CommandId, MessageId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
+  OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 
 import { memberOf, whiteOf, type SpectrumRound, type SpectrumState } from "./state.ts";
@@ -120,6 +121,37 @@ export function bindRun(
   };
 }
 
+/**
+ * Exclude only assistant messages positively identified as `phase: "commentary"` on their
+ * run-scoped `assistant_message` turn item. Fall back to all assistant messages if every
+ * message in the run was commentary, so a reply is never dropped or turned into `missing-reply`.
+ */
+function selectReplyMessages(
+  run: OrchestrationV2Run,
+  messages: ReadonlyArray<OrchestrationV2ConversationMessage>,
+  turnItems: ReadonlyArray<OrchestrationV2TurnItem> | undefined,
+): ReadonlyArray<OrchestrationV2ConversationMessage> {
+  if (turnItems === undefined || turnItems.length === 0) return messages;
+  const commentaryByMessageId = new Map<MessageId, boolean>();
+  for (const item of turnItems) {
+    if (
+      item.type !== "assistant_message" ||
+      item.threadId !== run.threadId ||
+      item.runId !== run.id
+    ) {
+      continue;
+    }
+    const isCommentary = item.phase === "commentary";
+    const existing = commentaryByMessageId.get(item.messageId);
+    commentaryByMessageId.set(
+      item.messageId,
+      existing === undefined ? isCommentary : existing && isCommentary,
+    );
+  }
+  const substantive = messages.filter((message) => commentaryByMessageId.get(message.id) !== true);
+  return substantive.length > 0 ? substantive : messages;
+}
+
 /** Caller supplies full run-scoped records, with source order retained by the read. */
 export function acceptReply(
   round: SpectrumRound,
@@ -127,6 +159,7 @@ export function acceptReply(
     readonly generation: number;
     readonly run: OrchestrationV2Run;
     readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
+    readonly turnItems?: ReadonlyArray<OrchestrationV2TurnItem>;
   },
 ):
   | { readonly type: "ignored" | "waiting" }
@@ -155,14 +188,15 @@ export function acceptReply(
   );
   if (messages.some((message) => message.streaming)) return { type: "waiting" };
   if (messages.length === 0) return { type: "failed", reason: "missing-reply" };
+  const selected = selectReplyMessages(input.run, messages, input.turnItems);
   return {
     type: "accepted",
     round: {
       ...round,
       slots: round.slots.map((slot, i) =>
-        i === index ? { ...slot, replyIds: messages.map((message) => message.id) } : slot,
+        i === index ? { ...slot, replyIds: selected.map((message) => message.id) } : slot,
       ),
     },
-    messages,
+    messages: selected,
   };
 }

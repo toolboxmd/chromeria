@@ -1,8 +1,16 @@
-import { CommandId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  MessageId,
+  ProjectId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
+  OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
@@ -86,6 +94,33 @@ export function makeMessage(
     streaming: false,
     createdAt: NOW,
     updatedAt: NOW,
+    ...overrides,
+  };
+}
+
+export function makeAssistantTurnItem(
+  message: OrchestrationV2ConversationMessage,
+  overrides: Partial<Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }>> = {},
+): Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> {
+  return {
+    id: TurnItemId.make(`item:${message.id}`),
+    threadId: message.threadId,
+    runId: message.runId,
+    nodeId: message.nodeId,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 1,
+    status: "completed",
+    title: null,
+    startedAt: NOW,
+    completedAt: NOW,
+    updatedAt: NOW,
+    type: "assistant_message",
+    messageId: message.id,
+    text: message.text,
+    streaming: message.streaming,
     ...overrides,
   };
 }

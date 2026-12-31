@@ -1,11 +1,11 @@
-import { MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { MessageId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 
 import * as Schema from "effect/Schema";
 import { acceptReply, barrierComplete, bindRun, fallBack, nextRound } from "./barrier.ts";
-import { makeMessage, makeRun, makeState } from "./testFixtures.ts";
+import { makeAssistantTurnItem, makeMessage, makeRun, makeState } from "./testFixtures.ts";
 import { APPEND } from "./testFixtures.ts";
 import { SpectrumState, type SpectrumRound } from "./state.ts";
 
@@ -240,5 +240,109 @@ describe("Spectrum barriers", () => {
         messages: [makeMessage(run, "unfinished")],
       }),
     ).toEqual({ type: "failed", reason: "run-ended" });
+  });
+
+  it("excludes only positively identified commentary messages and preserves substantive order", () => {
+    let round = nextRound(makeState())!;
+    const slot = round.slots[0]!;
+    const run = makeRun(slot);
+    round = bindRun(round, { generation: 0, commandId: slot.commandId, run });
+    const commentary = makeMessage(run, "Let me check the files first.", {
+      id: MessageId.make("m1-commentary"),
+    });
+    const partial = makeMessage(run, "First substantive segment.", {
+      id: MessageId.make("m2-partial"),
+    });
+    const phaseless = makeMessage(run, "Follow-up without phase tag.", {
+      id: MessageId.make("m3-phaseless"),
+    });
+    const noItem = makeMessage(run, "Message without a turn item.", {
+      id: MessageId.make("m4-no-item"),
+    });
+    const finalAnswer = makeMessage(run, "Final answer conclusion.", {
+      id: MessageId.make("m5-final"),
+    });
+    const otherRunCommentary = makeAssistantTurnItem(phaseless, {
+      id: TurnItemId.make("item:other-run"),
+      runId: RunId.make("other-run"),
+      phase: "commentary",
+    });
+    const result = acceptReply(round, {
+      generation: 0,
+      run,
+      messages: [commentary, partial, phaseless, noItem, finalAnswer],
+      turnItems: [
+        makeAssistantTurnItem(commentary, { ordinal: 1, phase: "commentary" }),
+        makeAssistantTurnItem(partial, { ordinal: 2, phase: "partial_answer" }),
+        makeAssistantTurnItem(phaseless, { ordinal: 3 }),
+        makeAssistantTurnItem(finalAnswer, { ordinal: 4, phase: "final_answer" }),
+        otherRunCommentary,
+      ],
+    });
+    expect(result.type).toBe("accepted");
+    if (result.type === "accepted") {
+      expect(result.messages).toEqual([partial, phaseless, noItem, finalAnswer]);
+      expect(result.round.slots[0]!.replyIds).toEqual([
+        "m2-partial",
+        "m3-phaseless",
+        "m4-no-item",
+        "m5-final",
+      ]);
+    }
+  });
+
+  it("keeps a message if any run-scoped turn item for its messageId is non-commentary", () => {
+    let round = nextRound(makeState())!;
+    const slot = round.slots[0]!;
+    const run = makeRun(slot);
+    round = bindRun(round, { generation: 0, commandId: slot.commandId, run });
+    const commentary = makeMessage(run, "Checking logs.", { id: MessageId.make("m1") });
+    const promoted = makeMessage(run, "Substantive reply.", { id: MessageId.make("m2") });
+    const result = acceptReply(round, {
+      generation: 0,
+      run,
+      messages: [commentary, promoted],
+      turnItems: [
+        makeAssistantTurnItem(commentary, { ordinal: 1, phase: "commentary" }),
+        makeAssistantTurnItem(promoted, {
+          id: TurnItemId.make("item:m2:a"),
+          ordinal: 2,
+          phase: "commentary",
+        }),
+        makeAssistantTurnItem(promoted, {
+          id: TurnItemId.make("item:m2:b"),
+          ordinal: 3,
+          phase: "final_answer",
+        }),
+      ],
+    });
+    expect(result.type).toBe("accepted");
+    if (result.type === "accepted") {
+      expect(result.messages).toEqual([promoted]);
+      expect(result.round.slots[0]!.replyIds).toEqual(["m2"]);
+    }
+  });
+
+  it("falls back to all assistant messages when every message in the run is commentary", () => {
+    let round = nextRound(makeState())!;
+    const slot = round.slots[0]!;
+    const run = makeRun(slot);
+    round = bindRun(round, { generation: 0, commandId: slot.commandId, run });
+    const first = makeMessage(run, "Only commentary part 1.", { id: MessageId.make("c1") });
+    const second = makeMessage(run, "Only commentary part 2.", { id: MessageId.make("c2") });
+    const result = acceptReply(round, {
+      generation: 0,
+      run,
+      messages: [first, second],
+      turnItems: [
+        makeAssistantTurnItem(first, { ordinal: 1, phase: "commentary" }),
+        makeAssistantTurnItem(second, { ordinal: 2, phase: "commentary" }),
+      ],
+    });
+    expect(result.type).toBe("accepted");
+    if (result.type === "accepted") {
+      expect(result.messages).toEqual([first, second]);
+      expect(result.round.slots[0]!.replyIds).toEqual(["c1", "c2"]);
+    }
   });
 });
