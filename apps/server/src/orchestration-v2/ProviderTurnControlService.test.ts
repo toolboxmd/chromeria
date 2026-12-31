@@ -32,6 +32,7 @@ import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { consultationFraming } from "../consultation/consultationFraming.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 
 const driver = ProviderDriverKind.make("codex");
@@ -608,111 +609,123 @@ it.effect(
 );
 
 it.effect.each([
-  { name: "carries", bare: false },
+  { name: "carries", bare: false, consultation: false },
   // Fork: a bare thread's steered turn stays as bare as its start.
-  { name: "leaves out", bare: true },
-])("steering a running turn with its sender $name the thread's MCP app model context", ({ bare }) =>
-  Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const threadId = ThreadId.make("thread:steer-app-context");
-    const sessionId = ProviderSessionId.make("provider-session:steer-app-context");
-    const providerTurnId = ProviderTurnId.make("provider-turn:steer-app-context");
-    const attemptId = RunAttemptId.make("run-attempt:steer-app-context");
-    const providerThread = {
-      id: ProviderThreadId.make("provider-thread:steer-app-context"),
-      driver,
-      providerInstanceId,
-      providerSessionId: sessionId,
-    } as OrchestrationV2ProviderThread;
-    const projection = makeProjection({ now, threadId, providerThread, providerTurnId, attemptId });
-    const steered: Array<ProviderAdapter.ProviderAdapterSteerInput> = [];
-    const runtime = {
-      instanceId: providerInstanceId,
-      driver,
-      providerSessionId: sessionId,
-      steerTurn: (input: ProviderAdapter.ProviderAdapterSteerInput) =>
-        Effect.sync(() => void steered.push(input)),
-    } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime;
-    const layerControl = ProviderTurnControlService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          layerProjectionStore(
-            () =>
-              Effect.succeed({
-                providerThread,
-                providerTurn: projection.providerTurns[0],
-                attempt: projection.attempts[0],
-                message: {
-                  id: MessageId.make("message:steer-app-context"),
-                  text: "What did the app report?",
-                  attachments: [],
-                  createdBy: "agent",
-                  creationSource: "mcp",
-                  senderThreadId: ThreadId.make("thread:steer-sender"),
-                } as unknown as NonNullable<
-                  ProjectionStore.ProjectionProviderControlContext["message"]
-                >,
-                run: {
-                  id: RunId.make("run:steer-app-context"),
-                  status: "running",
-                  activeAttemptId: attemptId,
-                } as OrchestrationV2Run,
-              }),
-            {
-              getThread: () =>
-                Effect.succeed({
-                  ...projection.thread,
-                  ...(bare ? { bare: { additions: [{ type: "mcp", server: "tools" }] } } : {}),
-                } as OrchestrationV2AppThread),
-            },
-          ),
-          layerSessions(sessionId, runtime),
-          Layer.mock(EventSink.EventSinkV2)({}),
-          Layer.mock(McpAppModelContext.McpAppModelContext)({
-            forThread: () =>
-              Effect.succeed([
-                {
-                  itemId: "turn-item:call-1",
-                  server: "tools",
-                  tool: "picker",
-                  text: "Pressed: blue",
-                  updatedAt: "2026-11-23T14:02:17.000Z",
-                },
-              ]),
-          }),
-        ),
-      ),
-    );
-
-    yield* Effect.gen(function* () {
-      const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
-      yield* control.steer({
-        threadId,
+  { name: "leaves out", bare: true, consultation: false },
+  { name: "frames a consultation and leaves out", bare: true, consultation: true },
+])(
+  "steering a running turn with its sender $name the thread's MCP app model context",
+  ({ bare, consultation }) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:steer-app-context");
+      const sessionId = ProviderSessionId.make("provider-session:steer-app-context");
+      const providerTurnId = ProviderTurnId.make("provider-turn:steer-app-context");
+      const attemptId = RunAttemptId.make("run-attempt:steer-app-context");
+      const providerThread = {
+        id: ProviderThreadId.make("provider-thread:steer-app-context"),
+        driver,
+        providerInstanceId,
         providerSessionId: sessionId,
-        providerThreadId: providerThread.id,
+      } as OrchestrationV2ProviderThread;
+      const projection = makeProjection({
+        now,
+        threadId,
+        providerThread,
         providerTurnId,
-        messageId: MessageId.make("message:steer-app-context"),
+        attemptId,
       });
-    }).pipe(Effect.provide(layerControl));
+      const steered: Array<ProviderAdapter.ProviderAdapterSteerInput> = [];
+      const runtime = {
+        instanceId: providerInstanceId,
+        driver,
+        providerSessionId: sessionId,
+        steerTurn: (input: ProviderAdapter.ProviderAdapterSteerInput) =>
+          Effect.sync(() => void steered.push(input)),
+      } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime;
+      const layerControl = ProviderTurnControlService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerProjectionStore(
+              () =>
+                Effect.succeed({
+                  providerThread,
+                  providerTurn: projection.providerTurns[0],
+                  attempt: projection.attempts[0],
+                  message: {
+                    id: MessageId.make("message:steer-app-context"),
+                    text: "What did the app report?",
+                    attachments: [],
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    senderThreadId: ThreadId.make("thread:steer-sender"),
+                    ...(consultation
+                      ? { context: { version: 1, records: [], consultation: true } }
+                      : {}),
+                  } as unknown as NonNullable<
+                    ProjectionStore.ProjectionProviderControlContext["message"]
+                  >,
+                  run: {
+                    id: RunId.make("run:steer-app-context"),
+                    status: "running",
+                    activeAttemptId: attemptId,
+                  } as OrchestrationV2Run,
+                }),
+              {
+                getThread: () =>
+                  Effect.succeed({
+                    ...projection.thread,
+                    ...(bare ? { bare: { additions: [{ type: "mcp", server: "tools" }] } } : {}),
+                  } as OrchestrationV2AppThread),
+              },
+            ),
+            layerSessions(sessionId, runtime),
+            Layer.mock(EventSink.EventSinkV2)({}),
+            Layer.mock(McpAppModelContext.McpAppModelContext)({
+              forThread: () =>
+                Effect.succeed([
+                  {
+                    itemId: "turn-item:call-1",
+                    server: "tools",
+                    tool: "picker",
+                    text: "Pressed: blue",
+                    updatedAt: "2026-11-23T14:02:17.000Z",
+                  },
+                ]),
+            }),
+          ),
+        ),
+      );
 
-    assert.equal(steered.length, 1);
-    assert.equal(
-      steered[0]!.message.text,
-      bare
-        ? "What did the app report?"
-        : '[T3 Code: the agent in T3 thread "thread:steer-sender" sent this message, not the user.]\n\nWhat did the app report?',
-    );
-    assert.deepEqual(
-      "appContext" in steered[0]! ? steered[0].appContext : undefined,
-      bare
-        ? undefined
-        : [
-            {
-              key: "mcp_app_turn-item_call-1",
-              text: "Pressed: blue",
-              updatedAt: "2026-11-23T14:02:17.000Z",
-            },
-          ],
-    );
-  }),
+      yield* Effect.gen(function* () {
+        const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+        yield* control.steer({
+          threadId,
+          providerSessionId: sessionId,
+          providerThreadId: providerThread.id,
+          providerTurnId,
+          messageId: MessageId.make("message:steer-app-context"),
+        });
+      }).pipe(Effect.provide(layerControl));
+
+      assert.equal(steered.length, 1);
+      assert.equal(
+        steered[0]!.message.text,
+        bare
+          ? `${consultation ? `${consultationFraming(ThreadId.make("thread:steer-sender"))}\n\n` : ""}What did the app report?`
+          : '[T3 Code: the agent in T3 thread "thread:steer-sender" sent this message, not the user.]\n\nWhat did the app report?',
+      );
+      assert.deepEqual(
+        "appContext" in steered[0]! ? steered[0].appContext : undefined,
+        bare
+          ? undefined
+          : [
+              {
+                key: "mcp_app_turn-item_call-1",
+                text: "Pressed: blue",
+                updatedAt: "2026-11-23T14:02:17.000Z",
+              },
+            ],
+      );
+    }),
 );

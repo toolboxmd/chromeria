@@ -1043,11 +1043,17 @@ describe("orchestrator MCP toolkit", () => {
           expect(promptWith("dark theme")).not.toContain(CONSULTATION_MESSAGE_INSTRUCTION);
           expect((yield* orchestrator.getThreadProjection(consultedId)).runs).toHaveLength(1);
 
-          // A retry returns the first consultation, and its key cannot carry another question.
+          // A retry returns the first result whole, though its run ended and it got another title.
+          yield* orchestrator.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("consult-mcp:rename"),
+            threadId: first.threadId,
+            title: "Token names",
+          });
           const retried = yield* invoke("t3_thread_consult", consult).pipe(
             Effect.flatMap((result) => decodeConsult(result.structuredContent)),
           );
-          expect([retried.threadId, retried.runId]).toEqual([first.threadId, first.runId]);
+          expect(retried).toEqual(first);
 
           const emptyId = ThreadId.make("consult-mcp:empty");
           const archivedId = ThreadId.make("consult-mcp:archived");

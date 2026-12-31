@@ -1024,6 +1024,69 @@ describe("AgentAwarenessRelay", () => {
     }),
   );
 
+  it.effect("publishes a completion once when a child's request interrupts its hold", () =>
+    Effect.gen(function* () {
+      const parent = shell({
+        status: "completed",
+        latestRunId: RunId.make("parent-run"),
+        latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:00:01.000Z"),
+      });
+      const shells = yield* Ref.make(new Map([[THREAD_ID, parent]]));
+      const { relay, publications } = yield* makeTestRelay({
+        readShell: (threadId) =>
+          Ref.get(shells).pipe(Effect.map((current) => current.get(threadId) ?? null)),
+      });
+      const show = Effect.fnUntraced(function* (next: OrchestrationV2ThreadShell) {
+        yield* Ref.update(shells, (current) => new Map(current).set(next.id, next));
+        yield* relay.publishThread(next.id);
+      });
+      const settle = TestClock.adjust("5 seconds").pipe(Effect.andThen(relay.drain));
+      const phases = () => publications.map((publication) => publication.state?.phase ?? null);
+
+      yield* show(parent);
+      assert.deepEqual(phases(), []);
+      yield* show(waitingChild());
+      yield* settle;
+      assert.deepEqual(phases(), ["waiting_for_approval"]);
+      yield* show(waitingChild({ pendingRuntimeRequest: null }));
+      yield* settle;
+      assert.deepEqual(phases(), ["waiting_for_approval", "completed"]);
+      yield* show(parent);
+      yield* settle;
+      assert.deepEqual(phases(), ["waiting_for_approval", "completed"]);
+    }),
+  );
+
+  it.effect("does not publish a result again after a linked child's request clears", () =>
+    Effect.gen(function* () {
+      const { relay, currentShell, publications } = yield* makeTestRelay();
+      const parent = shell({
+        status: "completed",
+        latestRunId: RunId.make("parent-run"),
+        latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:00:01.000Z"),
+      });
+      const waiting = Object.assign(shell(parent), {
+        remotePendingRequests: [
+          { requestId: "linked-request", updatedAt: DateTime.makeUnsafe(NOW) },
+        ],
+      });
+      const publish = Effect.fnUntraced(function* (next: OrchestrationV2ThreadShell) {
+        yield* Ref.set(currentShell, next);
+        yield* relay.publishThread(THREAD_ID);
+        yield* TestClock.adjust("5 seconds");
+        yield* relay.drain;
+      });
+      yield* publish(parent);
+      yield* publish(waiting);
+      yield* publish(parent);
+      yield* publish({ ...parent, latestRunId: RunId.make("parent-next-run") });
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase ?? null),
+        ["completed", "waiting_for_approval", null, "completed"],
+      );
+    }),
+  );
+
   it.effect("still publishes a completion when the thread settles during the hold", () =>
     Effect.gen(function* () {
       const { relay, currentShell, publications } = yield* makeTestRelay();

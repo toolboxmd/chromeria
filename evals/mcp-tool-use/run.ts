@@ -1713,7 +1713,7 @@ export const t3Default = (
     return {
       threadId: uuid(n),
       title,
-      ...(text ? { runId: `run-${n}`, status: "starting" } : { status: "idle" }),
+      ...(text ? { runId: `run-${n}`, status: "starting" } : { runId: undefined, status: "idle" }),
     };
   };
   switch (name) {
@@ -2118,11 +2118,10 @@ export const t3Default = (
       const { title, status, items } = DEFAULT_THREAD;
       return { thread: { threadId, title, status }, items, nextPosition: 3, hasMore: false };
     }
-    case "t3_thread_consult":
-      return {
-        ...newThread({ title: "Consultation" }, input.message),
-        consultedThreadId: input.threadId,
-      };
+    case "t3_thread_consult": {
+      const { threadId, title, runId } = newThread({ title: "Consultation" }, input.message);
+      return { threadId, title, runId, consultedThreadId: input.threadId };
+    }
     case "t3_thread_send": {
       if (sample.testCase.setup.world?.pendingQuestions?.[valueText(input.threadId)] === undefined)
         return { ok: true };

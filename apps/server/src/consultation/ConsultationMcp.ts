@@ -144,9 +144,13 @@ export const consultThread = Effect.fn("ConsultationMcp.consultThread")(function
     .pipe(Effect.mapError(dispatchFailure));
   // The key names the first request, so a replay for another thread or message is refused.
   let runId = undefined;
+  let title = undefined;
   for (const { event } of storedEvents) {
-    if (event.type === "thread.created" && event.payload.lineage.parentThreadId !== input.threadId)
-      return yield* keyReused(input.clientRequestId);
+    if (event.type === "thread.created") {
+      if (event.payload.lineage.parentThreadId !== input.threadId)
+        return yield* keyReused(input.clientRequestId);
+      title = event.payload.title;
+    }
     if (
       event.type === "message.updated" &&
       event.payload.id === messageId &&
@@ -156,21 +160,20 @@ export const consultThread = Effect.fn("ConsultationMcp.consultThread")(function
     if (event.type === "run.created" && event.payload.threadId === sideChatId)
       runId ??= event.payload.id;
   }
-  const sideChat = yield* threads
-    .getThreadRecords(sideChatId, ["runs"])
-    .pipe(Effect.mapError(unavailable));
   // With the command's events pruned, the message still names its run by order.
-  const run =
-    runId === undefined
-      ? sideChat.runs.toSorted((a, b) => a.ordinal - b.ordinal)[0]
-      : sideChat.runs.find((candidate) => candidate.id === runId);
-  if (run === undefined) return yield* unavailable();
+  if (runId === undefined || title === undefined) {
+    const sideChat = yield* threads
+      .getThreadRecords(sideChatId, ["runs"])
+      .pipe(Effect.mapError(unavailable));
+    runId ??= sideChat.runs.toSorted((a, b) => a.ordinal - b.ordinal)[0]?.id;
+    title ??= sideChat.thread.title;
+  }
+  if (runId === undefined) return yield* unavailable();
   return {
     threadId: sideChatId,
-    link: McpInvocationContext.threadLinkFor(scope, sideChatId, sideChat.thread.title),
-    runId: run.id,
-    status: run.status,
+    link: McpInvocationContext.threadLinkFor(scope, sideChatId, title),
+    runId,
     consultedThreadId: input.threadId,
-    next: orchestratorMcpConsultNext({ threadId: sideChatId, runId: run.id }),
+    next: orchestratorMcpConsultNext({ threadId: sideChatId, runId }),
   } satisfies OrchestratorMcpThreadConsultResult;
 });

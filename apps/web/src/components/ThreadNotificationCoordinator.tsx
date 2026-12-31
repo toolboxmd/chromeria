@@ -81,8 +81,11 @@ interface NotificationState extends ThreadNotificationObservation {
   readonly subagentRequest: PendingSubagentRequest | null;
   readonly thread: EnvironmentThreadShell;
   readonly status: ThreadListStatus;
-  /** Fork: the run whose result a child's request covers; clearing the request must not announce it. */
-  readonly coveredRunId: OrchestrationV2ThreadShell["latestRunId"];
+  /**
+   * Fork: what the thread showed before a child's request covered it, or null without one. The end
+   * of the request compares with it, so a result announced before it stays quiet and any other alerts.
+   */
+  readonly beneath: ThreadNotificationObservation | null;
 }
 
 type ToastId = ReturnType<typeof toastManager.add>;
@@ -583,7 +586,6 @@ export function startThreadNotifications(
     );
     const delegatedUnderParent = registry.get(environmentThreadShells.delegatedUnderParentAtom);
     const changed: Array<[ThreadNotificationObservation | undefined, NotificationState]> = [];
-    const uncoveredResults = new Set<ThreadId>();
     let restingCount = 0;
     for (const rawThread of threads) {
       // Fork: a consultation never alerts itself; its requests alert through the consulted thread.
@@ -620,63 +622,64 @@ export function startThreadNotifications(
         next.set(rawThread.id, prior);
         continue;
       }
-      const thread = presentThreadShell(environmentId, rawThread, subagentRequest);
-      // A waiting guest must not hide a side chat's result, or answering them announces it again.
-      let status = resolveThreadListStatus(
-        sideChat ? { ...thread, pendingGuestMessageCount: 0 } : thread,
-      );
-      if (status === "ready" && thread.latestRun?.status === "failed") status = "failed";
-      // A side chat's requests notify through its parent.
-      const needsAttention =
-        status === "failed" ||
-        status === "limited" ||
-        (!sideChat &&
-          (status === "input" ||
-            status === "action" ||
-            status === "request" ||
-            status === "approval"));
-      const requestId = needsAttention ? resolveBackgroundThreadRequest(thread).requestId : null;
-      // Queued messages become the latest run while a request stays pending, so a request
-      // with an id is keyed by that id alone and announces once.
-      const attention = !needsAttention
-        ? null
-        : requestId !== null
-          ? `${status}:${requestId}`
-          : `${thread.latestRun?.runId ?? ""}:${status}`;
-      const completed = status === "ready" && thread.latestRun?.status === "completed";
-      const settled =
-        completed && (hasUnseenPermissionDenial(thread) || !monitorHoldsWakeCompletion(rawThread));
-      const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
-      const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
-      const coveredRunId =
-        subagentRequest === null
+      const describe = (
+        subagentRequest: PendingSubagentRequest | null,
+        beneath: ThreadNotificationObservation | null,
+      ): NotificationState => {
+        const thread = presentThreadShell(environmentId, rawThread, subagentRequest);
+        // A waiting guest must not hide a side chat's result, or answering them announces it again.
+        let status = resolveThreadListStatus(
+          sideChat ? { ...thread, pendingGuestMessageCount: 0 } : thread,
+        );
+        if (status === "ready" && thread.latestRun?.status === "failed") status = "failed";
+        // A side chat's requests notify through its parent.
+        const needsAttention =
+          status === "failed" ||
+          status === "limited" ||
+          (!sideChat &&
+            (status === "input" ||
+              status === "action" ||
+              status === "request" ||
+              status === "approval"));
+        const requestId = needsAttention ? resolveBackgroundThreadRequest(thread).requestId : null;
+        // Queued messages become the latest run while a request stays pending, so a request
+        // with an id is keyed by that id alone and announces once.
+        const attention = !needsAttention
           ? null
-          : prior !== undefined && prior.subagentRequest !== null
-            ? prior.coveredRunId
-            : isAtRest(prior?.raw ?? rawThread)
-              ? (prior?.raw ?? rawThread).latestRunId
-              : null;
-      const state = {
-        raw: rawThread,
-        subagentRequest,
-        thread,
-        status,
-        attention,
-        requestId,
-        settled,
-        completedAt: settled ? completedAt : null,
-        backgroundWake: rawThread.latestRunBackgroundWake === true,
-        coveredRunId,
+          : requestId !== null
+            ? `${status}:${requestId}`
+            : `${thread.latestRun?.runId ?? ""}:${status}`;
+        const completed = status === "ready" && thread.latestRun?.status === "completed";
+        const settled =
+          completed &&
+          (hasUnseenPermissionDenial(thread) || !monitorHoldsWakeCompletion(rawThread));
+        const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
+        const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
+        return {
+          raw: rawThread,
+          subagentRequest,
+          thread,
+          status,
+          attention,
+          requestId,
+          settled,
+          completedAt: settled ? completedAt : null,
+          backgroundWake: rawThread.latestRunBackgroundWake === true,
+          beneath,
+        };
       };
-      next.set(thread.id, state);
-      const uncovered =
-        subagentRequest === null &&
-        prior?.coveredRunId != null &&
-        prior.coveredRunId === rawThread.latestRunId;
-      // Its own state as the prior one: the result showed before the request did.
-      changed.push([newResult ? NOTHING_ANNOUNCED : uncovered ? state : prior, state]);
-      if (uncovered) uncoveredResults.add(rawThread.id);
-      closeVisitedPending(environmentId, thread);
+      const shown = newResult ? NOTHING_ANNOUNCED : prior;
+      let beneath: ThreadNotificationObservation | undefined = prior?.beneath ?? shown;
+      if (subagentRequest !== null && beneath === undefined) {
+        // A result already there when the app opens stays silent, also under a request.
+        const opening = describe(null, null);
+        changed.push([undefined, opening]);
+        beneath = opening;
+      }
+      const state = describe(subagentRequest, subagentRequest === null ? null : (beneath ?? null));
+      next.set(rawThread.id, state);
+      changed.push([subagentRequest === null ? beneath : shown, state]);
+      closeVisitedPending(environmentId, state.thread);
     }
     if (entry.restingSideChats.size > restingCount) {
       const listed = new Set(threads.map((thread) => thread.id));
@@ -695,7 +698,6 @@ export function startThreadNotifications(
         quiet:
           state.raw.latestRunStopRequested === true ||
           state.raw.latestRunQuiet === true ||
-          uncoveredResults.has(state.raw.id) ||
           !inSidebarScope(environmentId, state.thread),
         snoozed: isSnoozedForNotification(state.thread, state.completedAt, now),
       });

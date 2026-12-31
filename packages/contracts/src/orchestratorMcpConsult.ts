@@ -1,7 +1,6 @@
 import * as Schema from "effect/Schema";
 
 import { RunId, ThreadId } from "./baseSchemas.ts";
-import { OrchestrationV2RunStatus } from "./orchestrationV2.ts";
 import {
   OrchestratorMcpClientRequestId,
   OrchestratorMcpThreadSendInput,
@@ -21,7 +20,6 @@ export const OrchestratorMcpThreadConsultResult = Schema.Struct({
   threadId: ThreadId,
   link: Schema.String,
   runId: RunId,
-  status: OrchestrationV2RunStatus,
   consultedThreadId: ThreadId,
   next: Schema.String,
 });
@@ -31,4 +29,4 @@ export const orchestratorMcpConsultNext = (run: {
   readonly threadId: ThreadId;
   readonly runId: RunId;
 }) =>
-  `Get the answer in this turn; nothing wakes you once it ends. Call \`t3_thread_wait\` with ${JSON.stringify(run)}, again while \`timedOut\` is true, however often that is. Then call \`t3_thread_read\` on this threadId and take only assistant messages whose \`runId\` is the one you waited for: the user may also write there. A run that ends failed, interrupted or cancelled gave no answer; say so instead of guessing one. To ask more, call \`t3_thread_send\` with this threadId and \`mode:"queue"\`, then wait for and read the \`runId\` it returns the same way.`;
+  `Get the answer in this turn; nothing wakes you once it ends. Call \`t3_thread_wait\` with ${JSON.stringify(run)}, again while \`timedOut\` is true, however often that is. Then call \`t3_thread_read\` on this threadId and take only assistant messages with the \`runId\` the wait returned: the user may also write there. A run that ends failed, interrupted or cancelled gave no answer; say so instead of guessing one. To ask more, call \`t3_thread_send\` with this threadId and \`mode:"queue"\`, then wait for and read the \`runId\` it returns the same way.`;

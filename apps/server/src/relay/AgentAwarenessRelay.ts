@@ -1298,6 +1298,9 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
       if (remoteLayerActive) {
         heartbeatDueByWorkingThread.delete(threadId);
         updateMainShadow();
+        if (publishedResult !== undefined) {
+          publishedResultByThread.set(threadId, { ...publishedResult, waited: true });
+        }
       } else {
         if (state !== null && mainChildWait !== null) {
           mainChildWait.child.alert = {

@@ -534,6 +534,48 @@ it("presents a single completion when a connected monitor finishes its run with 
   expect(state.sound).toHaveBeenCalledTimes(2);
 });
 
+it.each([
+  { result: "waiting out the grace", requestFirst: false, wake: true },
+  { result: "landing under the request", requestFirst: true, wake: false },
+])("alerts a first result $result once after a child's request", async ({ requestFirst, wake }) => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  app.setEnvironmentIds(["one"]);
+  const show = (completed: boolean) => {
+    const current = shell({
+      latestTurn: {
+        turnId: "wake",
+        state: completed ? "completed" : "running",
+        completedAt: completed ? "2026-09-13T07:00:09.000Z" : null,
+      },
+    });
+    state.shells.set("one", {
+      ...current,
+      snapshot: Option.map(current.snapshot, ({ threads }) => ({
+        threads: threads.map((value) => ({ ...value, latestRunBackgroundWake: wake })),
+      })),
+    });
+  };
+  const request = (pending: boolean) =>
+    registry.set(noRequestsAtom, new Map(pending ? [["thread", "approval"]] : []));
+  const titles = () => TestNotification.sent.map(({ title }) => title);
+  show(false);
+  app.start();
+  if (requestFirst) request(true);
+  show(true);
+  request(true);
+  await vi.waitFor(() => expect(titles()).toEqual(["Approval needed"]));
+  request(false);
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  await vi.waitFor(() => expect(titles()).toEqual(["Approval needed", "Thread completed"]));
+  // Announced now, so another request and its end add only their own alert.
+  request(true);
+  await vi.waitFor(() => expect(TestNotification.sent).toHaveLength(3));
+  request(false);
+  await vi.advanceTimersByTimeAsync(RELEASED_COMPLETION_GRACE_MS);
+  expect(titles()).toEqual(["Approval needed", "Thread completed", "Approval needed"]);
+});
+
 it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
   "notifies for offline completion and %s once across reconnects",
   async (flag) => {
