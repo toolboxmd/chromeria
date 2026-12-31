@@ -2,6 +2,7 @@ import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   type ServerProvider,
   ServerProvider as ServerProviderSchema,
+  withoutProviderCredits,
 } from "@t3tools/contracts/server";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Effect from "effect/Effect";
@@ -31,6 +32,7 @@ const BUILT_IN_DRIVER_ORDER: ReadonlyArray<string> = [
   "codex",
   "claudeAgent",
   "cursor",
+  "grok",
   "opencode",
   "githubCopilot",
   "antigravity",
@@ -136,7 +138,7 @@ export const readProviderStatusCache = Effect.fn("providerStatusCache.readProvid
             path: filePath,
             errorTag: causeErrorTag(cause),
           }).pipe(Effect.as(undefined)),
-        onSuccess: Effect.succeed,
+        onSuccess: (provider) => Effect.succeed(withoutProviderCredits(provider)),
       }),
     );
   },
@@ -146,7 +148,9 @@ export const writeProviderStatusCache = (input: {
   readonly filePath: string;
   readonly provider: ServerProvider;
 }) => {
-  const { updateState: _updateState, ...cacheableProvider } = input.provider;
+  const { updateState: _updateState, ...cacheableProvider } = withoutProviderCredits(
+    input.provider,
+  );
   return writeFileStringAtomically({
     filePath: input.filePath,
     contents: `${JSON.stringify(cacheableProvider, null, 2)}\n`,
