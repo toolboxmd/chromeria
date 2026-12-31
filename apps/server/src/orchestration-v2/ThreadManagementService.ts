@@ -16,6 +16,7 @@ import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts/chatAttachment";
+import type { AgreementMark } from "@t3tools/contracts/consultation";
 import type { OutboundMessageAttribution } from "@t3tools/contracts/composerContext";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
@@ -242,6 +243,8 @@ export type ThreadManagementTerminalRunStatus = Extract<
 >;
 
 export interface ThreadManagementSendInput {
+  /** Fork: the outcome of a consultation, never a child notice (toolboxmd/chromeria#1602). */
+  readonly agreement?: AgreementMark;
   readonly outboundMessage?: OutboundMessageAttribution;
   readonly purposeIntent?: import("@t3tools/contracts/executionPurpose").PurposeIntent | undefined;
   readonly purposeSource?:
@@ -1251,6 +1254,7 @@ const make = Effect.gen(function* () {
       const senderThreadId = input.senderThreadId;
       if (
         input.createdBy !== "agent" ||
+        input.agreement !== undefined ||
         senderThreadId === undefined ||
         senderThreadId === input.threadId
       )
@@ -1410,6 +1414,9 @@ const make = Effect.gen(function* () {
         : {
             context: { version: 1 as const, records: [], outboundMessage: input.outboundMessage },
           }),
+      ...(input.agreement === undefined
+        ? {}
+        : { context: { version: 1 as const, records: [], agreement: input.agreement } }),
       attachments: input.attachments,
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
       ...(input.freshContext ? { freshContext: true } : {}),

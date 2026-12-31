@@ -450,6 +450,126 @@ const layerSupport = McpToolkitSupport.layerMcpToolkitSupport.pipe(
 );
 const layerProviderRegistry = ProviderRegistryMock.layer([codexProviderSnapshot]);
 
+/** Fork: a provider and the real MCP tools for consultations (toolboxmd/chromeria#1601). */
+const consultationLayers = (
+  name: string,
+  input: Pick<
+    Parameters<typeof makeDeterministicAdapter>[0],
+    "capturedTurns" | "terminalGate" | "response"
+  >,
+) => {
+  const base = makeDeterministicAdapter({
+    instanceId: codexInstanceId,
+    driver: ProviderDriverKind.make("codex"),
+    capabilities: CodexProviderCapabilities,
+    ...input,
+    shouldComplete: () => true,
+  });
+  const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
+    ...base,
+    openSession: (input) =>
+      Effect.gen(function* () {
+        const scope = yield* Effect.scope;
+        const runtime = yield* base.openSession(input);
+        return {
+          ...runtime,
+          startTurn: (turn) => runtime.startTurn(turn).pipe(Effect.forkIn(scope), Effect.asVoid),
+          forkThread: (fork) =>
+            runtime.ensureThread({
+              threadId: fork.targetThreadId,
+              modelSelection: codexSelection,
+              runtimePolicy: input.runtimePolicy,
+            }),
+        };
+      }),
+  };
+  const registry = ProviderAdapterRegistry.layerFromAdapters([adapter]);
+  const replay = ProviderReplayHarness.layerWithRegistry({ name }, registry, {
+    databaseLayer: layerDatabase,
+  });
+  const threads = ThreadManagementService.layer.pipe(
+    Layer.provideMerge(layerStores),
+    Layer.provideMerge(Layer.merge(replay, layerSettings)),
+  );
+  return McpHttpServer.layerOrchestratorToolkit.pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provide(registry),
+    Layer.provide(layerProviderRegistry),
+    Layer.provideMerge(layerSupport.pipe(Layer.provideMerge(threads))),
+  );
+};
+
+const consultationTools = Effect.fn("consultationTools")(function* (name: string, cwd: string) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const server = yield* McpServer.McpServer;
+  const createThread = (
+    threadId: ThreadId,
+    title: string,
+    runtimeMode: "full-access" | "approval-required" = "full-access",
+  ) =>
+    orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(`${threadId}:create`),
+      threadId,
+      projectId,
+      title,
+      modelSelection: codexSelection,
+      runtimeMode,
+      interactionMode: "default",
+      branch: null,
+      worktreePath: cwd,
+      createdBy: "user",
+      creationSource: "web",
+    });
+  const say = (threadId: ThreadId, id: string, text: string) =>
+    orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make(id),
+      threadId,
+      messageId: MessageId.make(id),
+      text,
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+  const awaitRun = (threadId: ThreadId, status: "running" | "completed", runId?: RunId) =>
+    orchestrator.streamStoredEventsFrom({ threadId, afterSequence: 0 }).pipe(
+      Stream.filter(
+        ({ event }) =>
+          event.type === "run.updated" &&
+          event.payload.status === status &&
+          (runId === undefined || event.payload.id === runId),
+      ),
+      Stream.take(1),
+      Stream.runDrain,
+    );
+  const scopeOf = (threadId: ThreadId): McpInvocationContext.McpInvocationScope => ({
+    environmentId: EnvironmentId.make(`${name}:environment`),
+    requestNamespace: `${name}:${threadId}`,
+    thread: {
+      threadId,
+      providerSessionId: `${name}:${threadId}`,
+      providerInstanceId: codexInstanceId,
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  });
+  const invokeAs = (
+    scope: McpInvocationContext.McpInvocationScope,
+    tool: string,
+    args: Record<string, unknown>,
+  ) =>
+    server
+      .callTool({ name: tool, arguments: args })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+  return { orchestrator, createThread, say, awaitRun, scopeOf, invokeAs };
+});
+
 describe("orchestrator MCP toolkit", () => {
   // Fork: a child can notify its parent without steering the active user turn.
   it.live("child text and attachment updates queue as notices on a steerable user turn", () =>
@@ -855,12 +975,8 @@ describe("orchestrator MCP toolkit", () => {
         const callerGate = yield* Deferred.make<void>();
         const answerGate = yield* Deferred.make<void>();
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
-        const base = makeDeterministicAdapter({
-          instanceId: codexInstanceId,
-          driver: ProviderDriverKind.make("codex"),
-          capabilities: CodexProviderCapabilities,
+        const layers = consultationLayers("consult-mcp", {
           capturedTurns,
-          shouldComplete: () => true,
           terminalGate: (turn) =>
             turn.threadId === callerId
               ? callerGate
@@ -870,81 +986,11 @@ describe("orchestrator MCP toolkit", () => {
           response: (turn) =>
             `Reply to: ${/Which token names|dark theme|spacing scale/.exec(turn.message.text)?.[0] ?? "other"}`,
         });
-        const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
-          ...base,
-          openSession: (input) =>
-            Effect.gen(function* () {
-              const scope = yield* Effect.scope;
-              const runtime = yield* base.openSession(input);
-              return {
-                ...runtime,
-                startTurn: (turn) =>
-                  runtime.startTurn(turn).pipe(Effect.forkIn(scope), Effect.asVoid),
-                forkThread: (fork) =>
-                  runtime.ensureThread({
-                    threadId: fork.targetThreadId,
-                    modelSelection: codexSelection,
-                    runtimePolicy: input.runtimePolicy,
-                  }),
-              };
-            }),
-        };
-        const registry = ProviderAdapterRegistry.layerFromAdapters([adapter]);
-        const replay = ProviderReplayHarness.layerWithRegistry({ name: "consult-mcp" }, registry, {
-          databaseLayer: layerDatabase,
-        });
-        const threads = ThreadManagementService.layer.pipe(
-          Layer.provideMerge(layerStores),
-          Layer.provideMerge(Layer.merge(replay, layerSettings)),
-        );
-        const layers = McpHttpServer.layerOrchestratorToolkit.pipe(
-          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-          Layer.provide(registry),
-          Layer.provide(layerProviderRegistry),
-          Layer.provideMerge(layerSupport.pipe(Layer.provideMerge(threads))),
-        );
         yield* Effect.gen(function* () {
-          const orchestrator = yield* Orchestrator.OrchestratorV2;
-          const server = yield* McpServer.McpServer;
-          const createThread = (
-            threadId: ThreadId,
-            title: string,
-            runtimeMode: "full-access" | "approval-required" = "full-access",
-          ) =>
-            orchestrator.dispatch({
-              type: "thread.create",
-              commandId: CommandId.make(`${threadId}:create`),
-              threadId,
-              projectId,
-              title,
-              modelSelection: codexSelection,
-              runtimeMode,
-              interactionMode: "default",
-              branch: null,
-              worktreePath: cwd,
-              createdBy: "user",
-              creationSource: "web",
-            });
-          const say = (threadId: ThreadId, id: string, text: string) =>
-            orchestrator.dispatch({
-              type: "message.dispatch",
-              commandId: CommandId.make(id),
-              threadId,
-              messageId: MessageId.make(id),
-              text,
-              attachments: [],
-              dispatchMode: { type: "queue_after_active" },
-              createdBy: "user",
-              creationSource: "web",
-            });
-          const awaitRun = (threadId: ThreadId, status: "running" | "completed") =>
-            orchestrator.streamStoredEventsFrom({ threadId, afterSequence: 0 }).pipe(
-              Stream.filter(
-                ({ event }) => event.type === "run.updated" && event.payload.status === status,
-              ),
-              Stream.take(1),
-              Stream.runDrain,
-            );
+          const { orchestrator, createThread, say, awaitRun, scopeOf, invokeAs } =
+            yield* consultationTools("consult-mcp", cwd);
+          const invoke = (name: string, args: Record<string, unknown>, scope = scopeOf(callerId)) =>
+            invokeAs(scope, name, args);
           yield* createThread(consultedId, "Design system");
           yield* say(consultedId, "consult-mcp:consulted-work", "Design the tokens.");
           yield* awaitRun(consultedId, "completed");
@@ -952,25 +998,6 @@ describe("orchestrator MCP toolkit", () => {
           yield* say(callerId, "consult-mcp:caller-work", "Align with the design thread.");
           yield* awaitRun(callerId, "running");
 
-          const scopeOf = (threadId: ThreadId): McpInvocationContext.McpInvocationScope => ({
-            environmentId: EnvironmentId.make("consult-mcp:environment"),
-            requestNamespace: `consult-mcp:${threadId}`,
-            thread: {
-              threadId,
-              providerSessionId: `consult-mcp:${threadId}`,
-              providerInstanceId: codexInstanceId,
-            },
-            client: undefined,
-            capabilities: new Set(["orchestration"]),
-            issuedAt: 1,
-          });
-          const invoke = (name: string, args: Record<string, unknown>, scope = scopeOf(callerId)) =>
-            server
-              .callTool({ name, arguments: args })
-              .pipe(
-                Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-                Effect.provideService(McpSchema.McpServerClient, client),
-              );
           const consult = {
             threadId: consultedId,
             message: "Which token names are final?",
@@ -1149,6 +1176,356 @@ describe("orchestrator MCP toolkit", () => {
             expect(yield* refusal({ threadId: consultedId, ...args }, scope)).toContain(elsewhere);
           expect(yield* countThreads).toBe(before);
           yield* Deferred.succeed(callerGate, undefined);
+        }).pipe(Effect.provide(layers));
+      }),
+    ).pipe(
+      Effect.provide(
+        FetchHttpClient.layer.pipe(
+          Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+  );
+
+  // Fork: two agents settle something, and the consulted thread gets it (toolboxmd/chromeria#1602).
+  it.live("an agreement reaches the consulted thread once and marks the asking chat", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const name = "agree-mcp";
+        const cwd = yield* checkpointWorkspace(name);
+        const id = (suffix: string) => ThreadId.make(`${name}:${suffix}`);
+        const [callerId, otherId, childId] = [id("caller"), id("other"), id("child")];
+        const [idleId, busyId, archivedId] = [id("idle"), id("busy"), id("archived")];
+        const callers = [callerId, otherId, childId];
+        const gate = yield* Deferred.make<void>();
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const layers = consultationLayers(name, {
+          capturedTurns,
+          terminalGate: (turn) =>
+            callers.includes(turn.threadId) ||
+            // A side chat's prompt quotes the main thread's messages, so the text alone is no test.
+            ([busyId, archivedId].includes(turn.threadId) &&
+              /Long work|Use 8px/.test(turn.message.text))
+              ? gate
+              : undefined,
+          response: () => "Yes, agreed.",
+        });
+        yield* Effect.gen(function* () {
+          const { orchestrator, createThread, say, awaitRun, scopeOf, invokeAs } =
+            yield* consultationTools(name, cwd);
+          const sink = yield* EventSink.EventSinkV2;
+          for (const threadId of [idleId, busyId, archivedId]) {
+            yield* createThread(threadId, `Design ${threadId}`);
+            yield* say(threadId, `${threadId}:first`, "Design the tokens.");
+            yield* awaitRun(threadId, "completed");
+          }
+          yield* createThread(callerId, "Site rebuild");
+          yield* createThread(otherId, "Another thread");
+          // A child of the thread it consults, whose ordinary sends there are child notices.
+          const idle = (yield* orchestrator.getThreadProjection(idleId)).thread;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`${childId}:created`),
+                type: "thread.created" as const,
+                threadId: childId,
+                occurredAt: yield* DateTime.now,
+                payload: {
+                  ...idle,
+                  id: childId,
+                  title: "Child of idle",
+                  activeProviderThreadId: null,
+                  lineage: {
+                    ...idle.lineage,
+                    rootThreadId: idleId,
+                    parentThreadId: idleId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                },
+              },
+            ],
+          });
+          for (const threadId of callers) {
+            yield* say(threadId, `${threadId}:work`, "Agree with the design thread.");
+            yield* awaitRun(threadId, "running");
+          }
+
+          const consult = Effect.fn(function* (threadId: ThreadId, askingId = callerId) {
+            const opened = yield* invokeAs(scopeOf(askingId), "t3_thread_consult", {
+              threadId,
+              message: "Do we agree?",
+            });
+            expect(opened.isError, JSON.stringify(opened)).not.toBe(true);
+            const consultation = yield* decodeConsult(opened.structuredContent);
+            yield* awaitRun(consultation.threadId, "completed", consultation.runId);
+            return consultation.threadId;
+          });
+          const send = (args: Record<string, unknown>, scope = scopeOf(callerId)) =>
+            invokeAs(scope, "t3_thread_send", args);
+          const agree = Effect.fn(function* (
+            args: Record<string, unknown>,
+            scope?: McpInvocationContext.McpInvocationScope,
+          ) {
+            const sent = yield* send(args, scope);
+            expect(sent.isError, JSON.stringify(sent)).not.toBe(true);
+            const result = yield* decodeThreadSendResult(sent.structuredContent);
+            return { ...result, runId: RunId.make(result.runId!) };
+          });
+          const refusal = (
+            args: Record<string, unknown>,
+            scope?: McpInvocationContext.McpInvocationScope,
+          ) =>
+            send(args, scope).pipe(
+              Effect.map((result) => {
+                expect(result.isError, JSON.stringify(result)).toBe(true);
+                return JSON.stringify(result);
+              }),
+            );
+          const lineState = (sideChatId: ThreadId, askingId = callerId) =>
+            orchestrator
+              .getThreadProjection(askingId)
+              .pipe(
+                Effect.map(
+                  ({ turnItems }) =>
+                    turnItems.flatMap((item) =>
+                      item.type === "thread_created" && item.targetThreadId === sideChatId
+                        ? [item.consultation?.agreement?.state]
+                        : [],
+                    )[0],
+                ),
+              );
+          const messagesOf = (threadId: ThreadId, messageId: MessageId) =>
+            orchestrator.getThreadProjection(threadId).pipe(
+              Effect.map(({ messages, runs, turnItems }) => ({
+                message: messages.find((message) => message.id === messageId),
+                runs: runs.filter((run) => run.userMessageId === messageId),
+                item: turnItems.find(
+                  (item) => item.type === "user_message" && item.messageId === messageId,
+                ),
+              })),
+            );
+
+          // Refused before anything is sent: each of these leaves the consultation open.
+          const first = yield* consult(idleId);
+          const outcome = {
+            threadId: idleId,
+            message: "/health returned 503, so we retry twice.",
+            consultationThreadId: first,
+          };
+          const linked: McpInvocationContext.McpInvocationScope = {
+            ...scopeOf(callerId),
+            thread: undefined,
+            client: {
+              sessionId: `${name}:link`,
+              label: "Peer",
+              access: "full-access",
+              linked: true,
+            },
+          };
+          const elsewhere = "only from the thread that opened the consultation";
+          expect(yield* refusal(outcome, scopeOf(otherId))).toContain("opened no consultation");
+          expect(yield* refusal({ ...outcome, threadId: busyId })).toContain(
+            `Pass threadId ${idleId}`,
+          );
+          expect(yield* refusal({ ...outcome, environmentId: "environment:other" })).toContain(
+            elsewhere,
+          );
+          expect(yield* refusal(outcome, linked)).toContain(elsewhere);
+          expect(yield* refusal({ ...outcome, contextThreadId: callerId }, linked)).toContain(
+            elsewhere,
+          );
+          expect(yield* refusal({ ...outcome, message: "a".repeat(120_000) })).toContain(
+            "too long",
+          );
+          expect(yield* lineState(first)).toBeUndefined();
+          expect((yield* orchestrator.getThreadProjection(idleId)).runs).toHaveLength(1);
+          // A stored refusal of an earlier attempt sent nothing, so it must not use up the agreement.
+          yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`command:agreement:${first}:0`),
+              threadId: idleId,
+              messageId: MessageId.make(`${name}:refused`),
+              text: "a".repeat(2_000_000),
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              createdBy: "agent",
+              creationSource: "mcp",
+            })
+            .pipe(Effect.flip);
+
+          // Idle: starts at once, as text though it begins like a command.
+          const started = yield* agree(outcome);
+          expect(started).toMatchObject({ threadId: idleId, delivery: "started" });
+          expect(yield* lineState(first)).toBe("agreed");
+          yield* awaitRun(idleId, "completed", started.runId);
+          const prompt = (yield* Ref.get(capturedTurns)).find(
+            (turn) => turn.threadId === idleId && turn.text.includes("/health returned 503"),
+          );
+          expect(prompt?.text).toContain(`the agent in T3 thread "${callerId}" sent this message`);
+          expect(yield* messagesOf(idleId, started.messageId)).toMatchObject({
+            message: {
+              senderThreadId: callerId,
+              context: { agreement: { consultationThreadId: first, askingTitle: "Site rebuild" } },
+            },
+            item: { context: { agreement: { consultationThreadId: first } } },
+          });
+
+          // A retry returns the first result, with any key, after the run ended, both threads were
+          // renamed and the side chat was deleted. The asking chat keeps its line.
+          for (const threadId of [idleId, callerId])
+            yield* orchestrator.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make(`${threadId}:rename`),
+              threadId,
+              title: "Renamed",
+            });
+          yield* orchestrator.dispatch({
+            type: "thread.delete",
+            commandId: CommandId.make(`${first}:delete`),
+            threadId: first,
+          });
+          expect(yield* agree(outcome)).toEqual(started);
+          expect(yield* agree({ ...outcome, clientRequestId: "lost" })).toEqual(started);
+          expect(yield* refusal({ ...outcome, message: "We retry once." })).toContain(
+            "already sent a different agreement",
+          );
+          expect(yield* lineState(first)).toBe("agreed");
+          expect((yield* orchestrator.getThreadProjection(idleId)).runs).toHaveLength(2);
+
+          // Busy: waits behind the running turn, whatever mode is asked for, and cannot be edited.
+          yield* say(busyId, `${busyId}:long`, "Long work.");
+          const long = (yield* messagesOf(busyId, MessageId.make(`${busyId}:long`))).runs[0]!;
+          // A steer joins only a turn the provider has started.
+          yield* orchestrator.streamStoredEventsFrom({ threadId: busyId, afterSequence: 0 }).pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "provider-turn.updated" &&
+                event.runId === long.id &&
+                event.payload.status === "running",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+          const promoted = yield* consult(busyId);
+          const queued = yield* agree({
+            threadId: busyId,
+            message: "Use 8px.",
+            consultationThreadId: promoted,
+            mode: "restart",
+          });
+          expect(queued).toMatchObject({ status: "queued", delivery: "queued" });
+          const edit = yield* orchestrator
+            .dispatch({
+              type: "queued-run.edit",
+              commandId: CommandId.make(`${name}:edit`),
+              threadId: busyId,
+              runId: queued.runId,
+              text: "Use 9px.",
+            })
+            .pipe(Effect.flip);
+          expect(String("cause" in edit ? edit.cause : edit)).toContain("cannot be edited");
+          expect(
+            (yield* orchestrator.getThreadProjection(busyId)).runs.find((run) => run.id === long.id)
+              ?.status,
+          ).toBe("running");
+          // Send now moves the message into the running turn, still as the agreement.
+          yield* orchestrator.dispatch({
+            type: "queued-message.promote-to-steer",
+            commandId: CommandId.make(`${name}:send-now`),
+            threadId: busyId,
+            queuedRunId: queued.runId,
+            targetRunId: long.id,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          expect(yield* messagesOf(busyId, queued.messageId)).toMatchObject({
+            message: {
+              runId: long.id,
+              context: { agreement: { consultationThreadId: promoted } },
+            },
+            item: { context: { agreement: { consultationThreadId: promoted } } },
+          });
+          expect(yield* lineState(promoted)).toBe("agreed");
+          expect(
+            yield* agree({
+              threadId: busyId,
+              message: "Use 8px.",
+              consultationThreadId: promoted,
+            }),
+          ).toEqual(queued);
+
+          // Held: joins the paused queue. Cancelling it marks the line, and a retry stays cancelled.
+          yield* say(busyId, `${busyId}:later`, "Later.");
+          const dropped = yield* consult(busyId);
+          yield* orchestrator.dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make(`${name}:stop`),
+            threadId: busyId,
+            runId: long.id,
+            holdQueue: true,
+          });
+          const plan = {
+            threadId: busyId,
+            message: "Use 12px.",
+            consultationThreadId: dropped,
+          };
+          const held = yield* agree(plan);
+          expect(held.delivery).toBe("queued");
+          expect((yield* messagesOf(busyId, held.messageId)).runs).toMatchObject([
+            { id: held.runId, status: "queued", queueHeld: true },
+          ]);
+          yield* orchestrator.dispatch({
+            type: "queued-run.cancel",
+            commandId: CommandId.make(`${name}:cancel`),
+            threadId: busyId,
+            runId: held.runId,
+          });
+          expect(yield* lineState(dropped)).toBe("cancelled");
+          expect(yield* agree(plan)).toEqual(held);
+          expect(yield* lineState(dropped)).toBe("cancelled");
+          expect((yield* messagesOf(busyId, held.messageId)).runs).toMatchObject([
+            { id: held.runId, status: "cancelled" },
+          ]);
+
+          // Archiving the consulted thread cancels its queue, the agreement included.
+          yield* say(archivedId, `${archivedId}:long`, "Long work.");
+          const unread = yield* consult(archivedId);
+          yield* agree({
+            threadId: archivedId,
+            message: "Use 16px.",
+            consultationThreadId: unread,
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make(`${name}:archive`),
+            threadId: archivedId,
+          });
+          expect(yield* lineState(unread)).toBe("cancelled");
+
+          // From a child of the consulted thread it is a message like any other, not a notice.
+          const fromChild = yield* consult(idleId, childId);
+          const own = yield* agree(
+            { threadId: idleId, message: "Use 20px.", consultationThreadId: fromChild },
+            scopeOf(childId),
+          );
+          expect(own.delivery).toBe("started");
+          const { message } = yield* messagesOf(idleId, own.messageId);
+          expect(message).toMatchObject({ createdBy: "agent", senderThreadId: childId });
+          expect(message?.notification).toBeUndefined();
+          expect(yield* lineState(fromChild, childId)).toBe("agreed");
+
+          // The opener's own turn must still run.
+          const late = yield* consult(idleId, otherId);
+          yield* Deferred.succeed(gate, undefined);
+          yield* awaitRun(otherId, "completed");
+          expect(
+            yield* refusal(
+              { threadId: idleId, message: "Use 24px.", consultationThreadId: late },
+              scopeOf(otherId),
+            ),
+          ).toContain("no longer owns an active thread run");
+          expect(yield* lineState(late, otherId)).toBeUndefined();
         }).pipe(Effect.provide(layers));
       }),
     ).pipe(

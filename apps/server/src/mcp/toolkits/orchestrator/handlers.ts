@@ -241,9 +241,15 @@ const handlers = {
     // A thread in a linked environment is checked there, where it lives.
     // This environment's own id names a thread here, which is checked here.
     (input, scope) =>
-      PeerForwarding.remoteTarget(scope, input.environmentId) === undefined ? [input.threadId] : [],
+      input.consultationThreadId === undefined &&
+      PeerForwarding.remoteTarget(scope, input.environmentId) === undefined
+        ? [input.threadId]
+        : [],
     (input) =>
       Effect.gen(function* () {
+        // Fork: checks its target itself, so a retry returns its first result.
+        if (input.consultationThreadId !== undefined)
+          return yield* ConsultationMcp.sendAgreement(input, input.consultationThreadId);
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const target = PeerForwarding.remoteTarget(scope, input.environmentId);
         const result = yield* routed(
@@ -262,6 +268,10 @@ const handlers = {
         }
         return result;
       }),
+    (input) =>
+      input.consultationThreadId === undefined
+        ? Effect.void
+        : McpToolAccess.refuseElsewhere(ConsultationMcp.AGREEMENT_ELSEWHERE)(input),
   ),
   t3_thread_consult: McpToolAccess.writesThreadsHereAsCaller(
     ConsultationMcp.CONSULT_ELSEWHERE,

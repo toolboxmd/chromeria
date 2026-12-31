@@ -6670,7 +6670,10 @@ const make = Effect.gen(function* () {
               next:
                 parent !== undefined &&
                 target.thread.lineage.consultation?.openerThreadId === parent.thread.id
-                  ? orchestratorMcpConsultNext({ threadId: input.threadId, runId: result.run.id })
+                  ? orchestratorMcpConsultNext(
+                      { threadId: input.threadId, runId: result.run.id },
+                      target.thread.lineage.parentThreadId,
+                    )
                   : orchestratorMcpQueueSendNext(result.delivery, {
                       ...(scope.client?.linked === true
                         ? { environmentId: scope.environmentId }

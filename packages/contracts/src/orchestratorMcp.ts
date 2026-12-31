@@ -895,6 +895,13 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
     }),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  /** Fork: sends a consultation's agreement (toolboxmd/chromeria#1602). */
+  consultationThreadId: Schema.optional(
+    ThreadId.annotate({
+      description:
+        "Your consultation's side chat: `message` is the outcome agreed there, sent once, queued.",
+    }),
+  ),
 });
 export type OrchestratorMcpThreadSendInput = typeof OrchestratorMcpThreadSendInput.Type;
 

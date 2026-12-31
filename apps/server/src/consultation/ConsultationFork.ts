@@ -7,6 +7,7 @@ import type {
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderTurnId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type { ConsultationMark } from "@t3tools/contracts/consultation";
 import type * as DateTime from "effect/DateTime";
 
 /** Fork: one `thread.fork` commits a whole consultation (toolboxmd/chromeria#1601). */
@@ -38,6 +39,11 @@ export function withConsultationContext<
     readonly senderThreadId?: ThreadId | undefined;
   },
 >(message: C, thread: Pick<OrchestrationV2AppThread, "lineage">): C {
+  // Only an agent's message has a sender, so a client cannot claim an agreement.
+  if (message.context?.agreement !== undefined && message.senderThreadId === undefined) {
+    const { agreement: _claimed, ...context } = message.context;
+    return withConsultationContext({ ...message, context }, thread);
+  }
   const opener = thread.lineage.consultation?.openerThreadId;
   if (opener !== undefined && message.senderThreadId === opener) {
     return {
@@ -85,6 +91,22 @@ export function consultationTurnItem(input: {
     consultation: { threadId: input.consulted.id },
   };
 }
+
+type ConsultationItem = Extract<OrchestrationV2TurnItem, { readonly type: "thread_created" }> & {
+  readonly consultation: ConsultationMark;
+};
+
+/** The opener's line for one consultation. It outlives the side chat. */
+export const findConsultationItem = (
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+  consultationThreadId: ThreadId,
+): ConsultationItem | undefined =>
+  items.find(
+    (item): item is ConsultationItem =>
+      item.type === "thread_created" &&
+      item.consultation !== undefined &&
+      item.targetThreadId === consultationThreadId,
+  );
 
 /** The side chat and the run its first message started, from the events not yet committed. */
 export function pendingConsultation(
