@@ -28,27 +28,35 @@ export const whiteMayContinue = (state: SpectrumState, round: SpectrumRound): bo
   round.phase === "synthesis" && relaysOf(round) < state.limit;
 
 const CONTINUE = "CONTINUE:";
-const asksToContinue = (text: string) => text.trimStart().startsWith(CONTINUE);
 
-/** White's questions when its reply asks for another relay round; null makes it the synthesis. */
-export const continueQuestions = (text: string): string | null =>
-  asksToContinue(text) ? text.trimStart().slice(CONTINUE.length).trim() || null : null;
+/**
+ * White's questions when one of its messages begins with CONTINUE:, from there to the end of the
+ * reply; "" when it asked for another relay round without asking anything, null when it did not ask.
+ * Narration before that message is not part of the request.
+ */
+export function continueQuestions(messages: ReadonlyArray<string>): string | null {
+  const index = messages.findIndex((text) => text.trimStart().startsWith(CONTINUE));
+  if (index === -1) return null;
+  const [first, ...rest] = messages.slice(index);
+  return [first!.trimStart().slice(CONTINUE.length), ...rest].join("\n\n").trim();
+}
 
-/** What an accepted council reply does. At the limit a request for more is never the synthesis. */
+/**
+ * What an accepted council reply does. A request for more that asks nothing, or comes at the limit,
+ * is never the synthesis: White is re-asked once, then refused.
+ */
 export function readCouncilReply(
   state: SpectrumState,
   round: SpectrumRound,
-  text: string,
+  messages: ReadonlyArray<string>,
 ):
   | { readonly type: "answer" }
   | { readonly type: "continue"; readonly questions: string }
   | { readonly type: "reask" | "refused" } {
   if (round.phase !== "synthesis") return { type: "answer" };
-  if (whiteMayContinue(state, round)) {
-    const questions = continueQuestions(text);
-    return questions === null ? { type: "answer" } : { type: "continue", questions };
-  }
-  if (!asksToContinue(text)) return { type: "answer" };
+  const questions = continueQuestions(messages);
+  if (questions === null) return { type: "answer" };
+  if (questions !== "" && whiteMayContinue(state, round)) return { type: "continue", questions };
   return { type: round.reask === true ? "refused" : "reask" };
 }
 
@@ -67,12 +75,14 @@ function councilRound(
       whiteSeen: state.transcript.length,
     };
   if (previous.continued !== true) return null;
-  if (relaysOf(previous) >= state.limit)
+  if (previous.unasked === true || relaysOf(previous) >= state.limit)
     return {
       phase: "synthesis",
       relays: relaysOf(previous),
       whiteSeen: state.transcript.length,
       reask: true,
+      // Questions White asks on the re-ask open a relay that still reads these answers.
+      ...(previous.answers === undefined ? {} : { answers: previous.answers }),
     };
   return {
     phase: "relay",

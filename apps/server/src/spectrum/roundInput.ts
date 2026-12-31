@@ -53,6 +53,8 @@ const exceedsLimit = (text: string, files: ReadonlyArray<Spill>) =>
 function councilInstruction(state: SpectrumState, round: SpectrumRound): string {
   const synthesize =
     "Synthesize the council's final answer. Preserve any unresolved minority dissent, attributed by Color label.";
+  if (round.reask === true && whiteMayContinue(state, round))
+    return `Your reply began with CONTINUE: but asked nothing. Either begin your reply with CONTINUE: and then ask the Colors the specific open questions, or write the final answer now, without CONTINUE:. ${synthesize}`;
   if (round.reask === true)
     return `The reply round limit is reached, so your request for another round was refused. Write the final answer now, without CONTINUE:. ${synthesize}`;
   if (!whiteMayContinue(state, round))

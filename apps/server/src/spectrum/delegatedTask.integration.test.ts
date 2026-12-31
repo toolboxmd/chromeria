@@ -920,6 +920,46 @@ it.effect(
       assert.include(status.summary!, "usage-limit recovery");
       assert.include(status.summary!, resetAt);
 
+      // A moved reset time is a new notice, saved and delivered once.
+      const laterReset = IsoDateTime.make("2026-12-31T23:00:00.000Z");
+      const limitError = (yield* projections.getThreadRecords(blueSlot.threadId, ["turnItems"], {
+        turnItemTypes: ["error"],
+      })).turnItems[0]!;
+      assert(limitError.type === "error");
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${blueRun.id}:limit-moved-error`),
+            type: "turn-item.updated",
+            threadId: blueRun.threadId,
+            runId: blueRun.id,
+            occurredAt: NOW,
+            payload: {
+              ...limitError,
+              failure: { ...limitError.failure, resetAt: laterReset },
+            },
+          },
+          {
+            id: EventId.make(`${blueRun.id}:limit-moved`),
+            type: "thread.metadata-updated",
+            threadId: blueRun.threadId,
+            occurredAt: NOW,
+            payload: {
+              ...blueThread,
+              limitRecovery: {
+                runId: blueRun.id,
+                resetAt: laterReset,
+                autoResume: true,
+                snooze: false,
+              },
+            },
+          },
+        ],
+      });
+      const moved = yield* controller.resume(state.threadId);
+      assert.strictEqual((moved.recoveryNotices ?? []).length, 2);
+      assert.deepStrictEqual(moved.outbox, []);
+
       // Once Prism admits a continuation run after reset, recoveryWaits clears and council finishes.
       const successor: OrchestrationV2Run = {
         ...blueRun,
@@ -956,7 +996,7 @@ it.effect(
       const userMessages = finalCallerMessages.messages.filter(
         (message) => message.role === "user",
       );
-      assert.strictEqual(userMessages.length, 2);
+      assert.strictEqual(userMessages.length, 3);
       assert.isTrue(userMessages.some((message) => message.id === settled.report!.messageId));
       assert.isTrue(
         finalCallerMessages.runs.some((run) => run.userMessageId === settled.report!.messageId),

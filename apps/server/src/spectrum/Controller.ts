@@ -26,6 +26,7 @@ import {
   fallBackStartedSlot,
   nextRound,
   readCouncilReply,
+  whiteMayContinue,
 } from "./barrier.ts";
 import { ownedActiveRuns, spectrumCancellationPlan } from "./cancellationPlan.ts";
 import * as Reports from "./ReportService.ts";
@@ -377,11 +378,12 @@ const make = Effect.gen(function* () {
         );
         if (end.kind === "waiting") {
           if (end.pendingRecovery?.reason === "reset") {
+            // The key and the command id must change together, or the commit is deduped unsaved.
             const noticeKey = `${slot.commandId}:${end.pendingRecovery.runId}:${end.pendingRecovery.resetAt ?? ""}`;
             if (!(state.recoveryNotices ?? []).includes(noticeKey)) {
               const label = memberOf(state, slot.threadId)?.label ?? slot.threadId;
               const noticeCommandId = CommandId.make(
-                `spectrum:${id}:${state.generation}:recovery-notice:${slot.commandId}:${end.pendingRecovery.runId}`,
+                `spectrum:${id}:${state.generation}:recovery-notice:${noticeKey}`,
               );
               const text = formatRecoveryCallerNotice({
                 threadId: slot.threadId,
@@ -544,12 +546,20 @@ const make = Effect.gen(function* () {
         const label = memberOf(state, slot.threadId)!.label;
         const text = reply.messages.map((message) => message.text).join("\n\n");
         const free = state.mode === "free" ? acceptFreeReply(state, state.round.phase, text) : null;
-        const council = readCouncilReply(state, state.round, text);
+        const council = readCouncilReply(
+          state,
+          state.round,
+          reply.messages.map((message) => message.text),
+        );
         if (council.type === "refused")
           return yield* fail(
             state,
             `spectrum:${id}:${state.generation}:failed:${slot.commandId}`,
-            { type: "failed", cause: noSynthesisCause(label), round: state.round },
+            {
+              type: "failed",
+              cause: noSynthesisCause(label, whiteMayContinue(state, state.round)),
+              round: state.round,
+            },
             [completion],
           );
         // The transcript keeps White's questions, never the control word or a refused request.
@@ -576,7 +586,14 @@ const make = Effect.gen(function* () {
           {
             ...state,
             revision,
-            round: council.type === "answer" ? reply.round : { ...reply.round, continued: true },
+            round:
+              council.type === "answer"
+                ? reply.round
+                : {
+                    ...reply.round,
+                    continued: true,
+                    ...(council.type === "reask" ? { unasked: true } : {}),
+                  },
             outbox: said === null ? [] : [command],
             ...(free === null ? {} : { free: free.free }),
             ...(free === null || free.malformed
