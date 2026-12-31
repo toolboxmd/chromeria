@@ -695,6 +695,8 @@ export interface ProviderAdapterTurnInput {
   readonly agentFeedback?: AgentFeedbackMode;
   readonly purpose?: ExecutionPurpose;
   readonly appThread: OrchestrationV2AppThread;
+  /** Active side-chat parent thread ID, omitted once cleared or on a fresh-context run. */
+  readonly sideChatParentThreadId?: ThreadId;
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly runOrdinal: number;

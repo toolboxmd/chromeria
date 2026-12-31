@@ -34,6 +34,7 @@ import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import { Provider, Story, Thread } from "../../testkit/story/Story.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const forkCases = (
@@ -1828,4 +1829,98 @@ it.effect("the first fork of an ungrouped thread puts both in a new group", () =
       ),
     ),
   ),
+);
+
+it.effect(
+  "[#1598] re-asserts framing-only side-chat instructions after compaction and omits them on ordinary threads and after /clear",
+  () => {
+    const story = Story.make({ name: "side-chat-compaction" });
+    const parent = Thread.ref("side-compact-parent");
+    const side = Thread.ref("side-compact-child");
+    const ordinary = Thread.ref("ordinary-compact");
+    return story(
+      // Parent completes an initial turn, then spawns a side chat.
+      Story.runningTurn(parent, "work on main task"),
+      Story.emit(Provider.assistantMessage(parent, "MAIN_INITIAL_WORK")),
+      Story.emit(Provider.turnCompleted(parent)),
+
+      Story.when(Thread.fork(parent, side, { sideChat: true })),
+
+      // Parent does extra work after the fork; this digest appears in the initial side-chat handoff
+      // but must not be resent after compaction.
+      Story.when(Thread.send(parent, "continue main task")),
+      Story.turnStarts(parent, "continue main task"),
+      Story.emit(
+        Provider.commandItem(parent, {
+          id: "parent-post-fork-cmd",
+          command: "echo POST_FORK_DIGEST_MARKER",
+          status: "completed",
+        }),
+      ),
+      Story.emit(Provider.turnCompleted(parent)),
+
+      // Side-chat turn 1 gets full initial side-chat context (including post-fork digest)
+      // and undergoes an in-turn compaction.
+      Story.when(Thread.send(side, "first side question")),
+      Story.call(Provider.forkThread, { threadId: side }),
+      Story.succeed(Provider.forkThread),
+      Story.turnStarts(
+        side,
+        /side chat[\s\S]*POST_FORK_DIGEST_MARKER[\s\S]*thread:side-compact-parent[\s\S]*first side question/,
+      ),
+      Story.emit(
+        Provider.turnItem(side, {
+          id: "side-in-turn-compaction",
+          type: "compaction",
+          driver: ProviderDriverKind.make("codex"),
+          status: "completed",
+        }),
+      ),
+      Story.emit(Provider.turnCompleted(side)),
+
+      // Turn 2 after compaction re-asserts framing-only side-chat context without stale digest.
+      Story.when(Thread.send(side, "after auto compaction")),
+      Story.turnStarts(
+        side,
+        /^(?!.*POST_FORK_DIGEST_MARKER)[\s\S]*You are in a side chat beside the main thread\.[\s\S]*thread:side-compact-parent[\s\S]*after auto compaction$/,
+      ),
+      Story.emit(Provider.turnCompleted(side)),
+
+      // Turn 3 without another compaction does not repeat the side-chat note.
+      Story.when(Thread.send(side, "plain follow up")),
+      Story.turnStarts(side, "plain follow up"),
+      Story.emit(Provider.turnCompleted(side)),
+
+      // /clear (freshContext: true) supersedes the side-chat handoff; a later compaction does not restore it.
+      Story.when(Thread.send(side, "fresh start", { freshContext: true })),
+      Story.turnStarts(side, "fresh start"),
+      Story.emit(
+        Provider.turnItem(side, {
+          id: "side-after-clear-compaction",
+          type: "compaction",
+          driver: ProviderDriverKind.make("codex"),
+          status: "completed",
+        }),
+      ),
+      Story.emit(Provider.turnCompleted(side)),
+      Story.when(Thread.send(side, "after clear and compact")),
+      Story.turnStarts(side, "after clear and compact"),
+      Story.emit(Provider.turnCompleted(side)),
+
+      // An ordinary thread never gets side-chat instructions, including after compaction.
+      Story.runningTurn(ordinary, "ordinary start"),
+      Story.emit(
+        Provider.turnItem(ordinary, {
+          id: "ordinary-compaction",
+          type: "compaction",
+          driver: ProviderDriverKind.make("codex"),
+          status: "completed",
+        }),
+      ),
+      Story.emit(Provider.turnCompleted(ordinary)),
+      Story.when(Thread.send(ordinary, "ordinary after compact")),
+      Story.turnStarts(ordinary, "ordinary after compact"),
+      Story.emit(Provider.turnCompleted(ordinary)),
+    );
+  },
 );
