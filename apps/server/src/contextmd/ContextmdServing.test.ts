@@ -261,6 +261,7 @@ const makeHarness = (
     );
     const sql = Context.get(database, SqlClient.SqlClient);
     let transcriptReads = 0;
+    let directoryLookups = 0;
     const joins: Array<ReturnType<SqlStatement.Statement<unknown>["compile"]>> = [];
     const denyChecks: Array<ReturnType<SqlStatement.Statement<unknown>["compile"]>> = [];
     const observedSql = new Proxy(sql, {
@@ -281,6 +282,7 @@ const makeHarness = (
           if (compiled[0].includes("$.nativeItemRef.nativeId")) denyChecks.push(compiled);
         }
         if (String(args[0]?.[0]).includes("SELECT ordinal, type, payload_json")) transcriptReads++;
+        if (String(args[0]?.[0]).includes("AS directory")) directoryLookups++;
         return String(args[0]?.[0]).includes("SELECT DISTINCT run_id, thread_id")
           ? statement.pipe(Effect.tap((rows) => onRunLookup(rows, String(args[1]))))
           : statement;
@@ -386,6 +388,7 @@ const makeHarness = (
       joins,
       denyChecks,
       transcriptReads: () => transcriptReads,
+      directoryLookups: () => directoryLookups,
     };
   });
 const withNode = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -2979,25 +2982,179 @@ describe("ContextMD shown service and harness seams", () => {
       ),
   );
 
-  it.effect.each(["cursor", "antigravity"])(
-    "does not create a delivery for unsupported %s",
-    (harness) =>
-      withNode(
-        Effect.gen(function* () {
-          const h = yield* makeHarness();
-          const d = yield* h.moment(harness);
-          assert.equal(d.reply.status, 204);
-          assert.isUndefined(h.fact(d.delivery));
-          assert.equal(
-            (
-              h.db.prepare("SELECT status FROM moments ORDER BY id DESC LIMIT 1").get() as {
-                status: string;
-              }
-            ).status,
-            "bad_event",
-          );
-        }),
-      ),
+  it.effect.each(["cursor"])("does not create a delivery for unsupported %s", (harness) =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const d = yield* h.moment(harness);
+        assert.equal(d.reply.status, 204);
+        assert.isUndefined(h.fact(d.delivery));
+        assert.equal(
+          (
+            h.db.prepare("SELECT status FROM moments ORDER BY id DESC LIMIT 1").get() as {
+              status: string;
+            }
+          ).status,
+          "bad_event",
+        );
+      }),
+    ),
+  );
+});
+
+describe("ContextMD Antigravity hooks", () => {
+  it.effect("serves every seam in agy's protojson and flushes carries at the next model call", () =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const keys = NodePath.join(h.config.baseDir, "keys");
+        NodeFS.writeFileSync(
+          NodePath.join(keys, "push.md"),
+          "---\nid: push-rule\ncommand: git push\nmust-know-before: true\n---\nAsk before pushing.\n",
+        );
+        const start = NodePath.join(h.config.baseDir, "session-start.md");
+        const index = NodePath.join(h.config.baseDir, "library-index.md");
+        // Past the 2,000-byte hook limit, inside the 9,500 bytes SessionStart was measured to carry.
+        const startup = `Public startup instructions.\n${"p".repeat(8000)}`;
+        NodeFS.writeFileSync(start, `${startup}\n`);
+        NodeFS.writeFileSync(index, "# Public Library\n");
+        NodeFS.writeFileSync(
+          h.configPath,
+          JSON.stringify({
+            exact_keys: [keys],
+            great_library: index,
+            session_start: [{ path: start, max_chars: 9000 }],
+          }),
+        );
+        const session = "agy-conversation";
+        const hook = (event: string, extra: Record<string, unknown> = {}) =>
+          h
+            .moment("antigravity", session, {
+              hookEventName: event,
+              conversationId: session,
+              cwd: h.config.baseDir,
+              ...extra,
+            })
+            .pipe(
+              Effect.tap((d) =>
+                d.reply.status === 200 ? h.service.settle(d.delivery) : Effect.void,
+              ),
+            );
+        const tool = (event: string, CommandLine: string, extra: Record<string, unknown> = {}) =>
+          hook(event, {
+            toolCall: { id: "call-1", name: "run_command", args: { CommandLine } },
+            ...extra,
+          });
+        const injected = (reply: { status: number; body?: string }) =>
+          reply.status === 200
+            ? (JSON.parse(reply.body!).injectSteps[0].systemMessage.systemMessage as string)
+            : null;
+        const kind = () =>
+          (
+            h.db.prepare("SELECT kind FROM moments ORDER BY id DESC LIMIT 1").get() as {
+              kind: string;
+            }
+          ).kind;
+
+        assert.include(injected((yield* hook("SessionStart")).reply)!, startup);
+        assert.include(
+          injected((yield* hook("PreInvocation", { invocationNum: 0 })).reply)!,
+          `Read ${index} in full.`,
+        );
+        const denied = (yield* tool("PreToolUse", "git push")).reply;
+        assert.equal(denied.status, 200);
+        if (denied.status !== 200) return;
+        const deny = JSON.parse(denied.body);
+        assert.deepStrictEqual(Object.keys(deny), ["decision", "reason"]);
+        assert.equal(deny.decision, "deny");
+        assert.include(deny.reason, "Ask before pushing.");
+        assert.equal((yield* tool("PreToolUse", "echo public-rule")).reply.status, 204);
+        const failed = yield* tool("PostToolUse", "echo public-rule", {
+          error: "",
+          result: "Command exited with code 1.",
+        });
+        assert.deepStrictEqual([failed.reply.status, kind()], [204, "tool_failure"]);
+        // Every earlier hook looked up the thread's project; the flush must not.
+        const lookups = h.directoryLookups();
+        assert.isAbove(lookups, 0);
+        const flushed = (yield* hook("PreInvocation", { invocationNum: 1 })).reply;
+        assert.deepStrictEqual([kind(), h.directoryLookups()], ["before_model_call", lookups]);
+        assert.equal(
+          injected(flushed),
+          "ContextMD, the user's own rule store, applies this rule from the user here:\n\nA public rule.",
+        );
+        assert.equal((yield* hook("PreInvocation", { invocationNum: 2 })).reply.status, 204);
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect("lifts a pointer deny on a whole read_file, never on a failed shell read", () =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const target = NodeFS.realpathSync(h.config.baseDir) + "/RULE.md";
+        NodeFS.writeFileSync(target, "# Rule\nAsk before pushing.\n");
+        NodeFS.writeFileSync(
+          NodePath.join(h.config.baseDir, "keys", "push.md"),
+          `---\nid: push-rule\ncommand: git push\nmust-know-before: true\ntarget: ${target}\n---\nA push rule.\n`,
+        );
+        const session = "agy-reads";
+        const hook = (name: string, args: Record<string, unknown>, extra = {}) =>
+          h
+            .moment("antigravity", session, {
+              conversationId: session,
+              cwd: h.config.baseDir,
+              toolCall: { id: `call-${name}`, name, args },
+              ...extra,
+            })
+            .pipe(
+              Effect.tap((d) =>
+                d.reply.status === 200 ? h.service.settle(d.delivery) : Effect.void,
+              ),
+              Effect.map((d) => d.reply),
+            );
+        const push = () =>
+          hook("run_command", { CommandLine: "git push" }, { hookEventName: "PreToolUse" });
+        const reads = () => h.db.prepare("SELECT kind FROM reads ORDER BY rowid").all();
+        const denied = yield* push();
+        assert.equal(denied.status, 200);
+        if (denied.status === 200) assert.include(JSON.parse(denied.body).reason, `Read ${target}`);
+        yield* hook(
+          "run_command",
+          { CommandLine: `bat ${target}` },
+          {
+            hookEventName: "PostToolUse",
+            error: "",
+            result: "Command exited with code 127.\nzsh: command not found: bat",
+          },
+        );
+        assert.deepStrictEqual(reads(), []);
+        assert.equal((yield* push()).status, 200);
+        // No `error` key at all: protojson omits the empty string.
+        yield* hook(
+          "read_file",
+          { Path: target },
+          {
+            hookEventName: "PostToolUse",
+            result: "Showing lines 1-2 of 2\n# Rule\nAsk before pushing.\n",
+          },
+        );
+        assert.deepStrictEqual(reads(), [{ kind: "read_tool" }]);
+        assert.equal((yield* push()).status, 204);
+        assert.deepStrictEqual(
+          h.db
+            .prepare("SELECT outcome, reason FROM candidates WHERE entry = 'push-rule' ORDER BY id")
+            .all()
+            .map((r) => [r.outcome, r.reason]),
+          [
+            ["injected", "pointer"],
+            ["injected", "pointer"],
+            ["lifted", "read"],
+            ["passed", "read"],
+          ],
+        );
+      }).pipe(Effect.scoped),
+    ),
   );
 });
 

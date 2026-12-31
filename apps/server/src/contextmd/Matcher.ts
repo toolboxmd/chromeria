@@ -10,7 +10,15 @@ const HAS_WHITESPACE = new RegExp(`[${WHITESPACE}]`, "u");
 const WHITESPACE_RUN = new RegExp(`[${WHITESPACE}]+`, "gu");
 const WHITESPACE_EDGE = new RegExp(`^[${WHITESPACE}]+|[${WHITESPACE}]+$`, "gu");
 const WORD_BREAK = new RegExp("[" + WHITESPACE + ";&|()<>`$\"'\\\\{}]+", "u");
-const PATH_FIELDS = ["file_path", "notebook_path", "path", "filePath", "target_file"] as const;
+// `Path` is Antigravity's `edit_file`, `write_file` and `read_file` field.
+const PATH_FIELDS = [
+  "file_path",
+  "notebook_path",
+  "path",
+  "filePath",
+  "target_file",
+  "Path",
+] as const;
 const PATCH_FIELDS = ["patchText", "command", "patch", "input"] as const;
 const PATCH_TOOLS = new Set(["apply_patch", "applypatch", "patch", "patch_file", "patchfile"]);
 const WRITE_TOOLS = new Set([
@@ -789,7 +797,7 @@ export const extract = (
   if (!isObject(toolInput)) throw new Unsupported(`${tool}: input is not an object`);
   const signature = error ? normalizeError(error) : null;
   if (shellTools.includes(tool)) {
-    const command = toolInput["command"] ?? toolInput["cmd"];
+    const command = toolInput["command"] ?? toolInput["cmd"] ?? toolInput["CommandLine"];
     if (typeof command !== "string") throw new Unsupported(`${tool}: no command`);
     const shellWrites = collectShellWrites(command);
     return {

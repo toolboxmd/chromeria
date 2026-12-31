@@ -327,7 +327,8 @@ _Avoid_: store (alone)
 
 **Moment**:
 A hook point where ContextMD can serve: session start, user message, before a
-tool call, tool result, tool failure or before done.
+tool call, tool result, tool failure, before a later model call in the same
+turn, or before done.
 _Avoid_: intervention
 
 **Intervention**:

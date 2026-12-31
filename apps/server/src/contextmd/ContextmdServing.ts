@@ -1599,8 +1599,9 @@ const make = Effect.gen(function* () {
                   yield* Deferred.await(recovery.ready);
                 }
               }
-              // `before_done` never matches exact keys, session_start files, or Cue; skip store I/O.
-              if (identity.kind === "before_done") {
+              // `before_done` and `before_model_call` never match exact keys, session_start files,
+              // or Cue; skip store I/O.
+              if (identity.kind === "before_done" || identity.kind === "before_model_call") {
                 const selection = yield* during(
                   "selection",
                   Select.select(harness, raw.value, config, EMPTY_LIBRARY),

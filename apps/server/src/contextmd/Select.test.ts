@@ -1088,6 +1088,108 @@ describe("select, per harness (shapes captured inside Chromeria, 2026-10-12)", (
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 
+  it.effect("keeps a command's own exit text and range text out of other harnesses' verdicts", () =>
+    Effect.gen(function* () {
+      const { ws, target, sel } = setup();
+      const base = { session_id: "S", cwd: ws };
+      const stdout = "logs/run.txt:The emulator process exited with code 1.";
+      const verdicts = [
+        yield* sel("claude", {
+          ...base,
+          hook_event_name: "PostToolUse",
+          tool_name: "Bash",
+          tool_input: { command: "rg emulator logs" },
+          tool_response: { stdout, stderr: "" },
+        }),
+        yield* sel("codex", {
+          ...base,
+          hook_event_name: "PostToolUse",
+          tool_name: "Bash",
+          tool_input: { command: "rg emulator logs" },
+          tool_response: { exit_code: 0, output: stdout },
+        }),
+        yield* sel("grok", {
+          ...base,
+          hook_event_name: "post_tool_use",
+          tool_name: "run_terminal_command",
+          tool_input: { command: "rg emulator logs" },
+          toolResult: { exit_code: 0, output_for_prompt: stdout },
+        }),
+        yield* sel("opencode", {
+          hook: "tool.execute.after",
+          directory: ws,
+          input: {
+            tool: "bash",
+            sessionID: "S",
+            callID: "c1",
+            args: { command: "rg emulator logs" },
+          },
+          output: { metadata: { exit: 0 }, output: stdout },
+        }),
+      ].map((r) => [r.profile.harness, r.moment.kind, r.moment.failed]);
+      assert.deepStrictEqual(verdicts, [
+        ["claude", "tool_result", false],
+        ["codex", "tool_result", false],
+        ["grok", "tool_result", false],
+        ["opencode", "tool_result", false],
+      ]);
+      // A complete read of a document that quotes a read footer stays complete.
+      const doc = "# Rules\nAn agent saw Showing lines 1-20 of 80 and read on.\n";
+      const kinds = (harness: string, raw: Record<string, unknown>) =>
+        sel(harness, raw).pipe(Effect.map((r) => r.moment.reads.map((x) => x.kind)));
+      const cat = { ...base, hook_event_name: "PostToolUse", tool_name: "Bash" };
+      const reads = [
+        yield* kinds("claude", {
+          ...cat,
+          tool_input: { command: "cat RULE.md" },
+          tool_response: { stdout: doc, stderr: "" },
+        }),
+        yield* kinds("claude", {
+          ...cat,
+          tool_name: "Read",
+          tool_input: { file_path: target },
+          tool_response: {
+            type: "text",
+            file: { filePath: target, content: doc, numLines: 2, startLine: 1, totalLines: 2 },
+          },
+        }),
+        yield* kinds("codex", {
+          ...cat,
+          tool_input: { command: "cat RULE.md" },
+          tool_response: doc,
+        }),
+        yield* kinds("grok", {
+          ...base,
+          hook_event_name: "post_tool_use",
+          tool_name: "run_terminal_command",
+          tool_input: { command: "cat RULE.md" },
+          toolResult: { exit_code: 0, output_for_prompt: doc },
+        }),
+        yield* kinds("grok", {
+          ...base,
+          hook_event_name: "post_tool_use",
+          tool_name: "read_file",
+          tool_input: { target_file: "RULE.md" },
+          toolResult: { type: "ReadFile", output_for_prompt: doc },
+        }),
+        yield* kinds("opencode", {
+          hook: "tool.execute.after",
+          directory: ws,
+          input: { tool: "read", sessionID: "S", callID: "c2", args: { filePath: target } },
+          output: { metadata: {}, output: doc },
+        }),
+      ];
+      assert.deepStrictEqual(reads, [
+        ["shell_full"],
+        ["read_tool"],
+        ["shell_full"],
+        ["shell_full"],
+        ["read_tool"],
+        ["read_tool"],
+      ]);
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   it.effect("reads Codex output as the failure evidence it lacks an exit code for", () =>
     Effect.gen(function* () {
       const { ws, target, sel } = setup();
@@ -1297,6 +1399,8 @@ describe("select, per harness (shapes captured inside Chromeria, 2026-10-12)", (
           output: { metadata, output },
         }).pipe(Effect.map((r) => r.moment.reads.map((x) => x.kind)));
       assert.deepStrictEqual(yield* readOf("# Rules\n"), ["read_tool"]);
+      // A footer whose range covers the total it names, with no backtracking into the digits.
+      assert.deepStrictEqual(yield* readOf("# Rules\n(Showing lines 1-99 of 99)"), ["read_tool"]);
       for (const footer of [
         "(Showing lines 1-2000 of 5000. Use offset=2001 to continue.)",
         "(Output capped at 50 KB. Showing lines 1-120. Use offset=121 to continue.)",
@@ -1353,6 +1457,204 @@ describe("select, per harness (shapes captured inside Chromeria, 2026-10-12)", (
         yield* refused("claude", { hook_event_name: "pre_tool_use", session_id: "S" }),
         "unsupported event",
       );
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+});
+
+describe("select, Antigravity (agy 1.5.32 hook payloads, 2026-12-31)", () => {
+  const setup = () => {
+    const d = tmp();
+    const keys = NodePath.join(d, "keys");
+    const ws = NodePath.join(d, "ws");
+    NodeFS.mkdirSync(keys);
+    NodeFS.mkdirSync(NodePath.join(ws, ".git"), { recursive: true });
+    const target = NodePath.join(ws, "RULE.md");
+    NodeFS.writeFileSync(target, "# Rules\n\nPushes need the deploy key alias.\n");
+    entry(keys, "push", "A push rule applies.", {
+      command: "git push",
+      "must-know-before": "true",
+      target,
+    });
+    entry(keys, "deploy", "Deploy config changes need a review.", {
+      path: "**/deploy.yml",
+      "must-know-before": "true",
+    });
+    entry(keys, "err", "Use the deploy key alias.", { error: "Permission denied (publickey)" });
+    const config: ServingConfig = { exactKeys: [keys], sessionStart: [], cue: [], cueUrl: null };
+    const sel = (raw: Record<string, unknown>) =>
+      Store.load(config.exactKeys, new Map()).pipe(
+        Effect.flatMap((library) =>
+          select(
+            "antigravity",
+            { conversationId: "conv-1", cwd: ws, transcriptPath: "/t/conv-1.pb", ...raw },
+            config,
+            library,
+          ),
+        ),
+      );
+    const tool = (event: string, name: string, args: Record<string, unknown>, extra = {}) =>
+      sel({ hookEventName: event, toolCall: { id: "call-1", name, args }, ...extra });
+    return { ws, target, sel, tool };
+  };
+
+  it.effect("splits PreInvocation by invocationNum and keeps the canary profile", () =>
+    Effect.gen(function* () {
+      const { sel } = setup();
+      const start = yield* sel({ hookEventName: "SessionStart", workspacePaths: [] });
+      assert.strictEqual(start.moment.kind, "session_start");
+      assert.strictEqual(start.moment.transcript_path, "/t/conv-1.pb");
+      assert.deepInclude(start.profile, {
+        harness: "antigravity",
+        delivering: ["session_start", "user_message", "before_model_call"],
+        carry_to: "before_model_call",
+        limit_bytes: 2000,
+        session_start_limit_bytes: 9500,
+        deny_evidence: "none",
+      });
+      assert.deepStrictEqual(start.profile.templates, {
+        context: { injectSteps: [{ systemMessage: { systemMessage: "{{text}}" } }] },
+        deny: { decision: "deny", reason: "{{text}}" },
+      });
+      const kinds = [];
+      for (const invocationNum of [0, 1, 2, "3", undefined]) {
+        const out = yield* sel({ hookEventName: "PreInvocation", invocationNum });
+        kinds.push([out.moment.kind, out.moment.event]);
+      }
+      assert.deepStrictEqual(kinds, [
+        ["user_message", "UserPromptSubmit"],
+        ["before_model_call", null],
+        ["before_model_call", null],
+        ["before_model_call", null],
+        ["user_message", "UserPromptSubmit"],
+      ]);
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("reads run_command CommandLine and edit_file or write_file Path keys", () =>
+    Effect.gen(function* () {
+      const { ws, target, tool } = setup();
+      const push = yield* tool("PreToolUse", "run_command", { CommandLine: "git push origin" });
+      assert.deepStrictEqual(
+        [push.moment.kind, push.moment.tool_use_id, push.moment.tool],
+        ["pre_tool", "call-1", "run_command"],
+      );
+      assert.deepStrictEqual(
+        push.candidates.map((c) => [c.entry, c.must_know, c.rule]),
+        [["push", true, "pointer"]],
+      );
+      assert.isTrue(push.candidates[0]!.deny_text!.startsWith(`Read ${target} in full`));
+      for (const name of ["edit_file", "write_file"]) {
+        const write = yield* tool("PreToolUse", name, {
+          Path: NodePath.join(ws, "ops/deploy.yml"),
+        });
+        assert.deepStrictEqual(
+          write.candidates.map((c) => [c.entry, c.key, c.rule]),
+          [["deploy", "path:**/deploy.yml", "inline"]],
+          name,
+        );
+      }
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("lifts only on a whole read_file Path read, judged by its leading range", () =>
+    Effect.gen(function* () {
+      const { target, tool } = setup();
+      const read = (args: Record<string, unknown>, result: string, extra = {}) =>
+        tool("PostToolUse", "read_file", { Path: target, ...args }, { result, ...extra });
+      const kinds = (args: Record<string, unknown>, result: string) =>
+        read(args, result, { error: "" }).pipe(Effect.map((r) => r.moment.reads));
+      const body = "# Rules\n\nPushes need the deploy key alias.";
+      // Range text after the leading line is file content, never a footer.
+      const whole = `Showing lines 1-99 of 99\n${body}\nShowing lines 1-20 of 80`;
+      assert.deepStrictEqual(yield* kinds({}, whole), [{ path: target, kind: "read_tool" }]);
+      // Protojson omits an empty `error`: still a success that lifts.
+      const omitted = yield* read({}, whole);
+      assert.deepStrictEqual(
+        [omitted.moment.kind, omitted.moment.failed, omitted.moment.reads],
+        ["tool_result", false, [{ path: target, kind: "read_tool" }]],
+      );
+      for (const args of [{ StartLine: 1 }, { EndLine: 2 }, { ByteOffset: 0 }]) {
+        assert.deepStrictEqual(
+          yield* kinds(args, whole),
+          [{ path: target, kind: "read_partial" }],
+          JSON.stringify(args),
+        );
+      }
+      for (const result of [
+        `Showing lines 1-20 of 99\n${body}`,
+        `Showing lines 2-99 of 99\n${body}`,
+        `${body}\nOutput truncated at the 65536-byte limit`,
+        `${body}\n<truncated 400 of 9000 bytes>`,
+        `${body}\n<truncated 12 lines>`,
+        `The tool's output was truncated. ${body}`,
+        `[Earlier output truncated]\n${body}`,
+      ]) {
+        assert.deepStrictEqual(
+          yield* kinds({}, result),
+          [{ path: target, kind: "read_partial" }],
+          result,
+        );
+      }
+      const shell = yield* tool(
+        "PostToolUse",
+        "run_command",
+        { CommandLine: "cat RULE.md" },
+        { error: "", result: `Command exited with code 0.\n${body}` },
+      );
+      assert.deepStrictEqual(
+        [shell.moment.kind, shell.moment.failed, shell.moment.reads],
+        ["tool_result", false, [{ path: target, kind: "shell_full" }]],
+      );
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("fails a call on a non-empty error or a leading non-zero status line", () =>
+    Effect.gen(function* () {
+      const { target, tool } = setup();
+      const missing = yield* tool(
+        "PostToolUse",
+        "read_file",
+        { Path: `${target}.missing` },
+        { error: "file does not exist", result: "" },
+      );
+      assert.deepStrictEqual([missing.moment.kind, missing.moment.failed], ["tool_failure", true]);
+      assert.include(missing.moment.output!, "file does not exist");
+      const shell = (CommandLine: string, result: string, error: string | undefined = "") =>
+        tool("PostToolUse", "run_command", { CommandLine }, { result, error });
+      const push = yield* shell(
+        "git push",
+        "Command exited with code 1.\nPermission denied (publickey).",
+      );
+      assert.deepStrictEqual([push.moment.kind, push.moment.failed], ["tool_failure", true]);
+      assert.deepStrictEqual(
+        push.candidates.map((c) => c.entry),
+        ["err", "push"],
+      );
+      // Selection still names the file; serving counts no read from a failed call.
+      const bat = yield* shell(
+        "bat RULE.md",
+        "Command exited with code 127.\nzsh: command not found: bat",
+      );
+      assert.deepStrictEqual(
+        [bat.moment.kind, bat.moment.failed, bat.moment.reads],
+        ["tool_failure", true, [{ path: target, kind: "shell_full" }]],
+      );
+      const signal = yield* shell("sleep 9", "Command exited with code -1.\n");
+      assert.deepStrictEqual([signal.moment.kind, signal.moment.failed], ["tool_failure", true]);
+      for (const [error, result] of [
+        ["  ", "Command exited with code 0."],
+        ["", "Command exited with code 0.\nThe emulator process exited with code 1."],
+        [undefined, "Command exited with code 0.\nThe emulator process exited with code 1."],
+        // Only the leading line is the harness's status; this one is the command's output.
+        ["", "logs/run.txt: Command exited with code 1."],
+      ] as const) {
+        const ok = yield* shell("rg emulator logs", result, error);
+        assert.deepStrictEqual(
+          [ok.moment.kind, ok.moment.failed],
+          ["tool_result", false],
+          `${String(error)} / ${result}`,
+        );
+      }
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });
