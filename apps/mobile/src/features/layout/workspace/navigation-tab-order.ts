@@ -1,6 +1,12 @@
 import { msg, type Msg } from "gt-react-native";
 
-export const NAVIGATION_TAB_ORDER = ["threads", "pullRequests", "issues", "usage"] as const;
+export const NAVIGATION_TAB_ORDER = [
+  "promachos",
+  "threads",
+  "pullRequests",
+  "issues",
+  "usage",
+] as const;
 /** Built, but left out of the tab bar while workflows are a soft launch on web. */
 type UnlistedTab = "workflows";
 export type NavigationTab = (typeof NAVIGATION_TAB_ORDER)[number] | UnlistedTab;
@@ -35,14 +41,17 @@ export function effectiveHiddenNavigationTabs(
   return [...hidden, sharedSlotAbsentee(selected, last, hidden)];
 }
 
+// Fork: every section counts, so the Promachos tab (toolboxmd/chromeria#898) opens customization at
+// six sections including Settings, as the Navigation tabs page says.
 export function navigationCustomizationAvailable(
-  registeredSections: number = NAVIGATION_TAB_ORDER.length - 1,
+  registeredSections: number = NAVIGATION_TAB_ORDER.length,
 ) {
   return registeredSections > 4;
 }
 
 export const NAVIGATION_TAB_LABELS: Readonly<Record<NavigationTab, string | Msg>> = {
   threads: msg({ context: "navigation tab, list of chat threads" })`Threads`,
+  promachos: msg({ context: "navigation tab, chat with the Promachos agent" })`Promachos`,
   pullRequests: msg({ context: "navigation tab, pull requests" })`Pulls`,
   issues: msg({ context: "navigation tab, issues from an issue tracker" })`Issues`,
   workflows: msg({ context: "navigation tab, durable workflow runs" })`Workflows`,
@@ -56,7 +65,10 @@ function isNavigationTab(value: unknown): value is NavigationTab {
 /** Complete older preferences without losing their order or retaining removed sections. */
 export function resolveNavigationTabOrder(saved?: readonly unknown[]): readonly NavigationTab[] {
   if (!saved?.length) return NAVIGATION_TAB_ORDER;
-  return [...new Set([...saved.filter(isNavigationTab), ...NAVIGATION_TAB_ORDER])];
+  const known = saved.filter(isNavigationTab);
+  // Fork: an order saved before the Promachos tab existed gets it in front, as the default has it.
+  const promachos = known.includes("promachos") ? [] : (["promachos"] as const);
+  return [...new Set([...promachos, ...known, ...NAVIGATION_TAB_ORDER])];
 }
 
 export function moveNavigationTab(

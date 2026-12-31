@@ -14,8 +14,7 @@ import {
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
 } from "@t3tools/shared/usageLimits";
 import { useMessages, T, useGT } from "gt-react-native";
-
-import { useState } from "react";
+import { use, useState } from "react";
 import { Pressable, View } from "react-native";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -24,6 +23,7 @@ import { useDeadlinePassed, useNowAfter } from "../../lib/clock";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { PromachosChatContext } from "../promachos/PromachosChatContext";
 
 export function UsageLimitRecoveryCard({
   thread,
@@ -246,6 +246,7 @@ function RecoveryAction(props: {
   readonly disabled: boolean;
   readonly onPress: () => void;
 }) {
+  const promachos = use(PromachosChatContext);
   return (
     <Pressable
       accessibilityRole={props.role ?? "button"}
@@ -259,7 +260,9 @@ function RecoveryAction(props: {
         className={
           props.disabled
             ? "text-sm font-t3-medium text-foreground-muted"
-            : "text-sm font-t3-medium text-primary-text"
+            : promachos && props.role === "link"
+              ? "text-sm font-t3-medium text-md-link"
+              : "text-sm font-t3-medium text-primary-text"
         }
       >
         {props.label}
