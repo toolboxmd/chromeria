@@ -2254,7 +2254,10 @@ it.effect("Stop quotes an unread agreement in both threads without its heading",
       quotesOutcome(notice?.message);
     }),
     Story.projection(opener, ({ messages }) => {
-      quotesOutcome(messages.find((message) => message.notification !== undefined)?.text);
+      const notice = messages.find((message) => message.notification !== undefined)?.text;
+      quotesOutcome(notice);
+      // Resending with the same consultation would only return its first receipt.
+      assert.include(notice, "without consultationThreadId");
     }),
     Story.turnStarts(opener, /may not have been delivered/),
   );
