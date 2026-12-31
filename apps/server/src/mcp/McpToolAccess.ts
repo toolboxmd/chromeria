@@ -424,14 +424,14 @@ export interface StartedModes {
   readonly linkOrigin: OrchestrationV2LinkOrigin | undefined;
 }
 
-export const startsThreads = <P, A, E, R>(
+export const startsThreads = <P, A, E, R, E2 = never, R2 = never>(
   modes: (params: P) => {
     readonly runtimeMode?: RuntimeMode | undefined;
     readonly interactionMode?: ProviderInteractionMode | undefined;
   },
   handle: (params: P, modes: StartedModes) => Effect.Effect<A, E, R>,
   linked: "stamped" | { readonly refused: string },
-  forwarded?: McpRouting.Forwarded<A, P>,
+  forwarded?: McpRouting.Forwarded<A, P, E2, R2>,
 ) =>
   declare((params: P) =>
     Effect.gen(function* () {

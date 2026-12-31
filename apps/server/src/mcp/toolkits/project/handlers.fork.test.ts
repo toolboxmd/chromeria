@@ -1,5 +1,7 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  CommandId,
   EnvironmentId,
   ProjectId,
   ThreadId,
@@ -7,15 +9,33 @@ import {
   MessageId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ExecutionPurposeScope } from "@t3tools/contracts/executionPurpose";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { Project as ProjectRecord } from "@t3tools/contracts/project";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { BareLaunchError } from "@t3tools/provider-core/server/bareLaunch";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as McpToolkitSupport from "../../../../testkit/McpToolkitSupport.ts";
 import * as ServerConfig from "../../../config.ts";
+import { CodexProviderCapabilities } from "../../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as EventSink from "../../../orchestration-v2/EventSink.ts";
+import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as Project from "../../../project/ProjectService.ts";
+import * as DocumentText from "../../../provider/DocumentText.ts";
+import * as ProviderRegistryMock from "../../../provider/testUtils/providerRegistryMock.ts";
+import * as LaunchNotices from "../../LaunchNotices.ts";
+import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import * as McpToolAccess from "../../McpToolAccess.ts";
 import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import * as ProjectHandlers from "./handlers.ts";
+import { ProjectToolkit } from "./tools.ts";
 import { clientLaunchHarness, providersForLaunch as providers } from "./handlers.testkit.ts";
 
 it.effect.each(["full-access", "approval-required"] as const)(
@@ -700,4 +720,330 @@ it.effect(
       });
       expect(launched).toHaveLength(1);
     }),
+);
+
+const linkedLaunchHarness = (options: {
+  readonly threadGroups?: boolean;
+  readonly failLaunch?: boolean;
+  readonly waitGate?: Deferred.Deferred<void>;
+}) =>
+  Effect.gen(function* () {
+    const hereEnv = EnvironmentId.make("env:here");
+    const peerEnv = EnvironmentId.make("env:peer");
+    const callerId = ThreadId.make("thread:linked-launch-caller");
+    const remoteThreadId = ThreadId.make("thread:remote-launched");
+    const remoteProjectId = ProjectId.make("project:remote");
+    const remoteRunId = RunId.make("run:remote-launched");
+    const forwardedCalls: Array<{
+      readonly tool: string;
+      readonly environmentId: EnvironmentId;
+      readonly args: unknown;
+    }> = [];
+    let waitCalls = 0;
+
+    const baseLayer = McpToolkitSupport.makeMcpTestBaseLayer({
+      prefix: "t3-linked-launch-",
+      name: "linked-launch-notices",
+      environmentDescriptor: {
+        environmentId: hereEnv,
+        label: "Here",
+        platform: { os: "linux", arch: "x64" },
+        serverVersion: "0.0.0",
+        capabilities: { repositoryIdentity: false },
+      },
+      settings: {
+        threadGroupsEnabled: options.threadGroups ?? false,
+      },
+      adapterRegistry: ProviderAdapterRegistry.layerSingle(
+        McpToolkitSupport.makeScriptedProviderAdapter({
+          instanceId: ProviderInstanceId.make("codex"),
+          driver: ProviderDriverKind.make("codex"),
+          model: "gpt-5",
+          cwd: process.cwd(),
+          capabilities: CodexProviderCapabilities,
+          turns: [],
+        }),
+      ),
+    });
+
+    const peerForwardingLayer = Layer.effect(
+      PeerForwarding.PeerForwarding,
+      Effect.map(PeerForwarding.PeerForwarding, (real) =>
+        PeerForwarding.PeerForwarding.of({
+          ...real,
+          call: (_scope, tool, environmentId, args) =>
+            Effect.gen(function* () {
+              forwardedCalls.push({ tool: tool.name, environmentId, args });
+              if (tool.name === "t3_thread_launch") {
+                if (options.failLaunch) {
+                  return yield* new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "Remote launch failed.",
+                  });
+                }
+                return {
+                  threadId: remoteThreadId,
+                  projectId: remoteProjectId,
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("codex"),
+                    model: "gpt-5",
+                  },
+                  runId: remoteRunId,
+                  status: "starting",
+                } as never;
+              }
+              if (tool.name === "t3_thread_group") {
+                return {
+                  threadId: remoteThreadId,
+                  group: (args as { readonly group?: unknown }).group ?? null,
+                } as never;
+              }
+              return yield* Effect.die(`Unexpected forwarded tool: ${tool.name}`);
+            }),
+          waitForThread: (_scope, _environmentId, input) =>
+            Effect.gen(function* () {
+              waitCalls += 1;
+              if (options.waitGate !== undefined) yield* Deferred.await(options.waitGate);
+              return {
+                threadId: input.threadId,
+                runId: input.runId ?? remoteRunId,
+                status: "completed" as const,
+                timedOut: false,
+              };
+            }),
+        }),
+      ),
+    ).pipe(Layer.provide(baseLayer));
+
+    const launchNoticesLayer = Layer.fresh(LaunchNotices.layer).pipe(
+      Layer.provide(peerForwardingLayer),
+      Layer.provide(baseLayer),
+    );
+
+    const dependencies = Layer.mergeAll(
+      baseLayer,
+      peerForwardingLayer,
+      launchNoticesLayer,
+      ProviderRegistryMock.layer(providers),
+      DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer)),
+      Layer.succeed(McpInvocationContext.McpInvocationContext, {
+        environmentId: hereEnv,
+        requestNamespace: "provider-session:linked-launch",
+        thread: {
+          threadId: callerId,
+          providerSessionId: "provider-session:linked-launch",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        client: undefined,
+        issuedAt: 0,
+        capabilities: new Set(["orchestration" as const]),
+        ...(options.threadGroups ? { threadGroups: true } : {}),
+      }),
+    );
+
+    const built = yield* Layer.build(
+      McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(dependencies),
+      ),
+    );
+
+    const threads = yield* ThreadManagement.ThreadManagementService.pipe(
+      Effect.provideContext(built),
+    );
+    const callerProjectId = ProjectId.make("project:linked-launch-caller");
+    const callerModelSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5",
+    };
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-linked-launch-caller"),
+      threadId: callerId,
+      projectId: callerProjectId,
+      title: "Caller",
+      modelSelection: callerModelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("start-linked-launch-caller"),
+      threadId: callerId,
+      messageId: MessageId.make("message:linked-launch-caller"),
+      text: "Launch a remote thread",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const callerAfterStart = yield* threads.getThreadShell(callerId);
+    const initialRunId = callerAfterStart?.activeRunId ?? null;
+
+    const eventSink = yield* EventSink.EventSinkV2.pipe(Effect.provideContext(built));
+    const toolkit = yield* ProjectToolkit.pipe(Effect.provideContext(built));
+    const callLaunch = (params: Parameters<typeof toolkit.handle<"t3_thread_launch">>[1]) =>
+      toolkit
+        .handle("t3_thread_launch", params)
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provideContext(built));
+
+    const sql = yield* SqlClient.SqlClient.pipe(Effect.provideContext(built));
+
+    return {
+      peerEnv,
+      callerId,
+      initialRunId,
+      remoteThreadId,
+      remoteProjectId,
+      remoteRunId,
+      forwardedCalls,
+      getWaitCalls: () => waitCalls,
+      eventSink,
+      threads,
+      sql,
+      callLaunch,
+    };
+  });
+
+it.effect("linked t3_thread_launch with notifyOnCompletion wakes the launching thread once", () =>
+  Effect.gen(function* () {
+    const waitGate = yield* Deferred.make<void>();
+    const harness = yield* linkedLaunchHarness({ waitGate });
+
+    const launched = yield* harness.callLaunch({
+      environmentId: harness.peerEnv,
+      projectId: harness.remoteProjectId,
+      title: "Remote work",
+      message: "Run on peer",
+      notifyOnCompletion: true,
+    });
+    expect(launched.at(-1)?.isFailure).toBe(false);
+
+    const pending = yield* harness.sql<{ readonly notice_key: string }>`
+      SELECT notice_key FROM launch_notices
+    `;
+    expect(pending).toHaveLength(1);
+
+    yield* Deferred.succeed(waitGate, undefined);
+    yield* harness.eventSink.stream({ afterSequence: 0 }).pipe(
+      Stream.filter(
+        ({ event }) =>
+          event.type === "run.created" &&
+          event.threadId === harness.callerId &&
+          event.payload.id !== harness.initialRunId,
+      ),
+      Stream.runHead,
+    );
+
+    const { messages } = yield* harness.threads.getThreadRecords(harness.callerId, ["messages"]);
+    const noticeMessages = messages.filter((message) => message.creationSource === "server");
+    expect(noticeMessages.map(({ text }) => text)).toEqual([
+      expect.stringContaining(
+        `threadId ${harness.remoteThreadId} environmentId ${harness.peerEnv}`,
+      ),
+    ]);
+    expect(noticeMessages[0]?.text).toContain("ended: completed");
+  }),
+);
+
+it.effect("linked t3_thread_launch joins its launcher's group when Thread groups is on", () =>
+  Effect.gen(function* () {
+    const harness = yield* linkedLaunchHarness({ threadGroups: true });
+
+    const launched = yield* harness.callLaunch({
+      environmentId: harness.peerEnv,
+      projectId: harness.remoteProjectId,
+      title: "Grouped remote work",
+      message: "Run on peer",
+    });
+    expect(launched.at(-1)?.isFailure).toBe(false);
+
+    const caller = yield* harness.threads.getThreadShell(harness.callerId);
+    expect(caller?.group).toBeDefined();
+
+    const groupCalls = harness.forwardedCalls.filter((entry) => entry.tool === "t3_thread_group");
+    expect(groupCalls).toEqual([
+      {
+        tool: "t3_thread_group",
+        environmentId: harness.peerEnv,
+        args: {
+          threadId: harness.remoteThreadId,
+          action: "group",
+          group: caller?.group,
+        },
+      },
+    ]);
+  }),
+);
+
+it.effect(
+  "retrying a linked t3_thread_launch with the same clientRequestId registers one notice and sends one message",
+  () =>
+    Effect.gen(function* () {
+      const waitGate = yield* Deferred.make<void>();
+      const harness = yield* linkedLaunchHarness({ threadGroups: true, waitGate });
+      const params = {
+        environmentId: harness.peerEnv,
+        projectId: harness.remoteProjectId,
+        title: "Idempotent remote launch",
+        message: "Run once",
+        notifyOnCompletion: true,
+        clientRequestId: "linked-launch-retry-1",
+      };
+
+      const first = yield* harness.callLaunch(params);
+      const second = yield* harness.callLaunch(params);
+      expect(first.at(-1)?.isFailure).toBe(false);
+      expect(second.at(-1)?.isFailure).toBe(false);
+
+      const pending = yield* harness.sql<{ readonly notice_key: string }>`
+        SELECT notice_key FROM launch_notices
+      `;
+      expect(pending).toHaveLength(1);
+
+      const groupCalls = harness.forwardedCalls.filter((entry) => entry.tool === "t3_thread_group");
+      expect(groupCalls).toHaveLength(1);
+
+      yield* Deferred.succeed(waitGate, undefined);
+      yield* harness.eventSink.stream({ afterSequence: 0 }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.created" &&
+            event.threadId === harness.callerId &&
+            event.payload.id !== harness.initialRunId,
+        ),
+        Stream.runHead,
+      );
+
+      const { messages } = yield* harness.threads.getThreadRecords(harness.callerId, ["messages"]);
+      const noticeMessages = messages.filter((message) => message.creationSource === "server");
+      expect(noticeMessages).toHaveLength(1);
+    }),
+);
+
+it.effect("a linked t3_thread_launch that fails on the peer registers no notice or group", () =>
+  Effect.gen(function* () {
+    const harness = yield* linkedLaunchHarness({ threadGroups: true, failLaunch: true });
+
+    const launched = yield* harness.callLaunch({
+      environmentId: harness.peerEnv,
+      projectId: harness.remoteProjectId,
+      title: "Failing remote launch",
+      message: "Fail on peer",
+      notifyOnCompletion: true,
+    });
+    expect(launched.at(-1)?.isFailure).toBe(true);
+
+    const pending = yield* harness.sql<{ readonly notice_key: string }>`
+      SELECT notice_key FROM launch_notices
+    `;
+    expect(pending).toHaveLength(0);
+    expect(harness.getWaitCalls()).toBe(0);
+    expect(harness.forwardedCalls.filter((entry) => entry.tool === "t3_thread_group")).toHaveLength(
+      0,
+    );
+  }),
 );
