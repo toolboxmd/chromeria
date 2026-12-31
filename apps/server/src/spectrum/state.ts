@@ -30,6 +30,13 @@ export const Participant = Schema.Struct({
   /** Candidates already tried on this slot, so a restart never repeats them. */
   attempted: Schema.Array(ModelSelection).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   instructions: Schema.optional(Schema.String),
+  /**
+   * What this member's thread already holds of a free discussion: the first `entries` transcript
+   * entries plus its own `reply`. Absent means its next prompt carries the whole discussion.
+   */
+  delivered: Schema.optionalKey(
+    Schema.Struct({ entries: NonNegativeInt, reply: MessageId, runId: RunId }),
+  ),
 });
 export type Participant = typeof Participant.Type;
 
@@ -39,6 +46,8 @@ export const SpectrumSlot = Schema.Struct({
   messageId: MessageId,
   runId: Schema.NullOr(RunId),
   replyIds: Schema.NullOr(Schema.Array(MessageId)),
+  /** The transcript range `[from, to)` a free-mode prompt covers, fixed when it is prepared. */
+  covers: Schema.optionalKey(Schema.Struct({ from: NonNegativeInt, to: NonNegativeInt })),
 });
 export type SpectrumSlot = typeof SpectrumSlot.Type;
 
@@ -167,6 +176,20 @@ export const membersOf = (state: SpectrumState): ReadonlyArray<Participant> =>
 
 export const memberOf = (state: SpectrumState, threadId: string): Participant | undefined =>
   membersOf(state).find((member) => member.threadId === threadId);
+
+/** The member with nothing counted as delivered, so its next prompt is whole. */
+export const undelivered = ({ delivered: _, ...member }: Participant): Participant => member;
+
+/** The state's members with one of them replaced, wherever it sits. */
+export const withMember = (
+  state: SpectrumState,
+  member: Participant,
+): Pick<SpectrumState, "participants" | "white"> => ({
+  participants: state.participants.map((color) =>
+    color.threadId === member.threadId ? member : color,
+  ),
+  ...(state.white?.threadId === member.threadId ? { white: member } : {}),
+});
 
 /** Consumed by the shared fork commit seam, inside the command transaction. */
 export const SpectrumMutation = Schema.Struct({

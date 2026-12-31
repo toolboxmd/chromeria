@@ -90,15 +90,17 @@ it.effect.each(["spectrum", "ordinary"] as const)(
             Effect.provideService(McpSchema.McpServerClient, client),
             Effect.provideService(Invocation.McpInvocationContext, invocation),
           );
+      const projections = yield* Projection.ProjectionStoreV2;
+      // A Spectrum opens with its question; an ordinary thread opens empty.
+      const opening = (yield* projections.getThreadRecords(threadId, ["messages"])).messages;
       const denied = yield* send("denied", {
         ...scope,
         client: { ...scope.client!, access: "read-only" },
       });
       assert.isTrue(denied.isError);
-      const projections = yield* Projection.ProjectionStoreV2;
       assert.deepStrictEqual(
         (yield* projections.getThreadRecords(threadId, ["messages"])).messages,
-        [],
+        opening,
       );
       const call = yield* send("spectrum-attachment");
       const rows = yield* projections.getThreadRecords(threadId, [
@@ -107,8 +109,9 @@ it.effect.each(["spectrum", "ordinary"] as const)(
         "providerSessions",
         "providerTurns",
       ]);
-      assert.strictEqual(rows.messages.length, 1);
-      const message = rows.messages[0]!;
+      const sent = rows.messages.filter(({ id }) => !opening.some((old) => old.id === id));
+      assert.strictEqual(sent.length, 1);
+      const message = sent[0]!;
       assert.strictEqual(message.text, "Inspect the attached proof");
       assert.strictEqual(message.attachments.length, 1);
       assert.deepStrictEqual(message.attachments[0], {
@@ -157,7 +160,7 @@ it.effect.each(["spectrum", "ordinary"] as const)(
       assert.deepStrictEqual(replay.structuredContent, call.structuredContent);
       assert.strictEqual(
         (yield* projections.getThreadRecords(threadId, ["messages"])).messages.length,
-        1,
+        opening.length + 1,
       );
     }).pipe(
       Effect.provide(
@@ -232,12 +235,10 @@ it.effect(
         "runs",
       ]);
       assert.deepStrictEqual(rows.runs, []);
-      assert.strictEqual(
-        rows.messages.filter((message) => message.id === request.messageId).length,
-        1,
-      );
-      assert.strictEqual(rows.messages[0]!.creationSource, "mcp");
-      assert.strictEqual(rows.messages[0]!.senderThreadId, input.callerThreadId);
+      const sent = rows.messages.filter((message) => message.id === request.messageId);
+      assert.strictEqual(sent.length, 1);
+      assert.strictEqual(sent[0]!.creationSource, "mcp");
+      assert.strictEqual(sent[0]!.senderThreadId, input.callerThreadId);
       // The fork does not intercept normal targets, and cannot invent a steerable transcript run.
       assert.isNull(
         yield* send.send(

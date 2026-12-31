@@ -18,14 +18,21 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapters from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Prism from "../prism/PrismService.ts";
-import { bindRun, fallBack, nextRound, whiteMayContinue } from "./barrier.ts";
+import { bindRun, fallBack, nextRound, restartSlot, whiteMayContinue } from "./barrier.ts";
 import { spectrumLaunchAdmission } from "./launchAdmission.ts";
 import { spectrumPlan } from "./spectrumPlan.ts";
 import { providerPromptExceedsInputLimit } from "../scheduledTaskChecks/runPrompt.ts";
 import { inputTooLongCause, launchRefusedCause } from "./ending.ts";
 import { oversizedInput, roundInputs } from "./roundInput.ts";
 import { startRefusal } from "./startRefusal.ts";
-import { memberOf, SpectrumRound, type SpectrumState } from "./state.ts";
+import {
+  memberOf,
+  SpectrumRound,
+  undelivered,
+  withMember,
+  type Participant,
+  type SpectrumState,
+} from "./state.ts";
 import { readSpectrum } from "./store.ts";
 
 export class SpectrumRoundError extends Schema.TaggedError<SpectrumRoundError>()(
@@ -49,6 +56,19 @@ export class SpectrumRoundService extends Context.Service<
       threadId: ThreadId,
       commandId: CommandId,
     ) => Effect.Effect<SpectrumState, SpectrumRoundError | SpectrumRoundRefused>;
+    /** `state` with the fallback's pending prompt fit for its new provider; saves nothing. */
+    readonly replan: (
+      state: SpectrumState,
+      commandId: CommandId,
+    ) => Effect.Effect<SpectrumState, SpectrumRoundError | SpectrumRoundRefused>;
+    /**
+     * For an ended call whose partial prompt met a rebuilt session: `state` with that call pending
+     * again under the whole discussion. Null when its reply can stand. Saves nothing.
+     */
+    readonly resendWhole: (
+      state: SpectrumState,
+      commandId: CommandId,
+    ) => Effect.Effect<SpectrumState | null, SpectrumRoundError | SpectrumRoundRefused>;
   }
 >()("t3/spectrum/RoundService/SpectrumRoundService") {}
 
@@ -96,13 +116,38 @@ const make = Effect.gen(function* () {
     });
     return yield* read(old.threadId);
   });
-  const prepare = Effect.fn("SpectrumRound.prepare")(function* (threadId: ThreadId) {
-    const state = yield* read(threadId);
-    const round = yield* Effect.try({
-      try: () => nextRound(state),
-      catch: (cause) => new SpectrumRoundError({ threadId, cause }),
-    });
-    if (round === null) return state;
+  /**
+   * Whether the member's live session still holds everything its cursor counts as delivered. A
+   * session lost since then was rebuilt from a summary that fits a budget and may drop entries.
+   */
+  const holdsDelivered = Effect.fn("SpectrumRound.holdsDelivered")(function* ({
+    threadId,
+    delivered,
+  }: Participant) {
+    if (delivered === undefined) return false;
+    const thread = yield* projections.getThread(threadId);
+    const { runs, turnItems } = yield* projections.getThreadRecords(
+      threadId,
+      ["runs", "turnItems"],
+      { turnItemTypes: ["handoff"] },
+    );
+    const answered = runs.find((run) => run.id === delivered.runId);
+    return (
+      answered?.status === "completed" &&
+      answered.providerThreadId === thread.activeProviderThreadId &&
+      !runs.some(
+        (run) =>
+          run.ordinal > answered.ordinal &&
+          (run.contextHandoffId !== null || turnItems.some((handoff) => handoff.runId === run.id)),
+      )
+    );
+  });
+  /** Writes the round's prompts and their attachments, before anything is persisted. */
+  const plan = Effect.fn("SpectrumRound.plan")(function* (
+    state: SpectrumState,
+    round: SpectrumRound,
+  ) {
+    const { threadId } = state;
     const records = yield* projections.getThreadRecords(threadId, ["messages"]);
     const inputs = roundInputs(state, round, records.messages, attachmentsDir);
     const files = inputs.flatMap((input) => input.files);
@@ -143,6 +188,58 @@ const make = Effect.gen(function* () {
       dispatchMode: { type: "start_immediately" },
       text,
     }));
+    return { commands, slots: inputs.map((input) => input.slot) };
+  });
+  /**
+   * Rewrites a free-mode fallback's pending prompt: its own was written for the provider it
+   * replaces, whose thread may have held the rest of the discussion.
+   */
+  const replan = Effect.fn("SpectrumRound.replan")(function* (
+    state: SpectrumState,
+    commandId: CommandId,
+  ) {
+    const { round } = state;
+    if (state.mode !== "free" || round === null) return state;
+    const slots = round.slots.filter((slot) => slot.commandId === commandId);
+    const planned = yield* plan(state, { ...round, slots });
+    return {
+      ...state,
+      round: {
+        ...round,
+        slots: round.slots.map(
+          (slot) => planned.slots.find((next) => next.commandId === slot.commandId) ?? slot,
+        ),
+      },
+      outbox: state.outbox.map(
+        (command) =>
+          planned.commands.find((next) => next.commandId === command.commandId) ?? command,
+      ),
+    };
+  });
+  const resendWhole = Effect.fn("SpectrumRound.resendWhole")(function* (
+    state: SpectrumState,
+    commandId: CommandId,
+  ) {
+    const slot = state.round?.slots.find((candidate) => candidate.commandId === commandId);
+    // A whole prompt needs nothing from the session, so it is never sent again.
+    if (slot?.covers === undefined || slot.covers.from === 0) return null;
+    if (yield* holdsDelivered(memberOf(state, slot.threadId)!)) return null;
+    const restarted = restartSlot(state, commandId);
+    return restarted && (yield* replan(restarted.state, restarted.commandId));
+  });
+  const prepare = Effect.fn("SpectrumRound.prepare")(function* (threadId: ThreadId) {
+    const current = yield* read(threadId);
+    const round = yield* Effect.try({
+      try: () => nextRound(current),
+      catch: (cause) => new SpectrumRoundError({ threadId, cause }),
+    });
+    if (round === null) return current;
+    const speaker = memberOf(current, round.slots[0]!.threadId)!;
+    const state =
+      current.mode !== "free" || (yield* holdsDelivered(speaker))
+        ? current
+        : { ...current, ...withMember(current, undelivered(speaker)) };
+    const { commands, slots } = yield* plan(state, round);
     return yield* persist(
       CommandId.make(
         `spectrum:${threadId}:${state.generation}:${state.cycle}:${round.step}:prepare`,
@@ -151,7 +248,7 @@ const make = Effect.gen(function* () {
       {
         ...state,
         revision: state.revision + 1,
-        round,
+        round: { ...round, slots },
         // White's gate reads new user messages, but the Colors still need them if it continues.
         inbox: whiteMayContinue(state, round) ? state.inbox : [],
         outbox: commands,
@@ -225,15 +322,16 @@ const make = Effect.gen(function* () {
         ),
       );
       if (outcome.type === "fallback") {
+        const next = outcome.fallback.round!.slots.find(
+          (slot) => slot.threadId === pending.threadId && slot.runId === null,
+        )!.commandId;
         // The next candidate is durable before its start, so a restart never retries a refused one.
         state = yield* persist(
           CommandId.make(`${pending.commandId}:refused`),
           current,
-          outcome.fallback,
+          yield* replan(outcome.fallback, next),
         );
-        commandId = outcome.fallback.round!.slots.find(
-          (slot) => slot.threadId === pending.threadId && slot.runId === null,
-        )!.commandId;
+        commandId = next;
         continue;
       }
       const run = outcome.result.storedEvents.find(
@@ -270,6 +368,24 @@ const make = Effect.gen(function* () {
               : new SpectrumRoundError({ threadId, cause }),
           ),
         ),
+    ),
+    replan: Effect.fn("SpectrumRoundService.replan")((state, commandId) =>
+      replan(state, commandId).pipe(
+        Effect.mapError((cause) =>
+          cause._tag === "SpectrumRoundRefused"
+            ? cause
+            : new SpectrumRoundError({ threadId: state.threadId, cause }),
+        ),
+      ),
+    ),
+    resendWhole: Effect.fn("SpectrumRoundService.resendWhole")((state, commandId) =>
+      resendWhole(state, commandId).pipe(
+        Effect.mapError((cause) =>
+          cause._tag === "SpectrumRoundRefused"
+            ? cause
+            : new SpectrumRoundError({ threadId: state.threadId, cause }),
+        ),
+      ),
     ),
     dispatch: Effect.fn("SpectrumRoundService.dispatch")((threadId, commandId) =>
       locks

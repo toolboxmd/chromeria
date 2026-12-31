@@ -1118,7 +1118,7 @@ it.effect(
         visitedAt: DateTime.formatIso(NOW),
       });
       const current = yield* read(state.threadId);
-      assert.deepStrictEqual(current.inbox, [command.messageId]);
+      assert.deepStrictEqual(current.inbox, [...state.inbox, command.messageId]);
     }).pipe(Effect.provide(runtime)),
 );
 

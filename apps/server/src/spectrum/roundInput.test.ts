@@ -198,7 +198,7 @@ describe("roundInputs", () => {
         "Write White's closing summary of it. Preserve any unresolved minority dissent, attributed by Color label.",
         base.question,
       ],
-      lacks: [],
+      lacks: ["Question:"],
     },
   ])("$row", ({ text, contains, lacks }) => {
     const input = text();

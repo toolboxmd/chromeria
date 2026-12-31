@@ -33,9 +33,9 @@ import * as Rounds from "./RoundService.ts";
 import * as Transcript from "./TranscriptService.ts";
 import { spectrumPlan } from "./spectrumPlan.ts";
 import { lifecycleEvents, lifecyclePlan } from "./lifecycle.ts";
-import { acceptFreeReply, isWhiteCall, retryWhiteCall } from "./freeMode.ts";
+import { acceptFreeReply, isWhiteCall, markDelivered, retryWhiteCall } from "./freeMode.ts";
 import { endingReport, failedRunCause, noSynthesisCause, type SpectrumEnding } from "./ending.ts";
-import { questionEntryId, replyEntryId } from "./roundInput.ts";
+import { questionEntryId, questionText, replyEntryId } from "./roundInput.ts";
 import { formatRecoveryCallerNotice, spectrumTaskUpdate } from "./delegatedTask.ts";
 import { makeInitialReport } from "./reportPolicy.ts";
 import { readSpectrum } from "./store.ts";
@@ -61,6 +61,13 @@ const isRecoveryNoticeCommand = (
   command.commandId !== state.report?.commandId &&
   command.commandId.startsWith(`spectrum:${state.threadId}:`) &&
   command.commandId.includes(":recovery-notice:");
+
+const orRefusal = <A, E>(step: Effect.Effect<A, E | Rounds.SpectrumRoundRefused>) =>
+  step.pipe(
+    Effect.catchIf(Schema.is(Rounds.SpectrumRoundRefused), (error) =>
+      Effect.succeed({ refused: error.cause }),
+    ),
+  );
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -350,11 +357,12 @@ const make = Effect.gen(function* () {
         return yield* read(id);
       }
       if (state.round === null) {
-        if (state.transcript.length === 0)
+        // Registration opens the transcript; a Spectrum saved before it did may still lack that.
+        if (!state.transcript.includes(questionEntryId(id)))
           state = yield* append(
             state,
             questionEntryId(id),
-            `[User]\n${state.question}`,
+            questionText(state),
             "user",
             `spectrum:${id}:question`,
           );
@@ -456,7 +464,17 @@ const make = Effect.gen(function* () {
                     attachments: prompt.attachments.filter(Schema.is(ChatAttachment)),
                   });
             if (fallback !== null) {
-              state = yield* save(state, fallback, `${slot.commandId}:mid-run-fallback`, [
+              const planned = yield* orRefusal(
+                rounds.replan(fallback, CommandId.make(`${slot.commandId}:fallback`)),
+              );
+              if ("refused" in planned)
+                return yield* fail(
+                  state,
+                  `spectrum:${id}:${state.generation}:failed:${slot.commandId}`,
+                  { type: "failed", cause: planned.refused, round: state.round },
+                  [completion],
+                );
+              state = yield* save(state, planned, `${slot.commandId}:mid-run-fallback`, [
                 completion,
               ]);
               accepted = true;
@@ -507,6 +525,20 @@ const make = Effect.gen(function* () {
           );
         }
         if (reply.type !== "accepted") continue;
+        // The member answered without entries its session was counted on to hold: ask it once more.
+        const whole = yield* orRefusal(rounds.resendWhole(state, slot.commandId));
+        if (whole !== null) {
+          if ("refused" in whole)
+            return yield* fail(
+              state,
+              `spectrum:${id}:${state.generation}:failed:${slot.commandId}`,
+              { type: "failed", cause: whole.refused, round: state.round },
+              [completion],
+            );
+          state = yield* save(state, whole, `${slot.commandId}:whole:enqueue`, [completion]);
+          accepted = true;
+          break;
+        }
         const key = replyEntryId(slot);
         const revision = state.revision + 1;
         const label = memberOf(state, slot.threadId)!.label;
@@ -547,6 +579,12 @@ const make = Effect.gen(function* () {
             round: council.type === "answer" ? reply.round : { ...reply.round, continued: true },
             outbox: said === null ? [] : [command],
             ...(free === null ? {} : { free: free.free }),
+            ...(free === null || free.malformed
+              ? {}
+              : markDelivered(state, slot, {
+                  reply: command.messageId,
+                  runId: run.id,
+                })),
           },
           `${key}:enqueue`,
           [completion],
