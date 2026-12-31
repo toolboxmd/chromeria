@@ -133,7 +133,8 @@ export function roundInputs(
           round.phase === "free"
             ? "Respond to the discussion and improve the answer."
             : whiteInstruction(state, round.phase),
-          // The discussion opens with the question.
+          // A round saved before registration opened the transcript with the question may lack it.
+          delivered || state.transcript.includes(question) ? "" : prompt,
           discussion
             ? `${delivered ? "New discussion entries" : "Discussion"}:\n${discussion}`
             : "",

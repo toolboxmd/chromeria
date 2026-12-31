@@ -13,6 +13,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Events from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as Projection from "../orchestration-v2/ProjectionStore.ts";
@@ -1054,5 +1055,41 @@ it.effect("a follow-up sent before the first pump comes after the question for e
       prompt,
       `Answer independently before reading other Colors.\n\nQuestion:\n${input.question}\n\nMessages from the user:\nConsider cost too.`,
     );
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a round saved before the question opened the transcript still hands it out", () =>
+  Effect.gen(function* () {
+    yield* boot;
+    let state = yield* (yield* Launch.SpectrumLaunchService).register(free(["Blue", "Red"], 9));
+    yield* say(state, "user:early", "Consider cost too.");
+    state = yield* resume(state.threadId);
+    // What the earlier build saved here: the follow-up opens the transcript, and no slot has a range.
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE fork_spectra
+      SET payload_json = json_remove(
+        json_set(payload_json, '$.transcript', json('["user:early"]')),
+        '$.round.slots[0].covers')
+      WHERE thread_id = ${state.threadId}`;
+    state = yield* resume(state.threadId);
+    assert.deepStrictEqual(state.transcript, [MessageId.make("user:early")]);
+    assert.isUndefined(state.round!.slots[0]!.covers);
+    const heard: string[] = [];
+    for (const text of ["Blue opens.", "Red opens.", "NEXT: Blue", "Blue again.", "NEXT: Red"]) {
+      const step = yield* answer(state, { text });
+      heard.push(step.prompt);
+      state = step.next;
+    }
+    heard.push((yield* currentRun(state)).prompt);
+    const [, red, white, blueAgain, , redAgain] = heard;
+    const question = "Question:\nHow should we build?\n\nDiscussion:\nConsider cost too.";
+    assert.isTrue(red!.endsWith(`${question}\n\n[Blue]\nBlue opens.`), red);
+    const both = `${question}\n\n[Blue]\nBlue opens.\n\n[Red]\nRed opens.`;
+    assert.include(white!, both);
+    // Blue answered before cursors existed, so its next prompt is whole as well.
+    assert.include(blueAgain!, both);
+    // Once a member holds the question, it is not sent again.
+    assert.notInclude(redAgain!, "Question:");
+    assert.include(redAgain!, "New discussion entries:");
   }).pipe(Effect.provide(runtime)),
 );
