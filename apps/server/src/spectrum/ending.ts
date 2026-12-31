@@ -43,6 +43,7 @@ export function failedRunCause(
 }
 
 const CAUSE_CHARS = 1_000;
+const THREAD_ID_HEADER_MAX_CHARS = 512;
 const CUT = "\n[Cut to fit this report.]";
 
 /** A cause can echo caller input, such as a malformed option, so the header stays bounded. */
@@ -157,6 +158,16 @@ function finalWhiteEntry(state: SpectrumState, said: ReadonlyArray<Said>): Said 
   return [...said].reverse().find((entry) => speakerOf(state, entry).speaker === whiteId);
 }
 
+function completedHeader(threadId: SpectrumState["threadId"]): string {
+  const withId = `Spectrum completed. Full Spectrum transcript: t3_thread_read with threadId "${threadId}".`;
+  if (
+    threadId.length <= THREAD_ID_HEADER_MAX_CHARS &&
+    !providerPromptExceedsInputLimit({ text: withId })
+  )
+    return withId;
+  return "Spectrum completed. The Spectrum thread keeps the full transcript (use t3_thread_read on its threadId).";
+}
+
 /**
  * Completed Spectrums deliver only White's final entry plus a thread reference; failed councils
  * after a complete round hand over completed rounds while leaving failed-round replies in the thread.
@@ -171,7 +182,7 @@ export function endingReport(
   const attributed = (kept: ReadonlyArray<Said>) =>
     kept.map((entry) => ({ ...speakerOf(state, entry), text: entry.text }));
   if (ending.type === "completed") {
-    const header = `Spectrum completed. Full Spectrum transcript: thread ${state.threadId} (read with t3_thread_read, threadId: "${state.threadId}").`;
+    const header = completedHeader(state.threadId);
     const white = finalWhiteEntry(state, said);
     return withTranscript(header, attributed(white === undefined ? said : [white]));
   }

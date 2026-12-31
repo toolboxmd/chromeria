@@ -2,6 +2,7 @@ import { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
 import { describe, expect, it } from "vite-plus/test";
 
+import { providerPromptExceedsInputLimit } from "../scheduledTaskChecks/runPrompt.ts";
 import { endingReport, inputTooLongCause, type SpectrumEnding } from "./ending.ts";
 import { membersOf, type SpectrumRound, type SpectrumState } from "./state.ts";
 import { makeState } from "./testFixtures.ts";
@@ -50,7 +51,7 @@ const tooLong = inputTooLongCause("Blue", round(2, "relay"));
 const refused = "Blue's run failed: Message exceeds 120,000 characters after expanding quotes";
 
 const completedHeader = (threadId: SpectrumState["threadId"]) =>
-  `Spectrum completed. Full Spectrum transcript: thread ${threadId} (read with t3_thread_read, threadId: "${threadId}").`;
+  `Spectrum completed. Full Spectrum transcript: t3_thread_read with threadId "${threadId}".`;
 const whiteSynthesis = "[White]\nfinal synthesis from White";
 
 describe("endingReport", () => {
@@ -146,8 +147,22 @@ describe("endingReport", () => {
       entries([...said, `[White]\n${"W".repeat(L)}`]),
     );
     expect(text.length).toBeLessThanOrEqual(L);
+    expect(providerPromptExceedsInputLimit({ text })).toBe(false);
     expect(text).toContain(completedHeader(state.threadId));
     expect(text).toContain("[Cut to fit this report.]");
+    expect(text).not.toContain("round 0 from Blue");
+  });
+
+  it("completed council with a huge encoded clientRequestId threadId still fits and preserves White's synthesis", () => {
+    const hugeThreadId = ThreadId.make(`spectrum:caller:${encodeURIComponent("字".repeat(7_000))}`);
+    const hugeState: SpectrumState = { ...state, threadId: hugeThreadId };
+    const text = endingReport(hugeState, { type: "completed" }, entries([...said, whiteSynthesis]));
+    expect(text.length).toBeLessThanOrEqual(L);
+    expect(providerPromptExceedsInputLimit({ text })).toBe(false);
+    expect(text).toContain(whiteSynthesis);
+    expect(text).toContain("The Spectrum thread keeps the full transcript");
+    expect(text).toContain("t3_thread_read");
+    expect(text).not.toContain(hugeThreadId);
     expect(text).not.toContain("round 0 from Blue");
   });
 
