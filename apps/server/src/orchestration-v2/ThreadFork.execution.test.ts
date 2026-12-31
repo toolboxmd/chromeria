@@ -2217,6 +2217,49 @@ it.effect.each(["a later round", "a steered round", "an agreement"] as const)(
   },
 );
 
+it.effect("Stop quotes an unread agreement in both threads without its heading", () => {
+  const consulted = Thread.ref("unread-agreement-consulted");
+  const opener = Thread.ref("unread-agreement-opener");
+  const side = Thread.ref("unread-agreement-side");
+  const story = Story.make({ name: "unread-agreement" });
+  const quotesOutcome = (text: string | undefined) => {
+    assert.include(text, '"Gap is 12px"');
+    assert.notInclude(text, "in a side chat");
+  };
+  return story(
+    ...consultationSteps(consulted, opener, side),
+    Story.emit(Provider.turnCompleted(side)),
+    Story.when(Thread.send(consulted, "more work")),
+    Story.turnStarts(consulted, /more work$/),
+    Story.when(
+      Thread.queue(consulted, agreementMessageText("Gap is 12px"), {
+        createdBy: "agent",
+        creationSource: "mcp",
+        senderThreadId: opener,
+        context: {
+          version: 1,
+          records: [],
+          agreement: { consultationThreadId: side, askingTitle: "Asker" },
+        },
+      }),
+    ),
+    Story.when(Thread.promoteQueued(consulted)),
+    Story.call(Provider.steerTurn, { threadId: consulted, text: /Gap is 12px$/ }),
+    Story.succeed(Provider.steerTurn),
+    Story.emit(Provider.steerUpdated(consulted, { status: "pending" })),
+    Story.when(Thread.stop(consulted)),
+    Story.turnInterrupts(consulted),
+    Story.projection(consulted, ({ turnItems }) => {
+      const notice = turnItems.find((item) => item.type === "system_notice");
+      quotesOutcome(notice?.message);
+    }),
+    Story.projection(opener, ({ messages }) => {
+      quotesOutcome(messages.find((message) => message.notification !== undefined)?.text);
+    }),
+    Story.turnStarts(opener, /may not have been delivered/),
+  );
+});
+
 it.effect(
   "[#1598] re-asserts framing-only side-chat instructions after compaction and omits them on ordinary threads and after /clear",
   () => {

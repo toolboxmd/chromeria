@@ -16,6 +16,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import type { PurposeIntent } from "@t3tools/contracts/executionPurpose";
 import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
@@ -521,7 +522,7 @@ const consultationTools = Effect.fn("consultationTools")(function* (name: string
       createdBy: "user",
       creationSource: "web",
     });
-  const say = (threadId: ThreadId, id: string, text: string) =>
+  const say = (threadId: ThreadId, id: string, text: string, purposeIntent?: PurposeIntent) =>
     orchestrator.dispatch({
       type: "message.dispatch",
       commandId: CommandId.make(id),
@@ -529,11 +530,16 @@ const consultationTools = Effect.fn("consultationTools")(function* (name: string
       messageId: MessageId.make(id),
       text,
       attachments: [],
+      ...(purposeIntent === undefined ? {} : { purposeIntent }),
       dispatchMode: { type: "queue_after_active" },
       createdBy: "user",
       creationSource: "web",
     });
-  const awaitRun = (threadId: ThreadId, status: "running" | "completed", runId?: RunId) =>
+  const awaitRun = (
+    threadId: ThreadId,
+    status: "running" | "completed" | "interrupted",
+    runId?: RunId,
+  ) =>
     orchestrator.streamStoredEventsFrom({ threadId, afterSequence: 0 }).pipe(
       Stream.filter(
         ({ event }) =>
@@ -1394,7 +1400,14 @@ describe("orchestrator MCP toolkit", () => {
           expect((yield* orchestrator.getThreadProjection(idleId)).runs).toHaveLength(2);
 
           // Busy: waits behind the running turn, whatever mode is asked for, and cannot be edited.
-          yield* say(busyId, `${busyId}:long`, "Long work.");
+          const forIssue = (number: number): PurposeIntent => ({
+            version: 1,
+            intent: {
+              type: "reference",
+              reference: { host: "github.com", repository: "example/repo", kind: "issue", number },
+            },
+          });
+          yield* say(busyId, `${busyId}:long`, "Long work.", forIssue(1));
           const long = (yield* messagesOf(busyId, MessageId.make(`${busyId}:long`))).runs[0]!;
           // A steer joins only a turn the provider has started.
           yield* orchestrator.streamStoredEventsFrom({ threadId: busyId, afterSequence: 0 }).pipe(
@@ -1429,16 +1442,39 @@ describe("orchestrator MCP toolkit", () => {
             (yield* orchestrator.getThreadProjection(busyId)).runs.find((run) => run.id === long.id)
               ?.status,
           ).toBe("running");
-          // Send now moves the message into the running turn, still as the agreement.
-          yield* orchestrator.dispatch({
-            type: "queued-message.promote-to-steer",
-            commandId: CommandId.make(`${name}:send-now`),
+          const sendNow = (runId: RunId) =>
+            orchestrator.dispatch({
+              type: "queued-message.promote-to-steer",
+              commandId: CommandId.make(`${name}:send-now:${runId}`),
+              threadId: busyId,
+              queuedRunId: runId,
+              targetRunId: long.id,
+              createdBy: "user",
+              creationSource: "web",
+            });
+          // The turn works on an Issue. An agreement for another one stays out, and so does another
+          // agent's ordinary message.
+          const elsewhereAgreed = yield* agree({
             threadId: busyId,
-            queuedRunId: queued.runId,
-            targetRunId: long.id,
-            createdBy: "user",
-            creationSource: "web",
+            message: "Use 4px.",
+            consultationThreadId: yield* consult(busyId),
+            purposeIntent: forIssue(2),
           });
+          const plain = yield* agree({ threadId: busyId, message: "FYI.", mode: "queue" });
+          for (const runId of [elsewhereAgreed.runId, plain.runId]) {
+            const refused = yield* sendNow(runId).pipe(Effect.flip);
+            expect(String("cause" in refused ? refused.cause : refused)).toContain(
+              "differs from the running turn's purpose",
+            );
+            yield* orchestrator.dispatch({
+              type: "queued-run.cancel",
+              commandId: CommandId.make(`${name}:cancel:${runId}`),
+              threadId: busyId,
+              runId,
+            });
+          }
+          // Send now moves the message into the running turn, still as the agreement.
+          yield* sendNow(queued.runId);
           expect(yield* messagesOf(busyId, queued.messageId)).toMatchObject({
             message: {
               runId: long.id,
@@ -1487,6 +1523,31 @@ describe("orchestrator MCP toolkit", () => {
           expect((yield* messagesOf(busyId, held.messageId)).runs).toMatchObject([
             { id: held.runId, status: "cancelled" },
           ]);
+
+          // Still held once the stopped turn has ended: it waits for the user to resume the queue.
+          yield* awaitRun(busyId, "interrupted", long.id);
+          const paused = yield* consult(busyId);
+          const waiting = yield* agree({
+            threadId: busyId,
+            message: "Use 14px.",
+            consultationThreadId: paused,
+          });
+          expect(waiting).toMatchObject({ status: "queued", delivery: "queued" });
+          expect(yield* lineState(paused)).toBe("agreed");
+          expect((yield* messagesOf(busyId, waiting.messageId)).runs).toMatchObject([
+            { id: waiting.runId, status: "queued", queueHeld: true },
+          ]);
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`${name}:resume`),
+            threadId: busyId,
+          });
+          yield* awaitRun(busyId, "completed", waiting.runId);
+          expect(
+            (yield* Ref.get(capturedTurns)).flatMap((turn) =>
+              turn.threadId === busyId ? (/(Later\.|Use 14px\.)$/.exec(turn.text)?.[1] ?? []) : [],
+            ),
+          ).toEqual(["Later.", "Use 14px."]);
 
           // Archiving the consulted thread cancels its queue, the agreement included.
           yield* say(archivedId, `${archivedId}:long`, "Long work.");

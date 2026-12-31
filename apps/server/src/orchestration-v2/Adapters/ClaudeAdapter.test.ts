@@ -394,6 +394,7 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
       readonly creationSource?: ProviderAdapter.ProviderAdapterTurnMessage["creationSource"];
       readonly scheduledTaskId?: ScheduledTaskId;
       readonly requeuedIfUnread?: boolean;
+      readonly noticeText?: string;
     } = {},
   ) =>
     harness.session.steerTurn({
@@ -409,6 +410,7 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
         createdBy: "user",
         creationSource: opts.creationSource ?? "web",
         ...(opts.scheduledTaskId === undefined ? {} : { scheduledTaskId: opts.scheduledTaskId }),
+        ...(opts.noticeText === undefined ? {} : { noticeText: opts.noticeText }),
         messageId:
           opts.messageId ??
           MessageId.make(`steer-${turn.attemptId}-${fake.controller.offers().length}`),
@@ -5172,6 +5174,11 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
     },
     {
       readBy: "none",
+      noticeText: "Outcome: PELICAN",
+      title: "quotes an unread agreement without its heading",
+    },
+    {
+      readBy: "none",
       scheduledTaskId: ScheduledTaskId.make("scheduled-task:web"),
       title: "keeps the grace period for a scheduled steer created on the web",
     },
@@ -5222,6 +5229,7 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       yield* h.steerTurn(turn, "Codeword: PELICAN. Remember it, I will ask for it later.", {
         ...("creationSource" in row ? { creationSource: row.creationSource } : {}),
         ...("scheduledTaskId" in row ? { scheduledTaskId: row.scheduledTaskId } : {}),
+        ...("noticeText" in row ? { noticeText: row.noticeText } : {}),
         ...(requeued ? { requeuedIfUnread: true, creationSource: "server" as const } : {}),
       });
       const steerUuid = h.claude.promptUuid(1);
@@ -5292,7 +5300,7 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       }
       assert.isDefined(undelivered);
       assert.match(undelivered ?? "", /resend|send it again|re-send/i);
-      assert.include(undelivered, "PELICAN");
+      assert.include(undelivered, "noticeText" in row ? `"${row.noticeText}"` : "PELICAN");
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 

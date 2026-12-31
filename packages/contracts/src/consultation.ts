@@ -42,6 +42,12 @@ const AGREEMENT_HEADING = "Agreed with this thread's agent in a side chat:\n\n";
 export const agreementMessageText = (outcome: string): string => `${AGREEMENT_HEADING}${outcome}`;
 export const agreementOutcome = (text: string): string =>
   text.startsWith(AGREEMENT_HEADING) ? text.slice(AGREEMENT_HEADING.length) : text;
+/** A message's text as a notice quotes it: an agreement without its heading. */
+export const shownMessageText = (message: {
+  readonly text: string;
+  readonly context?: { readonly agreement?: AgreementMark | undefined } | undefined;
+}): string =>
+  message.context?.agreement === undefined ? message.text : agreementOutcome(message.text);
 
 export const isConsultation = (thread: {
   readonly lineage: { readonly consultation?: ConsultationOpener | undefined };

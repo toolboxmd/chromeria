@@ -15,7 +15,11 @@ import {
   TurnItemId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts/baseSchemas";
-import type { ConsultationAgreement, ConsultationMark } from "@t3tools/contracts/consultation";
+import {
+  shownMessageText,
+  type ConsultationAgreement,
+  type ConsultationMark,
+} from "@t3tools/contracts/consultation";
 import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -5393,7 +5397,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               type: "system_notice" as const,
               status: "completed" as const,
               title: "Steer delivery not confirmed",
-              message: `The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: "${message.text}"`,
+              message: `The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: "${shownMessageText(message)}"`,
               startedAt: now,
               completedAt: now,
               updatedAt: now,
@@ -11928,7 +11932,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       deferred === undefined || command.restartContinuationOfRunId !== undefined
         ? undefined
         : projection.runs.find((run) => run.id === deferred.runId && run.status === "queued");
-    const queueBehindRun = activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? deferredRun;
+    // Fork: an agreement joins a queue that Stop held, also once the thread is idle (toolboxmd/chromeria#1602).
+    const heldRun =
+      command.context?.agreement === undefined
+        ? undefined
+        : projection.runs.find((run) => run.status === "queued" && run.queueHeld === true);
+    const queueBehindRun =
+      activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? deferredRun ?? heldRun;
     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
     const startsOrQueuesRun =
       dispatchMode.type === "defer_start" ||
@@ -17926,7 +17936,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const target = projection.runs.find((run) => run.id === command.targetRunId);
     const queuedPurpose = executionPurposeOf(queuedRun);
     const ordinaryHumanSend =
-      isPersonSteering(queuedMessage) &&
+      (isPersonSteering(queuedMessage) ||
+        // Fork: an agreement sent without a purpose joins any turn (toolboxmd/chromeria#1602).
+        (queuedMessage.context?.agreement !== undefined &&
+          queuedMessage.purposeIntent === undefined)) &&
       queuedMessage.scheduledTaskId === undefined &&
       (queuedPurpose.provenance.type === "selection" ||
         (queuedPurpose.provenance.type === "legacy" &&
@@ -25844,7 +25857,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: CommandId.make(`server:dropped-steer:${key}`),
         threadId: senderThreadId,
         messageId: MessageId.make(`message:dropped-steer:${key}`),
-        text: `Your steer to thread ${threadId} may not have been delivered: Stop ended its turn before the agent confirmed reading it, though the agent may already have acted on it. Read that thread with t3_thread_read before you send it again with t3_thread_send: "${message.text}"`,
+        text: `Your steer to thread ${threadId} may not have been delivered: Stop ended its turn before the agent confirmed reading it, though the agent may already have acted on it. Read that thread with t3_thread_read before you send it again with t3_thread_send: "${shownMessageText(message)}"`,
         notification: {
           source: { kind: "system" },
           outcome: "unknown",

@@ -19778,7 +19778,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               currentTurn.steerUuids.add(steerUuid);
               currentTurn.pendingSteers.set(steerUuid, {
                 messageId,
-                text: turnInput.message.text,
+                text: turnInput.message.noticeText ?? turnInput.message.text,
                 requeuedIfUnread,
                 direct,
                 liveQuery: existing,
