@@ -4,7 +4,6 @@ import { EnvironmentPreviewOpenUrl } from "@t3tools/contracts/environmentHttp";
 import type { BrowserLinkTarget } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
-import { directoryCandidateNames } from "@t3tools/shared/directoryEntries";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -16,6 +15,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Argument from "effect/cli/Argument";
 import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -37,6 +37,7 @@ import {
 import { resolveRootCliCommand } from "./invocation.ts";
 import { serverClient } from "./runningServer.ts";
 import { ThreadServerNotRunningError } from "./thread.ts";
+import * as BrowserRenewalCommitments from "../auth/BrowserRenewalCommitments.ts";
 
 export class BrowserSetupStepError extends Schema.TaggedError<BrowserSetupStepError>()(
   "BrowserSetupStepError",
@@ -111,29 +112,22 @@ const aptOffered = Effect.fn("browserSetup.aptOffered")(function* (names: Readon
 const installedBrowser = Effect.fn("browserSetup.installedBrowser")(function* (baseDir: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const root = path.join(baseDir, "tools", "chrome-headless-shell");
-  // Shared homes can retain an older release. Check the one the server launches first.
-  const release = PreviewBrowser.previewBrowserRelease("linux", yield* HostProcess.Architecture);
-  if (release) {
-    const current = path.join(root, release.platform, release.version, "chrome-headless-shell");
-    if (yield* fs.exists(current).pipe(Effect.orElseSucceed(() => false)))
-      return Option.some(current);
-  }
-  for (const platform of yield* fs.readDirectoryEntries(root).pipe(
-    Effect.map(directoryCandidateNames),
-    Effect.orElseSucceed(() => []),
-  )) {
-    for (const version of yield* fs.readDirectoryEntries(path.join(root, platform)).pipe(
-      Effect.map(directoryCandidateNames),
-      Effect.orElseSucceed(() => []),
-    )) {
-      const executable = path.join(root, platform, version, "chrome-headless-shell");
-      if (yield* fs.exists(executable).pipe(Effect.orElseSucceed(() => false))) {
-        return Option.some(executable);
-      }
-    }
-  }
-  return Option.none<string>();
+  const release = PreviewBrowser.previewBrowserRelease(
+    yield* HostProcess.Platform,
+    yield* HostProcess.Architecture,
+  );
+  if (release === null) return Option.none<string>();
+  const executable = path.join(
+    baseDir,
+    "tools",
+    PreviewBrowser.PREVIEW_BROWSER_DIRECTORY,
+    release.platform,
+    release.version,
+    ...release.executable.split("/"),
+  );
+  return (yield* fs.exists(executable).pipe(Effect.orElseSucceed(() => false)))
+    ? Option.some(executable)
+    : Option.none<string>();
 });
 
 /**
@@ -429,7 +423,40 @@ const browserOpenCommand = Command.make("open", {
   ),
 );
 
+const encodePublicCommitments = Schema.encodeEffect(
+  Schema.fromJsonString(BrowserRenewalCommitments.PublicCommitments),
+);
+
+const browserCommitmentsCommand = Command.make("renewal-commitments", {
+  executable: Flag.String("browser-executable"),
+  profileDirectory: Flag.String("profile-dir"),
+  origin: Flag.String("origin"),
+  environmentId: Flag.String("environment-id").pipe(Flag.optional),
+  json: Flag.Boolean("json").pipe(Flag.withDefault(false)),
+}).pipe(
+  Command.withDescription(
+    "Read public renewal commitments from a private copy of the paired Chromium profile.",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const rows = yield* BrowserRenewalCommitments.read(flags);
+      const environmentId = Option.getOrUndefined(flags.environmentId);
+      const filtered =
+        environmentId === undefined
+          ? rows
+          : rows.filter((row) => row.environmentId === environmentId);
+      yield* Console.log(
+        flags.json
+          ? yield* encodePublicCommitments(filtered)
+          : filtered
+              .map((row) => `${row.environmentId} ${row.origin}\n  ${row.commitment}`)
+              .join("\n"),
+      );
+    }).pipe(Effect.provide(BrowserRenewalCommitments.layer), Effect.scoped),
+  ),
+);
+
 export const browserCommand = Command.make("browser").pipe(
   Command.withDescription("Open pages in T3's browser and set it up on this host."),
-  Command.withSubcommands([browserSetupCommand, browserOpenCommand]),
+  Command.withSubcommands([browserSetupCommand, browserOpenCommand, browserCommitmentsCommand]),
 );
