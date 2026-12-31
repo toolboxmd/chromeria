@@ -106,6 +106,24 @@ export const antigravitySteersWithPrompt = (
   return parsed !== undefined && compareAntigravityVersions(parsed, PROMPT_STEERING_RELEASE) >= 0;
 };
 
+// `agy acp` 1.5.28 forks after the turn holding a message it named; 1.5.23 forks whole sessions.
+const PER_TURN_FORK_RELEASE = [1, 5, 28] as const;
+
+export const antigravityForksFromTurn = (initializeResult: EffectAcpSchema.InitializeResponse) => {
+  const parsed = parseAntigravityVersion(initializeResult.agentInfo?.version);
+  return parsed !== undefined && compareAntigravityVersions(parsed, PER_TURN_FORK_RELEASE) >= 0;
+};
+
+// 1.5.30 cancelled a source's waiting step when another process forked it; 1.6.7 leaves it alone.
+const BUSY_FORK_RELEASE = [1, 6, 7] as const;
+
+export const antigravityForksBusySource = (
+  initializeResult: EffectAcpSchema.InitializeResponse,
+) => {
+  const parsed = parseAntigravityVersion(initializeResult.agentInfo?.version);
+  return parsed !== undefined && compareAntigravityVersions(parsed, BUSY_FORK_RELEASE) >= 0;
+};
+
 export const antigravityAppendsSystemPrompt = (
   initializeResult: EffectAcpSchema.InitializeResponse,
 ) => {

@@ -13059,7 +13059,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               hasStrongNativeSource:
                 sourceProviderThread?.nativeThreadRef?.strength === "strong" &&
                 !sourceSessionLostForkHistory,
-              hasNativeTurnBoundary: sourceProviderTurn?.nativeTurnRef != null,
+              hasNativeTurnBoundary: sourceProviderTurn?.nativeTurnRef?.strength === "strong",
               sourceRunStatus: sourceRun.status,
               fromSpecificTurn: forkFromSpecificTurn,
               sourceBusy: sourceRunsAfterFork.some(isActiveRun),

@@ -1191,3 +1191,4 @@ apps/server/src/environment/DirectEndpoints.test.ts
 
 # Web eager bundle splitting (#1508)
 apps/web/src/components/pullRequest/pullRequestDetail.logic.ts
+apps/server/src/provider/acp/AntigravityAcpSupport.ts

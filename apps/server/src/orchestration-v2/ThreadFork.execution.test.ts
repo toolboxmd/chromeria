@@ -1613,9 +1613,13 @@ it.effect("a native fork whose source session is gone starts fresh with the sour
   }),
 );
 
-it.effect(
-  "a fork uses the fork support the source session negotiated, not the adapter's static capabilities",
-  () =>
+it.effect.each([
+  { source: "an idle source", busyTurnRef: undefined, native: true },
+  { source: "a busy source with a named turn", busyTurnRef: "strong", native: true },
+  { source: "a busy source with a synthetic turn", busyTurnRef: "weak", native: false },
+] as const)(
+  "a fork of $source uses the support its session negotiated, not the adapter's static capabilities",
+  ({ busyTurnRef, native }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -1628,6 +1632,9 @@ it.effect(
       const providerThreadId = ProviderThreadId.make("fork-negotiated-native-thread");
       const sourceRunId = RunId.make("fork-negotiated-source-run");
       const sessionId = ProviderSessionId.make("fork-negotiated-session");
+      const attemptId = RunAttemptId.make("fork-negotiated-attempt");
+      const providerTurnId = ProviderTurnId.make("fork-negotiated-turn");
+      const rootNodeId = NodeId.make("fork-negotiated-root");
 
       yield* orchestrator.dispatch({
         type: "thread.create",
@@ -1659,14 +1666,16 @@ it.effect(
               status: "ready",
               cwd: "/workspace",
               model: "test-model",
-              // What the agent advertised at initialize: `session/fork`, no turn-level fork.
+              // What the agent advertised at initialize: `session/fork`, busy forks only by turn.
               capabilities: {
                 ...ClaudeProviderCapabilities,
                 threads: {
                   ...ClaudeProviderCapabilities.threads,
                   canForkThread: true,
-                  canForkFromTurn: false,
+                  canForkFromTurn: busyTurnRef !== undefined,
+                  canForkWhileSourceRunning: busyTurnRef !== undefined,
                 },
+                turns: { ...ClaudeProviderCapabilities.turns, exposesNativeTurnId: true },
               },
               createdAt: now,
               updatedAt: now,
@@ -1711,7 +1720,7 @@ it.effect(
               providerThreadId,
               userMessageId: MessageId.make("fork-negotiated-source-message"),
               rootNodeId: null,
-              activeAttemptId: null,
+              activeAttemptId: busyTurnRef === undefined ? null : attemptId,
               status: "completed",
               queuePosition: null,
               requestedAt: now,
@@ -1723,6 +1732,75 @@ it.effect(
           },
         ],
       });
+      if (busyTurnRef !== undefined) {
+        const laterRunId = RunId.make("fork-negotiated-later-run");
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("fork-negotiated-attempt"),
+              type: "run-attempt.created",
+              threadId: sourceThreadId,
+              runId: sourceRunId,
+              occurredAt: now,
+              payload: {
+                id: attemptId,
+                runId: sourceRunId,
+                attemptOrdinal: 1,
+                rootNodeId,
+                providerInstanceId: instanceId,
+                providerThreadId,
+                providerTurnId,
+                reason: "initial",
+                status: "completed",
+                startedAt: now,
+                completedAt: now,
+              },
+            },
+            {
+              id: EventId.make("fork-negotiated-turn"),
+              type: "provider-turn.updated",
+              threadId: sourceThreadId,
+              occurredAt: now,
+              payload: {
+                id: providerTurnId,
+                providerThreadId,
+                nodeId: rootNodeId,
+                runAttemptId: attemptId,
+                nativeTurnRef: { driver, nativeId: "step-3", strength: busyTurnRef },
+                ordinal: 1,
+                status: "completed",
+                startedAt: now,
+                completedAt: now,
+              },
+            },
+            {
+              id: EventId.make("fork-negotiated-later-run"),
+              type: "run.created",
+              threadId: sourceThreadId,
+              runId: laterRunId,
+              occurredAt: now,
+              payload: {
+                id: laterRunId,
+                threadId: sourceThreadId,
+                ordinal: 2,
+                providerInstanceId: instanceId,
+                modelSelection,
+                providerThreadId,
+                userMessageId: MessageId.make("fork-negotiated-later-message"),
+                rootNodeId: null,
+                activeAttemptId: null,
+                status: "running",
+                queuePosition: null,
+                requestedAt: now,
+                startedAt: now,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+      }
       yield* orchestrator.dispatch({
         type: "thread.fork",
         commandId: CommandId.make("fork-negotiated-fork"),
@@ -1746,8 +1824,14 @@ it.effect(
       });
 
       const target = yield* orchestrator.getThreadProjection(targetThreadId);
-      assert.lengthOf(target.contextHandoffs, 0);
-      assert.equal(target.providerThreads[0]?.forkedFrom?.providerThreadId, providerThreadId);
+      assert.equal(
+        target.contextTransfers[0]?.resolution?.strategy === "portable_context",
+        !native,
+      );
+      assert.equal(
+        target.providerThreads[0]?.forkedFrom?.providerThreadId,
+        native ? providerThreadId : undefined,
+      );
     }).pipe(
       Effect.provide(
         ProviderReplayHarness.layerWithRegistry(
