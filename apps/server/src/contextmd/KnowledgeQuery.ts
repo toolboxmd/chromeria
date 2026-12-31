@@ -48,7 +48,12 @@ type Hook = {
   session: string;
   epoch: number;
   arrival_ms: number;
-} & ({ kind: "user_message" } | { kind: "pre_tool" | "tool_failure"; toolUseId: string });
+} & (
+  | { kind: "user_message" }
+  | { kind: "pre_tool"; toolUseId: string }
+  // `run`: a call that outlived its run anchors at that run's active attempt, not the running one.
+  | { kind: "tool_failure"; toolUseId: string; run?: string }
+);
 
 type Attempt = {
   id: string;
@@ -771,11 +776,21 @@ function capture(
 ): CaptureResult {
   const indexed = hasRegistrationIndexes(db);
   const scoped = (hook.kind === "pre_tool" || hook.kind === "user_message") && indexed;
-  const running = statement(
-    db,
-    `SELECT attempt_id, thread_id FROM ${attempts}
+  const running =
+    hook.kind === "tool_failure" && hook.run !== undefined
+      ? statement(
+          db,
+          `SELECT a.attempt_id, a.thread_id FROM ${attempts} a JOIN ${projection}runs r
+          ON r.run_id=a.run_id AND r.thread_id=a.thread_id
+            AND json_extract(r.payload_json,'$.activeAttemptId')=a.attempt_id
+          WHERE a.run_id=? AND json_valid(a.payload_json)
+            AND json_extract(a.payload_json,'$.nativeThreadId')=? LIMIT 2`,
+        ).all(hook.run, hook.session)
+      : statement(
+          db,
+          `SELECT attempt_id, thread_id FROM ${attempts}
     WHERE json_valid(payload_json) AND status='running' AND json_extract(payload_json,'$.nativeThreadId')=? LIMIT 2`,
-  ).all(hook.session);
+        ).all(hook.session);
   if (running.length !== 1) return noCurrent;
   const thread = String(running[0]!.thread_id);
   const id = String(running[0]!.attempt_id);

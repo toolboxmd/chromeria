@@ -733,12 +733,18 @@ describe("ContextMD Stage 1 handoff", () => {
             event: "PostToolUse",
           } as const;
           assert.deepEqual(yield* post("no projection yet"), ordinary);
-          const [query, params] = h.denyChecks[0]!;
-          const plan = yield* h.sql.unsafe<{ detail: string }>(
-            `EXPLAIN QUERY PLAN ${query}`,
-            params,
-          );
-          assert.match(plan[0]!.detail, /SEARCH .*contextmd_tool_anchor/);
+          // The exit lookup, and the origin lookup a call without a PreToolUse adds, both seek the anchor.
+          assert.lengthOf(h.denyChecks, 2);
+          for (const [query, params] of h.denyChecks) {
+            const plan = yield* h.sql.unsafe<{ detail: string }>(
+              `EXPLAIN QUERY PLAN ${query}`,
+              params,
+            );
+            assert.match(
+              plan.map((row) => row.detail).join("\n"),
+              /SEARCH orchestration_v2_projection_turn_items USING (?:COVERING )?INDEX contextmd_tool_anchor/,
+            );
+          }
           assert.deepEqual(yield* post("exit=1"), {
             ...ordinary,
             kind: "tool_failure",
@@ -1889,8 +1895,9 @@ describe("ContextMD startup run registration", () => {
             false,
           );
 
-          assert.equal(h.denyChecks.length, 1);
-          const [query, params] = h.denyChecks[0]!;
+          const batches = h.denyChecks.filter(([query]) => query.includes("AS native_id"));
+          assert.equal(batches.length, 1);
+          const [query, params] = batches[0]!;
           // 4 claims across 3 unique toolUseIds -> 1 threadId + 3 deduplicated toolUseIds.
           assert.equal(params.length, 4);
           const plan = yield* h.sql.unsafe<{ readonly detail: string }>(
@@ -3276,12 +3283,17 @@ describe("ContextMD Antigravity hooks", () => {
           `---\nid: push-rule\ncommand: git push\nmust-know-before: true\ntarget: ${target}\n---\nA push rule.\n`,
         );
         const session = "agy-reads";
-        const hook = (name: string, args: Record<string, unknown>, extra = {}) =>
+        const hook = (
+          name: string,
+          args: Record<string, unknown>,
+          extra = {},
+          id = `call-${name}`,
+        ) =>
           h
             .moment("antigravity", session, {
               conversationId: session,
               cwd: h.config.baseDir,
-              toolCall: { id: `call-${name}`, name, args },
+              toolCall: { id, name, args },
               ...extra,
             })
             .pipe(
@@ -3290,19 +3302,21 @@ describe("ContextMD Antigravity hooks", () => {
               ),
               Effect.map((d) => d.reply),
             );
-        const push = () =>
-          hook("run_command", { CommandLine: "git push" }, { hookEventName: "PreToolUse" });
+        const push = (id: string) =>
+          hook("run_command", { CommandLine: "git push" }, { hookEventName: "PreToolUse" }, id);
+        // Antigravity projects each denied call under its own `toolCall.id`, with the reason whole.
+        const project = (id: string, output: string) =>
+          h.sql`INSERT INTO orchestration_v2_projection_turn_items
+            (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json)
+            VALUES (${`item-${id}`}, ${`thread-${session}`}, 1, 'command_execution', 'completed', 'now',
+              ${JSON.stringify({ nativeItemRef: { nativeId: id }, output })})`;
         const reads = () => h.db.prepare("SELECT kind FROM reads ORDER BY rowid").all();
-        const denied = yield* push();
+        const denied = yield* push("call-push-1");
         assert.equal(denied.status, 200);
         if (denied.status !== 200) return;
         const reason = JSON.parse(denied.body).reason as string;
         assert.include(reason, `Read ${target}`);
-        // Antigravity projects the denied call under its `toolCall.id`, with the reason whole.
-        yield* h.sql`INSERT INTO orchestration_v2_projection_turn_items
-          (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json)
-          VALUES ('agy-deny', ${`thread-${session}`}, 1, 'command_execution', 'completed', 'now',
-            ${JSON.stringify({ nativeItemRef: { nativeId: "call-run_command" }, output: reason })})`;
+        yield* project("call-push-1", reason);
         yield* hook(
           "run_command",
           { CommandLine: `bat ${target}` },
@@ -3313,7 +3327,9 @@ describe("ContextMD Antigravity hooks", () => {
           },
         );
         assert.deepStrictEqual(reads(), []);
-        assert.equal((yield* push()).status, 200);
+        assert.equal((yield* push("call-push-2")).status, 200);
+        // Another hook's deny replaced ours on this call only.
+        yield* project("call-push-2", "Blocked by another hook.");
         // No `error` key at all: protojson omits the empty string.
         yield* hook(
           "read_file",
@@ -3324,7 +3340,7 @@ describe("ContextMD Antigravity hooks", () => {
           },
         );
         assert.deepStrictEqual(reads(), [{ kind: "read_tool" }]);
-        assert.equal((yield* push()).status, 204);
+        assert.equal((yield* push("call-push-3")).status, 204);
         assert.deepStrictEqual(
           h.db
             .prepare("SELECT outcome, reason FROM candidates WHERE entry = 'push-rule' ORDER BY id")
@@ -3332,17 +3348,20 @@ describe("ContextMD Antigravity hooks", () => {
             .map((r) => [r.outcome, r.reason]),
           [
             ["injected", "pointer"],
-            ["injected", "pointer"],
+            ["hidden", "pointer"],
             ["lifted", "read"],
             ["passed", "read"],
           ],
         );
         assert.deepStrictEqual(
           h.db
-            .prepare("SELECT checked FROM claims WHERE kind = 'deny' ORDER BY rowid")
+            .prepare("SELECT tool_use_id, checked FROM claims WHERE kind = 'deny' ORDER BY rowid")
             .all()
-            .map((r) => r.checked),
-          ["shown", "shown"],
+            .map((r) => [r.tool_use_id, r.checked]),
+          [
+            ["call-push-1", "shown"],
+            ["call-push-2", "hidden"],
+          ],
         );
       }).pipe(Effect.scoped),
     ),
@@ -3409,6 +3428,15 @@ describe("ContextMD Antigravity hooks", () => {
           yield* hook("PostToolUse", "call_ok", truncated);
           assert.deepEqual(last("call_ok"), { kind: "tool_result", run_id: "run-a" });
           assert.deepStrictEqual(reads(), ["shell_partial"]);
+          // A printed exit already made it a failure; the projected one says no file was read.
+          yield* hook("PreToolUse", "call_printed");
+          yield* project("run-a", "call_printed", 1);
+          yield* hook("PostToolUse", "call_printed", {
+            error: "",
+            result: `[Earlier output truncated]\n${"x\n".repeat(50)}exit=1\n`,
+          });
+          assert.deepEqual(last("call_printed"), { kind: "tool_failure", run_id: "run-a" });
+          assert.deepStrictEqual(reads(), ["shell_partial"]);
 
           // A background command starts in run A and reports while run B runs.
           yield* hook("PreToolUse", "call_bg_1");
@@ -3419,9 +3447,6 @@ describe("ContextMD Antigravity hooks", () => {
           yield* hook("PostToolUse", "call_bg_1", truncated);
           assert.deepEqual(last("call_bg_1"), { kind: "tool_failure", run_id: "run-a" });
           assert.deepStrictEqual(reads(), ["shell_partial"]);
-          // A call without its own PreToolUse joins the running attempt, as before.
-          yield* hook("PostToolUse", "call_new", truncated);
-          assert.deepEqual(last("call_new"), { kind: "tool_result", run_id: "run-b" });
         }).pipe(Effect.scoped),
       ),
   );
@@ -3485,6 +3510,262 @@ describe("ContextMD Antigravity hooks", () => {
         yield* hook("Stop");
         assert.lengthOf(pending(), 1);
         assert.isNull(pending()[0]!.pending_tool_use_id);
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  /** One agy session whose run A ended while run B runs, as a 189 s background command sees it. */
+  const twoRuns = Effect.fnUntraced(function* (session: string) {
+    const h = yield* makeHarness();
+    const thread = `thread-${session}`;
+    const attempt = (run: string) =>
+      h.sql`INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id, run_id,
+        attempt_ordinal, root_node_id, provider, provider_instance_id, provider_thread_id, status, payload_json)
+        VALUES (${`attempt-${run}`}, ${thread}, ${run}, 1, 'node', 'antigravity', 'antigravity',
+          'provider-thread', 'running', ${JSON.stringify({ nativeThreadId: session })})`;
+    const finish = (run: string) =>
+      h.sql`UPDATE orchestration_v2_projection_run_attempts SET status = 'completed' WHERE run_id = ${run}`;
+    const project = (run: string, call: string, exitCode: number) =>
+      h.sql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id,
+        provider_thread_id, ordinal, type, status, updated_at, payload_json)
+        VALUES (${`item-${run}-${call}`}, ${thread}, ${run}, 'provider-thread', 1, 'command_execution',
+          'completed', 'now', ${JSON.stringify({ nativeItemRef: { nativeId: call }, exitCode })})`;
+    const hook = (event: string, extra: Record<string, unknown> = {}) =>
+      h.moment(
+        "antigravity",
+        session,
+        { hookEventName: event, conversationId: session, cwd: h.config.baseDir, ...extra },
+        false,
+      );
+    const tool = (event: string, call: string, extra: Record<string, unknown> = {}) =>
+      hook(event, {
+        toolCall: { id: call, name: "run_command", args: { CommandLine: "echo public-rule" } },
+        ...extra,
+      });
+    const last = (call: string) =>
+      h.db
+        .prepare("SELECT kind, run_id FROM moments WHERE tool_use_id = ? ORDER BY id DESC LIMIT 1")
+        .get(call);
+    return { ...h, attempt, finish, project, hook, tool, last };
+  });
+
+  it.effect("a late result of a finished run leaves the running run's carries to it", () =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* twoRuns("agy-carries");
+        const failed = { error: "", result: "Command exited with code 1.\npublic-rule" };
+        const carries = () =>
+          h.db
+            .prepare("SELECT run_id, state FROM carries WHERE entry = 'public-rule' ORDER BY id")
+            .all()
+            .map((r) => [r.run_id, r.state]);
+        yield* h.attempt("run-a");
+        yield* h.tool("PreToolUse", "call_bg_1");
+        yield* h.finish("run-a");
+        yield* h.attempt("run-b");
+        yield* h.tool("PreToolUse", "call_b");
+        yield* h.tool("PostToolUse", "call_b", failed);
+        assert.deepStrictEqual(carries().at(-1), ["run-b", "waiting"]);
+        // Run A's background command reports now, matching the same rule.
+        yield* h.tool("PostToolUse", "call_bg_1", failed);
+        assert.deepEqual(h.last("call_bg_1"), { kind: "tool_failure", run_id: "run-a" });
+        assert.deepStrictEqual(carries().at(-1), ["run-b", "waiting"]);
+        assert.deepStrictEqual(
+          h.db
+            .prepare(
+              `SELECT k.outcome, k.reason FROM candidates k JOIN moments m ON m.id = k.moment_id
+               WHERE m.tool_use_id = 'call_bg_1' AND m.kind = 'tool_failure'`,
+            )
+            .all()
+            .map((r) => [r.outcome, r.reason]),
+          [["no_seam", "finished_run"]],
+        );
+        const flushed = (yield* h.hook("PreInvocation", { invocationNum: 1 })).reply;
+        assert.equal(flushed.status, 200);
+        if (flushed.status === 200) assert.include(flushed.body, "A public rule.");
+        assert.deepStrictEqual(carries().at(-1), ["run-b", "reserved"]);
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect("finds a late call's run from its projected item when its PreToolUse named none", () =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* twoRuns("agy-runless");
+        const failed = { error: "", result: "Command exited with code 1." };
+        yield* h.attempt("run-a");
+        // The PreToolUse was cut before it joined, so its moment has no run.
+        h.db
+          .prepare(
+            "INSERT INTO moments (received_at, harness, kind, session, tool_use_id, status) VALUES (0, 'antigravity', 'pre_tool', 'agy-runless', 'call_bg_2', 'over_budget')",
+          )
+          .run();
+        yield* h.project("run-a", "call_bg_2", 1);
+        yield* h.project("run-a", "call_both", 1);
+        yield* h.finish("run-a");
+        yield* h.attempt("run-b");
+        yield* h.project("run-b", "call_both", 1);
+        yield* h.tool("PostToolUse", "call_bg_2", failed);
+        assert.deepEqual(h.last("call_bg_2"), { kind: "tool_failure", run_id: "run-a" });
+        // Two runs project the same id: no guess, the running attempt as before.
+        yield* h.tool("PostToolUse", "call_both", failed);
+        assert.deepEqual(h.last("call_both"), { kind: "tool_failure", run_id: "run-b" });
+        yield* h.tool("PostToolUse", "call_new", failed);
+        assert.deepEqual(h.last("call_new"), { kind: "tool_failure", run_id: "run-b" });
+      }).pipe(Effect.scoped),
+    ),
+  );
+});
+
+describe("ContextMD late tool results with Stage 1", () => {
+  it.effect("holds a cut agy result until its exit is projected, then serves it once", () =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* stageCue("serve");
+        using _deck = vi.spyOn(Stage1.prototype, "procedures").mockImplementation((lib) => lib.cue);
+        using _score = fixtureScore();
+        const project = (call: string) =>
+          h.sql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id,
+            node_id, provider_thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json)
+            VALUES (${call}, 'thread', 'run', 'root-current', 'shared', 'turn-current', 2,
+              'command_execution', 'running', 'now',
+              ${JSON.stringify({ nativeItemRef: { nativeId: call }, exitCode: null, startedAt: at(0.05) })})`;
+        const exited = (call: string, status: string, exitCode: number) =>
+          h.sql`UPDATE orchestration_v2_projection_turn_items SET status = ${status},
+            payload_json = json_set(payload_json, '$.exitCode', ${exitCode}) WHERE turn_item_id = ${call}`;
+        const post = (call: string) =>
+          h.moment(
+            "antigravity",
+            "current",
+            {
+              hookEventName: "PostToolUse",
+              conversationId: "current",
+              cwd: h.config.baseDir,
+              toolCall: { id: call, name: "run_command", args: { CommandLine: `cat ${h.doc}` } },
+              error: "",
+              result: `[Earlier output truncated]\n${"x\n".repeat(50)}`,
+            },
+            false,
+          );
+        const modelCall = () =>
+          h.moment(
+            "antigravity",
+            "current",
+            { hookEventName: "PreInvocation", conversationId: "current", invocationNum: 1 },
+            false,
+          );
+        const moments = () =>
+          h.db
+            .prepare(
+              "SELECT kind, tool_use_id FROM moments WHERE harness = 'antigravity' ORDER BY id",
+            )
+            .all()
+            .map((r) => [r.kind, r.tool_use_id]);
+        const reads = () =>
+          h.db
+            .prepare("SELECT kind FROM reads ORDER BY rowid")
+            .all()
+            .map((r) => r.kind);
+        const failures = () => h.observation().filter((r) => r.kind === "tool_failure");
+
+        // Live order: the PostToolUse sees its command still running, its exit lands after.
+        yield* project("call_late_fail");
+        assert.equal((yield* post("call_late_fail")).reply.status, 204);
+        assert.deepStrictEqual(moments(), []);
+        yield* exited("call_late_fail", "failed", 1);
+        yield* modelCall();
+        assert.deepStrictEqual(moments(), [
+          ["tool_failure", "call_late_fail"],
+          ["before_model_call", null],
+        ]);
+        assert.deepStrictEqual(reads(), []);
+        const failure = h.db
+          .prepare("SELECT id FROM moments WHERE tool_use_id = 'call_late_fail'")
+          .get()!;
+        assert.deepStrictEqual(
+          failures().map((r) => [r.moment_id, r.cutoff_source]),
+          [[failure.id, "tool_item"]],
+        );
+
+        yield* project("call_late_ok");
+        yield* post("call_late_ok");
+        yield* exited("call_late_ok", "completed", 0);
+        yield* modelCall();
+        assert.deepStrictEqual(moments().slice(2), [
+          ["tool_result", "call_late_ok"],
+          ["before_model_call", null],
+        ]);
+        assert.deepStrictEqual(reads(), ["shell_partial"]);
+        assert.lengthOf(failures(), 1);
+
+        // An exit never projected stops waiting and is served as the hook reported it.
+        yield* post("call_never");
+        yield* modelCall();
+        assert.notDeepInclude(moments(), ["tool_result", "call_never"]);
+        yield* TestClock.adjust("61 seconds");
+        yield* modelCall();
+        assert.deepStrictEqual(moments().slice(-2), [
+          ["tool_result", "call_never"],
+          ["before_model_call", null],
+        ]);
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect("records a late tool failure's Stage 1 moment in the finished run it began in", () =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* stageCue("serve");
+        using _deck = vi.spyOn(Stage1.prototype, "procedures").mockImplementation((lib) => lib.cue);
+        using _score = fixtureScore();
+        const hook = (event: string) =>
+          h.moment(
+            "claude",
+            "current",
+            {
+              hook_event_name: event,
+              tool_use_id: "call_bg_fail",
+              tool_input: { command: "sleep 189; false" },
+              ...(event === "PostToolUseFailure" ? { error: "Exit code 1" } : {}),
+            },
+            false,
+          );
+        yield* hook("PreToolUse");
+        yield* h.sql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id,
+          node_id, provider_thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json)
+          VALUES ('bg', 'thread', 'run', 'root-current', 'shared', 'turn-current', 2, 'command_execution',
+            'failed', 'now',
+            ${JSON.stringify({ nativeItemRef: { nativeId: "call_bg_fail" }, exitCode: 1, startedAt: at(0.05) })})`;
+        // Run A ends; run B starts in the same session before the command reports.
+        yield* h.sql`UPDATE orchestration_v2_projection_run_attempts SET status = 'completed'
+          WHERE attempt_id = 'attempt-current'`;
+        yield* h.sql`UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run'`;
+        yield* h.sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json) VALUES
+          ('run-b', 'thread', 2, 'fixture', 'running', 'now',
+            '{"id":"run-b","activeAttemptId":"attempt-b","userMessageId":"prompt-b","ordinal":2}')`;
+        yield* h.sql`INSERT INTO orchestration_v2_projection_run_attempts
+          (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_instance_id,
+            provider_thread_id, provider_turn_id, status, payload_json)
+          VALUES ('attempt-b', 'thread', 'run-b', 1, 'root-b', 'fixture', 'fixture', 'shared', 'turn-b',
+            'running', ${JSON.stringify({ nativeThreadId: "current" })})`;
+        yield* h.sql`INSERT INTO orchestration_v2_projection_provider_turns
+          (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, payload_json)
+          VALUES ('turn-b', 'thread', 'shared', 'root-b', 'attempt-b', 3, 'running', '{}')`;
+        yield* hook("PostToolUseFailure");
+        const moment = h.db
+          .prepare(
+            "SELECT id, run_id FROM moments WHERE tool_use_id = 'call_bg_fail' AND kind = 'tool_failure'",
+          )
+          .get()!;
+        assert.equal(moment.run_id, "run");
+        assert.deepStrictEqual(
+          h
+            .observation()
+            .filter((r) => r.kind === "tool_failure")
+            .map((r) => [r.moment_id, r.cutoff_source, r.cutoff_ref]),
+          [[moment.id, "tool_item", "bg"]],
+        );
       }).pipe(Effect.scoped),
     ),
   );

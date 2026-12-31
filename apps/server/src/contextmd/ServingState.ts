@@ -126,6 +126,11 @@ export interface MomentInput {
   readonly pointerDelivery?: string;
   readonly selection: Selection;
   readonly join: RunJoin;
+  /**
+   * The join is the finished run a late call began in, while the session runs another: the call is
+   * logged there but neither expires nor queues the session's carries.
+   */
+  readonly historical?: boolean;
   readonly readOwner?: ReadOwner | null;
   /** Projected exit status of earlier calls whose reads are pending (Codex). */
   readonly readChecks?: ReadonlyArray<ReadCheck>;
@@ -1766,7 +1771,7 @@ export class ServingState {
     }
     const fires = this.cueFires(input.cue ?? null, holdout, momentId);
     if (fires.length > 0) sel = { ...sel, candidates: [...sel.candidates, ...fires] };
-    this.expireCarries(harness, m.session, joined.runId);
+    if (!input.historical) this.expireCarries(harness, m.session, joined.runId);
     if (input.deliveryMode === "retained_startup") {
       if (
         sel.profile.delivering.includes(m.kind) ||
@@ -1836,6 +1841,16 @@ export class ServingState {
           !this.hasCarries(harness, m.session, joined.runId)
         )
           return finish({ status: 204 });
+        if (!delivering && after.profile.carry_to !== null && input.historical) {
+          // Its run has no next seam, and another run's carries are not this call's to replace.
+          for (const c of after.candidates)
+            this.insertCandidate(momentId, {
+              ...this.base(c),
+              outcome: "no_seam",
+              reason: "finished_run",
+            });
+          return finish({ status: 204 });
+        }
         if (!delivering && after.profile.carry_to !== null) {
           this.carry(harness, after, epoch, momentId, joined.runId, now);
           return finish({ status: 204 });
@@ -2789,9 +2804,10 @@ export class ServingState {
         version: string;
         matcher: string | null;
       }>(
-        "SELECT id, candidate_id, version, matcher FROM carries WHERE harness = ? AND session = ? AND entry = ? AND state = 'waiting'",
+        "SELECT id, candidate_id, version, matcher FROM carries WHERE harness = ? AND session = ? AND run_id = ? AND entry = ? AND state = 'waiting'",
         harness,
         sel.moment.session,
+        runId,
         c.entry,
       );
       if (
