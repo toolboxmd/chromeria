@@ -16,7 +16,7 @@ export const DENY_BUDGET_BYTES = 2_000;
  * Serve budget that targets inlined in denies leave for Cue and Library cards. In 336 Claude runs
  * with a deny (rocky, December 2026) none served more than this after its first deny.
  */
-export const INLINE_KEEPS_SERVE_BYTES = 2_000;
+const INLINE_KEEPS_SERVE_BYTES = 2_000;
 const DENY_CAP = 3;
 /** A denied call is projected within seconds; after this a deny without its item stays unproven. */
 const CHECK_GIVE_UP_SECONDS = 60;
