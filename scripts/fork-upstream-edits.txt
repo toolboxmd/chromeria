@@ -1216,3 +1216,10 @@ apps/desktop/src/preview/WebviewPreferences.test.ts
 apps/desktop/src/preview/WebviewPreferences.ts
 apps/desktop/src/window/DesktopWindow.test.ts
 apps/desktop/src/window/DesktopWindow.ts
+apps/mobile/src/features/threads/LinkedThreadSheet.tsx
+apps/mobile/src/features/threads/threadQueueControlPresentation.test.ts
+apps/mobile/src/features/threads/threadQueueControlPresentation.ts
+apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
+apps/web/src/components/chat/timelineMinimapItems.test.ts
+apps/web/src/components/chat/timelineMinimapItems.ts
+packages/client-runtime/src/state/threadWorkflows.ts
