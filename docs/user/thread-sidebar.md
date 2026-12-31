@@ -40,7 +40,7 @@ The idle control decides what an idle thread does: nothing, keep its prompt cach
 warm, or keep working with Wight mode. On web and desktop it is the ghost icon on
 the right of the chat header, next to the people icon; the icon shows **Warm** or
 **Wight** while one is on. On the phone it is in the thread's header: under **…** on
-an iPhone or in a Promachos chat, otherwise the first menu.
+an upright iPhone or in a Promachos chat, otherwise the first menu.
 Choosing one turns the other off. Agents can turn keep-warm on and off with
 `t3_thread_configure`.
 
