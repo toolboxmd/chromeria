@@ -1,4 +1,5 @@
 import { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { agreementOutcome } from "@t3tools/contracts/consultation";
 import {
   OrchestrationV2TurnItemJson,
   OrchestrationV2SearchThreadInput,
@@ -98,9 +99,11 @@ function textKey(
     text:
       item.type === "proposed_plan"
         ? item.markdown
-        : item.type === "user_message" || item.type === "assistant_message"
-          ? item.text
-          : "",
+        : item.type === "user_message" && item.context?.agreement !== undefined
+          ? agreementOutcome(item.text)
+          : item.type === "user_message" || item.type === "assistant_message"
+            ? item.text
+            : "",
     role:
       item.type === "proposed_plan" ? "plan" : item.type === "user_message" ? "user" : "assistant",
     streaming: item.type === "assistant_message" && item.streaming,
