@@ -14,6 +14,7 @@ const order = [
   "secret-store-atomic-create",
   "launcher-test-fixtures",
   "acp-mock-request-log",
+  "diff-reopen-test-scroll",
   "login-shell-capture",
   "grok-acp-provider",
   "grok-reasoning-effort",

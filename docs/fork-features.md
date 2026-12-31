@@ -3559,6 +3559,21 @@ sources and reasons.
 }
 ```
 
+## diff-reopen-test-scroll
+
+```json
+{
+  "id": "diff-reopen-test-scroll",
+  "purpose": "The Diff panel reopen test waits for its scroll to reach the panel before it closes the sheet. Without that wait, a late frame makes the panel save the previous position and the test fails at random. Drop when upstream's test waits for the scroll.",
+  "issues": ["https://github.com/toolboxmd/chromeria/issues/1610"],
+  "prs": ["https://github.com/toolboxmd/chromeria/compare/main...fix/1610-diff-panel-reopen"],
+  "newFiles": [],
+  "upstreamFiles": ["apps/web/src/components/DiffPanel.browser.test.tsx"],
+  "sharedFiles": ["apps/web/src/components/diffs/useCodeViewScrollRestore.ts"],
+  "keywords": ["useCodeViewScrollRestore", "1610"]
+}
+```
+
 ## menu-escape-focus
 
 ```json
