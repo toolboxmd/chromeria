@@ -955,10 +955,11 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             runId: launched.runId,
             link: launched.link ?? null,
           });
-        // A task or a workflow step there belongs to its run here, not to a group.
+        // A task, workflow step, or contextThreadId launch is owned/grouped there, not here.
         if (
           caller === undefined ||
           Option.isNone(forwarding) ||
+          input.contextThreadId !== undefined ||
           input.delegatedFrom !== undefined ||
           input.workflowRun !== undefined
         )

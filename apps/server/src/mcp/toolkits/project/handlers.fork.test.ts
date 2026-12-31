@@ -726,6 +726,7 @@ const linkedLaunchHarness = (options: {
   readonly threadGroups?: boolean;
   readonly failLaunch?: boolean;
   readonly waitGate?: Deferred.Deferred<void>;
+  readonly noticeDeleted?: Deferred.Deferred<void>;
 }) =>
   Effect.gen(function* () {
     const hereEnv = EnvironmentId.make("env:here");
@@ -815,8 +816,31 @@ const linkedLaunchHarness = (options: {
       ),
     ).pipe(Layer.provide(baseLayer));
 
+    const launchNoticesSqlLayer =
+      options.noticeDeleted === undefined
+        ? Layer.empty
+        : Layer.effect(
+            SqlClient.SqlClient,
+            Effect.map(
+              SqlClient.SqlClient,
+              (realSql) =>
+                new Proxy(realSql, {
+                  apply: (target, thisArg, args) => {
+                    const query = Array.isArray(args[0]) ? args[0].join("") : "";
+                    const result = Reflect.apply(target, thisArg, args);
+                    return query.includes("DELETE FROM launch_notices")
+                      ? result.pipe(
+                          Effect.tap(() => Deferred.succeed(options.noticeDeleted!, undefined)),
+                        )
+                      : result;
+                  },
+                }),
+            ),
+          ).pipe(Layer.provide(baseLayer));
+
     const launchNoticesLayer = Layer.fresh(LaunchNotices.layer).pipe(
       Layer.provide(peerForwardingLayer),
+      Layer.provide(launchNoticesSqlLayer),
       Layer.provide(baseLayer),
     );
 
@@ -980,11 +1004,62 @@ it.effect("linked t3_thread_launch joins its launcher's group when Thread groups
 );
 
 it.effect(
-  "retrying a linked t3_thread_launch with the same clientRequestId registers one notice and sends one message",
+  "linked t3_thread_launch with contextThreadId skips local grouping and still notifies the caller",
   () =>
     Effect.gen(function* () {
       const waitGate = yield* Deferred.make<void>();
       const harness = yield* linkedLaunchHarness({ threadGroups: true, waitGate });
+
+      const launched = yield* harness.callLaunch({
+        environmentId: harness.peerEnv,
+        contextThreadId: ThreadId.make("thread:remote-context"),
+        projectId: harness.remoteProjectId,
+        title: "Remote context launch",
+        message: "Run on peer as remote thread",
+        notifyOnCompletion: true,
+      });
+      expect(launched.at(-1)?.isFailure).toBe(false);
+
+      const caller = yield* harness.threads.getThreadShell(harness.callerId);
+      expect(caller?.group).toBeUndefined();
+      expect(harness.forwardedCalls.filter((entry) => entry.tool === "t3_thread_group")).toEqual(
+        [],
+      );
+
+      const pending = yield* harness.sql<{ readonly notice_key: string }>`
+        SELECT notice_key FROM launch_notices
+      `;
+      expect(pending).toHaveLength(1);
+
+      yield* Deferred.succeed(waitGate, undefined);
+      yield* harness.eventSink.stream({ afterSequence: 0 }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.created" &&
+            event.threadId === harness.callerId &&
+            event.payload.id !== harness.initialRunId,
+        ),
+        Stream.runHead,
+      );
+
+      const { messages } = yield* harness.threads.getThreadRecords(harness.callerId, ["messages"]);
+      const noticeMessages = messages.filter((message) => message.creationSource === "server");
+      expect(noticeMessages.map(({ text }) => text)).toEqual([
+        expect.stringContaining(
+          `threadId ${harness.remoteThreadId} environmentId ${harness.peerEnv}`,
+        ),
+      ]);
+      expect(noticeMessages[0]?.text).toContain("ended: completed");
+    }),
+);
+
+it.effect(
+  "retrying a linked t3_thread_launch with the same clientRequestId registers one notice and sends one message",
+  () =>
+    Effect.gen(function* () {
+      const waitGate = yield* Deferred.make<void>();
+      const noticeDeleted = yield* Deferred.make<void>();
+      const harness = yield* linkedLaunchHarness({ threadGroups: true, waitGate, noticeDeleted });
       const params = {
         environmentId: harness.peerEnv,
         projectId: harness.remoteProjectId,
@@ -1020,7 +1095,7 @@ it.effect(
       );
 
       // A late retry after delivery deletes the pending row neither re-registers nor re-notifies.
-      yield* Effect.yieldNow;
+      yield* Deferred.await(noticeDeleted);
       const third = yield* harness.callLaunch(params);
       expect(third.at(-1)?.isFailure).toBe(false);
 
