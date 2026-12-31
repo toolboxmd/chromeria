@@ -1,5 +1,6 @@
 import * as NodeUtil from "node:util";
 
+import { routineSpan } from "@t3tools/shared/observability";
 import {
   CommandId,
   ProviderThreadId,
@@ -967,6 +968,7 @@ const layerBase: Layer.Layer<
         >,
     ) {
       yield* Effect.annotateCurrentSpan({
+        ...routineSpan,
         "orchestration_v2.command_id": input.commandId ?? null,
         "orchestration_v2.event_count": input.events.length,
         "orchestration_v2.thread_id": input.events[0]?.threadId ?? null,

@@ -1,3 +1,4 @@
+import { routineSpan } from "@t3tools/shared/observability";
 import type { ProviderAdapterEvent } from "@t3tools/provider-core/server/ProviderAdapter";
 import { stripCompletedNoReplyMarker } from "@t3tools/shared/noReply";
 import * as Effect from "effect/Effect";
@@ -26,19 +27,21 @@ export const layer = Layer.effect(
     const clock = yield* StreamClock.StreamClock;
     return ProviderEventIngestor.ProviderEventIngestorV2.of({
       normalize: ingestor.normalize,
-      ingestNormalized: Effect.fn("ProviderEventIngestor.ProviderEventIngestorV2.ingestNormalized")(
-        (input) =>
-          ingestor
-            .ingestNormalized({ ...input, event: stripProviderNoReplyMarker(input.event) })
-            .pipe(
-              Effect.tap((stored) =>
-                stored.length > 0 || input.event.type === "turn.terminal"
-                  ? Effect.flatMap(StreamClock.StreamClockAttempt, (attemptId) =>
-                      attemptId === undefined ? Effect.void : clock.observe(input, attemptId),
-                    )
-                  : Effect.void,
-              ),
+      ingestNormalized: Effect.fn(
+        "ProviderEventIngestor.ProviderEventIngestorV2.ingestNormalized",
+        { attributes: routineSpan },
+      )((input) =>
+        ingestor
+          .ingestNormalized({ ...input, event: stripProviderNoReplyMarker(input.event) })
+          .pipe(
+            Effect.tap((stored) =>
+              stored.length > 0 || input.event.type === "turn.terminal"
+                ? Effect.flatMap(StreamClock.StreamClockAttempt, (attemptId) =>
+                    attemptId === undefined ? Effect.void : clock.observe(input, attemptId),
+                  )
+                : Effect.void,
             ),
+          ),
       ),
     });
   }),

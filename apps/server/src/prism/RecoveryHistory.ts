@@ -1,3 +1,4 @@
+import { routineSpan } from "@t3tools/shared/observability";
 import { RecoveryWaitSignals } from "../peer/recoveryWaitSignals.ts";
 import { IsoDateTime, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -110,7 +111,9 @@ export const initializeRecoveryHistory = Effect.gen(function* () {
 });
 
 /** Read through the caller's SqlClient, including its current commit transaction. Missing is undecided. */
-export const readRecoveryOutcome = Effect.fn("Prism.readRecoveryOutcome")(function* (
+export const readRecoveryOutcome = Effect.fn("Prism.readRecoveryOutcome", {
+  attributes: routineSpan,
+})(function* (
   sourceRunId: RunId,
 ): Effect.fn.Return<RecoveryOutcome | null, SqlError.SqlError, SqlClient.SqlClient> {
   const sql = yield* SqlClient.SqlClient;
