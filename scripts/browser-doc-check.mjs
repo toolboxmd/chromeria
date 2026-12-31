@@ -39,8 +39,16 @@ function checkPullRequest() {
   if (git("rev-parse", "HEAD") !== head) {
     throw new Error("Check the PR head, not a merge commit or another checkout.");
   }
-  // Compare trees, not an upstream merge base: absorption rebases rewrite the fork stack.
-  const paths = git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0");
+  // A PR's change differs from both trees: the merge base alone counts the fork stack an
+  // absorption rewrites, and the base alone counts what main gained after the PR branched.
+  const mergeBase = git("merge-base", base, head);
+  const changedSince = (from, ...filter) =>
+    git("diff", "--no-renames", "--name-only", "-z", ...filter, from, head).split("\0");
+  const changed = (...filter) => {
+    const sinceMergeBase = new Set(changedSince(mergeBase, ...filter));
+    return changedSince(base, ...filter).filter((path) => sinceMergeBase.has(path));
+  };
+  const paths = changed();
   const changedBrowser = paths.some(
     (path) =>
       browserPaths.some((prefix) => path.startsWith(prefix)) ||
@@ -50,19 +58,7 @@ function checkPullRequest() {
     console.log("browser-doc-check: no browser code changed.");
     return;
   }
-  const updatedGuide = git(
-    "diff",
-    "--no-renames",
-    "--name-only",
-    "--diff-filter=AM",
-    "-z",
-    base,
-    head,
-    "--",
-    guide,
-  )
-    .split("\0")
-    .includes(guide);
+  const updatedGuide = changed("--diff-filter=AM").includes(guide);
   const optedOut = (pr.body ?? "").split(/\r?\n/).some((line) => line.trim() === waiver);
   if (!updatedGuide && !optedOut) {
     throw new Error(`Browser code changed: update ${guide} or add this PR-body line: ${waiver}`);
