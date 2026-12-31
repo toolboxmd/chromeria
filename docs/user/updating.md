@@ -29,6 +29,10 @@ In the desktop app, change **Settings → About → Update track** to switch con
 
 Each server checks npm/Homebrew/pnpm using its own local registry and proxy settings.
 
+## Automatic provider CLI updates
+
+Turn on **Automatically update provider CLIs** (**Automatic updates** on mobile) in **Settings → Providers → Advanced** to install compatible updates per environment. It needs provider update checks and uses the same action as the Update button, including while agents are working or queued. A new release is installed as soon as it is seen, and a failed update is retried once a day later. Pinned or manually installed CLIs are left alone.
+
 ## Troubleshooting
 
 For a version mismatch, update the side named in the notice. Reload the web app. Check that only one server owns the T3 home. If desktop reports incompatible migrations, use the last build that wrote the database or a compatible update.
