@@ -249,6 +249,8 @@ export interface FakeThread {
   readonly deleted?: true;
   readonly id: ThreadId;
   readonly title: string;
+  /** Shell fields that replace the ones derived from this fixture. */
+  readonly shell?: Partial<OrchestrationV2ThreadShell>;
   /** Defaults to GPT-5.4 on Codex. */
   readonly modelSelection?: ModelSelection;
   /** The first is the thread's active provider thread. */
@@ -341,6 +343,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
     lastVisitedAt: AT,
     deletedAt: null,
     ...(thread.woke ? { snoozedAt: AT, snoozedUntil: WOKE_AT } : {}),
+    ...thread.shell,
   };
 }
 

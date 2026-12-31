@@ -1,5 +1,6 @@
 import type { ThreadStructure, ThreadStructureRuntime } from "@t3tools/client-runtime/state/shell";
 import { mSource, msg, plural, part } from "gt-react";
+import { isConsultationItem } from "@t3tools/client-runtime/state/consultation";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import type { AssetResource } from "@t3tools/contracts/assets";
 import type { RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
@@ -748,7 +749,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       continue;
     }
 
-    if (STANDALONE_V2_ITEM_TYPES.has(item.type)) {
+    if (STANDALONE_V2_ITEM_TYPES.has(item.type) || isConsultationItem(item)) {
       entries.push({
         id: item.id,
         kind: "event",

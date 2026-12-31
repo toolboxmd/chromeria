@@ -41,6 +41,7 @@ import {
   formatSubagentDisplayTitle,
   subagentCardDetail,
 } from "@t3tools/client-runtime/state/subagent-display";
+import { isConsultationItem } from "@t3tools/client-runtime/state/consultation";
 import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import type { ThreadId, EnvironmentId, NodeId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
@@ -82,6 +83,7 @@ import { formatShortTimestamp } from "../../timestampFormat";
 import { getTriggerDisplayModelName } from "./providerIconUtils";
 import { ProviderInstanceIcon, providerTextColor } from "./ProviderInstanceIcon";
 import { cn } from "~/lib/utils";
+import { ConsultationRow } from "./ConsultationRow";
 import { ThreadNameLink } from "./ThreadNameLink";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
 import { subagentResumedSince } from "./V2LifecycleRow.logic";
@@ -163,6 +165,15 @@ export function V2LifecycleRow(props: {
         icon={GitForkIcon}
         actionLabel={item.source.type === "run" ? gt`Open source conversation` : gt`Open fork`}
         {...(canOpenThreads ? { onAction: () => props.onOpenThread(relatedThreadId) } : {})}
+      />
+    );
+  }
+  if (isConsultationItem(item)) {
+    return (
+      <ConsultationRow
+        environmentId={props.environmentId}
+        item={item}
+        onOpenThread={props.onOpenThread}
       />
     );
   }

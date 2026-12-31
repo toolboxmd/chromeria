@@ -1,3 +1,4 @@
+import { isConsultationItem } from "@t3tools/client-runtime/state/consultation";
 import { useGT } from "gt-react";
 import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import { WorkLogBlock } from "./WorkLog";
@@ -106,7 +107,7 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
       }
     />
   );
-  return item.type === "run_interrupt_result" ? (
+  return item.type === "run_interrupt_result" || isConsultationItem(item) ? (
     <WorkLogBlock continues={row.continuesWorkLog}>{lifecycleRow}</WorkLogBlock>
   ) : (
     lifecycleRow

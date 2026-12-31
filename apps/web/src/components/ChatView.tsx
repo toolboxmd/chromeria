@@ -3,7 +3,6 @@ import {
   composerShortcutEmpty,
 } from "@t3tools/client-runtime/composer-shortcut-context";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { msg, useGT, useMessages, plural, part as gtPart } from "gt-react";
 import { resolveThreadOrigin } from "@t3tools/client-runtime/thread-origin";
 import { useThreadTitle } from "../state/threadTitles";
@@ -374,9 +373,9 @@ import {
   useDescendantSubagentShells,
   useSubagentChildShellsComplete,
   useQuietThreadShell,
-  useQuietThreadShellSelector,
   useReopenedRemoteTasks,
   useThreadCheckpointSummaries,
+  useThreadWorkspace,
 } from "../state/entities";
 import { useEnvironmentShellHasSnapshot } from "../state/shell";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
@@ -626,9 +625,6 @@ function createPromptHistoryReader(input: {
   };
 }
 
-const selectShellWorktreePath = (shell: EnvironmentThreadShell | null) =>
-  shell?.worktreePath ?? null;
-
 export default function ChatView(props: ChatViewProps) {
   const gt = useGT();
   const messages = useMessages();
@@ -646,10 +642,7 @@ export default function ChatView(props: ChatViewProps) {
   // A thread pop-out draws the whole workspace in its own window. It is pinned to its thread:
   // only the main window's chat follows the app's route and takes app-wide actions.
   const poppedOut = !embedded && view !== window;
-  const panelHostWorktreePath = useQuietThreadShellSelector(
-    parentPanel?.hostRef ?? null,
-    selectShellWorktreePath,
-  );
+  const panelHostWorkspace = useThreadWorkspace(parentPanel?.hostRef ?? null);
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const draftId = routeKind === "draft" ? props.draftId : null;
@@ -3620,8 +3613,13 @@ export default function ChatView(props: ChatViewProps) {
     },
   });
   // An embedded thread's commands run in its host's terminal, which is the host's checkout.
+  // A consultation's thread can belong to another project, where both worktree paths are null.
   const runsOutsideHostCheckout =
-    embedded && (activeThread?.worktreePath ?? null) !== panelHostWorktreePath;
+    embedded &&
+    ((activeThread?.worktreePath ?? null) !== (panelHostWorkspace?.worktreePath ?? null) ||
+      (panelHostWorkspace !== null &&
+        activeThread !== undefined &&
+        activeThread.projectId !== panelHostWorkspace.projectId));
   // Main-thread surfaces show this reason; `/side` sent anyway gets it as a toast.
   const sideChatDisabledReason =
     activeThread?.lineage.sideChat === true

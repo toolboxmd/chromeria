@@ -4585,6 +4585,9 @@
       { "completed": "An einen T3-Thread gesendet", "declined": "Senden an einen T3-Thread abgelehnt", "failed": "Senden an einen T3-Thread fehlgeschlagen", "inProgress": "Wird an einen T3-Thread gesendet", "other": "Wird an einen T3-Thread gesendet", "stopped": "Senden an einen T3-Thread abgebrochen" }
     ]
   ],
+  "c00b7dbaf422d405": [
+    ["status", "select", { "completed": "T3-Thread konsultiert", "declined": "Konsultation eines T3-Threads abgelehnt", "failed": "Konsultation eines T3-Threads fehlgeschlagen", "inProgress": "T3-Thread wird konsultiert", "other": "T3-Thread wird konsultiert", "stopped": "Konsultation eines T3-Threads abgebrochen" }]
+  ],
   "3632732db1ce1416": [
     ["status", "select", { "completed": "Auf einen T3-Thread gewartet", "declined": "Warten auf einen T3-Thread abgelehnt", "failed": "Warten auf einen T3-Thread fehlgeschlagen", "inProgress": "Wartet auf einen T3-Thread", "other": "Wartet auf einen T3-Thread", "stopped": "Warten auf einen T3-Thread abgebrochen" }]
   ],
@@ -5309,6 +5312,7 @@
   "aa136a6a72e0aa8b": ["Wiederholung beim Anbieter gestoppt (", ["progress"], ")"],
   "dd4c9171aa1932db": "Kontext übergeben",
   "93518930036bf744": "Thread geforkt",
+  "fc0fe9c9db115302": [["title"], " konsultiert"],
   "680804065f42e3a9": "Thread erstellt",
   "804788512db53b4b": [["target"], " verknüpfen"],
   "3731506899160dae": "Tool-Aufruf",
@@ -5489,6 +5493,7 @@
   "991645bf3b64de7e": "T3-Threads auflisten",
   "fd3ad10da61be23e": "T3-Thread lesen",
   "a4ec28193a956093": "An einen T3-Thread senden",
+  "7a09c3aeff25541d": "T3-Thread konsultieren",
   "aff5dac41c1f2c66": "Auf einen T3-Thread warten",
   "6c0f36e93d8e8707": "Workflow stoppen",
   "ad9eee7524568002": "Hintergrund-Wartevorgänge aktualisieren",
@@ -7126,6 +7131,7 @@
   "dcdf040dcbb09692": "Vorbereitung des Arbeitsbereichs wiederholen",
   "63023e9894d35df8": [["summary"], ": ", ["message"]],
   "7d74a624fd65f8a2": "Lange drücken zum Kopieren.",
+  "555b6cd70adc9a09": [["count", "plural", { "one": [["count"], " Nachricht"], "other": [["count"], " Nachrichten"] }]],
   "8657b4fbc05cc08e": "Google-Konto bestätigen",
   "5bc8a1e94c73fec7": [["preview"], ", Tool-Aufruf fehlgeschlagen"],
   "8c619cae0c6c6a08": [["preview"], ", angemeldet"],
@@ -7136,6 +7142,11 @@
   "6d105eb6d0655ea7": [["count", "plural", { "one": ["Doppeltippen, um ", ["count"], " Tool-Aufruf auszublenden."], "other": ["Doppeltippen, um ", ["count"], " Tool-Aufrufe auszublenden."] }]],
   "fb555d221dba261b": [["count", "plural", { "one": ["Doppeltippen, um ", ["count"], " Tool-Aufruf anzuzeigen."], "other": ["Doppeltippen, um ", ["count"], " Tool-Aufrufe anzuzeigen."] }]],
   "e7588632064e0364": "Kopiert",
+  "0b6a1065ccce71d6": ["Konsultiert ", { "i": 1, "v": "v" }],
+  "23fb967975b0c13b": [{ "i": 1, "v": "v" }, " gefragt"],
+  "645d24f6d21d25a2": ["Konsultation mit ", { "i": 1, "v": "v" }, " fehlgeschlagen"],
+  "5ef3bd77a2c0324d": ["Konsultation mit ", { "i": 1, "v": "v" }, " gestoppt"],
+  "ddda4a3be83868b6": [{ "i": 1, "v": "v" }, " konsultiert"],
   "83be7aade7ff6360": "Angemeldet",
   "ec21b232e0eacd4a": "Anmelden",
   "fb0dd04bced1d557": "Weniger anzeigen",

@@ -5289,7 +5289,9 @@ sources and reasons.
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/main...feat/1601-consult-side-chat"],
   "newFiles": [
+    "apps/mobile/src/features/threads/ThreadConsultationRow.tsx",
     "apps/server/src/consultation/*",
+    "apps/web/src/components/chat/ConsultationRow.tsx",
     "evals/mcp-tool-use/cases/consultations.ndjson",
     "packages/client-runtime/src/state/consultation.test.ts",
     "packages/client-runtime/src/state/consultation.ts",
@@ -5298,10 +5300,14 @@ sources and reasons.
   ],
   "upstreamFiles": [
     "apps/server/src/orchestration-v2/ThreadForkService.ts",
+    "apps/web/src/components/ChatView.browser.test.tsx",
+    "apps/web/src/session-logic.test.ts",
+    "apps/web/test/fakeEnvironment.ts",
     "packages/client-runtime/src/work-log/t3ToolSentences.ts",
     "packages/shared/src/t3McpToolPresentationCopy.ts"
   ],
   "sharedFiles": [
+    "apps/mobile/src/features/threads/thread-work-log.tsx",
     "apps/server/src/childThreads/childRequestContext.ts",
     "apps/server/src/mcp/McpHttpServer.ts",
     "apps/server/src/mcp/McpToolAccess.ts",
@@ -5320,12 +5326,23 @@ sources and reasons.
     "apps/server/src/provider/agentContextBudget.json",
     "apps/server/src/relay/AgentAwarenessRelay.test.ts",
     "apps/server/src/relay/AgentAwarenessRelay.ts",
+    "apps/web/src/components/ChatView.tsx",
     "apps/web/src/components/ThreadNotificationCoordinator.badge.browser.test.ts",
     "apps/web/src/components/ThreadNotificationCoordinator.tsx",
+    "apps/web/src/components/chat/MessagesTimeline.logic.test.ts",
+    "apps/web/src/components/chat/MessagesTimeline.logic.ts",
+    "apps/web/src/components/chat/ThreadRelationshipsControl.browser.test.tsx",
+    "apps/web/src/components/chat/ThreadRelationshipsControl.tsx",
+    "apps/web/src/components/chat/TimelineV2EventRow.tsx",
+    "apps/web/src/components/chat/V2LifecycleRow.tsx",
+    "apps/web/src/session-logic.ts",
+    "apps/web/src/state/entities.ts",
     "evals/mcp-tool-use/run.ts",
     "packages/client-runtime/package.json",
     "packages/client-runtime/src/state/threadShell.test.ts",
     "packages/client-runtime/src/state/threadShell.ts",
+    "packages/client-runtime/src/work-log/threadFeed.test.ts",
+    "packages/client-runtime/src/work-log/threadFeed.ts",
     "packages/contracts/package.json",
     "packages/contracts/src/composerContext.ts",
     "packages/contracts/src/orchestrationV2.ts",
@@ -5336,6 +5353,13 @@ sources and reasons.
     "packages/shared/src/t3McpToolPresentation.ts",
     "packages/shared/src/toolOutput.ts"
   ],
-  "keywords": ["t3_thread_consult", "consultation", "openerThreadId", "isConsultation", "1601"]
+  "keywords": [
+    "t3_thread_consult",
+    "consultation",
+    "openerThreadId",
+    "isConsultation",
+    "1601",
+    "ConsultationRow"
+  ]
 }
 ```

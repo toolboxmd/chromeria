@@ -14,6 +14,13 @@ type ThreadCreatedItem = Extract<OrchestrationV2TurnItem, { readonly type: "thre
 /** `unknown`: the side chat is not loaded, so only the fact that it was consulted is known. */
 export type ConsultationLineState = "talking" | "failed" | "stopped" | "asked" | "unknown";
 
+/** Each consultation keeps its own line, so it never joins the other created threads. */
+export function isConsultationItem(
+  item: OrchestrationV2TurnItem,
+): item is ThreadCreatedItem & Required<Pick<ThreadCreatedItem, "consultation">> {
+  return item.type === "thread_created" && item.consultation !== undefined;
+}
+
 export interface ConsultationLine {
   readonly consultedThreadId: ThreadId;
   /** The consulted thread's title when the consultation opened. */

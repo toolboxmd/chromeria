@@ -1199,5 +1199,8 @@ apps/server/src/provider/acp/AntigravityAcpSupport.ts
 
 # Agents consult another thread (#1601)
 apps/server/src/orchestration-v2/ThreadForkService.ts
+apps/web/src/components/ChatView.browser.test.tsx
+apps/web/src/session-logic.test.ts
+apps/web/test/fakeEnvironment.ts
 packages/client-runtime/src/work-log/t3ToolSentences.ts
 packages/shared/src/t3McpToolPresentationCopy.ts

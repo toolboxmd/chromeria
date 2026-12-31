@@ -1790,6 +1790,42 @@ describe("buildThreadFeed", () => {
     );
   });
 
+  it("keeps each consultation on its own row outside the folded run", () => {
+    const consultation = (id: string, second: number, title: string | null) => ({
+      ...base(id, `2026-06-20T00:00:0${second}.000Z`, second),
+      type: "thread_created" as const,
+      title,
+      consultation: { threadId: sourceThreadId },
+      targetThreadId: ThreadId.make(`${id}-side-chat`),
+      targetRunId: null,
+      targetProviderInstanceId: ProviderInstanceId.make("codex"),
+      targetModel: "gpt-5.4",
+    });
+    const feed = buildThreadFeed([
+      projected(userMessage(), 0),
+      projected(command("2026-06-20T00:00:01.000Z"), 1),
+      projected(consultation("first", 2, "Design system"), 2),
+      projected(consultation("second", 3, null), 3),
+      projected(assistantMessage("2026-06-20T00:00:05.000Z"), 5),
+    ]);
+
+    const rows = deriveThreadFeedPresentation(feed, null, new Set());
+    expect(rows.map((entry) => entry.type)).toEqual([
+      "message",
+      "run-fold",
+      "activity-group",
+      "activity-group",
+      "message",
+    ]);
+    const activities = rows.flatMap((entry) =>
+      entry.type === "activity-group" ? entry.activities : [],
+    );
+    expect(activities.map((activity) => activity.getCopyText())).toEqual([
+      "Consulted Design system",
+      "Consulted Untitled thread",
+    ]);
+  });
+
   it("folds subagents while keeping created-thread and fork cards visible", () => {
     const { providerThreadId: _providerThreadId, ...forkBase } = base(
       "item-fork",
