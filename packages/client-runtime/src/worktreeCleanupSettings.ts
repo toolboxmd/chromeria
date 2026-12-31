@@ -21,7 +21,7 @@ export const WORKTREE_KEEP_WHEN: Readonly<
 > = {
   "any-local-files": {
     label: msg("Any local files"),
-    description: msg("Includes ignored files, except node_modules."),
+    description: msg("Includes ignored files, except regenerable caches and build outputs."),
   },
   "uncommitted-changes": {
     label: msg("Uncommitted changes"),
@@ -88,7 +88,12 @@ export function environmentWorktreeCleanupPatch(
       rules:
         settings.worktreeCleanup.mode === "custom"
           ? rules
-          : { ...resolveWorktreeCleanup(settings, null), ...rules },
+          : {
+              ...resolveWorktreeCleanup(settings, null),
+              // Fork: the machine's own patterns stay in storageCleanup and are added when read.
+              regenerableIgnoredPaths: [],
+              ...rules,
+            },
     },
   };
 }
@@ -99,10 +104,17 @@ export function projectWorktreeCleanupOverride(
   projectId: ProjectId,
   cleanup: NonNullable<ServerSettingsPatch["worktreeCleanup"]>,
 ): NonNullable<WorktreeCleanup> {
+  const saved = settings.projectSettingsOverrides[projectId]?.worktreeCleanup;
   return cleanup.mode === "custom"
     ? {
         mode: "custom",
-        rules: { ...resolveWorktreeCleanup(settings, projectId), ...cleanup.rules },
+        rules: {
+          ...resolveWorktreeCleanup(settings, projectId),
+          // Fork: only the project's own patterns; the machine's are added when they are read.
+          regenerableIgnoredPaths:
+            saved?.mode === "custom" ? saved.rules.regenerableIgnoredPaths : [],
+          ...cleanup.rules,
+        },
       }
     : { mode: "off" };
 }

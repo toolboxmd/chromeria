@@ -645,7 +645,10 @@ export class GitVcsDriver extends Context.Service<
       input: GitWriteConfigValueInput,
     ) => Effect.Effect<void, GitCommandError>;
     readonly removeWorktree: (
-      input: VcsRemoveWorktreeInput & { readonly allowUntracked?: boolean },
+      input: VcsRemoveWorktreeInput & {
+        readonly allowUntracked?: boolean;
+        readonly beforeDelete?: Effect.Effect<void, GitCommandError>;
+      },
     ) => Effect.Effect<void, GitCommandError>;
     /**
      * Forgets the worktree at `path` when its folder is missing or empty, and the one on `branch`
@@ -3921,7 +3924,14 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               args: ["rev-parse", "--git-path", "index"],
             })).stdout.replace(/\r?\n$/, ""),
           );
-        return yield* fileSystem.exists(`${indexPath}.lock`);
+        // Fork: as the restore itself, wait out the brief index swap of a worktree just recreated.
+        return yield* fileSystem.exists(`${indexPath}.lock`).pipe(
+          Effect.repeat({
+            times: 2,
+            while: (locked) => locked,
+            schedule: Schedule.spaced("75 millis"),
+          }),
+        );
       },
       Effect.orElseSucceed(() => false),
     ),

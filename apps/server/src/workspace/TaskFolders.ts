@@ -252,6 +252,7 @@ export class TaskFolders extends Context.Service<
         readonly keep: string | null;
         readonly force: boolean;
         readonly allowUntracked?: boolean;
+        readonly beforeDelete?: Effect.Effect<void, GitCommandError>;
       }>;
     }) => Effect.Effect<TaskFolderRemoval, TaskFolderError>;
     /**
@@ -1055,12 +1056,14 @@ const make = Effect.gen(function* () {
     force: boolean,
     deleteBranch: string | undefined,
     allowUntracked = false,
+    beforeDelete?: Effect.Effect<void, GitCommandError>,
   ) {
     yield* git.removeWorktree({
       cwd: checkout.repositoryPath,
       path: checkout.worktreePath,
       force,
       allowUntracked,
+      ...(beforeDelete !== undefined ? { beforeDelete } : {}),
     });
     if (deleteBranch !== undefined) {
       yield* git
@@ -1090,7 +1093,12 @@ const make = Effect.gen(function* () {
     let remaining = taskFolder.repositories;
     const inspect = (checkout: TaskFolderCheckout, phase: "teardown" | "remove") =>
       input.inspect?.(checkout, phase) ??
-      Effect.succeed({ keep: null, force: input.force, allowUntracked: false });
+      Effect.succeed({
+        keep: null,
+        force: input.force,
+        allowUntracked: false,
+        beforeDelete: undefined,
+      });
     // A project's own layout command rebuilds every checkout on the thread's branch.
     const resumeBranch =
       input.resumeBranch !== undefined &&
@@ -1149,7 +1157,7 @@ const make = Effect.gen(function* () {
         }
         return true;
       }
-      const { keep, force, allowUntracked } = yield* inspect(checkout, "remove");
+      const { keep, force, allowUntracked, beforeDelete } = yield* inspect(checkout, "remove");
       if (keep !== null) {
         kept.push({ path: checkout.worktreePath, reason: keep });
         return false;
@@ -1162,6 +1170,7 @@ const make = Effect.gen(function* () {
           ? undefined
           : input.deleteBranch,
         allowUntracked,
+        beforeDelete,
       );
       return yield* (
         resumeBranch === undefined
