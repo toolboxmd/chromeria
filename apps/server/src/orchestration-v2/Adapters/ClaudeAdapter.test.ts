@@ -721,6 +721,52 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     assert.isUndefined(options.extraArgs?.["dangerously-skip-permissions"]);
   });
 
+  it("registers a SessionStart compact hook for active side chats without altering systemPrompt", async () => {
+    const parentThreadId = ThreadId.make("thread:parent-side-chat");
+    const ordinary = ClaudeAdapter.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-ordinary",
+      resume: false,
+      cwd: "/workspace",
+      settings: AUTO_COMPACT_CLAUDE_SETTINGS,
+    });
+    const sideChat = ClaudeAdapter.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-side-chat",
+      resume: false,
+      cwd: "/workspace",
+      settings: AUTO_COMPACT_CLAUDE_SETTINGS,
+      sideChatParentThreadId: parentThreadId,
+    });
+
+    assert.isUndefined(ordinary.hooks?.SessionStart);
+    assert.deepEqual(sideChat.systemPrompt, ordinary.systemPrompt);
+    const compactHooks = sideChat.hooks?.SessionStart ?? [];
+    assert.lengthOf(compactHooks, 1);
+    assert.equal(compactHooks[0]?.matcher, "compact");
+    const hookOutput = await compactHooks[0]!.hooks[0]!({} as never, undefined, {
+      signal: new AbortController().signal,
+    });
+    assert.deepEqual(hookOutput, {
+      hookSpecificOutput: {
+        hookEventName: "SessionStart",
+        additionalContext:
+          "You are in a side chat beside the main thread. The main thread may still be running in the same worktree. Answer the user's questions; do not continue or redo the main thread's task.\n\nUse t3_thread_read on thread thread:parent-side-chat to see the main thread's live state.",
+      },
+    });
+
+    const queryPolicy = {
+      permissionMode: "default" as const,
+      installPermissionCallback: false,
+    };
+    assert.notEqual(
+      ClaudeAdapter.claudeEffectiveQueryPolicyKey(queryPolicy, {
+        sideChatParentThreadId: parentThreadId,
+      }),
+      ClaudeAdapter.claudeEffectiveQueryPolicyKey(queryPolicy, {}),
+    );
+  });
+
   it("passes workspace folders and every --add-dir and --plugin-dir launch directory to Claude", () => {
     const options = ClaudeAdapter.makeClaudeQueryOptions({
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
