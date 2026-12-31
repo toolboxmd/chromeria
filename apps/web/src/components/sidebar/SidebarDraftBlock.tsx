@@ -64,6 +64,7 @@ function draftCardHeightRem(layout: SidebarRowLayout): number {
   });
   return Math.max(threadCardHeight, 60 / 16);
 }
+import { useDraftInPersonView } from "../people/usePersonView";
 
 const EMPTY_COMPOSER_PARTS = {
   prompt: "",
@@ -121,6 +122,36 @@ export function draftTerminalLabel(
   return terminalLabels.get(`${session.environmentId}:${session.threadId}`) ?? null;
 }
 
+/** One line for an unsent draft: its prompt, else its terminal, else its attachment count. */
+export function useDraftRowPreview(
+  draft: ComposerThreadDraftState | null,
+  fallbackLabel: string | null,
+): string {
+  const composer = draft ?? EMPTY_COMPOSER_PARTS;
+  const gt = useGT();
+  const resolve = useMessages();
+  const promptPreview = composerDraftPreview(composer, resolve);
+  // images mirrors persistedAttachments once rehydration finishes; before
+  // that only the persisted list is populated, hence max not sum.
+  const attachmentCount =
+    Math.max(composer.images.length, composer.persistedAttachments.length) +
+    composer.files.length +
+    composer.terminalContexts.length +
+    composer.previewAnnotations.length +
+    composer.reviewComments.length;
+  return promptPreview.length > 0
+    ? promptPreview
+    : attachmentCount === 0 && fallbackLabel !== null
+      ? fallbackLabel
+      : gt`${plural(
+          { count: attachmentCount },
+          {
+            one: part`${{ count: attachmentCount }} attachment`,
+            other: part`${{ count: attachmentCount }} attachments`,
+          },
+        )}`;
+}
+
 const SidebarDraftRow = memo(function SidebarDraftRow(props: {
   draftId: DraftId;
   composer: ComposerThreadDraftState | null;
@@ -141,30 +172,8 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
   onFileDrop: (draftId: DraftId, files: File[]) => void;
 }) {
   const { draftId, onContextMenu, onDiscard, onFileDrop, onNavigate } = props;
-  const composer = props.composer ?? EMPTY_COMPOSER_PARTS;
   const gt = useGT();
-  const resolve = useMessages();
-  const promptPreview = composerDraftPreview(composer, resolve);
-  // images mirrors persistedAttachments once rehydration finishes; before
-  // that only the persisted list is populated, hence max not sum.
-  const attachmentCount =
-    Math.max(composer.images.length, composer.persistedAttachments.length) +
-    composer.files.length +
-    composer.terminalContexts.length +
-    composer.previewAnnotations.length +
-    composer.reviewComments.length;
-  const preview =
-    promptPreview.length > 0
-      ? promptPreview
-      : attachmentCount === 0 && props.fallbackLabel !== null
-        ? props.fallbackLabel
-        : gt`${plural(
-            { count: attachmentCount },
-            {
-              one: part`${{ count: attachmentCount }} attachment`,
-              other: part`${{ count: attachmentCount }} attachments`,
-            },
-          )}`;
+  const preview = useDraftRowPreview(props.composer, props.fallbackLabel);
   const accessibility = resolveSidebarRowAccessibility({
     title: preview,
     statusLabel: gt`Unsent draft`,
@@ -307,6 +316,8 @@ export function useSidebarDrafts(
   routeDraftId: string | null,
   terminalLabels: ReadonlyMap<string, string>,
   excludedEnvironmentIds?: ReadonlySet<string>,
+  // Fork: the Promachos home's drafts belong to the Promachos list (toolboxmd/chromeria#1140).
+  hiddenProjectKeys?: ReadonlySet<string>,
 ): { draftIds: readonly DraftId[]; routeDraftComposer: ComposerThreadDraftState | null } {
   const [frozenRoute, setFrozenRoute] = useState<{
     routeDraftId: string | null;
@@ -318,6 +329,7 @@ export function useSidebarDrafts(
   const routeDraftComposer =
     frozenRoute.routeDraftId === routeDraftId ? frozenRoute.composer : null;
   const pendingOwners = usePendingKeyOwners();
+  const draftInPersonView = useDraftInPersonView();
   const draftIds = useComposerDraftStore(
     useShallow((store) => {
       const listed: [string, DraftSessionState][] = [];
@@ -330,6 +342,8 @@ export function useSidebarDrafts(
         ) {
           continue;
         }
+        if (hiddenProjectKeys?.has(`${session.environmentId}:${session.projectId}`)) continue;
+        if (!draftInPersonView(session.environmentId)) continue;
         // Composer edits stay frozen while open; terminals and pending keys come and go live.
         const isListed =
           pendingOwners.has(draftKey) ||
