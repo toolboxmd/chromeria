@@ -365,6 +365,21 @@ const denyCandidate = (e: Store.Entry, harness: Harness) => {
   return { rule: "inline" as const, target: null, deny_text: full };
 };
 
+/**
+ * A pointer rule with its target's full text, so the deny itself is the full read. Null
+ * keeps the read instruction: no proven room above `limitBytes`, or no whole readable text that fits.
+ */
+const denyInline = Effect.fn("contextmd.denyInline")(function* (e: Store.Entry, harness: Harness) {
+  const limit = harness.denyLimitBytes ?? 0;
+  if (!e.mustKnowBefore || e.long || e.target === null || limit <= harness.limitBytes) return null;
+  const fs = yield* FileSystem.FileSystem;
+  const stat = yield* fs.stat(e.target).pipe(Effect.option);
+  if (Option.isNone(stat) || stat.value.type !== "File" || stat.value.size > limit) return null;
+  const content = yield* fs.readFileString(e.target).pipe(Effect.option);
+  if (Option.isNone(content) || content.value.trim() === "") return null;
+  return `${e.text}\nThis is ${e.target} in full; do not read it again:\n\n${content.value.trim()}`;
+});
+
 /** A path relative to the repository holding it, else the absolute path. */
 const repoRelative = Effect.fn("contextmd.repoRelative")(function* (
   file: string,
@@ -542,6 +557,7 @@ export const select = Effect.fn("contextmd.select")(function* (
             .text,
           must_know: e.mustKnowBefore,
           ...denyCandidate(e, harness),
+          ...(kind === "pre_tool" ? { deny_inline: yield* denyInline(e, harness) } : {}),
         });
       }
     }

@@ -48,7 +48,10 @@ export interface Harness {
   /** Where the module can see what the model was shown for a denied call. */
   readonly denyEvidence: "projection" | "none";
   readonly shownEvidence: "claude_request_replay" | "codex_rollout" | "none";
-  /** A deny reason the harness shows only up to this many bytes (Grok cuts at 256). */
+  /**
+   * UTF-8 bytes of a deny reason proven to reach the model whole (Grok cuts at 256). Above
+   * `limitBytes`, a deny may also carry an unread target in full.
+   */
   readonly denyLimitBytes?: number;
   /** A shorter deny head where the reason is that short. */
   readonly denyHead?: string;
@@ -111,6 +114,8 @@ export const HARNESSES: Readonly<Record<string, Harness>> = {
     templates: HOOK_OUTPUT,
     denyEvidence: "projection",
     shownEvidence: "claude_request_replay",
+    // Reasons of 5,013 to 20,014 characters arrived whole (Claude Code 2.1.358, 2026-12-31).
+    denyLimitBytes: 20_000,
   },
   // A failed command fires PostToolUse with the output only, no exit code; context over
   // 2,500 tokens is cut in the middle. A denied call leaves no projected item.

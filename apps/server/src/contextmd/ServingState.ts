@@ -12,6 +12,11 @@ import { tooLateAfterAction, type Candidate, type Selection } from "./Selection.
 
 export const SERVE_BUDGET_BYTES = 8_000;
 export const DENY_BUDGET_BYTES = 2_000;
+/**
+ * Serve budget that targets inlined in denies leave for Cue and Library cards. In 336 Claude runs
+ * with a deny (rocky, December 2026) none served more than this after its first deny.
+ */
+export const INLINE_KEEPS_SERVE_BYTES = 2_000;
 const DENY_CAP = 3;
 /** A denied call is projected within seconds; after this a deny without its item stays unproven. */
 const CHECK_GIVE_UP_SECONDS = 60;
@@ -2068,11 +2073,29 @@ export class ServingState {
     }
   }
 
+  /** A full read of the file, or a deny proven to have shown the model its full text. */
   private wasRead(harness: string, session: string, epoch: number, target: string) {
+    const key = [harness, session, epoch, target];
     return (
       this.get(
         `SELECT 1 FROM reads WHERE harness = ? AND session = ? AND epoch = ? AND path = ?
-         AND pending_tool_use_id IS NULL AND kind IN (${[...FULL_READS].map((k) => `'${k}'`).join(", ")})`,
+         AND pending_tool_use_id IS NULL AND kind IN (${[...FULL_READS].map((k) => `'${k}'`).join(", ")})
+         UNION ALL
+         SELECT 1 FROM deny_state WHERE harness = ? AND session = ? AND epoch = ? AND target = ?
+         AND lift_outcome = 'delivered_inline'`,
+        ...key,
+        ...key,
+      ) !== undefined
+    );
+  }
+
+  /** Whether a deny already carried this target in full, unless another hook's reason hid it. */
+  private inlinedBefore(harness: string, session: string, epoch: number, target: string) {
+    return (
+      this.get(
+        `SELECT 1 FROM claims c JOIN deny_state s USING (harness, session, epoch, entry, version)
+         WHERE c.harness = ? AND c.session = ? AND c.epoch = ? AND s.target = ?
+         AND c.kind = 'deny' AND c.rule = 'inline' AND coalesce(c.checked, '') != 'hidden'`,
         harness,
         session,
         epoch,
@@ -2444,6 +2467,7 @@ export class ServingState {
    * A deny carries every whole matching rule that fits the deny budget and the
    * output limit, and always the first, cut only when it alone exceeds the
    * output limit. The others stay `deferred` and deny their next matching call.
+   * A pointer rule carries its target in full once, on spare serve budget; else its read line.
    */
   private deny(
     harness: string,
@@ -2460,13 +2484,36 @@ export class ServingState {
       sel.profile.heads.deny,
       Math.min(sel.profile.limit_bytes, sel.profile.deny_limit_bytes ?? sel.profile.limit_bytes),
       Math.max(left.deny, 0),
+      sel.profile.deny_limit_bytes,
     );
+    // Inlined targets are exempt from the deny budget and charged to the serve budget instead.
+    let inlineRoom =
+      left.serve -
+      (sel.greatLibraryBytes ?? 0) -
+      INLINE_KEEPS_SERVE_BYTES -
+      utf8(sel.profile.heads.deny);
+    const inlined = new Set<string>();
     const claims: Claim[] = [];
     queue.forEach((c, i) => {
-      const text = c.deny_text ?? c.text;
+      const full = c.rule === "pointer" ? (c.deny_inline ?? null) : null;
+      const inline =
+        full !== null &&
+        c.target !== null &&
+        utf8(full) + 2 <= inlineRoom &&
+        !out.overLimit(full, true) &&
+        !inlined.has(c.target) &&
+        !this.inlinedBefore(harness, sel.moment.session, epoch, c.target);
+      if (inline) {
+        inlineRoom -= utf8(full) + 2;
+        inlined.add(c.target);
+      }
+      const text = inline ? full : (c.deny_text ?? c.text);
+      const rule = inline ? "inline" : c.rule;
       let part = text;
       let whole = true;
-      if (i === 0) {
+      if (inline) {
+        // It fits whole, checked above.
+      } else if (i === 0) {
         if (out.overLimit(text)) {
           // A pointer's deny opens with "Read <target> in full", which must never be cut:
           // cut what follows, then give up the head; if that still cannot fit, deny nothing.
@@ -2504,19 +2551,19 @@ export class ServingState {
         seam: "deny",
         stage: "reserved",
         outcome: whole ? "reserved" : "reserved_truncated",
-        reason: c.rule,
+        reason: rule,
         bytes: utf8(part),
       });
       const claim: Claim = {
         kind: "deny",
         entry: c.entry,
         version: c.version,
-        rule: c.rule,
+        rule,
         whole,
         candidateId: id,
         probe: part,
       };
-      out.add(part, claim);
+      out.add(part, claim, inline);
       claims.push(claim);
       // A deny counts toward the cap once shown (on settle or projection evidence), so
       // outstanding and dropped deliveries never spend it and parallel calls stay denied.
@@ -2538,13 +2585,14 @@ export class ServingState {
     });
     const text = out.text();
     if (text === null) return [{ status: 204 }];
-    const bytes = utf8(text);
-    this.charge(runId, 0, bytes);
+    const deny = out.budgetBytes();
+    const serve = utf8(text) - deny;
+    this.charge(runId, serve, deny);
     this.writeClaims(delivery, harness, sel.moment.session, epoch, runId, claims, {
       kind: sel.profile.deny_evidence ?? "none",
       toolUseId: sel.moment.tool_use_id,
     });
-    return [this.render(sel, "deny", text), { runId, serve: 0, deny: bytes }];
+    return [this.render(sel, "deny", text), { runId, serve, deny }];
   }
 
   private notifyDelivery(

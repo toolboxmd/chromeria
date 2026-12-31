@@ -31,6 +31,8 @@ export interface Candidate {
   /** The complete read paths and instruction that a deny must preserve. */
   readonly opening?: string | null;
   readonly deny_text?: string | null;
+  /** The rule with its target's full text, where the harness's deny can carry it. */
+  readonly deny_inline?: string | null;
   /** Cue's score (logit yes minus no) for an `intent` candidate. */
   readonly score?: number | null;
 }
@@ -63,7 +65,7 @@ export interface Profile {
   };
   readonly heads: { readonly deny: string; readonly context: string };
   readonly deny_evidence?: "projection" | "none";
-  /** A deny reason the harness shows only up to this many bytes; unset means `limit_bytes`. */
+  /** Bytes of a deny reason proven to reach the model; unset means `limit_bytes`. */
   readonly deny_limit_bytes?: number;
 }
 

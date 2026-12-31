@@ -995,6 +995,30 @@ describe("select, per harness (shapes captured inside Chromeria, 2026-10-12)", (
           `Read ${target} in full, then run the same call again.\n`,
         ),
       );
+      // Only a harness whose deny proved room for it carries the target's text.
+      const content = NodeFS.readFileSync(target, "utf8").trim();
+      assert.isTrue(pre.candidates[0]!.deny_inline!.startsWith("A push rule applies.\n"));
+      assert.isTrue(pre.candidates[0]!.deny_inline!.endsWith(`\n\n${content}`));
+      for (const harness of ["codex", "grok"]) {
+        const other = yield* sel(harness, {
+          ...base,
+          hook_event_name: "PreToolUse",
+          tool_name: harness === "grok" ? "run_terminal_command" : "Bash",
+          tool_input: { command: "git push" },
+        });
+        assert.deepStrictEqual(
+          other.candidates.map((c) => [c.entry, c.deny_inline]),
+          [["push", null]],
+        );
+      }
+      NodeFS.writeFileSync(target, "x".repeat(20_001));
+      const oversize = yield* sel("claude", {
+        ...base,
+        hook_event_name: "PreToolUse",
+        tool_name: "Bash",
+        tool_input: { command: "git push" },
+      });
+      assert.isNull(oversize.candidates[0]!.deny_inline);
       const read = yield* sel("claude", {
         ...base,
         hook_event_name: "PostToolUse",
@@ -1284,7 +1308,7 @@ describe("select, per harness (shapes captured inside Chromeria, 2026-10-12)", (
       assert.strictEqual(grok.profile.deny_limit_bytes, 256);
       assert.isAtMost(Buffer.byteLength(grok.profile.heads.deny), 80);
       assert.include(grok.profile.heads.deny, "user's own");
-      assert.isUndefined(claude.profile.deny_limit_bytes);
+      assert.isAbove(claude.profile.deny_limit_bytes!, claude.profile.limit_bytes);
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 
