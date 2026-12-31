@@ -3223,6 +3223,25 @@ export const layer: Layer.Layer<
               Effect.flatMap(DateTime.now, (forkStartedAt) =>
                 session
                   .forkThread({
+                    sourceBusy,
+                    sourceAdvanced:
+                      sourceProjection.thread.projectId === projection.thread.projectId &&
+                      sourceProjection.thread.worktreePath === projection.thread.worktreePath
+                        ? Effect.succeed(false)
+                        : projectionStore
+                            .getThreadRecords(nativeForkTransfer.sourceThreadId, ["runs"])
+                            .pipe(
+                              Effect.map(({ runs }) =>
+                                runs.some(
+                                  (later) =>
+                                    later.ordinal > sourceRun.ordinal &&
+                                    later.providerThreadId === sourceProviderThread.id &&
+                                    later.status !== "rolled_back" &&
+                                    (later.startedAt !== null || isActiveRun(later)),
+                                ),
+                              ),
+                              Effect.orElseSucceed(() => true),
+                            ),
                     sourceProviderThread,
                     sourceRunHasAssistantMessage: projectionStore
                       .getThreadRecords(nativeForkTransfer.sourceThreadId, ["messages"], {

@@ -2008,3 +2008,51 @@ it.effect(
     );
   },
 );
+
+it.effect(
+  "[#1599] keeps side-chat framing after compaction when forked natively from a busy parent",
+  () => {
+    const story = Story.make({ name: "busy-side-chat-compaction" });
+    const parent = Thread.ref("busy-side-parent");
+    const side = Thread.ref("busy-side-child");
+    return story(
+      Story.runningTurn(parent, "initial work"),
+      Story.emit(Provider.assistantMessage(parent, "INITIAL_DONE")),
+      Story.emit(Provider.turnCompleted(parent)),
+
+      // Parent starts a second turn and stays busy while the side chat forks and runs.
+      Story.when(Thread.send(parent, "long running work")),
+      Story.turnStarts(parent, "long running work"),
+
+      Story.when(Thread.fork(parent, side, { sideChat: true })),
+      Story.when(Thread.send(side, "question during busy turn")),
+      Story.call(Provider.forkThread, { threadId: side }),
+      Story.succeed(Provider.forkThread),
+      Story.turnStarts(
+        side,
+        /You are in a side chat beside the main thread\.[\s\S]*thread:busy-side-parent[\s\S]*question during busy turn/,
+      ),
+      Story.emit(
+        Provider.turnItem(side, {
+          id: "busy-side-compaction",
+          type: "compaction",
+          driver: ProviderDriverKind.make("codex"),
+          status: "completed",
+        }),
+      ),
+      Story.emit(Provider.turnCompleted(side)),
+
+      // Turn 2 after compaction still re-asserts side-chat framing.
+      Story.when(Thread.send(side, "follow up after compact")),
+      Story.turnStarts(
+        side,
+        /You are in a side chat beside the main thread\.[\s\S]*thread:busy-side-parent[\s\S]*follow up after compact$/,
+      ),
+      Story.emit(Provider.turnCompleted(side)),
+
+      // Parent's running turn finishes normally.
+      Story.emit(Provider.assistantMessage(parent, "LONG_WORK_DONE")),
+      Story.emit(Provider.turnCompleted(parent)),
+    );
+  },
+);
