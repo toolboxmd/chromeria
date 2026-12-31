@@ -1013,6 +1013,121 @@ describe("ServingState deny evidence (two hooks deny one call)", () => {
   });
 });
 
+describe("ServingState unread targets inlined in a deny (#1592)", () => {
+  const CLAUDE: Profile = { ...PROFILE, deny_evidence: "projection", deny_limit_bytes: 20_000 };
+  const FULL = "Full procedure. ".repeat(250); // 4,000 bytes
+  const rule = (id = "vc", target = "/repo/vc.md", text = FULL): Candidate => ({
+    ...pointer(id, target),
+    deny_inline: text,
+  });
+  const denied = (h: ReturnType<typeof makeHarness>, ...candidates: Candidate[]) =>
+    h.text(h.fire({ kind: "pre_tool", profile: CLAUDE, candidates }));
+  const check = (h: ReturnType<typeof makeHarness>, shown: string) =>
+    h.state.applyChecks(
+      h.state.pendingChecks("claude", "s1").map((c) => ({ claim: c.claim, output: [shown] })),
+      h.now(),
+    );
+  const used = (h: ReturnType<typeof makeHarness>) => ({
+    ...h.db.prepare("SELECT serve_used, deny_used FROM budgets").get(),
+  });
+
+  it("lifts the rule on the shown deny, without a Read and without logging one", () => {
+    const h = makeHarness();
+    const reason = denied(h, rule())!;
+    assert.strictEqual(reason, `deny-head\n\n${FULL}`);
+    assert.deepStrictEqual(used(h), { serve_used: Buffer.byteLength(reason), deny_used: 0 });
+    check(h, `Error: ${reason}`);
+    assert.isNull(denied(h, rule()));
+    assert.deepStrictEqual(
+      { ...h.db.prepare("SELECT lifted, lift_outcome, denies FROM deny_state").get() },
+      { lifted: 1, lift_outcome: "delivered_inline", denies: 1 },
+    );
+    assert.strictEqual(h.db.prepare("SELECT count(*) AS n FROM reads").get()!.n, 0);
+    // Another rule on the same file, and a Cue card for it, count it as read too.
+    assert.isNull(denied(h, rule("other")));
+    h.fire({
+      kind: "tool_result",
+      candidates: [entry("card", "card", { matcher: "intent", target: "/repo/vc.md" })],
+    });
+    assert.deepStrictEqual(h.outcomes("card"), ["suppressed"]);
+    // A new context epoch no longer holds the text.
+    h.fire({ kind: "session_start", source: "compact", profile: CLAUDE });
+    assert.include(denied(h, rule())!, "/repo/vc.md");
+  });
+
+  it("sends the text once: an unproven deny falls back to the pointer, a hidden one resends", () => {
+    const h = makeHarness();
+    assert.include(denied(h, rule())!, FULL);
+    assert.strictEqual(denied(h, rule()), "deny-head\n\nrule vc\nRead /repo/vc.md");
+    const hidden = makeHarness();
+    denied(hidden, rule("vc", "/repo/vc.md", "Short procedure."));
+    check(hidden, "another hook's reason");
+    assert.include(
+      denied(hidden, rule("vc", "/repo/vc.md", "Short procedure."))!,
+      "Short procedure.",
+    );
+  });
+
+  it("keeps the pointer when the target was read, is too big, or has no measured limit", () => {
+    const read = makeHarness();
+    read.fire({
+      kind: "tool_result",
+      reads: [{ path: "/repo/vc.md", kind: "read_tool" }],
+    });
+    assert.isNull(denied(read, rule()));
+    const big = makeHarness();
+    assert.notInclude(denied(big, rule("vc", "/repo/vc.md", "B".repeat(6_100)))!, "BBB");
+    const unmeasured = makeHarness();
+    const reply = unmeasured.fire({ kind: "pre_tool", candidates: [rule()] });
+    assert.strictEqual(unmeasured.text(reply), "deny-head\n\nrule vc\nRead /repo/vc.md");
+  });
+
+  it("leaves serve budget for Cue: a second target that would spend it stays a pointer", () => {
+    const h = makeHarness();
+    const reason = denied(h, rule("a", "/repo/a.md"), rule("b", "/repo/b.md"))!;
+    assert.strictEqual(reason, `deny-head\n\n${FULL}\n\nrule b\nRead /repo/b.md`);
+    const total = used(h) as { serve_used: number; deny_used: number };
+    assert.strictEqual(total.serve_used + total.deny_used, Buffer.byteLength(reason));
+    const card = entry("card", "C".repeat(1_900), { matcher: "intent" });
+    h.fire({ kind: "tool_result", profile: CLAUDE, candidates: [card] });
+    assert.deepStrictEqual(h.outcomes("card"), ["injected"]);
+    // Spent by earlier serves instead: the same target is a pointer from the start.
+    const spent = makeHarness();
+    for (const id of ["one", "two"])
+      spent.fire({
+        kind: "tool_result",
+        profile: CLAUDE,
+        candidates: [entry(id, "C".repeat(1_900))],
+      });
+    assert.notInclude(denied(spent, rule())!, "Full procedure.");
+  });
+
+  it("keeps the turn within 10,000 bytes when first pointers overspent the deny budget", () => {
+    const h = makeHarness();
+    for (const id of ["one", "two", "three", "four"])
+      denied(h, pointer(id, `/repo/${id}.md`, id.padEnd(1_500, "P")));
+    const before = used(h) as { serve_used: number; deny_used: number };
+    assert.isAbove(before.deny_used, 2_000);
+    assert.isAbove(before.serve_used + before.deny_used + Buffer.byteLength(FULL), 10_000);
+    assert.strictEqual(denied(h, rule()), "deny-head\n\nrule vc\nRead /repo/vc.md");
+  });
+
+  it("keeps the pointer when rules share a target, so none lifts before its text is sent", () => {
+    const h = makeHarness();
+    assert.strictEqual(
+      denied(h, rule("a"), rule("b")),
+      "deny-head\n\nrule a\nRead /repo/vc.md\n\nrule b\nRead /repo/vc.md",
+    );
+    // With the deny budget nearly spent, the second rule is deferred: the retry must deny it.
+    const spent = makeHarness();
+    denied(spent, pointer("other", "/repo/other.md", "P".repeat(1_950)));
+    const reason = denied(spent, rule("a"), rule("b"))!;
+    assert.notInclude(reason, "rule b");
+    check(spent, reason);
+    assert.include(denied(spent, rule("a"), rule("b"))!, "Read /repo/vc.md");
+  });
+});
+
 describe("ServingState settlement", () => {
   it("answers a repeated delivery id with the same reply without charging again", () => {
     const h = makeHarness();
