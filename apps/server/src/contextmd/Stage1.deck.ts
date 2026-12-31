@@ -9,6 +9,7 @@ import type { CueEntry, Library } from "./Store.ts";
 export const reviewedDeckId = "deck_51dd81b5f5bab60b";
 const approved = {
   live_v1: "89396e8daf8691f0f2bbd7ea01d0f1ab6a002dfe0800ae3b75140d41e835e560",
+  live_v2: "f59924aee204b634b7d3bf793f6d74bd806439e6abd5886efd2cf8710a521cc1",
   reviewed_v2: "77327e296b7c6b8e2da4506e466d06023451ab241463fe49397020de911e23c0",
 };
 

@@ -29,7 +29,7 @@ const manifest = [
   ["agentsmd-wayfinder", "cd6cb28cf198a9694f898bcbecfdfeff904c9f446c12486c03656c1064bf3fc3"],
 ] as const;
 
-it("accepts live_v1 and reviewed_v2 atomically, never a mixture", () => {
+it("accepts live_v1, live_v2 and reviewed_v2 atomically, never a mixture", () => {
   const changed: Record<string, string> = {
     "agentsmd-diagnosis": "54c93863286c8fd1d020fbc8e47d9b0ecd76deb61a0fa25080b8cd251d753d0a",
     "agentsmd-reflection": "60866d7b0ec4afdaf60782692ca69d5227a997c68f6c805d99573a2c79f3a027",
@@ -37,16 +37,37 @@ it("accepts live_v1 and reviewed_v2 atomically, never a mixture", () => {
     "agentsmd-software-design": "e39bb4410102e231986218bb1b38bafb370edd4c5922bca6ff05a2b32e7bf154",
   };
   const live = manifest.map(([id, digest]) => [id, changed[id] ?? digest] as const);
+  const liveV2CodeReview = "fb1804160d633c1a2464d9adf5bf51009a36df1b69c5ca027e579f7dde188426";
+  const liveV2 = live.map(
+    ([id, digest]) => [id, id === "agentsmd-code-review" ? liveV2CodeReview : digest] as const,
+  );
   assert.strictEqual(
     NodeCrypto.createHash("sha256").update(JSON.stringify(live)).digest("hex"),
     "89396e8daf8691f0f2bbd7ea01d0f1ab6a002dfe0800ae3b75140d41e835e560",
   );
+  assert.strictEqual(
+    NodeCrypto.createHash("sha256").update(JSON.stringify(liveV2)).digest("hex"),
+    "f59924aee204b634b7d3bf793f6d74bd806439e6abd5886efd2cf8710a521cc1",
+  );
   assert.equal(reviewedManifest(live).deck_status, "ok");
+  assert.equal(reviewedManifest(liveV2).deck_status, "ok");
   assert.equal(reviewedManifest(manifest).deck_status, "ok");
   for (const id of Object.keys(changed)) {
     const mixed = live.map((row, i) => (row[0] === id ? manifest[i]! : row));
     assert.deepStrictEqual(reviewedManifest(mixed), { deck_status: "mismatch", reason: "digest" });
+    const mixedV2 = liveV2.map((row, i) => (row[0] === id ? manifest[i]! : row));
+    assert.deepStrictEqual(reviewedManifest(mixedV2), {
+      deck_status: "mismatch",
+      reason: "digest",
+    });
   }
+  const mixedReviewedV2 = manifest.map(
+    ([id, digest]) => [id, id === "agentsmd-code-review" ? liveV2CodeReview : digest] as const,
+  );
+  assert.deepStrictEqual(reviewedManifest(mixedReviewedV2), {
+    deck_status: "mismatch",
+    reason: "digest",
+  });
 });
 
 const services = Layer.merge(NodeServices.layer, NodeCryptoServices.layer);
