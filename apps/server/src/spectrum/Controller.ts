@@ -333,10 +333,16 @@ const make = Effect.gen(function* () {
         );
         if (end.kind === "waiting") continue;
         const runId = RunId.make(end.runId);
-        const records = yield* projections.getThreadRecords(slot.threadId, ["runs", "messages"], {
-          runIds: [runId],
-          messageRunIds: [runId],
-        });
+        const records = yield* projections.getThreadRecords(
+          slot.threadId,
+          ["runs", "messages", "turnItems"],
+          {
+            runIds: [runId],
+            messageRunIds: [runId],
+            turnItemRunIds: [runId],
+            turnItemTypes: ["assistant_message"],
+          },
+        );
         const run = records.runs.find((candidate) => candidate.id === runId);
         if (run === undefined) continue;
         const completion = runEndUnchanged(id, slot.runId, end);
@@ -351,6 +357,7 @@ const make = Effect.gen(function* () {
           generation: state.generation,
           run,
           messages: records.messages,
+          turnItems: records.turnItems,
         });
         if (reply.type === "failed") {
           const white = state.mode === "free" && isWhiteCall(state.round);
