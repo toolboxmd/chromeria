@@ -3212,6 +3212,17 @@ export const layer: Layer.Layer<
               ["messages"],
               { messageIds: [sourceRun.userMessageId] },
             )).messages.find((message) => message.id === sourceRun.userMessageId);
+            const knownStartedSourceRuns = new Set(
+              sourceProjection.runs
+                .filter(
+                  (candidate) =>
+                    candidate.ordinal > sourceRun.ordinal &&
+                    candidate.providerThreadId === sourceProviderThread.id &&
+                    candidate.status !== "rolled_back" &&
+                    (candidate.startedAt !== null || isActiveRun(candidate)),
+                )
+                .map((candidate) => candidate.id),
+            );
             const settledFork = yield* nativeFork.run(
               session,
               {
@@ -3237,7 +3248,8 @@ export const layer: Layer.Layer<
                                     later.ordinal > sourceRun.ordinal &&
                                     later.providerThreadId === sourceProviderThread.id &&
                                     later.status !== "rolled_back" &&
-                                    (later.startedAt !== null || isActiveRun(later)),
+                                    (later.startedAt !== null || isActiveRun(later)) &&
+                                    !knownStartedSourceRuns.has(later.id),
                                 ),
                               ),
                               Effect.orElseSucceed(() => true),
@@ -3282,23 +3294,31 @@ export const layer: Layer.Layer<
             if (Option.isNone(settledFork)) return NATIVE_FORK_PENDING;
             const forked = settledFork.value;
             if (forked._tag === "Success") return forked.success;
+            const expectedForkFallback =
+              forked.failure._tag === "ProviderAdapterProtocolError" &&
+              forked.failure.reason === "fork_boundary_unavailable";
             // A bare thread never substitutes a fresh conversation for its native fork.
-            if (input.willRetry === true || projection.thread.bare !== undefined)
+            if (
+              projection.thread.bare !== undefined ||
+              (!expectedForkFallback && input.willRetry === true)
+            )
               return yield* forked.failure;
             if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
-            // Retries are spent (e.g. the source's native session is gone): start fresh with portable history.
-            yield* Effect.logWarning("Starting a native fork in a fresh native session", {
-              driver: session.driver,
-              providerThreadId: providerThread.id,
-              sourceProviderThreadId: sourceProviderThread.id,
-              runId,
-              errorTag: forked.failure._tag,
-            });
-            nativeForkFailure = makeProviderFailure({
-              cause: forked.failure,
-              message: startFailureMessage(forked.failure),
-              class: "provider_error",
-            }).message;
+            if (!expectedForkFallback) {
+              // Retries are spent (e.g. the source's native session is gone): start fresh with portable history.
+              yield* Effect.logWarning("Starting a native fork in a fresh native session", {
+                driver: session.driver,
+                providerThreadId: providerThread.id,
+                sourceProviderThreadId: sourceProviderThread.id,
+                runId,
+                errorTag: forked.failure._tag,
+              });
+              nativeForkFailure = makeProviderFailure({
+                cause: forked.failure,
+                message: startFailureMessage(forked.failure),
+                class: "provider_error",
+              }).message;
+            }
           }
           const nativeForkFailed = nativeForkFailure !== undefined;
           const history = yield* ContextHandoffService.readForkHistoryItems(

@@ -2100,6 +2100,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         ...row.afterStop,
         ...interruptSeq(),
         execInt(),
+        ...(row.afterStop.length > 0 ? req("message.list", "<any>", { data: [], cursor: {} }) : []),
         ...promptSeq(),
         execStart(),
         delivered(turnNativeId(2, yield* DateTime.now)),
@@ -2119,7 +2120,18 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         thread.currentProviderThread(),
       );
       assert.isFalse(isTaskRunning(subagent.nativeTaskRef!.nativeId!));
-      if (row.afterStop.length > 0) assert.isFalse(yield* session.hasPendingBackgroundWork!);
+      if (row.afterStop.length > 0) {
+        assert.isFalse(yield* session.hasPendingBackgroundWork!);
+        yield* session.rollbackThread({
+          providerThread: thread.currentProviderThread(),
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("cp:after-stopped-child"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [],
+        });
+      }
       yield* thread.turn("go ahead");
       const detail = yield* Deferred.await(offered);
       if (row.again.includes("completed")) assert.include(detail, "AGAIN_OK");
@@ -7100,6 +7112,10 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
           })
           .pipe(Effect.flip);
         assert.equal(busyFailure._tag, "ProviderAdapterProtocolError");
+        assert.equal(
+          busyFailure._tag === "ProviderAdapterProtocolError" ? busyFailure.reason : undefined,
+          "fork_boundary_unavailable",
+        );
 
         // Unbounded fork when sourceAdvanced reports a newer started run is refused without calling fork.
         const advancedFailure = yield* harness.session
@@ -7113,6 +7129,12 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
           })
           .pipe(Effect.flip);
         assert.equal(advancedFailure._tag, "ProviderAdapterProtocolError");
+        assert.equal(
+          advancedFailure._tag === "ProviderAdapterProtocolError"
+            ? advancedFailure.reason
+            : undefined,
+          "fork_boundary_unavailable",
+        );
 
         // A loaded, idle thread whose last turn already finished still gets an unbounded native fork.
         const idleFork = yield* harness.session.forkThread({

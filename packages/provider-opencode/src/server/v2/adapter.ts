@@ -1475,6 +1475,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     };
     let replaying: Wake | undefined;
 
+    // OpenCode can park cancellation reports on interrupt; keep them for routing without counting
+    // stopped children as live work.
+    const hasLiveReports = (state: ThreadState) =>
+      state.reports.values().some((entry) => !state.stoppedChildren.has(entry.childId));
+
     const owesWork = (state: ThreadState) =>
       state.pendingScriptDiscovery !== undefined ||
       state.scriptJobs.size > 0 ||
@@ -1482,9 +1487,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       [...state.imageJobs.values()].some((job) => job.status === "running") ||
       state.cutIn !== undefined ||
       state.wakes.length > 0 ||
-      // OpenCode can park these reports on interrupt or start a wake to deliver them.
-      // Keep them for routing without counting cancelled work as live.
-      state.reports.values().some((entry) => !state.stoppedChildren.has(entry.childId)) ||
+      hasLiveReports(state) ||
       (state.subagent !== undefined && busy.has(state.sessionId)) ||
       [...state.calls.values()].some((call) => call.background);
 
@@ -6170,6 +6173,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       const stillWorking = new ProviderAdapter.ProviderAdapterProtocolError({
         driver: OPENCODE_PROVIDER,
         detail: `Cannot ${verb} OpenCode session ${sessionId} while it is still working`,
+        ...(verb === "fork" ? { reason: "fork_boundary_unavailable" as const } : {}),
       });
       if (sourceBusy && stopped === undefined) return yield* stillWorking;
       const busyHere =
@@ -6178,7 +6182,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           (state.active !== undefined ||
             busy.has(sessionId) ||
             state.wakes.length > 0 ||
-            state.reports.size > 0)) ||
+            hasLiveReports(state))) ||
           (verb === "roll back" && hasBackground(state)));
       const busyThere =
         !busyHere &&
@@ -6194,8 +6198,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           yield* finishLostTurn(state);
         }),
       );
-      if (sourceBusy || state.wakes.length > 0 || state.reports.size > 0)
-        return yield* stillWorking;
+      if (sourceBusy || state.wakes.length > 0 || hasLiveReports(state)) return yield* stillWorking;
     });
 
     const cancelStrandedSteers = Effect.fnUntraced(function* (state: ThreadState) {
@@ -6280,6 +6283,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       const missing = new ProviderAdapter.ProviderAdapterProtocolError({
         driver: OPENCODE_PROVIDER,
         detail: "T3 Code could not locate the exact turn boundary in this OpenCode conversation.",
+        ...(operation === "fork" ? { reason: "fork_boundary_unavailable" as const } : {}),
       });
       // OpenCode puts finished wakes before the foreground prompt. T3 replays them after it.
       // Only the last replay includes the whole group in both histories.
@@ -8351,6 +8355,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             return yield* new ProviderAdapter.ProviderAdapterProtocolError({
               driver: OPENCODE_PROVIDER,
               detail: "The OpenCode source changed during the fork.",
+              reason: "fork_boundary_unavailable",
             });
           }
           if (before === null) {
@@ -8359,6 +8364,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
               return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                 driver: OPENCODE_PROVIDER,
                 detail: "The OpenCode source changed during the fork.",
+                reason: "fork_boundary_unavailable",
               });
             }
           }
