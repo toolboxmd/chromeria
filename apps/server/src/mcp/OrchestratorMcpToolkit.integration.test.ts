@@ -1537,6 +1537,14 @@ describe("orchestrator MCP toolkit", () => {
           expect((yield* messagesOf(busyId, waiting.messageId)).runs).toMatchObject([
             { id: waiting.runId, status: "queued", queueHeld: true },
           ]);
+          // Ordinary agent messages still run, and the first one's end releases the second. It must not
+          // release the agreement, which would then overtake the user's held message.
+          yield* agree({ threadId: busyId, message: "First note.", mode: "queue" });
+          const second = yield* agree({ threadId: busyId, message: "Second note.", mode: "queue" });
+          yield* awaitRun(busyId, "completed", second.runId);
+          expect((yield* messagesOf(busyId, waiting.messageId)).runs).toMatchObject([
+            { id: waiting.runId, status: "queued", queueHeld: true },
+          ]);
           yield* orchestrator.dispatch({
             type: "queue.resume",
             commandId: CommandId.make(`${name}:resume`),
@@ -1545,9 +1553,11 @@ describe("orchestrator MCP toolkit", () => {
           yield* awaitRun(busyId, "completed", waiting.runId);
           expect(
             (yield* Ref.get(capturedTurns)).flatMap((turn) =>
-              turn.threadId === busyId ? (/(Later\.|Use 14px\.)$/.exec(turn.text)?.[1] ?? []) : [],
+              turn.threadId === busyId
+                ? (/(First note\.|Second note\.|Later\.|Use 14px\.)$/.exec(turn.text)?.[1] ?? [])
+                : [],
             ),
-          ).toEqual(["Later.", "Use 14px."]);
+          ).toEqual(["First note.", "Second note.", "Later.", "Use 14px."]);
 
           // Archiving the consulted thread cancels its queue, the agreement included.
           yield* say(archivedId, `${archivedId}:long`, "Long work.");

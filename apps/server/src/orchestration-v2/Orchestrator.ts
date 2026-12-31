@@ -4942,7 +4942,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const { messages } = projection;
     const unattended = new Set(
       messages
-        .filter((message) => message.createdBy !== "user" || message.scheduledTaskId !== undefined)
+        .filter(
+          (message) =>
+            (message.createdBy !== "user" || message.scheduledTaskId !== undefined) &&
+            // Fork: an agreement keeps its place behind the user's held messages (toolboxmd/chromeria#1602).
+            message.context?.agreement === undefined,
+        )
         .map((message) => message.id),
     );
     const heldByRestart =
