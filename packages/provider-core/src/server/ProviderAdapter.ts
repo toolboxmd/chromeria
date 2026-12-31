@@ -605,6 +605,7 @@ export class ProviderAdapterEventStreamError extends Schema.TaggedError<Provider
 const ProviderAdapterFailureReason = Schema.Literals([
   "previous_turn_active",
   "attachment_unreadable",
+  "fork_boundary_unavailable",
 ]);
 export type ProviderAdapterFailureReason = typeof ProviderAdapterFailureReason.Type;
 
@@ -836,6 +837,10 @@ export interface ProviderAdapterRollbackThreadInput {
 }
 
 export interface ProviderAdapterForkThreadInput {
+  /** A later run is active, possibly in a different provider session. */
+  readonly sourceBusy?: boolean;
+  /** Recheck after copying an unbounded history outside the source's startup lease. */
+  readonly sourceAdvanced?: Effect.Effect<boolean>;
   readonly sourceProviderThread: OrchestrationV2ProviderThread;
   readonly sourceProviderTurns?: ReadonlyArray<OrchestrationV2ProviderTurn>;
   readonly providerTurnId?: ProviderTurnId;

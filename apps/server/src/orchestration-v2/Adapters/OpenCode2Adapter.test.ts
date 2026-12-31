@@ -2100,6 +2100,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         ...row.afterStop,
         ...interruptSeq(),
         execInt(),
+        ...(row.afterStop.length > 0 ? req("message.list", "<any>", { data: [], cursor: {} }) : []),
         ...promptSeq(),
         execStart(),
         delivered(turnNativeId(2, yield* DateTime.now)),
@@ -2119,7 +2120,18 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         thread.currentProviderThread(),
       );
       assert.isFalse(isTaskRunning(subagent.nativeTaskRef!.nativeId!));
-      if (row.afterStop.length > 0) assert.isFalse(yield* session.hasPendingBackgroundWork!);
+      if (row.afterStop.length > 0) {
+        assert.isFalse(yield* session.hasPendingBackgroundWork!);
+        yield* session.rollbackThread({
+          providerThread: thread.currentProviderThread(),
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("cp:after-stopped-child"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [],
+        });
+      }
       yield* thread.turn("go ahead");
       const detail = yield* Deferred.await(offered);
       if (row.again.includes("completed")) assert.include(detail, "AGAIN_OK");
@@ -7015,6 +7027,125 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
             "Final goal output",
           );
         }
+      }),
+  );
+
+  it.effect("[#1599] forks a busy session before the running turn and lets it finish", () =>
+    Effect.gen(function* () {
+      const FORK = "ses_f1484db83ffeLGtrRCFimo1H0e";
+      const now = yield* DateTime.now;
+      const turn2Id = turnNativeId(2, now);
+      const { harness, thread } = yield* openResumed([
+        ...promptSeq("first"),
+        execStart(),
+        textEnded("msg_reply_1", "FIRST_DONE"),
+        execOk(),
+        ...promptSeq("second", turn2Id),
+        execStart(),
+        delivered(turn2Id),
+        textEnded("msg_reply_2_mid", "WORKING"),
+        ...messageGet(turn2Id, { text: "second", type: "user" }),
+        ...reqData(
+          "session.fork",
+          { sessionID: SESSION, before: turn2Id },
+          sessionInfo({ id: FORK }),
+        ),
+        ...req("session.update", "<any>"),
+        textEnded("msg_reply_2", "SECOND_DONE"),
+        execOk(),
+      ]);
+      const first = yield* thread.turn("first");
+      assert.equal(first.terminal.status, "completed");
+
+      const second = yield* thread.startTurn("second");
+      const secondTurn = yield* harness.awaitEventOf(
+        "provider_turn.updated",
+        (e) => e.providerTurn.ordinal === 2,
+      );
+      yield* harness.awaitEventOf("message.updated", (e) => e.message.text === "WORKING");
+
+      const forked = yield* harness.session.forkThread({
+        sourceBusy: true,
+        sourceProviderThread: thread.currentProviderThread(),
+        sourceProviderTurns: [
+          harness.eventsOf("provider_turn.updated").findLast((e) => e.providerTurn.ordinal === 1)!
+            .providerTurn,
+          secondTurn.providerTurn,
+        ],
+        providerTurnId: first.terminal.providerTurnId,
+        targetThreadId: ThreadId.make("thread:opencode2-adapter:busy-fork"),
+      });
+      assert.equal(forked.nativeThreadRef?.nativeId, FORK);
+
+      const secondTerminal = yield* second.awaitTerminal();
+      assert.equal(secondTerminal.status, "completed");
+    }),
+  );
+
+  it.effect(
+    "[#1599] rejects unbounded forks when busy or advanced, while keeping idle native head forks",
+    () =>
+      Effect.gen(function* () {
+        const FORK = "ses_f1484db83ffeLGtrRCFimo1H0e";
+        const { harness, thread } = yield* openResumed([
+          ...promptSeq("first"),
+          execStart(),
+          textEnded("msg_reply_1", "FIRST_DONE"),
+          execOk(),
+          ...reqData("session.fork", { sessionID: SESSION }, sessionInfo({ id: FORK })),
+          ...req("session.update", "<any>"),
+        ]);
+        const first = yield* thread.turn("first");
+        assert.equal(first.terminal.status, "completed");
+        const firstTurn = harness
+          .eventsOf("provider_turn.updated")
+          .findLast((e) => e.providerTurn.ordinal === 1)!.providerTurn;
+
+        // Busy without a later cutoff is refused so turn start can fall back safely.
+        const busyFailure = yield* harness.session
+          .forkThread({
+            sourceBusy: true,
+            sourceProviderThread: thread.currentProviderThread(),
+            sourceProviderTurns: [firstTurn],
+            providerTurnId: first.terminal.providerTurnId,
+            targetThreadId: ThreadId.make("thread:opencode2-adapter:busy-unbounded"),
+          })
+          .pipe(Effect.flip);
+        assert.equal(busyFailure._tag, "ProviderAdapterProtocolError");
+        assert.equal(
+          busyFailure._tag === "ProviderAdapterProtocolError" ? busyFailure.reason : undefined,
+          "fork_boundary_unavailable",
+        );
+
+        // Unbounded fork when sourceAdvanced reports a newer started run is refused without calling fork.
+        const advancedFailure = yield* harness.session
+          .forkThread({
+            sourceBusy: false,
+            sourceAdvanced: Effect.succeed(true),
+            sourceProviderThread: thread.currentProviderThread(),
+            sourceProviderTurns: [firstTurn],
+            providerTurnId: first.terminal.providerTurnId,
+            targetThreadId: ThreadId.make("thread:opencode2-adapter:advanced-unbounded"),
+          })
+          .pipe(Effect.flip);
+        assert.equal(advancedFailure._tag, "ProviderAdapterProtocolError");
+        assert.equal(
+          advancedFailure._tag === "ProviderAdapterProtocolError"
+            ? advancedFailure.reason
+            : undefined,
+          "fork_boundary_unavailable",
+        );
+
+        // A loaded, idle thread whose last turn already finished still gets an unbounded native fork.
+        const idleFork = yield* harness.session.forkThread({
+          sourceBusy: false,
+          sourceAdvanced: Effect.succeed(false),
+          sourceProviderThread: thread.currentProviderThread(),
+          sourceProviderTurns: [firstTurn],
+          providerTurnId: first.terminal.providerTurnId,
+          targetThreadId: ThreadId.make("thread:opencode2-adapter:idle-head-fork"),
+        });
+        assert.equal(idleFork.nativeThreadRef?.nativeId, FORK);
       }),
   );
 });

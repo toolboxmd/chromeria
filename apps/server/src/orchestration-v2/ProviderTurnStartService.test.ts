@@ -648,6 +648,9 @@ function makeLocalCommandHarness(input: {
     readonly nativeForkFrom?: "idle" | "busy";
     readonly sourceBoundary?: "native" | "synthetic";
     readonly sourceRolledBack?: boolean;
+    readonly parentCompletedFollowUp?: boolean;
+    readonly parentWorktreePath?: string | null;
+    readonly forkThread?: ProviderAdapter.ProviderAdapterSessionRuntime["forkThread"];
     readonly switchedProvider?: boolean;
     readonly threadRuntimeMode?: OrchestrationV2ThreadProjection["thread"]["runtimeMode"];
   };
@@ -881,7 +884,13 @@ function makeLocalCommandHarness(input: {
   ];
   const parentRecords = {
     ...projection,
-    thread: { ...projection.thread, id: parentThreadId },
+    thread: {
+      ...projection.thread,
+      id: parentThreadId,
+      ...(input.sideChat?.parentWorktreePath === undefined
+        ? {}
+        : { worktreePath: input.sideChat.parentWorktreePath }),
+    },
     runs: [
       {
         ...run,
@@ -906,6 +915,20 @@ function makeLocalCommandHarness(input: {
         status: "rolled_back" as const,
         completedAt: now,
       },
+      ...(input.sideChat?.parentCompletedFollowUp === true
+        ? [
+            {
+              ...run,
+              id: RunId.make("side-chat-parent-completed-followup"),
+              threadId: parentThreadId,
+              ordinal: 3,
+              providerThreadId: parentProviderThread.id,
+              status: "completed" as const,
+              startedAt: now,
+              completedAt: now,
+            },
+          ]
+        : []),
       ...(input.sideChat?.nativeForkFrom === "busy"
         ? [
             {
@@ -1303,8 +1326,11 @@ function makeLocalCommandHarness(input: {
       strength: "strong" as const,
     },
   };
-  const forkThread = vi.fn<ProviderAdapter.ProviderAdapterSessionRuntime["forkThread"]>(() =>
-    Effect.succeed(sideChatThread),
+  const forkThread = vi.fn<ProviderAdapter.ProviderAdapterSessionRuntime["forkThread"]>(
+    (forkInput) =>
+      input.sideChat?.forkThread !== undefined
+        ? input.sideChat.forkThread(forkInput)
+        : Effect.succeed(sideChatThread),
   );
   const sideChatSession = {
     driver: providerThread.driver,
@@ -1746,6 +1772,16 @@ function makeLocalCommandHarness(input: {
     startRootRun,
     startTurn,
     forkThread,
+    addParentRun: () => {
+      parentRecords.runs.push({
+        ...run,
+        id: RunId.make(`side-chat-parent-added-${parentRecords.runs.length + 1}`),
+        threadId: parentThreadId,
+        ordinal: parentRecords.runs.length + 2,
+        providerThreadId: parentProviderThread.id,
+        status: "running" as const,
+      });
+    },
     prepareProviderHandoff,
     interruptTurn,
     tryHandlePromptCommand,
@@ -2632,6 +2668,116 @@ effectIt.effect.each([
         !forks,
       );
       expect(harness.projection().providerThreads[0]?.handoffIds).toEqual(handoffIds);
+    }),
+);
+
+effectIt.effect(
+  "[#1599] expected busy fork refusal falls back quietly without retry, while real fork failure keeps the notice",
+  () =>
+    Effect.gen(function* () {
+      const quietHarness = makeLocalCommandHarness({
+        text: "What is the main thread doing?",
+        canForkWhileSourceRunning: true,
+        exposesNativeTurnId: false,
+        sideChat: {
+          contextRun: "current",
+          nativeForkFrom: "busy",
+          sourceBoundary: "native",
+          forkThread: () =>
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: ProviderDriverKind.make("opencode"),
+                detail:
+                  "T3 Code could not locate the exact turn boundary in this OpenCode conversation.",
+                reason: "fork_boundary_unavailable",
+              }),
+            ),
+        },
+      });
+
+      yield* quietHarness.startWithRetry;
+
+      expect(quietHarness.forkThread).toHaveBeenCalledTimes(1);
+      expect(quietHarness.projection().contextTransfers).toMatchObject([
+        { id: "side-chat-fork", status: "resolved_portable" },
+      ]);
+      expect(
+        quietHarness.startTurn.mock.calls[0]?.[0].message.text.includes("PARENT_HISTORY"),
+      ).toBe(true);
+      expect(
+        quietHarness.projection().turnItems.filter((item) => item.type === "system_notice"),
+      ).toEqual([]);
+
+      const realFailureHarness = makeLocalCommandHarness({
+        text: "What is the main thread doing?",
+        canForkWhileSourceRunning: true,
+        exposesNativeTurnId: false,
+        sideChat: {
+          contextRun: "current",
+          nativeForkFrom: "busy",
+          sourceBoundary: "native",
+          forkThread: (forkInput) =>
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterForkThreadError({
+                driver: ProviderDriverKind.make("opencode"),
+                providerThreadId: forkInput.sourceProviderThread.id,
+                cause: new Error("OpenCode HTTP 500"),
+              }),
+            ),
+        },
+      });
+
+      yield* realFailureHarness.start;
+
+      expect(realFailureHarness.projection().contextTransfers).toMatchObject([
+        { id: "side-chat-fork", status: "resolved_portable" },
+      ]);
+      expect(
+        realFailureHarness.projection().turnItems.filter((item) => item.type === "system_notice"),
+      ).toMatchObject([{ title: "Native fork failed" }]);
+    }),
+);
+
+effectIt.effect(
+  "[#1599] cross-worktree sourceAdvanced ignores already-known completed follow-up runs and detects new progress",
+  () =>
+    Effect.gen(function* () {
+      let advancedBeforeNewRun: boolean | undefined;
+      let advancedAfterNewRun: boolean | undefined;
+      const harness = makeLocalCommandHarness({
+        text: "Fork into another worktree",
+        worktreePath: "/tmp/other-worktree",
+        canForkWhileSourceRunning: true,
+        exposesNativeTurnId: false,
+        sideChat: {
+          contextRun: "current",
+          nativeForkFrom: "idle",
+          sourceBoundary: "native",
+          parentWorktreePath: null,
+          parentCompletedFollowUp: true,
+          forkThread: (forkInput) =>
+            Effect.gen(function* () {
+              advancedBeforeNewRun = yield* forkInput.sourceAdvanced!;
+              harness.addParentRun();
+              advancedAfterNewRun = yield* forkInput.sourceAdvanced!;
+              return {
+                ...forkInput.sourceProviderThread,
+                id: ProviderThreadId.make("forked-cross-worktree"),
+                appThreadId: forkInput.targetThreadId,
+                nativeThreadRef: {
+                  driver: forkInput.sourceProviderThread.driver,
+                  nativeId: "forked-native",
+                  strength: "strong" as const,
+                },
+              };
+            }),
+        },
+      });
+
+      yield* harness.start;
+
+      expect(advancedBeforeNewRun).toBe(false);
+      expect(advancedAfterNewRun).toBe(true);
     }),
 );
 
