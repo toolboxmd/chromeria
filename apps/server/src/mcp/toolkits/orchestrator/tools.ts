@@ -44,12 +44,17 @@ import {
   OrchestratorMcpThreadWaitInput,
   OrchestratorMcpThreadWaitResult,
 } from "@t3tools/contracts/orchestratorMcp";
+import {
+  OrchestratorMcpThreadConsultInput,
+  OrchestratorMcpThreadConsultResult,
+} from "@t3tools/contracts/orchestratorMcpConsult";
 import { PRISM_DELEGATE_ROLES, PrismRunGroupRole } from "@t3tools/contracts/prism";
 import {
   ThreadMetadataMcpUpdateInput,
   ThreadMetadataMcpUpdateResult,
 } from "@t3tools/contracts/threadMetadataMcp";
 import * as McpSchema from "effect/ai/McpSchema";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Tool from "effect/ai/Tool";
 import * as Toolkit from "effect/ai/Toolkit";
 import * as Schema from "effect/Schema";
@@ -318,6 +323,20 @@ const ThreadSendTool = Tool.make("t3_thread_send", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
+const ThreadConsultTool = Tool.make("t3_thread_consult", {
+  description:
+    "Ask another top-level thread's agent a question without interrupting it. Opens a side chat on that thread, starting from its latest finished turn and sharing its checkout, sends `message` there and returns the side chat's `threadId` and `runId`. The thread itself sees nothing and changes nothing: when it must act, use `t3_thread_send`. Give the question and all the context it needs, since that agent cannot see yours. `next` says how to wait for the answer, read it and ask more in the same side chat. Nothing wakes you after your turn ends. Each new request from the user opens a new consultation. Threads on this environment only, with modes no broader than yours. In your reply, name it as its `link` verbatim.",
+  parameters: McpRouting.parameters(OrchestratorMcpThreadConsultInput),
+  success: OrchestratorMcpThreadConsultResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, SecureRandom.SecureRandom],
+})
+  .annotate(Tool.Title, "Consult a T3 thread")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 const ThreadWaitTool = Tool.make("t3_thread_wait", {
   description:
     "Wait for a thread's run, here or in a linked environment with `environmentId`. No `runId`: latest. Idle: at once. On timeout, with `next` end your turn; without, call again.",
@@ -430,6 +449,7 @@ export const OrchestratorToolkit = Toolkit.make(
   ThreadReadTool,
   ThreadUpdateTool,
   ThreadSendTool,
+  ThreadConsultTool,
   ThreadWaitTool,
   ThreadInterruptTool,
   ThreadForceStopTool,

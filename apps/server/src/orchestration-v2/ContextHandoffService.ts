@@ -3,6 +3,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProviderThreadId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   type OrchestrationV2AppThread,
+  type OrchestrationV2AppThreadLineage,
   type OrchestrationV2TurnItem,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
@@ -20,6 +21,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { consultationFraming } from "../consultation/consultationFraming.ts";
 import * as PromachosVoiceStore from "../promachos/voice/PromachosVoiceStore.ts";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -129,6 +131,8 @@ export interface ContextHandoffServiceV2Shape {
     readonly toProviderInstanceId: ProviderInstanceId;
     readonly coveredRunOrdinals: OrchestrationV2ContextHandoff["coveredRunOrdinals"];
     readonly parentItems: ReadonlyArray<string | OrchestrationV2TurnItem>;
+    /** Fork: set for a consultation, whose framing names its opener. */
+    readonly consultation?: OrchestrationV2AppThreadLineage["consultation"];
     readonly createdAt: DateTime.Utc;
   }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
 }
@@ -403,8 +407,10 @@ export const readSideChatDigest = Effect.fn("orchestrationV2.contextHandoff.read
 export function makeSideChatContext(input: {
   readonly parentThreadId: ThreadId;
   readonly digest: ReadonlyArray<string | OrchestrationV2TurnItem>;
+  readonly consultation?: OrchestrationV2AppThreadLineage["consultation"];
 }): string {
   const framing =
+    (input.consultation && consultationFraming(input.consultation.openerThreadId)) ??
     "You are in a side chat beside the main thread. The main thread may still be running in the same worktree. Answer the user's questions; do not continue or redo the main thread's task.";
   const header = "Main thread activity since this side chat's starting point:";
   const truncated = "- Earlier items truncated.";
@@ -1165,6 +1171,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         summaryText: makeSideChatContext({
           parentThreadId: input.parentThreadId,
           digest: input.parentItems,
+          consultation: input.consultation,
         }),
         createdByProviderInstanceId: null,
         createdAt: input.createdAt,

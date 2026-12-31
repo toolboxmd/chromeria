@@ -60,6 +60,8 @@ let declare: <P, A, E, R>(
   handle: (params: P) => Effect.Effect<A, E, R>,
   effect?: McpToolEffectClassification,
   threadBound?: boolean,
+  /** Fork: runs before routing picks an environment or a destination thread. */
+  beforeRouting?: (params: P) => Effect.Effect<void, OrchestratorMcpFailure, R>,
 ) => Declaration<(params: P) => Effect.Effect<A, E | OrchestratorMcpFailure, R>>;
 
 type CheckedHandlerOf<D> = D extends Declaration<infer Handler> ? Handler : never;
@@ -92,12 +94,13 @@ export class Declaration<out Handler> {
     this.threadBound = threadBound;
   }
   static {
-    declare = (handle, effect = "owned", threadBound = false) =>
+    declare = (handle, effect = "owned", threadBound = false, beforeRouting) =>
       new Declaration(
         builtHere,
         (params) =>
           McpRouting.CurrentTool.pipe(
             Effect.flatMap((tool) => checkOutsideGrant(tool?.name ?? "", params)),
+            Effect.andThen(beforeRouting?.(params) ?? Effect.void),
             Effect.andThen(McpRouting.withContext(params, handle(params))),
           ),
         effect,
@@ -407,6 +410,40 @@ export const writesThreads = <P, A, E, R>(
       );
     }),
   );
+
+/**
+ * Fork: a write by an agent in a thread here, on threads here (toolboxmd/chromeria#1601). Another
+ * environment, a linked caller and a selected destination thread are refused before routing.
+ */
+export const writesThreadsHereAsCaller = <
+  P extends { readonly contextThreadId?: ThreadId | undefined },
+  A,
+  E,
+  R,
+>(
+  elsewhere: string,
+  handle: (params: P) => Effect.Effect<A, E, R>,
+) => {
+  const write = checkedHandler(writesThreads(() => [], handle));
+  return declare(
+    (params: P) => requireThreadCaller.pipe(Effect.andThen(write(params))),
+    "owned",
+    true,
+    (params) =>
+      McpInvocationContext.McpInvocationContext.pipe(
+        Effect.flatMap((scope) =>
+          scope.client?.linked === true ||
+          McpRouting.isRemote(params, scope) ||
+          (params.contextThreadId !== undefined &&
+            params.contextThreadId !== scope.thread?.threadId)
+            ? Effect.fail(
+                new OrchestratorMcpFailure({ code: "capability_denied", message: elsewhere }),
+              )
+            : Effect.void,
+        ),
+      ),
+  );
+};
 
 const escalationDenied = (refusal: DispatchModeRefusal) =>
   new OrchestratorMcpFailure({

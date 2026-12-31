@@ -683,6 +683,23 @@ const T3_TOOL_SENTENCES: ReadonlyMap<string, T3ToolSentence> = new Map<string, T
     },
   ],
   [
+    "Consult\nConsulting\nConsulted\na T3 thread",
+    {
+      detail: ({ status }: { status: string }) =>
+        msg`${select(
+          { status },
+          {
+            inProgress: "Consulting a T3 thread",
+            completed: "Consulted a T3 thread",
+            failed: "Failed to consult a T3 thread",
+            declined: "Declined to consult a T3 thread",
+            stopped: "Stopped consulting a T3 thread",
+            other: "Consulting a T3 thread",
+          },
+        )}`,
+    },
+  ],
+  [
     "Wait\nWaiting\nWaited\nfor a T3 thread",
     {
       detail: ({ status }: { status: string }) =>

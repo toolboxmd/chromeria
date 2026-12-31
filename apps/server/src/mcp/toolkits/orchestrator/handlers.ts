@@ -10,6 +10,7 @@ import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
+import * as ConsultationMcp from "../../../consultation/ConsultationMcp.ts";
 import { readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -261,6 +262,10 @@ const handlers = {
         }
         return result;
       }),
+  ),
+  t3_thread_consult: McpToolAccess.writesThreadsHereAsCaller(
+    ConsultationMcp.CONSULT_ELSEWHERE,
+    (input) => ConsultationMcp.consultThread(input),
   ),
   t3_thread_wait: McpToolAccess.reads((input) =>
     Effect.gen(function* () {

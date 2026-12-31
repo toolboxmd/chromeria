@@ -90,6 +90,7 @@ import { isStrictIsoDateTime, PeerTaskSnapshotRequest } from "@t3tools/contracts
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
 import { isKeepWarmPingMessage } from "@t3tools/contracts/threadIdleMode";
+import { consultationMessageCount } from "../consultation/consultationMessageCount.ts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
 import { keepContinuationSource } from "../prism/continuationProjection.ts";
 import { mergeRestartCut, RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
@@ -2106,6 +2107,7 @@ type ShellThreadRow = {
   readonly payload_json: string;
   readonly updated_at: string;
   readonly inherits_history: number;
+  readonly consultation_message_count: number | null;
   readonly worktree_path: string | null;
   readonly latest_run_id: string | null;
   readonly latest_run_status: string | null;
@@ -3264,6 +3266,9 @@ export function threadShellFromProjection(
     ),
     itemCount: activeLocalTurnItems(projection).length,
     visibleItemCount: projection.visibleTurnItems.length,
+    ...(projection.thread.lineage.consultation === undefined
+      ? {}
+      : { consultationMessageCount: consultationMessageCount(projection, isSilentPrompt) }),
     createdAt: projection.thread.createdAt,
     updatedAt: projection.thread.updatedAt,
     archivedAt: projection.thread.archivedAt,
@@ -3433,6 +3438,7 @@ function isActivityRunForShell(
 }
 
 type ShellThreadState = {
+  readonly consultationMessageCount: number | null;
   readonly thread: OrchestrationV2ThreadProjection["thread"];
   readonly latestRunId: RunId | null;
   readonly latestRunStatus: OrchestrationV2ShellThreadStatus;
@@ -3573,6 +3579,9 @@ function shellFromState(input: {
     goal: input.state.goal,
     itemCount: input.state.itemCount,
     visibleItemCount: input.visibleItemCount,
+    ...(input.state.consultationMessageCount === null
+      ? {}
+      : { consultationMessageCount: input.state.consultationMessageCount }),
     createdAt: input.state.thread.createdAt,
     updatedAt: input.state.updatedAt,
     archivedAt: input.state.thread.archivedAt,
@@ -14101,6 +14110,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     )`;
     const latestUserMessageAt = latestUserMessage(false);
     const latestUserAuthoredMessageAt = latestUserMessage(true);
+    // Fork: matches consultationMessageCount for the in-memory shell. Other threads read no messages.
+    const consultationMessageCountSql = sql`CASE
+      WHEN json_type(t.payload_json, '$.lineage.consultation') = 'object' THEN (
+        SELECT COUNT(*) FROM orchestration_v2_projection_messages message
+        LEFT JOIN orchestration_v2_projection_runs message_run
+          ON message_run.run_id = message.run_id
+        WHERE message.thread_id = t.thread_id
+          AND message.role IN ('user', 'assistant')
+          AND message_run.status IS NOT 'rolled_back'
+          AND json_type(message.payload_json, '$.notification') IS NULL
+          AND NOT ${isSilentPromptMessage("message")}
+      ) END`;
     const linkReplyAt = sql`CASE WHEN EXISTS (
       SELECT 1 FROM orchestration_v2_projection_turn_items link
         INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
@@ -14132,6 +14153,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               t.payload_json,
               t.updated_at,
               ${inheritsShellHistory} AS inherits_history,
+              ${consultationMessageCountSql} AS consultation_message_count,
               json_extract(t.payload_json, '$.worktreePath') AS worktree_path,
               presented.run_id AS latest_run_id,
               presented.status AS latest_run_status,
@@ -15171,6 +15193,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             providerThreadsByThreadId.get(thread.id) ?? [],
             thread.activeProviderThreadId,
           ),
+          consultationMessageCount: row.consultation_message_count,
           itemCount,
           updatedAt: thread.updatedAt,
         } satisfies ShellThreadState;
