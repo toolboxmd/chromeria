@@ -2025,6 +2025,19 @@ export class ServingState {
     }
   }
 
+  /** The runs whose PreToolUse moment carried this call; two or more say nothing. */
+  callRuns(harness: string, session: string, toolUseId: string) {
+    return this.all<{ runId: string; threadId: string }>(
+      `SELECT DISTINCT run_id AS runId, thread_id AS threadId FROM moments
+       WHERE harness = ? AND session = ? AND kind = 'pre_tool' AND tool_use_id = ?
+         AND run_id IS NOT NULL AND thread_id IS NOT NULL
+       LIMIT 2`,
+      harness,
+      session,
+      toolUseId,
+    );
+  }
+
   /** Calls whose reads wait for the projected exit status, newest first. */
   pendingReads(harness: string, session: string): PendingRead[] {
     return this.all<PendingRead>(
@@ -2676,16 +2689,18 @@ export class ServingState {
       }
     }
     out.keepBack(sel.greatLibraryBytes ?? 0);
-    this.appendCarries(
-      sel.profile.harness,
-      sel,
-      epoch,
-      momentId,
-      runId,
-      out,
-      claims,
-      sel.candidates.filter((c) => c.matcher === "exact_key"),
-    );
+    // Carries wait for their own seam, as a moment without candidates does in `decideTx`.
+    if (sel.profile.carry_to === null || sel.profile.carry_to === sel.moment.kind)
+      this.appendCarries(
+        sel.profile.harness,
+        sel,
+        epoch,
+        momentId,
+        runId,
+        out,
+        claims,
+        sel.candidates.filter((c) => c.matcher === "exact_key"),
+      );
     for (const c of sel.candidates) {
       if (claims.some((claim) => claim.entry === c.entry && claim.version === c.version)) {
         this.notifyDelivery(c, "deduped");

@@ -242,6 +242,19 @@ describe("Claude native request receipt", () => {
       "absent_from_request",
     ],
     [
+      // Claude Code mid-conversation-tool-changes-2026-07-01 system blocks.
+      "dynamic tool changes",
+      {
+        role: "system",
+        content: [
+          { type: "text", text: `<system-reminder>\n${INNER}\n</system-reminder>` },
+          { type: "tool_addition", tools: [{ name: "mcp__public__added", description: INNER }] },
+          { type: "tool_removal", tools: [{ name: "mcp__public__removed" }] },
+        ],
+      },
+      "shown",
+    ],
+    [
       "unknown block",
       { role: "user", content: [{ type: "future_text", text: INNER }] },
       "request_unverifiable",
@@ -679,6 +692,40 @@ describe("Codex typed hook receipt", () => {
       );
     },
   );
+
+  it("a send_message_to_user_async output is tool input, not a retained send or model output", () => {
+    // Codex 0.180.0 records the progress message on the tool's own output line.
+    const sent = (time: number, compaction?: boolean) =>
+      item(
+        {
+          type: "function_call_output",
+          call_id: "send-one",
+          id: "send-output",
+          output: "Message delivered.",
+          internal_chat_message_metadata_passthrough: { turn_id: "turn-one" },
+        },
+        time,
+        {
+          metadata: {
+            delivered_assistant_message: "Still building the public fixture.",
+            ...(compaction === undefined ? {} : { compaction_output: compaction }),
+          },
+        },
+      );
+    const start = { ...delivery, event: "SessionStart", call: null };
+    const prompt = { ...codexDelivery, event: "UserPromptSubmit", call: null };
+    const meta = codexPrefix()[0]!;
+    assert.equal(reason(decideCodex([meta, sent(999), hook(), output()], start)), "shown");
+    assert.equal(reason(decideCodex([meta, hook(), sent(1000.5)], start)), "no_model_response");
+    assert.equal(
+      reason(decideCodex([...codexPrefix(), hook(), sent(1000.5), output()], prompt)),
+      "shown",
+    );
+    assert.equal(
+      reason(decideCodex([meta, sent(999, true), hook(), output()], start)),
+      "unrecognized_format",
+    );
+  });
 
   it("open tool calls bind before their output and cannot use old in-flight output", () => {
     const prefix = codexPrefix().slice(0, -1);

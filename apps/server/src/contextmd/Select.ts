@@ -379,14 +379,26 @@ const denyCandidate = (e: Store.Entry, harness: Harness) => {
 /**
  * A pointer rule with its target's full text, so the deny itself is the full read. Null
  * keeps the read instruction: no proven room above `limitBytes`, or no whole readable text that fits.
+ * A project checkout's Library is repository content, so it may inline only files inside that checkout.
  */
 const denyInline = Effect.fn("contextmd.denyInline")(function* (e: Store.Entry, harness: Harness) {
   const limit = harness.denyLimitBytes ?? 0;
   if (!e.mustKnowBefore || e.long || e.target === null || limit <= harness.limitBytes) return null;
   const fs = yield* FileSystem.FileSystem;
-  const stat = yield* fs.stat(e.target).pipe(Effect.option);
+  let file = e.target;
+  if (e.inlineRoot !== null) {
+    const path = yield* Path.Path;
+    const real = yield* Effect.all([fs.realPath(e.inlineRoot), fs.realPath(e.target)]).pipe(
+      Effect.option,
+    );
+    if (Option.isNone(real)) return null;
+    const [root, target] = real.value;
+    if (!target.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) return null;
+    file = target;
+  }
+  const stat = yield* fs.stat(file).pipe(Effect.option);
   if (Option.isNone(stat) || stat.value.type !== "File" || stat.value.size > limit) return null;
-  const content = yield* fs.readFileString(e.target).pipe(Effect.option);
+  const content = yield* fs.readFileString(file).pipe(Effect.option);
   if (Option.isNone(content) || content.value.trim() === "") return null;
   // Leading indentation is Markdown; only the end is trimmed, as a harness may drop it too.
   return `${e.text}\nThis is ${e.target} in full; do not read it again:\n\n${content.value.trimEnd()}`;

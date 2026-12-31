@@ -2,7 +2,7 @@ import { isKeepWarmPingMessage } from "@t3tools/contracts/threadIdleMode";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Random from "effect/Random";
 import * as Exit from "effect/Exit";
-import { checkReads, readOwner, type HookSnapshot } from "./HookCapture.ts";
+import { callOwner, checkReads, readOwner, type HookSnapshot } from "./HookCapture.ts";
 import { toolId, tools } from "./KnowledgeQuery.ts";
 
 import { resolvePolicy } from "./Policy.ts";
@@ -419,7 +419,10 @@ const make = Effect.gen(function* () {
   const configCache: Select.ConfigCache = new Map();
   const libraryDirCache = new Map<
     string,
-    { readonly value: string | null; readonly expiresAtMs: number }
+    {
+      readonly value: Effect.Success<ReturnType<typeof Store.projectLibrary>>;
+      readonly expiresAtMs: number;
+    }
   >();
   const headCommitCache = new Map<
     string,
@@ -474,7 +477,7 @@ const make = Effect.gen(function* () {
     const nowMs = clock.currentTimeMillisUnsafe();
     const hit = libraryDirCache.get(directory);
     if (hit !== undefined && nowMs < hit.expiresAtMs) return hit.value;
-    const value = yield* Store.libraryDir(directory);
+    const value = yield* Store.projectLibrary(directory);
     if (libraryDirCache.size >= 512) {
       const oldest = libraryDirCache.keys().next().value;
       if (oldest !== undefined) libraryDirCache.delete(oldest);
@@ -498,7 +501,10 @@ const make = Effect.gen(function* () {
     if (storeCacheTtlMs <= 0) return yield* Store.load(sources, new Map());
     const nowMs = clock.currentTimeMillisUnsafe();
     const key = sources
-      .map((s) => `${s.exactOnly ? "2" : s.registered ? "1" : "0"}:${s.directory}`)
+      .map(
+        (s) =>
+          `${s.exactOnly ? "2" : s.registered ? "1" : "0"}:${s.directory}\u0001${s.root ?? ""}`,
+      )
       .join("\0");
     const hit = storeCache.get(key);
     const fresh = hit && nowMs < hit.expiresAtMs;
@@ -1099,6 +1105,24 @@ const make = Effect.gen(function* () {
     Effect.orElseSucceed((): RunJoin => ({ type: "unjoined" })),
   );
 
+  /**
+   * The run a call's result belongs to: the one its PreToolUse came in at, while that run is still
+   * this session's. A call can outlive its run (a background command) and report during a newer one.
+   */
+  const callOrigin = Effect.fnUntraced(
+    function* (harness: string, session: string, call: string) {
+      const runs = state.callRuns(harness, session, call);
+      if (runs.length !== 1) return null;
+      const { runId, threadId } = runs[0]!;
+      const rows = yield* sql`SELECT 1 FROM orchestration_v2_projection_run_attempts
+        WHERE json_valid(payload_json) AND json_extract(payload_json, '$.nativeThreadId') = ${session}
+          AND run_id = ${runId} AND thread_id = ${threadId}
+        LIMIT 1`;
+      return rows.length === 1 ? ({ type: "run", runId, threadId } as RunJoin) : null;
+    },
+    Effect.orElseSucceed(() => null),
+  );
+
   let startupWake = yield* Deferred.make<void>();
   const wakeStartupPruner = Effect.suspend(() => {
     const current = startupWake;
@@ -1505,6 +1529,8 @@ const make = Effect.gen(function* () {
       let capture: HookSnapshot | null = null;
       let project: string | null = null;
       let owner: Effect.Success<ReturnType<typeof readOwner>> = null;
+      // The run came from the call's own PreToolUse, not the session's running attempt.
+      let originated = false;
       const prepared = yield* Effect.gen(function* () {
         if (!(yield* during("authorization", request.authorized))) {
           yield* unserved("unauthorized");
@@ -1564,6 +1590,16 @@ const make = Effect.gen(function* () {
               const join = yield* during(
                 "run_join",
                 Effect.gen(function* () {
+                  if (
+                    (identity.kind === "tool_result" || identity.kind === "tool_failure") &&
+                    identity.toolUseId !== null
+                  ) {
+                    const origin = yield* callOrigin(harness, identity.session, identity.toolUseId);
+                    if (origin !== null) {
+                      originated = true;
+                      return origin;
+                    }
+                  }
                   let join = yield* resolveRun(identity.session, identity.kind);
                   if (
                     mode.type !== "hook" ||
@@ -1631,12 +1667,27 @@ const make = Effect.gen(function* () {
                   reason: undefined,
                 };
               }
-              if (identity.kind === "tool_result" || identity.kind === "tool_failure")
+              if (identity.kind === "tool_result" || identity.kind === "tool_failure") {
                 owner = yield* readOwner(sql, identity.session, join.runId, join.threadId);
+                // The active attempt can be a newer run's; the call's own projected command then owns it.
+                if (owner === null && originated && identity.toolUseId !== null)
+                  owner = yield* callOwner(
+                    sql,
+                    identity.session,
+                    join.runId,
+                    join.threadId,
+                    identity.toolUseId,
+                  );
+              }
+              // Codex may report no failure at all. Antigravity's head-truncated output drops
+              // its "Command exited with code N." status line while `error` stays empty.
+              const unreported =
+                harness === "codex"
+                  ? identity.failed === null
+                  : harness === "antigravity" && identity.failed !== true;
               if (
-                harness === "codex" &&
+                unreported &&
                 identity.kind === "tool_result" &&
-                identity.failed === null &&
                 identity.toolUseId !== null &&
                 (yield* projectedFailure(join, owner?.providerTurnId ?? null, identity.toolUseId))
               ) {
@@ -1695,12 +1746,15 @@ const make = Effect.gen(function* () {
                 };
               }
               const directory = yield* during("project_directory", threadDirectory(join.threadId));
-              project =
+              const checkout =
                 directory === null
                   ? null
                   : yield* during("satrapy_discovery", cachedLibraryDir(directory));
+              project = checkout?.library ?? null;
               const sources = [
-                ...(project === null ? [] : [{ directory: project, registered: false }]),
+                ...(checkout === null
+                  ? []
+                  : [{ directory: checkout.library, registered: false, root: checkout.root }]),
                 ...config.exactKeys.map((directory) => ({
                   directory,
                   registered: true,

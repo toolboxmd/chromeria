@@ -3295,7 +3295,14 @@ describe("ContextMD Antigravity hooks", () => {
         const reads = () => h.db.prepare("SELECT kind FROM reads ORDER BY rowid").all();
         const denied = yield* push();
         assert.equal(denied.status, 200);
-        if (denied.status === 200) assert.include(JSON.parse(denied.body).reason, `Read ${target}`);
+        if (denied.status !== 200) return;
+        const reason = JSON.parse(denied.body).reason as string;
+        assert.include(reason, `Read ${target}`);
+        // Antigravity projects the denied call under its `toolCall.id`, with the reason whole.
+        yield* h.sql`INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json)
+          VALUES ('agy-deny', ${`thread-${session}`}, 1, 'command_execution', 'completed', 'now',
+            ${JSON.stringify({ nativeItemRef: { nativeId: "call-run_command" }, output: reason })})`;
         yield* hook(
           "run_command",
           { CommandLine: `bat ${target}` },
@@ -3330,6 +3337,154 @@ describe("ContextMD Antigravity hooks", () => {
             ["passed", "read"],
           ],
         );
+        assert.deepStrictEqual(
+          h.db
+            .prepare("SELECT checked FROM claims WHERE kind = 'deny' ORDER BY rowid")
+            .all()
+            .map((r) => r.checked),
+          ["shown", "shown"],
+        );
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect(
+    "classifies a head-truncated shell failure by its projected exit, in the run that started it",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          const h = yield* makeHarness();
+          const session = "agy-truncated";
+          const thread = `thread-${session}`;
+          const doc = NodePath.join(NodeFS.realpathSync(h.config.baseDir), "doc.md");
+          NodeFS.writeFileSync(doc, "# Doc\n");
+          const attempt = (run: string) =>
+            h.sql`INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id, run_id,
+              attempt_ordinal, root_node_id, provider, provider_instance_id, provider_thread_id, status, payload_json)
+              VALUES (${`attempt-${run}`}, ${thread}, ${run}, 1, 'node', 'antigravity', 'antigravity',
+                'provider-thread', 'running', ${JSON.stringify({ nativeThreadId: session })})`;
+          const project = (run: string, call: string, exitCode: number) =>
+            h.sql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id,
+              provider_thread_id, ordinal, type, status, updated_at, payload_json)
+              VALUES (${`item-${call}`}, ${thread}, ${run}, 'provider-thread', 1, 'command_execution',
+                'completed', 'now', ${JSON.stringify({ nativeItemRef: { nativeId: call }, exitCode })})`;
+          const hook = (event: string, call: string, extra: Record<string, unknown> = {}) =>
+            h.moment(
+              "antigravity",
+              session,
+              {
+                hookEventName: event,
+                conversationId: session,
+                cwd: h.config.baseDir,
+                toolCall: { id: call, name: "run_command", args: { CommandLine: `cat ${doc}` } },
+                ...extra,
+              },
+              false,
+            );
+          // Over about 8 KB agy keeps the tail: "Command exited with code N." is gone.
+          const truncated = {
+            error: "",
+            result: `[Earlier output truncated]\n${"x\n".repeat(50)}`,
+          };
+          const last = (call: string) =>
+            h.db
+              .prepare(
+                "SELECT kind, run_id FROM moments WHERE tool_use_id = ? ORDER BY id DESC LIMIT 1",
+              )
+              .get(call);
+          const reads = () =>
+            h.db
+              .prepare("SELECT kind FROM reads ORDER BY rowid")
+              .all()
+              .map((r) => r.kind);
+
+          yield* attempt("run-a");
+          yield* hook("PreToolUse", "call_fail");
+          yield* project("run-a", "call_fail", 1);
+          yield* hook("PostToolUse", "call_fail", truncated);
+          assert.deepEqual(last("call_fail"), { kind: "tool_failure", run_id: "run-a" });
+          assert.deepStrictEqual(reads(), []);
+          yield* hook("PreToolUse", "call_ok");
+          yield* project("run-a", "call_ok", 0);
+          yield* hook("PostToolUse", "call_ok", truncated);
+          assert.deepEqual(last("call_ok"), { kind: "tool_result", run_id: "run-a" });
+          assert.deepStrictEqual(reads(), ["shell_partial"]);
+
+          // A background command starts in run A and reports while run B runs.
+          yield* hook("PreToolUse", "call_bg_1");
+          yield* h.sql`UPDATE orchestration_v2_projection_run_attempts SET status = 'completed'
+            WHERE run_id = 'run-a'`;
+          yield* attempt("run-b");
+          yield* project("run-a", "call_bg_1", 1);
+          yield* hook("PostToolUse", "call_bg_1", truncated);
+          assert.deepEqual(last("call_bg_1"), { kind: "tool_failure", run_id: "run-a" });
+          assert.deepStrictEqual(reads(), ["shell_partial"]);
+          // A call without its own PreToolUse joins the running attempt, as before.
+          yield* hook("PostToolUse", "call_new", truncated);
+          assert.deepEqual(last("call_new"), { kind: "tool_result", run_id: "run-b" });
+        }).pipe(Effect.scoped),
+      ),
+  );
+
+  it.effect("holds a delayed Codex read for the projected exit of the run that started it", () =>
+    withNode(
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const session = "codex-delayed";
+        const doc = NodePath.join(NodeFS.realpathSync(h.config.baseDir), "doc.md");
+        NodeFS.writeFileSync(doc, "# Doc\n");
+        const attempt = (run: string, ordinal: number) =>
+          Effect.gen(function* () {
+            yield* h.sql`INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id,
+              run_id, attempt_ordinal, root_node_id, provider, provider_instance_id, provider_thread_id,
+              provider_turn_id, status, payload_json)
+              VALUES (${`attempt-${run}`}, 'thread', ${run}, 1, ${`root-${run}`}, 'codex', 'codex',
+                'shared', ${`turn-${run}`}, 'running', ${JSON.stringify({ nativeThreadId: session })})`;
+            yield* h.sql`INSERT INTO orchestration_v2_projection_provider_turns (provider_turn_id,
+              thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, payload_json)
+              VALUES (${`turn-${run}`}, 'thread', 'shared', ${`root-${run}`}, ${`attempt-${run}`},
+                ${ordinal}, 'running', '{}')`;
+          });
+        const hook = (event: string, extra: Record<string, unknown> = {}) =>
+          h.moment(
+            "codex",
+            session,
+            {
+              hook_event_name: event,
+              tool_use_id: "call_bg_1",
+              tool_input: { command: `cat ${doc}` },
+              ...extra,
+            },
+            false,
+          );
+        const pending = () =>
+          h.db
+            .prepare(
+              "SELECT pending_tool_use_id, pending_run_id, pending_attempt_id, pending_provider_turn_id FROM reads",
+            )
+            .all();
+        yield* attempt("run-a", 1);
+        yield* hook("PreToolUse");
+        yield* h.sql`UPDATE orchestration_v2_projection_run_attempts SET status = 'completed'
+          WHERE run_id = 'run-a'`;
+        yield* attempt("run-b", 2);
+        yield* h.sql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id,
+          run_id, provider_thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json)
+          VALUES ('item-bg', 'thread', 'run-a', 'shared', 'turn-run-a', 1, 'command_execution',
+            'completed', 'now', ${JSON.stringify({ nativeItemRef: { nativeId: "call_bg_1" }, exitCode: 0 })})`;
+        yield* hook("PostToolUse", { tool_response: "# Doc" });
+        assert.deepEqual(pending(), [
+          {
+            pending_tool_use_id: "call_bg_1",
+            pending_run_id: "run-a",
+            pending_attempt_id: "attempt-run-a",
+            pending_provider_turn_id: "turn-run-a",
+          },
+        ]);
+        // Run B's next hook proves the read from run A's projected exit code.
+        yield* hook("Stop");
+        assert.lengthOf(pending(), 1);
+        assert.isNull(pending()[0]!.pending_tool_use_id);
       }).pipe(Effect.scoped),
     ),
   );
@@ -3525,7 +3680,7 @@ describe("ContextMD bounded sweep and recovery", () => {
           .run(
             JSON.stringify({
               ...previous,
-              seen: String(previous.seen).replace("claude-2", "claude-1"),
+              seen: String(previous.seen).replace(Shown.RULE.claude_request_replay, "claude-0"),
             }),
           );
         yield* h.service.checkShown;

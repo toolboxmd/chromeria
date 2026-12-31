@@ -53,6 +53,11 @@ export interface Entry extends EntryKeys {
   readonly target: string | null;
   readonly long: boolean;
   readonly legacy: string | null;
+  /**
+   * Null when a configured source holds the entry, so its target is trusted. Otherwise the
+   * directory a deny may inline the target from: the project checkout, never beyond it.
+   */
+  readonly inlineRoot: string | null;
 }
 export interface CueEntry {
   readonly reviewed: boolean;
@@ -74,6 +79,8 @@ export interface Source {
   readonly exactOnly?: boolean;
   readonly directory: string;
   readonly registered: boolean;
+  /** An unregistered Library's checkout, which bounds the targets its denies inline (else the Library). */
+  readonly root?: string;
 }
 interface Provenance {
   readonly root: string;
@@ -408,8 +415,11 @@ export const headCommit = Effect.fn("contextmd.headCommit")(function* (directory
   }
 });
 
-/** Discover the checkout containing the joined thread directory, never the hook's cwd. */
-export const libraryDir = Effect.fn("contextmd.libraryDir")(function* (threadDir: string) {
+/**
+ * Discover the checkout containing the joined thread directory, never the hook's cwd, and its
+ * `library/`. Both paths are canonical.
+ */
+export const projectLibrary = Effect.fn("contextmd.projectLibrary")(function* (threadDir: string) {
   const home = yield* HostProcess.HomeDirectory;
   const fs = yield* FileSystem.FileSystem,
     path = yield* Path.Path;
@@ -429,8 +439,12 @@ export const libraryDir = Effect.fn("contextmd.libraryDir")(function* (threadDir
   const library = path.join(root, "library"),
     stat = yield* fs.stat(library).pipe(Effect.option);
   return Option.isSome(stat) && stat.value.type === "Directory"
-    ? yield* fs.realPath(library).pipe(Effect.orElseSucceed(() => library))
+    ? { root, library: yield* fs.realPath(library).pipe(Effect.orElseSucceed(() => library)) }
     : null;
+});
+
+export const libraryDir = Effect.fn("contextmd.libraryDir")(function* (threadDir: string) {
+  return (yield* projectLibrary(threadDir))?.library ?? null;
 });
 
 /** One load returns both matcher views; cached parses never freeze active source or target identity. */
@@ -447,10 +461,19 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
     sources,
     (s) => {
       const source: Source = typeof s === "string" ? { directory: s, registered: true } : s;
-      const lexical = path.resolve(expandHomePath(source.directory, home));
-      return fs.realPath(lexical).pipe(
-        Effect.orElseSucceed(() => lexical),
-        Effect.map((directory) => ({ ...source, directory })),
+      const real = (p: string) => {
+        const lexical = path.resolve(expandHomePath(p, home));
+        return fs.realPath(lexical).pipe(Effect.orElseSucceed(() => lexical));
+      };
+      return Effect.all([
+        real(source.directory),
+        source.root === undefined ? Effect.undefined : real(source.root),
+      ]).pipe(
+        Effect.map(([directory, root]) => ({
+          ...source,
+          directory,
+          ...(root === undefined ? {} : { root }),
+        })),
       );
     },
     { concurrency: FILE_CONCURRENCY },
@@ -574,7 +597,8 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
   const names = new Map<string, readonly string[]>();
   let ownerIndex = 0;
   let loadedIndex = 0;
-  const accepted: Array<(typeof loaded)[number] & { type: "entry" }> = [];
+  const accepted: Array<(typeof loaded)[number] & { type: "entry"; inlineRoot: string | null }> =
+    [];
   for (const directory of directories) {
     const { source } = directory;
     const root = source.directory;
@@ -590,6 +614,8 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
     }
     names.set(root, directory.listed.value);
     const exactOnly = registered.has(root) && !cueRoots.has(root);
+    // A directory also configured by the user stays trusted when its project copy came first.
+    const inlineRoot = registered.has(root) ? null : (source.root ?? root);
     const count = jobs.filter((job) => job.root === root).length;
     for (const item of loaded.slice(loadedIndex, loadedIndex + count)) {
       if (item === null) continue;
@@ -623,16 +649,18 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
       }
       if (result.exact) exactIds.set(result.id, file);
       if (isCue) cueIds.set(result.id, file);
-      accepted.push(
-        item.changelog ? { ...item, result: { ...result, name: null, applies: null } } : item,
-      );
+      accepted.push({
+        ...item,
+        inlineRoot,
+        ...(item.changelog ? { result: { ...result, name: null, applies: null } } : {}),
+      });
     }
     loadedIndex += count;
   }
   // Resolve only accepted targets, with the same fresh identity checks as entry files.
   const resolved = yield* Effect.forEach(
     accepted,
-    Effect.fnUntraced(function* ({ file, self, result }) {
+    Effect.fnUntraced(function* ({ file, self, result, inlineRoot }) {
       let target: string | null = null;
       if (result.target !== null) {
         const lexical = path.resolve(path.dirname(file), expandHomePath(result.target, home));
@@ -648,14 +676,15 @@ export const load = Effect.fn("contextmd.loadStore")(function* (
         long: result.long,
         legacy: result.legacy,
       };
-      return { result, common };
+      return { result, common, inlineRoot };
     }),
     { concurrency: FILE_CONCURRENCY },
   );
-  for (const { result, common } of resolved) {
+  for (const { result, common, inlineRoot } of resolved) {
     if (result.exact) {
       entries.push({
         ...common,
+        inlineRoot,
         commands: result.commands,
         paths: result.paths,
         writePaths: result.writePaths,

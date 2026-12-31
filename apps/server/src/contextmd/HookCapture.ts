@@ -89,6 +89,25 @@ type Command = {
   verified: number;
 };
 
+/** A call's verified projected command in `runId`: owns the reads of a result that outlived its attempt. */
+export function callOwner(
+  sql: SqlClient.SqlClient,
+  session: string,
+  runId: string,
+  threadId: string,
+  call: string,
+) {
+  return sql.unsafe<Command>(commands, [threadId, call]).pipe(
+    Effect.map((items): ReadOwner | null => {
+      const item = items.length === 1 ? items[0] : undefined;
+      if (!item?.verified || item.session !== session || item.run_id !== runId) return null;
+      if (!item.run_attempt_id || !item.provider_turn_id) return null;
+      return { runId, attemptId: item.run_attempt_id, providerTurnId: item.provider_turn_id };
+    }),
+    Effect.orElseSucceed(() => null),
+  );
+}
+
 function proof(items: readonly Command[], session: string, read: PendingRead) {
   let match: Command | undefined;
   for (const item of items) {

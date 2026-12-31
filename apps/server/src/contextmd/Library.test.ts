@@ -343,6 +343,8 @@ describe("Library sources and cache", () => {
         const sub = NodePath.join(a, "sub");
         NodeFS.mkdirSync(sub);
         assert.strictEqual(yield* Store.libraryDir(sub), lib);
+        // The checkout bounds which targets the project Library's denies may inline.
+        assert.deepStrictEqual(yield* Store.projectLibrary(sub), { root: a, library: lib });
         NodeFS.mkdirSync(b);
         NodeFS.writeFileSync(NodePath.join(b, ".git"), "gitdir: /unused");
         const other = NodePath.join(b, "library");
