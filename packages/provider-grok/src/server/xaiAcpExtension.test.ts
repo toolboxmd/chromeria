@@ -1,8 +1,10 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Logger from "effect/Logger";
+import * as Queue from "effect/Queue";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import { describe, expect } from "vite-plus/test";
@@ -24,7 +26,7 @@ import {
   extractXAiMonitorTaskId,
   isXAiMonitorTool,
   makeXAiAskUserQuestionResponse,
-  makeXAiPromptCompletionRuntime,
+  makeXAiPromptCompletionRuntime as makeRuntimeWithRandom,
   normalizeXAiAcpToolCallState,
   xAiBackgroundTaskLifecycleMutation,
   xAiPromptCompleteFromSessionUpdate,
@@ -39,6 +41,9 @@ import {
   parseSessionUpdateEvent,
 } from "@t3tools/provider-acp/server/runtimeModel";
 import { compactDynamicToolOutput, htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
+
+const makeXAiPromptCompletionRuntime = (runtime: AcpSessionRuntime.AcpSessionRuntime["Service"]) =>
+  makeRuntimeWithRandom(runtime).pipe(Effect.provide(NodeCrypto.layer));
 
 const decodeXAiAskUserQuestionRequest = Schema.decodeUnknownSync(XAiAskUserQuestionRequest);
 
@@ -1619,6 +1624,7 @@ describe("XAiAcpExtension", () => {
     Effect.gen(function* () {
       const handlers = new Map<string, (notification: unknown) => Effect.Effect<void>>();
       const hungPrompt = yield* Deferred.make<never>();
+      let sentPromptId: unknown;
       const baseRuntime = {
         start: () =>
           Effect.succeed({
@@ -1627,7 +1633,10 @@ describe("XAiAcpExtension", () => {
             sessionSetupResult: {},
             modelConfigId: undefined,
           }),
-        prompt: () => Deferred.await(hungPrompt),
+        prompt: (payload: { readonly _meta?: Record<string, unknown> | null }) => {
+          sentPromptId = payload._meta?.promptId;
+          return Deferred.await(hungPrompt);
+        },
         cancel: Effect.void,
         handleExtNotification: (
           method: string,
@@ -1651,7 +1660,7 @@ describe("XAiAcpExtension", () => {
         sessionId: "root-session",
         update: {
           sessionUpdate: "turn_completed",
-          prompt_id: "t3-xai-prompt-1",
+          prompt_id: sentPromptId,
           stop_reason: "end_turn",
         },
       });
@@ -1683,6 +1692,63 @@ describe("XAiAcpExtension", () => {
         promptId: capturedMeta?.promptId,
         requestId: capturedMeta?.promptId,
       });
+    }),
+  );
+
+  it.effect("never reuses a fallback prompt id when a resumed session gets a new runtime", () =>
+    Effect.gen(function* () {
+      // One runtime per call, as when the same Grok session is resumed after a restart.
+      const makeResumedRuntime = Effect.gen(function* () {
+        const handlers = new Map<string, (notification: unknown) => Effect.Effect<void>>();
+        const sent = yield* Queue.unbounded<string>();
+        const hungPrompt = yield* Deferred.make<never>();
+        const runtime = yield* makeXAiPromptCompletionRuntime({
+          start: () => Effect.succeed({ sessionId: "resumed-session" }),
+          prompt: (payload: { readonly _meta?: Record<string, unknown> | null }) =>
+            Queue.offer(sent, String(payload._meta?.promptId)).pipe(
+              Effect.andThen(Deferred.await(hungPrompt)),
+            ),
+          cancel: Effect.void,
+          handleExtNotification: (
+            method: string,
+            _schema: unknown,
+            handler: (notification: unknown) => Effect.Effect<void>,
+          ) => Effect.sync(() => void handlers.set(method, handler)),
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"]);
+        const complete = (promptId: string, stopReason: string) =>
+          handlers.get("x.ai/session/prompt_complete")!({
+            sessionId: "resumed-session",
+            promptId,
+            stopReason,
+          });
+        const startPrompt = Effect.gen(function* () {
+          const fiber = yield* runtime
+            .prompt({ prompt: [{ type: "text", text: "hi" }] })
+            .pipe(Effect.forkChild);
+          return { fiber, promptId: yield* Queue.take(sent) };
+        });
+        return { complete, startPrompt };
+      });
+
+      const before = yield* makeResumedRuntime;
+      const first = yield* before.startPrompt;
+      yield* before.complete(first.promptId, "end_turn");
+      expect((yield* Fiber.join(first.fiber)).stopReason).toBe("end_turn");
+
+      const after = yield* makeResumedRuntime;
+      const second = yield* after.startPrompt;
+      expect(second.promptId).not.toBe(first.promptId);
+      // A replayed completion from the earlier runtime must not settle the new turn.
+      yield* after.complete(first.promptId, "end_turn");
+      yield* after.complete(second.promptId, "max_tokens");
+      expect((yield* Fiber.join(second.fiber)).stopReason).toBe("max_tokens");
+
+      // Nor may a duplicate within one runtime settle the following turn.
+      const third = yield* after.startPrompt;
+      expect([first.promptId, second.promptId]).not.toContain(third.promptId);
+      yield* after.complete(second.promptId, "max_tokens");
+      yield* after.complete(third.promptId, "end_turn");
+      expect((yield* Fiber.join(third.fiber)).stopReason).toBe("end_turn");
     }),
   );
 

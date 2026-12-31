@@ -1,5 +1,6 @@
 import type { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
 import type { UserInputQuestion } from "@t3tools/contracts/providerRuntime";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -1530,7 +1531,11 @@ const rememberCompletedXAiPromptId = (
 };
 
 export const makeXAiPromptCompletionRuntime = Effect.fn("makeXAiPromptCompletionRuntime")(
-  function* (runtime: AcpSessionRuntime.AcpSessionRuntime["Service"]) {
+  function* (
+    runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+    // Replay transcripts need predictable ids.
+    options?: { readonly allocatePromptFallbackId?: Effect.Effect<string> },
+  ) {
     // Grok sends turn completion and other session updates (subagent_finished)
     // on the same extension methods, and the client keeps one handler per
     // method. This wrapper owns those methods: it settles prompts itself, then
@@ -1539,11 +1544,15 @@ export const makeXAiPromptCompletionRuntime = Effect.fn("makeXAiPromptCompletion
       string,
       ReadonlyArray<(params: unknown) => Effect.Effect<boolean, EffectAcpErrors.AcpError>>
     >();
-    let nextPromptFallbackId = 0;
-    const allocatePromptFallbackId = Effect.sync(() => {
-      nextPromptFallbackId += 1;
-      return `t3-xai-prompt-${nextPromptFallbackId}`;
-    });
+    // Grok records this id with the turn, and a resumed session gets a new
+    // runtime, so it must not restart from a per-runtime counter.
+    const random = yield* SecureRandom.SecureRandom;
+    const allocatePromptFallbackId =
+      options?.allocatePromptFallbackId ??
+      random.uuidV4().pipe(
+        Effect.map((uuid) => `t3-xai-prompt-${uuid}`),
+        Effect.orDie,
+      );
     const pendingXAiPromptCompletionsRef = yield* Ref.make<
       ReadonlyArray<PendingXAiPromptCompletion>
     >([]);
