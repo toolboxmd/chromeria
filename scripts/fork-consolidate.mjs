@@ -100,6 +100,7 @@ const order = [
   "cli-archive-libatomic",
   "antigravity-busy-forks",
   "consultations",
+  "host-resource-bounds",
   "fork-maintenance",
 ];
 

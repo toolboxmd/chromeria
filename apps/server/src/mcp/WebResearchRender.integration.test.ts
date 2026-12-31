@@ -29,6 +29,7 @@ import * as TinyFish from "../webResearch/TinyFish.ts";
 import * as WebResearch from "../webResearch/WebResearch.ts";
 import { classify, extract } from "../webResearch/extract.ts";
 import { HostedWebReadResult } from "../webResearch/ResearchHost.ts";
+import * as ServerConfig from "../config.ts";
 import * as Settings from "../serverSettings.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -90,6 +91,11 @@ const pinnedRendererLayer = (executable: string) =>
         installed: Effect.succeedSome(executable),
         executable: Effect.die("Research must not install a browser."),
       }),
+    ),
+    Layer.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-public-render-" }).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
     ),
   );
 
@@ -602,6 +608,11 @@ it.effect(
             executable: Effect.die("Research must not install a browser."),
           }),
         ),
+        Layer.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-public-render-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
       );
       yield* Effect.gen(function* () {
         const renderer = yield* PublicRender.PublicRender;
@@ -738,6 +749,11 @@ it.effect("rendered origin queue refusals stay typed and do not poison the page 
           installed: Effect.succeedSome(executable),
           executable: Effect.die("Research must not install a browser."),
         }),
+      ),
+      Layer.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-public-render-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
       ),
     );
     yield* Effect.gen(function* () {

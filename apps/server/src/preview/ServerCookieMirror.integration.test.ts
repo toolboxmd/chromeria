@@ -68,6 +68,9 @@ describe.skipIf(!executable)("real Playwright Chromium mirror adapter", () => {
             version: testChromiumVersion,
             host: testHost,
             env: { ...process.env, T3CODE_SERVER_BROWSER_SANDBOX: "0" },
+            onProfileOpen: async (profileId, context) => {
+              await mirror.flush(profileId, context);
+            },
           });
           const mirror = new ServerCookieMirror(contexts);
           try {
@@ -81,8 +84,10 @@ describe.skipIf(!executable)("real Playwright Chromium mirror adapter", () => {
                 cookie,
               })),
             };
-            const context = await mirror.apply(batch);
-            expect(context).toBe(await contexts.contextFor(profile.id));
+            // A closed profile gets its cookies at launch, before anyone can open a page in it.
+            expect(await mirror.apply(batch)).toBe(undefined);
+            expect(contexts.openContextFor(profile.id)).toBe(undefined);
+            const context = await contexts.contextFor(profile.id);
             const page = await context.newPage();
             await expectFullChrome(page);
             const cdp = await context.newCDPSession(page);
