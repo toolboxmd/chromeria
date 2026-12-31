@@ -2115,7 +2115,8 @@ const make = Effect.gen(function* () {
   /**
    * Serve the held agy results of `session` (every session, from the sweep) once their exit is
    * projected or `LATE_EXIT_SECONDS` have passed. A replay runs in the service scope, so a hook cut
-   * by its budget while waiting for it does not cut the replay.
+   * by its budget while waiting for it does not cut the replay. Its reply was sent long ago, so the
+   * replay itself starts the deferred Stage 1 work, once, before it settles.
    */
   const settleLate = Effect.fnUntraced(function* (session?: string) {
     const now = yield* nowSeconds;
@@ -2131,6 +2132,7 @@ const make = Effect.gen(function* () {
         type: "late_result",
         receivedAt: late.receivedAt,
       }).pipe(
+        Effect.tap((reply) => Effect.sync(() => reply.afterReply?.run())),
         Effect.ensuring(Effect.sync(() => lateResults.delete(delivery))),
         Effect.forkIn(serviceScope),
       );

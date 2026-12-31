@@ -3769,6 +3769,110 @@ describe("ContextMD late tool results with Stage 1", () => {
       }).pipe(Effect.scoped),
     ),
   );
+
+  it.effect.each(["running", "finished"] as const)(
+    "runs a held agy failure's deferred Stage 1 work in log mode, in the %s run it began in",
+    (run) =>
+      withNode(
+        Effect.gen(function* () {
+          const h = yield* stageCue("log");
+          using _deck = vi
+            .spyOn(Stage1.prototype, "procedures")
+            .mockImplementation((lib) => lib.cue);
+          using build = vi.spyOn(KnowledgeQuery.prototype, "build");
+          using _score = fixtureScore();
+          // Log mode defers scoring to the reply's `afterReply`; collect what it starts.
+          const jobs: Array<Promise<CueReply>> = [];
+          const reserve = CueClient.prototype.reserve;
+          using _reserve = vi.spyOn(CueClient.prototype, "reserve").mockImplementation(function (
+            this: CueClient,
+            key,
+            work,
+            ...args
+          ) {
+            return reserve.call(
+              this,
+              key,
+              (signal) => {
+                const job = work(signal);
+                jobs.push(job);
+                return job;
+              },
+              ...args,
+            );
+          });
+          const call = "call_held_fail";
+          const hook = (event: string, extra: Record<string, unknown> = {}) =>
+            h.moment(
+              "antigravity",
+              "current",
+              {
+                hookEventName: event,
+                conversationId: "current",
+                cwd: h.config.baseDir,
+                toolCall: { id: call, name: "run_command", args: { CommandLine: `cat ${h.doc}` } },
+                ...extra,
+              },
+              false,
+            );
+          yield* hook("PreToolUse");
+          yield* h.sql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id,
+            node_id, provider_thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json)
+            VALUES ('held', 'thread', 'run', 'root-current', 'shared', 'turn-current', 2,
+              'command_execution', 'running', 'now',
+              ${JSON.stringify({ nativeItemRef: { nativeId: call }, exitCode: null, startedAt: at(0.05) })})`;
+          if (run === "finished") {
+            // Run A ends; run B starts in the same session before the command reports.
+            yield* h.sql`UPDATE orchestration_v2_projection_run_attempts SET status = 'completed'
+              WHERE attempt_id = 'attempt-current'`;
+            yield* h.sql`UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run'`;
+            yield* h.sql`INSERT INTO orchestration_v2_projection_runs
+              (run_id, thread_id, ordinal, provider, status, requested_at, payload_json) VALUES
+              ('run-b', 'thread', 2, 'fixture', 'running', 'now',
+                '{"id":"run-b","activeAttemptId":"attempt-b","userMessageId":"prompt-b","ordinal":2}')`;
+            yield* h.sql`INSERT INTO orchestration_v2_projection_run_attempts
+              (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_instance_id,
+                provider_thread_id, provider_turn_id, status, payload_json)
+              VALUES ('attempt-b', 'thread', 'run-b', 1, 'root-b', 'fixture', 'fixture', 'shared', 'turn-b',
+                'running', ${JSON.stringify({ nativeThreadId: "current" })})`;
+            yield* h.sql`INSERT INTO orchestration_v2_projection_provider_turns
+              (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, payload_json)
+              VALUES ('turn-b', 'thread', 'shared', 'root-b', 'attempt-b', 3, 'running', '{}')`;
+          }
+          // Live order: the PostToolUse sees its command still running, its exit lands after.
+          const held = yield* hook("PostToolUse", {
+            error: "",
+            result: `[Earlier output truncated]\n${"x\n".repeat(50)}`,
+          });
+          assert.equal(held.reply.status, 204);
+          yield* h.sql`UPDATE orchestration_v2_projection_turn_items SET status = 'failed',
+            payload_json = json_set(payload_json, '$.exitCode', 1) WHERE turn_item_id = 'held'`;
+          const builds = build.mock.calls.length;
+          yield* hook("PreInvocation", { toolCall: undefined, invocationNum: 1 });
+          yield* Effect.forEach(jobs, (job) => Effect.promise(() => job), { discard: true });
+          const moment = h.db
+            .prepare(
+              "SELECT id, run_id FROM moments WHERE tool_use_id = ? AND kind = 'tool_failure'",
+            )
+            .get(call)!;
+          assert.equal(moment.run_id, "run");
+          assert.equal(build.mock.calls.length - builds, 1);
+          assert.deepStrictEqual(
+            h
+              .observation()
+              .filter((r) => r.kind === "tool_failure")
+              .map((r) => [
+                r.moment_id,
+                r.query_status,
+                r.cancel_reason,
+                r.cutoff_source,
+                r.cutoff_ref,
+              ]),
+            [[moment.id, "ok", null, "tool_item", "held"]],
+          );
+        }).pipe(Effect.scoped),
+      ),
+  );
 });
 
 describe("ContextMD bounded sweep and recovery", () => {
