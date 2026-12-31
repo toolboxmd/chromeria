@@ -153,17 +153,36 @@ describe("endingReport", () => {
     expect(text).not.toContain("round 0 from Blue");
   });
 
-  it("completed council with a huge encoded clientRequestId threadId still fits and preserves White's synthesis", () => {
-    const hugeThreadId = ThreadId.make(`spectrum:caller:${encodeURIComponent("字".repeat(7_000))}`);
-    const hugeState: SpectrumState = { ...state, threadId: hugeThreadId };
-    const text = endingReport(hugeState, { type: "completed" }, entries([...said, whiteSynthesis]));
-    expect(text.length).toBeLessThanOrEqual(L);
+  it("completed council keeps a 513-char legacy threadId pointer alongside White's synthesis", () => {
+    const longAsciiId = ThreadId.make(`spectrum:caller:${"a".repeat(513)}`);
+    const longState: SpectrumState = { ...state, threadId: longAsciiId };
+    const text = endingReport(longState, { type: "completed" }, entries([...said, whiteSynthesis]));
+    expect(text).toBe(`${completedHeader(longAsciiId)}\n\n${whiteSynthesis}`);
     expect(providerPromptExceedsInputLimit({ text })).toBe(false);
+    expect(text).toContain(longAsciiId);
     expect(text).toContain(whiteSynthesis);
-    expect(text).toContain("The Spectrum thread keeps the full transcript");
-    expect(text).toContain("t3_thread_read");
-    expect(text).not.toContain(hugeThreadId);
     expect(text).not.toContain("round 0 from Blue");
+  });
+
+  it("completed council with a synthetic massive legacy threadId still fits and preserves White's synthesis", () => {
+    for (const hugeThreadId of [
+      ThreadId.make(`spectrum:caller:${encodeURIComponent("字".repeat(7_000))}`),
+      ThreadId.make(`spectrum:caller:${"a".repeat(130_000)}`),
+    ]) {
+      const hugeState: SpectrumState = { ...state, threadId: hugeThreadId };
+      const text = endingReport(
+        hugeState,
+        { type: "completed" },
+        entries([...said, whiteSynthesis]),
+      );
+      expect(text.length).toBeLessThanOrEqual(L);
+      expect(providerPromptExceedsInputLimit({ text })).toBe(false);
+      expect(text).toContain(whiteSynthesis);
+      expect(text).toContain("start_spectrum");
+      expect(text).toContain("task_status");
+      expect(text).not.toContain(hugeThreadId);
+      expect(text).not.toContain("round 0 from Blue");
+    }
   });
 
   it("free mode ending without White's summary retains the partial transcript fallback", () => {

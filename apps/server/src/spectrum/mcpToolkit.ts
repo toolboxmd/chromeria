@@ -1,3 +1,5 @@
+import { sha256 } from "@noble/hashes/sha2";
+import * as Hex from "effect/encoding/Hex";
 import { requestNamespace } from "../mcp/requestIdentity.ts";
 import { BareLaunchRequest } from "@t3tools/contracts/bareLaunch";
 import * as McpRouting from "../mcp/McpRouting.ts";
@@ -61,7 +63,7 @@ const Member = Schema.Struct({
 });
 export const StartSpectrumInput = Schema.Struct({
   callerThreadId: Schema.optional(ThreadId),
-  clientRequestId: Schema.optional(TrimmedNonEmptyString),
+  clientRequestId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(512))),
   question: TrimmedNonEmptyString,
   title: Schema.optional(TrimmedNonEmptyString),
   colors: Schema.optional(Schema.Array(Color).check(Schema.isMinLength(2), Schema.isMaxLength(8))),
@@ -103,6 +105,14 @@ export const SpectrumToolkit = Toolkit.make(
     ],
   }).annotate(Tool.Title, "Start Spectrum"),
 );
+const MAX_RAW_SPECTRUM_KEY_CHARS = 200;
+const spectrumKey = (namespace: string, request: string) => {
+  const raw = `spectrum:${encodeURIComponent(namespace)}:${encodeURIComponent(request)}`;
+  return raw.length <= MAX_RAW_SPECTRUM_KEY_CHARS
+    ? raw
+    : `spectrum:sha256:${Hex.encode(sha256(new TextEncoder().encode(raw)))}`;
+};
+
 const isMcpFailure = Schema.is(OrchestratorMcpFailure);
 export const layer = McpToolAccess.toLayer(SpectrumToolkit, {
   start_spectrum: McpToolAccess.startsThreads(
@@ -123,7 +133,7 @@ export const layer = McpToolAccess.toLayer(SpectrumToolkit, {
             message: "The Spectrum caller was not found.",
           });
         const request = input.clientRequestId ?? String(yield* newCommandId());
-        const key = `spectrum:${encodeURIComponent(requestNamespace(scope))}:${encodeURIComponent(request)}`;
+        const key = spectrumKey(requestNamespace(scope), request);
         const state = yield* launch
           .register({
             commandId: CommandId.make(`${key}:register`),

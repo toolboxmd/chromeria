@@ -43,7 +43,7 @@ export function failedRunCause(
 }
 
 const CAUSE_CHARS = 1_000;
-const THREAD_ID_HEADER_MAX_CHARS = 512;
+const MAX_HEADER_CHARS = Math.floor(PROVIDER_SEND_TURN_MAX_INPUT_CHARS / 2);
 const CUT = "\n[Cut to fit this report.]";
 
 /** A cause can echo caller input, such as a malformed option, so the header stays bounded. */
@@ -160,12 +160,9 @@ function finalWhiteEntry(state: SpectrumState, said: ReadonlyArray<Said>): Said 
 
 function completedHeader(threadId: SpectrumState["threadId"]): string {
   const withId = `Spectrum completed. Full Spectrum transcript: t3_thread_read with threadId "${threadId}".`;
-  if (
-    threadId.length <= THREAD_ID_HEADER_MAX_CHARS &&
-    !providerPromptExceedsInputLimit({ text: withId })
-  )
+  if (withId.length <= MAX_HEADER_CHARS && !providerPromptExceedsInputLimit({ text: withId }))
     return withId;
-  return "Spectrum completed. The Spectrum thread keeps the full transcript (use t3_thread_read on its threadId).";
+  return "Spectrum completed. The Spectrum thread keeps the full transcript (look up its threadId in the start_spectrum result or task_status).";
 }
 
 /**
