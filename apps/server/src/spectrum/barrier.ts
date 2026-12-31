@@ -18,9 +18,30 @@ export const relaysOf = (round: SpectrumRound): number =>
 export const whiteMayContinue = (state: SpectrumState, round: SpectrumRound): boolean =>
   round.phase === "synthesis" && relaysOf(round) < state.limit;
 
+const CONTINUE = "CONTINUE:";
+const asksToContinue = (text: string) => text.trimStart().startsWith(CONTINUE);
+
 /** White's questions when its reply asks for another relay round; null makes it the synthesis. */
 export const continueQuestions = (text: string): string | null =>
-  /^\s*CONTINUE:([\s\S]*)$/i.exec(text)?.[1]?.trim() ?? null;
+  asksToContinue(text) ? text.trimStart().slice(CONTINUE.length).trim() || null : null;
+
+/** What an accepted council reply does. At the limit a request for more is never the synthesis. */
+export function readCouncilReply(
+  state: SpectrumState,
+  round: SpectrumRound,
+  text: string,
+):
+  | { readonly type: "answer" }
+  | { readonly type: "continue"; readonly questions: string }
+  | { readonly type: "reask" | "refused" } {
+  if (round.phase !== "synthesis") return { type: "answer" };
+  if (whiteMayContinue(state, round)) {
+    const questions = continueQuestions(text);
+    return questions === null ? { type: "answer" } : { type: "continue", questions };
+  }
+  if (!asksToContinue(text)) return { type: "answer" };
+  return { type: round.reask === true ? "refused" : "reask" };
+}
 
 /** The council round after `previous`, or null once White has written the synthesis. */
 function councilRound(
@@ -37,6 +58,13 @@ function councilRound(
       whiteSeen: state.transcript.length,
     };
   if (previous.continued !== true) return null;
+  if (relaysOf(previous) >= state.limit)
+    return {
+      phase: "synthesis",
+      relays: relaysOf(previous),
+      whiteSeen: state.transcript.length,
+      reask: true,
+    };
   return {
     phase: "relay",
     relays: relaysOf(previous) + 1,

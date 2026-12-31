@@ -51,6 +51,8 @@ const exceedsLimit = (text: string, files: ReadonlyArray<Spill>) =>
 function councilInstruction(state: SpectrumState, round: SpectrumRound): string {
   const synthesize =
     "Synthesize the council's final answer. Preserve any unresolved minority dissent, attributed by Color label.";
+  if (round.reask === true)
+    return `The reply round limit is reached, so your request for another round was refused. Write the final answer now, without CONTINUE:. ${synthesize}`;
   if (!whiteMayContinue(state, round))
     return state.round?.whiteSeen === undefined
       ? synthesize
@@ -105,7 +107,10 @@ export function roundInputs(
     const entries = free
       ? transcript
       : transcript.filter(
-          (entry) => previous.has(entry.id) && (!relay || previous.get(entry.id) !== slot.threadId),
+          (entry) =>
+            previous.has(entry.id) &&
+            // A Color that also acts as White still needs the questions it wrote as White.
+            (!relay || entry.id === questionsId || previous.get(entry.id) !== slot.threadId),
         );
     const parts = entries.map((entry) => entry.text);
     const files: Spill[] = [];
@@ -134,6 +139,10 @@ export function roundInputs(
           `The other Colors' latest answers:\n${discussion}`,
           user,
         );
+      if (round.reask === true)
+        return [councilInstruction(state, round), userEntries(whiteSeen ?? 0)]
+          .filter(Boolean)
+          .join("\n\n");
       if (whiteSeen !== undefined)
         return [
           councilInstruction(state, round),

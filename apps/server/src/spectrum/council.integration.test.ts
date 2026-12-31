@@ -506,13 +506,13 @@ it.effect("CONTINUE: runs a focused relay, then White reads only what its thread
         creationSource: "web",
         dispatchMode: { type: "start_immediately" },
       });
-      return "\n continue: Which cache survives a restart?";
+      return "\n CONTINUE: Which cache survives a restart?";
     }).pipe(Effect.orDie);
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const { state, inputs, phases, transcript, whites } = yield* run(2, (step) =>
       step === 2
         ? interrupt.pipe(Effect.provideService(Orchestrator.OrchestratorV2, orchestrator))
-        : "CONTINUE: ignored at the limit.",
+        : "Final answer.",
     );
     assert.deepStrictEqual(phases, [
       "0:independent",
@@ -529,7 +529,7 @@ it.effect("CONTINUE: runs a focused relay, then White reads only what its thread
       "Consider cost too.",
     ])
       assert.include(blue, part);
-    for (const part of ["Blue said", "said 0", "continue:", input.question])
+    for (const part of ["Blue said", "said 0", "CONTINUE:", input.question])
       assert.notInclude(blue, part);
     const last = whites[1]!;
     for (const part of ["Blue said 3", "Red said 3", "Green said 3", "Consider cost too."])
@@ -537,9 +537,54 @@ it.effect("CONTINUE: runs a focused relay, then White reads only what its thread
     for (const part of ["said 0", "said 1", "Which cache", "CONTINUE:", input.question])
       assert.notInclude(last, part);
     assert.include(transcript, "[White]\nWhich cache survives a restart?");
-    // At the limit any reply is the synthesis.
     assert.strictEqual(state.status, "settled");
-    assert.include(state.report!.text, "[White]\nCONTINUE: ignored at the limit.");
+    assert.include(state.report!.text, "[White]\nFinal answer.");
     assert.notInclude(state.report!.text, "Which cache");
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect.each(["continue: use plan A", "CONTINUE:"])(
+  "White's reply %j before the limit spends no relay",
+  (text) =>
+    Effect.gen(function* () {
+      const { state, phases } = yield* run(3, () => text);
+      assert.deepStrictEqual(phases, ["0:independent", "1:relay", "2:synthesis"]);
+      assert.strictEqual(state.status, "settled");
+      assert.include(state.report!.text, `[White]\n${text}`);
+    }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("CONTINUE: at the limit gets one re-ask, whose synthesis is the report", () =>
+  Effect.gen(function* () {
+    const { state, phases, transcript, whites } = yield* run(1, (step) =>
+      step === 2 ? "CONTINUE: Check the migration first." : "Final answer.",
+    );
+    assert.deepStrictEqual(phases, ["0:independent", "1:relay", "2:synthesis", "3:synthesis"]);
+    assert.include(whites[1], "without CONTINUE:");
+    assert.strictEqual(state.status, "settled");
+    assert.include(state.report!.text, "Spectrum completed.");
+    assert.include(state.report!.text, "[White]\nFinal answer.");
+    assert.notInclude(transcript.join("\n"), "Check the migration first.");
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a second CONTINUE: at the limit fails the council with its completed rounds", () =>
+  Effect.gen(function* () {
+    const { state, phases } = yield* run(2, (step) => `CONTINUE: Question ${step}.`);
+    assert.deepStrictEqual(phases, [
+      "0:independent",
+      "1:relay",
+      "2:synthesis",
+      "3:relay",
+      "4:synthesis",
+      "5:synthesis",
+    ]);
+    assert.strictEqual(state.status, "retired");
+    const text = state.report!.text;
+    assert.include(text, "Spectrum could not finish: White asked for another reply round");
+    assert.notInclude(text, "Spectrum completed.");
+    for (const label of ["Blue", "Red", "Green"])
+      assert.include(text, `[${label}]\n${label} said 3`);
+    for (const refused of ["Question 4.", "Question 5."]) assert.notInclude(text, refused);
   }).pipe(Effect.provide(runtime)),
 );

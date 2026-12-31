@@ -53,8 +53,10 @@ export const SpectrumRound = Schema.Struct({
   answers: Schema.optionalKey(Schema.Array(SpectrumSlot)),
   /** Transcript entries White's thread holds after its latest council turn in this cycle. */
   whiteSeen: Schema.optionalKey(NonNegativeInt),
-  /** White asked for another relay round instead of writing the synthesis. */
+  /** White asked for another relay round instead of writing the synthesis; at the limit it is re-asked. */
   continued: Schema.optionalKey(Schema.Literal(true)),
+  /** White's one re-ask after it still asked for another relay round at the limit. */
+  reask: Schema.optionalKey(Schema.Literal(true)),
 });
 export type SpectrumRound = typeof SpectrumRound.Type;
 

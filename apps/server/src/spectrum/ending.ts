@@ -27,6 +27,9 @@ export const inputTooLongCause = (label: string, round: SpectrumRound) =>
 export const launchRefusedCause = (label: string, reason: string) =>
   `${named(label)}'s start was refused: ${reason.replace(/\.+$/, "")}`;
 
+export const noSynthesisCause = (label: string) =>
+  `${named(label)} asked for another reply round at the limit twice instead of writing the final answer`;
+
 /** Why a Color's run gave no reply, from its own records. */
 export function failedRunCause(
   label: string,

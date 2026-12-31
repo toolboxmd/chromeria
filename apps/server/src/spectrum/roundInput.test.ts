@@ -131,10 +131,12 @@ describe("roundInputs", () => {
       lacks: ["round 0 answer"],
     },
     {
-      row: "relay round White asked for without naming a question",
+      // Red is both a Color and White, as in councils saved before White had its own member.
+      row: "continued relay, to the Color that acts as White",
       text: () =>
         inputFor(
           before(2, {
+            transcript: [...before(2).transcript, reply(2, "Red").id],
             round: {
               ...roundAt(2, "synthesis", true),
               answers: roundAt(1, "relay", true).slots,
@@ -142,14 +144,34 @@ describe("roundInputs", () => {
             },
           }),
           { ...roundAt(3, "relay", false), relays: 2 },
-          "Blue",
+          "Red",
         ),
       contains: [
-        "Respond to the other Colors",
-        "round 1 answer from Red",
+        "White's questions:\n[Red]\nround 2 answer from Red",
+        "round 1 answer from Blue",
         "round 1 answer from Green",
       ],
-      lacks: ["White's questions", "undefined", "round 1 answer from Blue"],
+      lacks: ["round 1 answer from Red"],
+    },
+    {
+      row: "White's re-ask at the limit",
+      text: () =>
+        inputFor(
+          before(2, {
+            limit: 1,
+            transcript: [...before(2).transcript, followUp.id],
+            round: {
+              ...roundAt(2, "synthesis", true),
+              relays: 1,
+              whiteSeen: before(2).transcript.length,
+              continued: true,
+            },
+          }),
+          { ...roundAt(3, "synthesis", false), relays: 1, reask: true },
+          "Red",
+        ),
+      contains: ["limit", "final answer", "without CONTINUE:", followUp.text],
+      lacks: ["round 1 answer", base.question],
     },
     {
       row: "White's free-mode closing summary",

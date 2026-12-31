@@ -179,8 +179,11 @@ describe("Spectrum barriers", () => {
 
   it.each([
     ["CONTINUE: Which cache?", "Which cache?"],
-    ["\n  continue:\n1. Cost?\n2. Risk?\n", "1. Cost?\n2. Risk?"],
-    ["CONTINUE:", ""],
+    ["\n  CONTINUE:\n1. Cost?\n2. Risk?\n", "1. Cost?\n2. Risk?"],
+    ["continue: use plan A", null],
+    ["Continue: use plan A", null],
+    ["CONTINUE:", null],
+    [" CONTINUE: \n ", null],
     ["The final answer.", null],
     ["The final answer.\nCONTINUE: no", null],
     ["Continue with plan A.", null],

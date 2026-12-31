@@ -23,10 +23,9 @@ import { followRunDetailed, runEndUnchanged } from "../scheduledTaskChecks/hando
 import {
   acceptReply,
   barrierComplete,
-  continueQuestions,
   fallBackStartedSlot,
   nextRound,
-  whiteMayContinue,
+  readCouncilReply,
 } from "./barrier.ts";
 import { ownedActiveRuns, spectrumCancellationPlan } from "./cancellationPlan.ts";
 import * as Reports from "./ReportService.ts";
@@ -35,7 +34,7 @@ import * as Transcript from "./TranscriptService.ts";
 import { spectrumPlan } from "./spectrumPlan.ts";
 import { lifecycleEvents, lifecyclePlan } from "./lifecycle.ts";
 import { acceptFreeReply, isWhiteCall, retryWhiteCall } from "./freeMode.ts";
-import { endingReport, failedRunCause, type SpectrumEnding } from "./ending.ts";
+import { endingReport, failedRunCause, noSynthesisCause, type SpectrumEnding } from "./ending.ts";
 import { questionEntryId, replyEntryId } from "./roundInput.ts";
 import { formatRecoveryCallerNotice, spectrumTaskUpdate } from "./delegatedTask.ts";
 import { makeInitialReport } from "./reportPolicy.ts";
@@ -513,10 +512,23 @@ const make = Effect.gen(function* () {
         const label = memberOf(state, slot.threadId)!.label;
         const text = reply.messages.map((message) => message.text).join("\n\n");
         const free = state.mode === "free" ? acceptFreeReply(state, state.round.phase, text) : null;
-        const questions = whiteMayContinue(state, state.round) ? continueQuestions(text) : null;
-        // The transcript keeps White's questions, never the control word that carried them.
+        const council = readCouncilReply(state, state.round, text);
+        if (council.type === "refused")
+          return yield* fail(
+            state,
+            `spectrum:${id}:${state.generation}:failed:${slot.commandId}`,
+            { type: "failed", cause: noSynthesisCause(label), round: state.round },
+            [completion],
+          );
+        // The transcript keeps White's questions, never the control word or a refused request.
         const said =
-          free !== null ? free.transcript : questions === null ? text : questions || null;
+          free !== null
+            ? free.transcript
+            : council.type === "continue"
+              ? council.questions
+              : council.type === "reask"
+                ? null
+                : text;
         const command: SpectrumTranscriptAppend = {
           type: "spectrum.transcript.append",
           commandId: CommandId.make(key),
@@ -532,7 +544,7 @@ const make = Effect.gen(function* () {
           {
             ...state,
             revision,
-            round: questions === null ? reply.round : { ...reply.round, continued: true },
+            round: council.type === "answer" ? reply.round : { ...reply.round, continued: true },
             outbox: said === null ? [] : [command],
             ...(free === null ? {} : { free: free.free }),
           },
