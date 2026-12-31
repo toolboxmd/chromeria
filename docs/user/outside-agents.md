@@ -155,8 +155,8 @@ OpenCode servers and generic ACP adapters currently refuse bare launches.
 Antigravity runs bare from `agy` 1.5.32. If the reason says its version is not known yet,
 refresh the provider and launch again. On Windows, bare needs a Gemini API key or
 Agent Platform (Vertex AI), because it cannot share a Google sign-in there. A bare Antigravity
-thread keeps five native tools for files, shell commands and background tasks, and the `plan`,
-`learn` and `usage` commands.
+thread keeps five native tools for files, shell commands and background tasks, and the
+`compact`, `plan`, `learn` and `usage` commands.
 
 To start a bare thread yourself, turn on **Bare** in the model picker of a new
 thread, or in a new task's options on mobile. It starts off for every new thread
