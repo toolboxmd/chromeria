@@ -103,6 +103,36 @@ describe("browser documentation PR guard", () => {
     expect(check(root, [], pr(root, base)).status).toBe(1);
   });
 
+  it("ignores browser and guide changes that main gained after the PR branched", () => {
+    const { root } = fixture();
+    write(root, "apps/server/src/preview/example.ts", "original\n");
+    const branchPoint = commit(root);
+    git(root, "checkout", "-qb", "pr");
+    write(root, "unrelated.txt", "change\n");
+    const unrelated = commit(root);
+    git(root, "checkout", "-q", "work");
+    write(root, "apps/server/src/preview/example.ts", "main behavior\n");
+    write(root, "apps/web/src/browser/added-on-main.ts", "main behavior\n");
+    const browserOnMain = commit(root);
+    git(root, "checkout", "-q", "pr");
+    expect(git(root, "merge-base", browserOnMain, unrelated)).toBe(branchPoint);
+    const behind = check(root, [], pr(root, browserOnMain));
+    expect(behind.status, behind.output).toBe(0);
+    expect(behind.output).toContain("no browser code changed");
+    // Main's guide edit must not count as this PR's update.
+    git(root, "checkout", "-q", "work");
+    write(root, guide, "Guide updated on main\n");
+    const base = commit(root);
+    git(root, "checkout", "-q", "pr");
+    write(root, "apps/desktop/src/preview/example.ts", "PR behavior\n");
+    commit(root);
+    const browser = check(root, [], pr(root, base));
+    expect(browser.status, browser.output).toBe(1);
+    write(root, guide, "Guide updated by the PR\n");
+    commit(root);
+    expect(check(root, [], pr(root, base)).output).toContain("guide updated");
+  });
+
   it("compares PR trees across an upstream absorption, not the new upstream merge base", () => {
     const { root } = fixture();
     const path = "apps/server/src/preview/example.ts";
@@ -118,6 +148,19 @@ describe("browser documentation PR guard", () => {
     expect(git(root, "diff", "--name-only", newUpstream, "HEAD", "--", path)).toBe("");
     expect(check(root, [], pr(root, base)).status).toBe(1);
     expect(check(root, [], pr(root, base, "browser doc: no user-visible change")).status).toBe(0);
+  });
+
+  it("does not blame an absorption for carried fork browser files it leaves unchanged", () => {
+    const { root, base: upstream } = fixture();
+    write(root, "apps/web/src/browser/fork.ts", "carried fork change\n");
+    const base = commit(root);
+    git(root, "checkout", "-qb", "absorption", upstream);
+    write(root, "upstream.txt", "new upstream behavior\n");
+    commit(root);
+    write(root, "apps/web/src/browser/fork.ts", "carried fork change\n");
+    commit(root);
+    const result = check(root, [], pr(root, base));
+    expect(result.status, result.output).toBe(0);
   });
 
   it("allows unrelated PRs and local runs but rejects incomplete PR context or the wrong head", () => {
