@@ -31,8 +31,8 @@ export interface Candidate {
   /** The complete read paths and instruction that a deny must preserve. */
   readonly opening?: string | null;
   readonly deny_text?: string | null;
-  /** Where the harness's deny can carry the target: the rule with its full text, and the rule beside that text. */
-  readonly deny_inline?: { readonly full: string; readonly beside: string } | null;
+  /** The rule with its target's full text, where the harness's deny can carry it. */
+  readonly deny_inline?: string | null;
   /** Cue's score (logit yes minus no) for an `intent` candidate. */
   readonly score?: number | null;
 }

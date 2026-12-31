@@ -1006,11 +1006,9 @@ describe("select, per harness (shapes captured inside Chromeria, 2026-10-12)", (
         tool_input: { command: "git push" },
       });
       NodeFS.writeFileSync(target, original);
-      const { full, beside } = inlined.candidates[0]!.deny_inline!;
+      const full = inlined.candidates[0]!.deny_inline!;
       assert.isTrue(full.startsWith("A push rule applies.\n"));
       assert.isTrue(full.endsWith('\n\n    { "example": true }\n\nText.'));
-      assert.isTrue(beside.startsWith("A push rule applies.\n"));
-      assert.notInclude(beside, "Text.");
       for (const harness of ["codex", "grok"]) {
         const other = yield* sel(harness, {
           ...base,

@@ -1018,7 +1018,7 @@ describe("ServingState unread targets inlined in a deny (#1592)", () => {
   const FULL = "Full procedure. ".repeat(250); // 4,000 bytes
   const rule = (id = "vc", target = "/repo/vc.md", text = FULL): Candidate => ({
     ...pointer(id, target),
-    deny_inline: { full: text, beside: `rule ${id}, text above` },
+    deny_inline: text,
   });
   const denied = (h: ReturnType<typeof makeHarness>, ...candidates: Candidate[]) =>
     h.text(h.fire({ kind: "pre_tool", profile: CLAUDE, candidates }));
@@ -1112,12 +1112,19 @@ describe("ServingState unread targets inlined in a deny (#1592)", () => {
     assert.strictEqual(denied(h, rule()), "deny-head\n\nrule vc\nRead /repo/vc.md");
   });
 
-  it("never tells the agent to read a target the same deny carries", () => {
+  it("keeps the pointer when rules share a target, so none lifts before its text is sent", () => {
     const h = makeHarness();
-    const reason = denied(h, rule("a"), rule("b"))!;
-    assert.strictEqual(reason, `deny-head\n\n${FULL}\n\nrule b, text above`);
-    check(h, reason);
-    assert.isNull(denied(h, rule("a"), rule("b")));
+    assert.strictEqual(
+      denied(h, rule("a"), rule("b")),
+      "deny-head\n\nrule a\nRead /repo/vc.md\n\nrule b\nRead /repo/vc.md",
+    );
+    // With the deny budget nearly spent, the second rule is deferred: the retry must deny it.
+    const spent = makeHarness();
+    denied(spent, pointer("other", "/repo/other.md", "P".repeat(1_950)));
+    const reason = denied(spent, rule("a"), rule("b"))!;
+    assert.notInclude(reason, "rule b");
+    check(spent, reason);
+    assert.include(denied(spent, rule("a"), rule("b"))!, "Read /repo/vc.md");
   });
 });
 
