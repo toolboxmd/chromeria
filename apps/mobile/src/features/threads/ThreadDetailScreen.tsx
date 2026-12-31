@@ -2070,6 +2070,13 @@ function ThreadDetailBody(
     feedTouchStartRef.current = null;
   };
 
+  const feedTouchHandlers = {
+    onTouchStart: handleFeedTouchStart,
+    onTouchMove: handleFeedTouchMove,
+    onTouchEnd: handleFeedTouchEnd,
+    onTouchCancel: handleFeedTouchCancel,
+  };
+
   const feedProps = {
     toolCallVisibility,
     foldBackgroundUpdates,
@@ -2177,19 +2184,15 @@ function ThreadDetailBody(
         />
       ) : null}
       {props.draftMode ? (
-        props.draftMode.content(
-          navigationHeaderHeight,
-          liveKeyboardHeight + estimatedOverlayHeight + 24,
-          draftViewportHeight,
-        )
+        <View style={{ flex: 1 }} {...(Platform.OS === "ios" ? feedTouchHandlers : {})}>
+          {props.draftMode.content(
+            navigationHeaderHeight,
+            liveKeyboardHeight + estimatedOverlayHeight + 24,
+            draftViewportHeight,
+          )}
+        </View>
       ) : showContent ? (
-        <View
-          style={{ flex: 1 }}
-          onTouchStart={handleFeedTouchStart}
-          onTouchMove={handleFeedTouchMove}
-          onTouchEnd={handleFeedTouchEnd}
-          onTouchCancel={handleFeedTouchCancel}
-        >
+        <View style={{ flex: 1 }} {...feedTouchHandlers}>
           <View
             pointerEvents="none"
             className={
