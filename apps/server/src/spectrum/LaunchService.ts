@@ -33,8 +33,10 @@ import { colorModelSelection, invalidOptionSelections } from "../prism/modelOpti
 import { resolveSchedulerRun, schedulerRunOpenGuard } from "../scheduledTaskChecks/handoff.ts";
 import { spectrumTaskEvent, spectrumTaskId, spectrumTaskRow } from "./delegatedTask.ts";
 import { spectrumRegistrationPlan } from "./registrationPlan.ts";
+import { questionEntryId, questionText } from "./roundInput.ts";
 import { SpectrumState } from "./state.ts";
 import { readSpectrum } from "./store.ts";
+import { planTranscriptAppend } from "./transcript.ts";
 
 /** A Color candidate: a full selection, or overrides of the inherited one. */
 interface SpectrumCandidate {
@@ -440,6 +442,23 @@ const make = Effect.gen(function* () {
           : { bare: { ...color.bare, nativeHomeOwnerThreadId: color.threadId } }),
       })),
     ];
+    // The question opens the transcript in this commit, so no follow-up can come before it.
+    const opening = planTranscriptAppend(
+      state,
+      threads[0]!,
+      {
+        type: "spectrum.transcript.append",
+        commandId: CommandId.make(`spectrum:${state.threadId}:question`),
+        threadId: state.threadId,
+        generation: state.generation,
+        revision: state.revision,
+        messageId: questionEntryId(state.threadId),
+        role: "user",
+        text: questionText(state),
+      },
+      now,
+    );
+    state = opening.mutation.state;
     const commit = (boundState: SpectrumState) =>
       sink.commitCommand({
         commandId: input.commandId,
@@ -457,6 +476,7 @@ const make = Effect.gen(function* () {
                 ? { ...thread, forkSpectrumRunning: boundState.status === "active" }
                 : thread,
           })),
+          ...opening.events,
           ...(task === null ? [] : [spectrumTaskEvent(task, input.commandId, now)]),
         ],
         effects: [],

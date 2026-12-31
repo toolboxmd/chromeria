@@ -177,6 +177,9 @@ export const membersOf = (state: SpectrumState): ReadonlyArray<Participant> =>
 export const memberOf = (state: SpectrumState, threadId: string): Participant | undefined =>
   membersOf(state).find((member) => member.threadId === threadId);
 
+/** The member with nothing counted as delivered, so its next prompt is whole. */
+export const undelivered = ({ delivered: _, ...member }: Participant): Participant => member;
+
 /** The state's members with one of them replaced, wherever it sits. */
 export const withMember = (
   state: SpectrumState,

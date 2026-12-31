@@ -15,6 +15,8 @@ import { memberOf, type SpectrumRound, type SpectrumSlot, type SpectrumState } f
 export const questionEntryId = (threadId: ThreadId) =>
   MessageId.make(`spectrum:${threadId}:question`);
 
+export const questionText = (state: Pick<SpectrumState, "question">) => `[User]\n${state.question}`;
+
 /** The transcript entry a slot's accepted reply is appended under. */
 export const replyEntryId = (slot: Pick<SpectrumSlot, "commandId">) =>
   MessageId.make(`${slot.commandId}:reply`);

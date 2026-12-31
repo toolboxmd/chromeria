@@ -2,6 +2,7 @@ import type { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 
 import {
   memberOf,
+  undelivered,
   whiteOf,
   withMember,
   type FreeProgress,
@@ -118,21 +119,16 @@ export function acceptFreeReply(
 export function markDelivered(
   state: SpectrumState,
   slot: SpectrumSlot,
-  answer: {
-    readonly reply: MessageId;
-    readonly runId: RunId;
-    /** The run started from a handed-over summary instead of the thread's own session. */
-    readonly summarized: boolean;
-  },
+  answer: { readonly reply: MessageId; readonly runId: RunId },
 ): Pick<SpectrumState, "participants" | "white"> {
-  const { delivered: _, ...member } = memberOf(state, slot.threadId)!;
-  // A summary may have dropped the entries before a partial prompt, so the next one is whole.
-  if (slot.covers === undefined || (answer.summarized && slot.covers.from > 0))
-    return withMember(state, member);
-  return withMember(state, {
-    ...member,
-    delivered: { entries: slot.covers.to, reply: answer.reply, runId: answer.runId },
-  });
+  const member = undelivered(memberOf(state, slot.threadId)!);
+  return withMember(
+    state,
+    // A prompt saved before cursors existed records no range.
+    slot.covers === undefined
+      ? member
+      : { ...member, delivered: { entries: slot.covers.to, ...answer } },
+  );
 }
 
 /** A failed White call gets one retry; null means it already had it. */

@@ -935,54 +935,124 @@ it.effect("a Color whose later start is refused hands its fallback the whole dis
   }).pipe(Effect.provide(runtime)),
 );
 
-it.effect("White's re-ask is whole when its session was rebuilt from a summary meanwhile", () =>
+/** The provider could not resume the thread's session, so `run` started from a bounded summary. */
+const rebuildSession = Effect.fn("test.free.rebuildSession")(function* (run: OrchestrationV2Run) {
+  yield* (yield* Events.EventSinkV2).write({
+    events: [
+      {
+        id: EventId.make(`${run.id}:handoff`),
+        type: "turn-item.updated",
+        threadId: run.threadId,
+        runId: run.id,
+        occurredAt: NOW,
+        payload: {
+          id: TurnItemId.make(`${run.id}:handoff`),
+          type: "handoff",
+          threadId: run.threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId,
+          providerThreadId: run.providerThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: "Recovered context",
+          startedAt: NOW,
+          completedAt: NOW,
+          updatedAt: NOW,
+          contextHandoffId: ContextHandoffId.make(`handoff:${run.id}`),
+          fromProviderThreadIds: [run.providerThreadId!],
+          toProviderThreadId: run.providerThreadId!,
+          fromProviderInstanceIds: [run.providerInstanceId],
+          toProviderInstanceId: run.providerInstanceId,
+          strategy: "full_thread_summary",
+          summary: "Omitted: messages over the budget.",
+        },
+      },
+    ],
+  });
+});
+
+it.effect("a closing summary written after White lost its session is asked again in full", () =>
+  Effect.gen(function* () {
+    yield* boot;
+    // Fits a prompt (120,000 characters) but not the 64,000-byte summary a new session starts from.
+    const question = "q".repeat(80_000);
+    let state = yield* register({ ...free(["Blue", "Red"], 9), question });
+    for (const text of ["Blue opens.", "Red opens.", "DONE"])
+      state = (yield* answer(state, { text })).next;
+    const lost = yield* currentRun(state);
+    assert.strictEqual(state.round!.phase, "summary");
+    assert.notInclude(lost.prompt, question);
+    yield* rebuildSession(lost.run);
+    state = (yield* answer(state, { text: "Summary of an unknown question." })).next;
+    assert.strictEqual(state.status, "active");
+    assert.strictEqual(state.round!.phase, "summary");
+    const whole = yield* currentRun(state);
+    assert.notStrictEqual(whole.run.id, lost.run.id);
+    assert.strictEqual(
+      discussionOf(whole.prompt),
+      `Discussion:\n[User]\n${question}\n\n[Blue]\nBlue opens.\n\n[Red]\nRed opens.`,
+    );
+    // The full prompt needs no session history, so losing it again asks nothing more.
+    yield* rebuildSession(whole.run);
+    state = (yield* answer(state, { text: "Closing summary." })).next;
+    assert.strictEqual(state.status, "settled");
+    assert.include(state.report!.text, "Closing summary.");
+    assert.notInclude(
+      (yield* transcriptTexts(state.threadId)).join("\n"),
+      "Summary of an unknown question.",
+    );
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a White retry is whole when the failed call had already lost its session", () =>
   Effect.gen(function* () {
     yield* boot;
     let state = yield* register(free(["Blue", "Red"], 9));
     for (const text of ["Blue opens.", "Red opens.", "NEXT: Red", "Red goes deeper."])
       state = (yield* answer(state, { text })).next;
-    const { run, prompt } = yield* currentRun(state);
-    assert.strictEqual(discussionOf(prompt), "New discussion entries:\n[Red]\nRed goes deeper.");
-    // White's session could not resume, so this run started from a summary of its thread.
-    yield* (yield* Events.EventSinkV2).write({
-      events: [
-        {
-          id: EventId.make(`${run.id}:handoff`),
-          type: "turn-item.updated",
-          threadId: run.threadId,
-          runId: run.id,
-          occurredAt: NOW,
-          payload: {
-            id: TurnItemId.make(`${run.id}:handoff`),
-            type: "handoff",
-            threadId: run.threadId,
-            runId: run.id,
-            nodeId: run.rootNodeId,
-            providerThreadId: run.providerThreadId,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 1,
-            status: "completed",
-            title: "Recovered context",
-            startedAt: NOW,
-            completedAt: NOW,
-            updatedAt: NOW,
-            contextHandoffId: ContextHandoffId.make("handoff:white"),
-            fromProviderThreadIds: [run.providerThreadId!],
-            toProviderThreadId: run.providerThreadId!,
-            fromProviderInstanceIds: [run.providerInstanceId],
-            toProviderInstanceId: run.providerInstanceId,
-            strategy: "full_thread_summary",
-            summary: "A short summary.",
-          },
-        },
-      ],
-    });
-    state = (yield* answer(state, { text: "Who is next?" })).next;
+    yield* rebuildSession((yield* currentRun(state)).run);
+    state = (yield* answer(state, { failed: true })).next;
     assert.strictEqual(
       discussionOf((yield* currentRun(state)).prompt),
       `${opening}\n\n[Blue]\nBlue opens.\n\n[Red]\nRed opens.\n\n[Red]\nRed goes deeper.`,
+    );
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a follow-up sent before the first pump comes after the question for every member", () =>
+  Effect.gen(function* () {
+    yield* boot;
+    const launch = yield* Launch.SpectrumLaunchService;
+    let state = yield* launch.register(free(["Blue", "Red"], 9));
+    yield* say(state, "user:early", "Consider cost too.");
+    state = yield* resume(state.threadId);
+    const whole = `${opening}\n\nConsider cost too.`;
+    const heard: string[] = [];
+    for (const text of ["Blue opens.", "Red opens.", "DONE"]) {
+      const step = yield* answer(state, { text });
+      heard.push(discussionOf(step.prompt));
+      state = step.next;
+    }
+    assert.deepStrictEqual(heard, [
+      whole,
+      `${whole}\n\n[Blue]\nBlue opens.`,
+      `${whole}\n\n[Blue]\nBlue opens.\n\n[Red]\nRed opens.`,
+    ]);
+
+    const council = yield* launch.register({
+      ...free(["Blue", "Red"], 1),
+      mode: "council",
+      commandId: CommandId.make("register:council"),
+      threadId: ThreadId.make("spectrum:council"),
+    });
+    yield* say(council, "user:early:council", "Consider cost too.");
+    const { prompt } = yield* currentRun(yield* resume(council.threadId));
+    assert.strictEqual(
+      prompt,
+      `Answer independently before reading other Colors.\n\nQuestion:\n${input.question}\n\nMessages from the user:\nConsider cost too.`,
     );
   }).pipe(Effect.provide(runtime)),
 );
