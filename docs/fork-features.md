@@ -1952,6 +1952,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/features/layout/workspace/workspace-tabs-state.ts",
     "apps/mobile/src/features/threads/new-task-flow-provider.test.tsx",
     "apps/mobile/src/lib/rootNavigation.ts",
+    "apps/mobile/src/components/ui/AppBar.test.tsx",
     "apps/mobile/src/components/ui/AppBar.tsx",
     "apps/mobile/src/components/ui/AppBar.types.ts",
     "apps/mobile/src/features/threads/DraftThreadHeader.tsx",

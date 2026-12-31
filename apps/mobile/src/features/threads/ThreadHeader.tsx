@@ -1,7 +1,7 @@
 import { useGT, useMessages } from "gt-react-native";
 import { useAtomValue } from "@effect/atom-react";
 import { useState } from "react";
-import { View } from "react-native";
+import { Platform, View } from "react-native";
 import { atomCommandFailureMessage } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
@@ -45,6 +45,10 @@ import {
 } from "./ThreadGitControls";
 import { useThreadIdleModeMenu } from "./useThreadIdleModeMenu";
 import { useThreadServersMenu } from "./useThreadServersMenu";
+
+// iosThreadMenuTitle takes 56 pt per button from the title. Every iPhone in portrait is narrower
+// than this; with all four buttons a title there keeps one to five letters.
+const NARROW_PANE_WIDTH = 450;
 
 export function ThreadHeader(props: {
   readonly thread?: EnvironmentThreadShell;
@@ -205,6 +209,18 @@ export function ThreadHeader(props: {
           },
     ) !== null;
 
+  // Git controls stay: they hold the linked pull requests, agents and review.
+  const foldsTools =
+    Platform.OS === "ios" &&
+    panes.contentPaneWidth < NARROW_PANE_WIDTH &&
+    actions.length + menus.length > 2;
+  const barActions = foldsTools
+    ? actions.map((action) => ({ ...action, overflowOnly: true }))
+    : actions;
+  const barMenus = foldsTools
+    ? menus.map((menu) => (menu === threadMenu ? menu : { ...menu, overflowOnly: true }))
+    : menus;
+
   const bar = (
     <AppBar
       title={props.title}
@@ -223,8 +239,8 @@ export function ThreadHeader(props: {
             }
           : undefined
       }
-      actions={promachos ? [] : actions}
-      menus={promachos ? promachosMenu(gt`More`, actions, menus) : menus}
+      actions={promachos ? [] : barActions}
+      menus={promachos ? promachosMenu(gt`More`, actions, menus) : barMenus}
       hideBottomBorder
     />
   );

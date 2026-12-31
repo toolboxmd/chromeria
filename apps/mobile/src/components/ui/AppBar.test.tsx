@@ -2,7 +2,10 @@ import { act, createContext, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
-const header = vi.hoisted(() => ({ options: {} as Record<string, unknown> }));
+const header = vi.hoisted(() => ({
+  options: {} as Record<string, unknown>,
+  menus: [] as AppBarMenu[],
+}));
 
 vi.mock("react-native", () => ({
   View: (props: { readonly children?: ReactNode }) => props.children,
@@ -29,7 +32,12 @@ vi.mock("./Toolbar", () => {
   return { Toolbar: Object.assign(Toolbar, { Button: () => null, Custom: () => null }) };
 });
 vi.mock("./AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
-vi.mock("./nativeHeaderMenu.ios", () => ({ createNativeHeaderMenu: () => null }));
+vi.mock("./nativeHeaderMenu.ios", () => ({
+  createNativeHeaderMenu: (menu: AppBarMenu) => {
+    header.menus.push(menu);
+    return null;
+  },
+}));
 vi.mock("./ScreenHeaderButton", () => ({ ScreenHeaderButton: () => null }));
 vi.mock("./useControlTheme", () => ({ useControlTheme: () => ({ colors: {} }) }));
 vi.mock("../../native/NativeWorkspaceColumns", () => ({
@@ -55,7 +63,7 @@ vi.mock("../../features/settings/appearance/AppearancePreferencesProvider", () =
   useAppearancePreferences: () => ({ themeVariables: {} }),
 }));
 
-import { AppBar } from "./AppBar";
+import { AppBar, type AppBarMenu } from "./AppBar";
 
 let root: Root | null = null;
 
@@ -63,6 +71,7 @@ afterEach(() => {
   if (root) act(() => root?.unmount());
   root = null;
   header.options = {};
+  header.menus = [];
 });
 
 it("turns swipe-back on again when a guarded form has nothing left to lose", () => {
@@ -79,4 +88,38 @@ it("turns swipe-back on again when a guarded form has nothing left to lose", () 
 
   render(false);
   expect(header.options).toMatchObject({ gestureEnabled: true, headerBackVisible: true });
+});
+
+it("keeps every overflowOnly action and menu reachable in one overflow menu", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const appBarRoot = createRoot(document.createElement("div"));
+  root = appBarRoot;
+  const item = (id: string) => ({ id, title: id, onPress: () => {} });
+  act(() =>
+    appBarRoot.render(
+      <AppBar
+        title="Thread"
+        actions={[
+          { accessibilityLabel: "Files", icon: "folder", overflowOnly: true, onPress: () => {} },
+        ]}
+        menus={[
+          { title: "Idle", icon: "moon", overflowOnly: true, items: [item("off")] },
+          { title: "Git", icon: "arrow.clockwise", items: [item("review")] },
+          { title: "Terminal", icon: "terminal", overflowOnly: true, items: [item("new")] },
+        ]}
+      />,
+    ),
+  );
+
+  const [git, more, ...rest] = header.menus;
+  expect(rest).toEqual([]);
+  expect(git?.title).toBe("Git");
+  expect(more).toMatchObject({
+    icon: "ellipsis",
+    items: [
+      { title: "Files" },
+      { title: "Idle", items: [{ id: "off" }] },
+      { title: "Terminal", items: [{ id: "new" }] },
+    ],
+  });
 });
