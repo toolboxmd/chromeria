@@ -2118,6 +2118,11 @@ export const t3Default = (
       const { title, status, items } = DEFAULT_THREAD;
       return { thread: { threadId, title, status }, items, nextPosition: 3, hasMore: false };
     }
+    case "t3_thread_consult":
+      return {
+        ...newThread({ title: "Consultation" }, input.message),
+        consultedThreadId: input.threadId,
+      };
     case "t3_thread_send": {
       if (sample.testCase.setup.world?.pendingQuestions?.[valueText(input.threadId)] === undefined)
         return { ok: true };
