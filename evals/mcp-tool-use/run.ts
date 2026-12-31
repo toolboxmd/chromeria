@@ -2223,6 +2223,7 @@ const withQueueSendNext = (name: string, input: unknown, value: unknown): unknow
   isRecord(input) &&
   isRecord(value) &&
   input.mode === "queue" &&
+  input.consultationThreadId === undefined &&
   input.freshContext !== true &&
   input.outputSchema === undefined &&
   (value.delivery === "queued" || value.delivery === "started")
@@ -2311,7 +2312,10 @@ const withProductFields = (
         threadId: ThreadId.make(valueText(value.threadId)),
         runId: RunId.make(valueText(value.runId)),
       };
-      return { ...(linked(value) as object), next: orchestratorMcpConsultNext(run) };
+      return {
+        ...(linked(value) as object),
+        next: orchestratorMcpConsultNext(run, ThreadId.make(valueText(value.consultedThreadId))),
+      };
     }
     case "t3_thread_launch":
     case "t3_thread_send":
