@@ -7,6 +7,7 @@ import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts/orch
 
 import { createDeterministicAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { providerPromptExceedsInputLimit } from "../scheduledTaskChecks/runPrompt.ts";
+import { relaysOf, whiteMayContinue } from "./barrier.ts";
 import { whiteInstruction } from "./freeMode.ts";
 import { memberOf, type SpectrumRound, type SpectrumSlot, type SpectrumState } from "./state.ts";
 
@@ -46,11 +47,26 @@ const exceedsLimit = (text: string, files: ReadonlyArray<Spill>) =>
         .join(""),
   });
 
+/** White's council prompt: synthesize, or before the last relay round, ask for one more. */
+function councilInstruction(state: SpectrumState, round: SpectrumRound): string {
+  const synthesize =
+    "Synthesize the council's final answer. Preserve any unresolved minority dissent, attributed by Color label.";
+  if (round.reask === true)
+    return `The reply round limit is reached, so your request for another round was refused. Write the final answer now, without CONTINUE:. ${synthesize}`;
+  if (!whiteMayContinue(state, round))
+    return state.round?.whiteSeen === undefined
+      ? synthesize
+      : `That was the last reply round, so you can no longer ask for another. ${synthesize}`;
+  return [
+    `The council has finished reply round ${relaysOf(round)} of at most ${state.limit}. Decide whether its answers are ready to synthesize.`,
+    `If the Colors agree, or only minor or clear dissent remains, reply with the final answer itself. ${synthesize}`,
+    "If a material dispute or a missing check remains that another reply round could settle, begin your reply with CONTINUE: and nothing before it, then ask the Colors the specific open questions. Do not write a synthesis in that reply.",
+  ].join("\n");
+}
+
 /**
- * Each slot's input, planned while `state.round` is still the previous round. A Color's thread
- * holds its earlier turns (a provider switch hands them over), so a relay input carries only the
- * other Colors' previous replies and new user messages. White gets the question, every user
- * message and each latest answer.
+ * Each slot's input, planned while `state.round` is still the previous round. Members' threads keep
+ * their earlier turns (a provider switch hands them over), so later turns carry only what is new.
  */
 export function roundInputs(
   state: SpectrumState,
@@ -73,7 +89,17 @@ export function roundInputs(
     return text.length === 0 ? "" : `Messages from the user:\n${text}`;
   };
   const user = fromUser(state.inbox);
-  const previous = new Map(state.round?.slots.map((slot) => [replyEntryId(slot), slot.threadId]));
+  // After White asks for another round, the Colors read its questions and the answers it read.
+  const previous = new Map(
+    [...(state.round?.answers ?? []), ...(state.round?.slots ?? [])].map((slot) => [
+      replyEntryId(slot),
+      slot.threadId,
+    ]),
+  );
+  const questionsId = state.round?.continued ? replyEntryId(state.round.slots[0]!) : null;
+  const whiteSeen = state.round?.whiteSeen;
+  const userEntries = (from: number) =>
+    fromUser(state.transcript.slice(from).filter((id) => byId.get(id)?.role === "user"));
   return round.slots.map((slot) => {
     const participant = memberOf(state, slot.threadId)!;
     const free = state.mode === "free";
@@ -81,13 +107,17 @@ export function roundInputs(
     const entries = free
       ? transcript
       : transcript.filter(
-          (entry) => previous.has(entry.id) && (!relay || previous.get(entry.id) !== slot.threadId),
+          (entry) =>
+            previous.has(entry.id) &&
+            // A Color that also acts as White still needs the questions it wrote as White.
+            (!relay || entry.id === questionsId || previous.get(entry.id) !== slot.threadId),
         );
     const parts = entries.map((entry) => entry.text);
     const files: Spill[] = [];
     const prompt = `Question:\n${state.question}`;
     const render = () => {
-      const discussion = parts.join("\n\n");
+      const asked = relay ? entries.findIndex((entry) => entry.id === questionsId) : -1;
+      const discussion = parts.filter((_, index) => index !== asked).join("\n\n");
       const join = (...sections: string[]) =>
         [relay ? "" : participant.instructions, ...sections].filter(Boolean).join("\n\n");
       if (free)
@@ -102,14 +132,29 @@ export function roundInputs(
         return join("Answer independently before reading other Colors.", prompt, user);
       if (relay)
         return join(
-          "Respond to the other Colors' latest answers and improve your answer.",
+          asked === -1
+            ? "Respond to the other Colors' latest answers and improve your answer."
+            : "White read the latest answers and asks for another round. Answer White's questions first, then respond to the other Colors' latest answers and improve your answer.",
+          asked === -1 ? "" : `White's questions:\n${parts[asked]}`,
           `The other Colors' latest answers:\n${discussion}`,
           user,
         );
+      if (round.reask === true)
+        return [councilInstruction(state, round), userEntries(whiteSeen ?? 0)]
+          .filter(Boolean)
+          .join("\n\n");
+      if (whiteSeen !== undefined)
+        return [
+          councilInstruction(state, round),
+          userEntries(whiteSeen),
+          `Each Color's new answer:\n${discussion}`,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
       return join(
-        "Synthesize the council's final answer. Preserve any unresolved minority dissent, attributed by Color label.",
+        councilInstruction(state, round),
         prompt,
-        fromUser(transcript.filter((entry) => entry.role === "user").map((entry) => entry.id)),
+        userEntries(0),
         `Each Color's latest answer:\n${discussion}`,
       );
     };

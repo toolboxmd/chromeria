@@ -301,7 +301,7 @@ it.effect(
         yield* finish(run, `${round.phase} ${slot.threadId}`);
         current = yield* controller.resume(state.threadId);
       }
-      assert.deepStrictEqual(phases, ["1:relay", "2:relay", "3:synthesis"]);
+      assert.deepStrictEqual(phases, ["1:relay", "2:synthesis"]);
       assert.strictEqual(current.status, "settled");
       const transcript = (yield* projections.getThreadRecords(state.threadId, [
         "messages",
@@ -869,7 +869,7 @@ const runCouncil = Effect.fn("test.Spectrum.runCouncil")(function* (threadId: Th
   const projections = yield* Projection.ProjectionStoreV2;
   let current = yield* controller.resume(threadId);
   const rounds: Array<{ readonly phase: string; readonly threads: ReadonlyArray<string> }> = [];
-  for (let step = 0; step < 4; step++) {
+  for (let step = 0; current.status === "active"; step++) {
     const slots = current.round!.slots;
     rounds.push({ phase: current.round!.phase, threads: slots.map((slot) => slot.threadId) });
     for (let index = 0; index < slots.length; index++) {
@@ -887,7 +887,7 @@ const runCouncil = Effect.fn("test.Spectrum.runCouncil")(function* (threadId: Th
 });
 
 it.effect(
-  "council gives every Color's answer and relays, then only the separate White synthesizes",
+  "council gives every Color's answer and a relay, then only the separate White synthesizes",
   () =>
     Effect.gen(function* () {
       yield* setup;
@@ -899,7 +899,6 @@ it.effect(
       const { current, rounds } = yield* runCouncil(state.threadId);
       assert.deepStrictEqual(rounds, [
         { phase: "independent", threads: colors },
-        { phase: "relay", threads: colors },
         { phase: "relay", threads: colors },
         { phase: "synthesis", threads: [state.white!.threadId] },
       ]);
@@ -913,13 +912,12 @@ it.effect(
         transcript.filter((text) => text.endsWith("0/0 reply") || text.endsWith("0/1 reply")),
         ["[Blue]\n0/0 reply", "[Red]\n0/1 reply"],
       );
-      assert.include(transcript, "[White]\n3/0 reply");
-      assert.include(current.report!.text, "[White]\n3/0 reply");
+      assert.include(transcript, "[White]\n2/0 reply");
+      assert.include(current.report!.text, "[White]\n2/0 reply");
       assert.include(current.report!.text, state.threadId);
       assert.include(current.report!.text, "t3_thread_read");
       assert.notInclude(current.report!.text, "0/0 reply");
       assert.notInclude(current.report!.text, "1/0 reply");
-      assert.notInclude(current.report!.text, "2/0 reply");
     }).pipe(Effect.provide(runtime)),
 );
 
@@ -955,8 +953,7 @@ it.effect(
       assert.deepStrictEqual(transcript, [
         "[White]\n0/0 reply",
         "[White]\n1/0 reply",
-        "[White]\n2/0 reply",
-        "[White (moderator)]\n3/0 reply",
+        "[White (moderator)]\n2/0 reply",
       ]);
     }).pipe(Effect.provide(runtime)),
 );
@@ -986,7 +983,7 @@ it.effect("Colors called White and White (moderator) leave the separate White a 
       .filter((message) => message.role === "assistant")
       .map((message) => message.text.slice(0, message.text.indexOf("\n")));
     assert.deepStrictEqual(tags, [
-      ...Array.from({ length: 3 }, () => ["[White]", "[White (moderator)]"]).flat(),
+      ...Array.from({ length: 2 }, () => ["[White]", "[White (moderator)]"]).flat(),
       "[White (moderator 2)]",
     ]);
   }).pipe(Effect.provide(runtime)),

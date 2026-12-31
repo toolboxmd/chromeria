@@ -102,10 +102,10 @@ it.each([
   });
 });
 it.each([
-  { relayRounds: 1 },
+  { relayRounds: 0 },
   { turnsPerColor: 0 },
   { white: "Missing" },
-  { limit: 1 },
+  { limit: 0 },
   { mode: "free" as const, limit: 1 },
   { white: "Red", moderator: 0 },
   { moderator: 2 },
@@ -118,6 +118,12 @@ it.each([
   },
 ])("rejects invalid start overrides %j", (patch) => {
   expect(() => resolveSpectrumStart({ ...request, ...patch }, settings)).toThrow();
+});
+
+it("accepts a single council relay round from settings, relayRounds or limit", () => {
+  expect(resolveSpectrumStart(request, { ...settings, relayRounds: 1 }).limit).toBe(1);
+  expect(resolveSpectrumStart({ ...request, relayRounds: 1 }, settings).limit).toBe(1);
+  expect(resolveSpectrumStart({ ...request, limit: 1 }, settings).limit).toBe(1);
 });
 
 it("honors configured limits above the legacy tool cap, while explicit legacy limit stays capped", () => {

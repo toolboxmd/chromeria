@@ -74,8 +74,11 @@ describe("Spectrum settings", () => {
   it("keeps settings without White unset", () => {
     expect(decodeSyncSpectrumSettings({ white: null }).white).toBeNull();
   });
+  it("accepts a single relay round", () => {
+    expect(decodeSyncSpectrumSettings({ ...configured, relayRounds: 1 }).relayRounds).toBe(1);
+  });
   it.each([
-    { relayRounds: 1 },
+    { relayRounds: 0 },
     { relayRounds: 2.5 },
     { turnsPerColor: 0 },
     { turnsPerColor: 13 },

@@ -5,7 +5,7 @@ import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { Color } from "./prism.ts";
 
 export const SpectrumMode = Schema.Literals(["council", "free"]);
-export const SpectrumRelayRounds = Schema.Int.check(Schema.isGreaterThanOrEqualTo(2));
+export const SpectrumRelayRounds = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
 export const SpectrumTurnsPerColor = Schema.Int.check(
   Schema.isBetween({ minimum: 1, maximum: 12 }),
 );

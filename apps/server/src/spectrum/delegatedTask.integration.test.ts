@@ -582,7 +582,7 @@ it.effect.each(
         const controller = yield* Controller.SpectrumController;
         let current = yield* controller.resume(state.threadId);
         // Complete the real council rounds so White reaches its own dispatch seam.
-        for (let step = 0; step <= state.limit; step++) {
+        for (const step of [0, 1]) {
           assert.strictEqual(current.round!.step, step);
           for (const slot of current.round!.slots) {
             const records = yield* projections.getThreadRecords(slot.threadId, ["runs"]);

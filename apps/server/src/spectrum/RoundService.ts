@@ -18,7 +18,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapters from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Prism from "../prism/PrismService.ts";
-import { bindRun, fallBack, nextRound } from "./barrier.ts";
+import { bindRun, fallBack, nextRound, whiteMayContinue } from "./barrier.ts";
 import { spectrumLaunchAdmission } from "./launchAdmission.ts";
 import { spectrumPlan } from "./spectrumPlan.ts";
 import { providerPromptExceedsInputLimit } from "../scheduledTaskChecks/runPrompt.ts";
@@ -148,7 +148,14 @@ const make = Effect.gen(function* () {
         `spectrum:${threadId}:${state.generation}:${state.cycle}:${round.step}:prepare`,
       ),
       state,
-      { ...state, revision: state.revision + 1, round, inbox: [], outbox: commands },
+      {
+        ...state,
+        revision: state.revision + 1,
+        round,
+        // White's gate reads new user messages, but the Colors still need them if it continues.
+        inbox: whiteMayContinue(state, round) ? state.inbox : [],
+        outbox: commands,
+      },
     );
   });
   const dispatch = Effect.fn("SpectrumRound.dispatch")(function* (

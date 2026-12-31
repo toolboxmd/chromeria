@@ -4,7 +4,15 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 
 import * as Schema from "effect/Schema";
-import { acceptReply, barrierComplete, bindRun, fallBack, nextRound } from "./barrier.ts";
+import {
+  acceptReply,
+  barrierComplete,
+  bindRun,
+  continueQuestions,
+  fallBack,
+  nextRound,
+  whiteMayContinue,
+} from "./barrier.ts";
 import { makeAssistantTurnItem, makeMessage, makeRun, makeState } from "./testFixtures.ts";
 import { APPEND } from "./testFixtures.ts";
 import { SpectrumState, type SpectrumRound } from "./state.ts";
@@ -43,7 +51,7 @@ function complete(round: SpectrumRound): SpectrumRound {
 }
 
 describe("Spectrum barriers", () => {
-  it("holds council until every Color replies, runs two relays, then only the moderator", () => {
+  it("holds council until every Color replies, then relays once before only the moderator", () => {
     let state = makeState();
     let round = nextRound(state)!;
     expect(round.phase).toBe("independent");
@@ -72,13 +80,10 @@ describe("Spectrum barriers", () => {
     if (redResult.type === "accepted") round = redResult.round;
     expect(barrierComplete(round)).toBe(true);
     state = { ...state, round };
-    for (const step of [1, 2]) {
-      round = nextRound(state)!;
-      expect(round.phase).toBe("relay");
-      expect(round.step).toBe(step);
-      expect(round.slots).toHaveLength(2);
-      state = Object.assign({}, state, { round: complete(round) });
-    }
+    round = nextRound(state)!;
+    expect(round).toMatchObject({ phase: "relay", step: 1, relays: 1 });
+    expect(round.slots).toHaveLength(2);
+    state = { ...state, round: complete(round) };
     round = nextRound(state)!;
     expect(round.phase).toBe("synthesis");
     expect(round.slots.map((slot) => slot.threadId)).toEqual(["red"]);
@@ -107,8 +112,8 @@ describe("Spectrum barriers", () => {
     expect(nextRound({ ...state, generation: 1, round })).toBeNull();
   });
 
-  it("refuses a short council, and a stored White that is neither a member nor a Color", () => {
-    expect(() => nextRound(makeState({ limit: 1 }))).toThrow("at least two");
+  it("refuses a council without relays, and a stored White that is neither a member nor a Color", () => {
+    expect(() => nextRound(makeState({ limit: 0 }))).toThrow("at least one");
     expect(nextRound(makeState({ status: "retired" }))).toBeNull();
     expect(decodeState(encodeState(makeState())).moderator).toBe(1);
     expect(decodeState(encodeState(withWhite())).white?.threadId).toBe("white");
@@ -123,7 +128,7 @@ describe("Spectrum barriers", () => {
 
   it("council with a separate White: every Color answers and relays, then only White synthesizes", () => {
     let state = withWhite();
-    for (const phase of ["independent", "relay", "relay"]) {
+    for (const phase of ["independent", "relay"]) {
       const round = nextRound(state)!;
       expect(round.phase).toBe(phase);
       expect(round.slots.map((slot) => slot.threadId)).toEqual(["blue", "red"]);
@@ -135,9 +140,61 @@ describe("Spectrum barriers", () => {
     expect(nextRound({ ...state, round: complete(synthesis) })).toBeNull();
   });
 
+  it.each([1, 2, 3])("relays only while White continues, up to a limit of %i", (limit) => {
+    let state = withWhite({ limit });
+    const phases: string[] = [];
+    for (let round = nextRound(state); round !== null; round = nextRound(state)) {
+      phases.push(round.phase);
+      const done = complete(round);
+      // White asks for another round whenever it still may.
+      const continued = whiteMayContinue(state, round) ? { continued: true as const } : {};
+      // Every planned round survives a restart.
+      state = decodeState(encodeState({ ...state, round: { ...done, ...continued } }));
+    }
+    expect(phases).toEqual([
+      "independent",
+      ...Array.from({ length: limit }, () => ["relay", "synthesis"]).flat(),
+    ]);
+  });
+
+  it("resumes councils saved when every relay round took one step", () => {
+    const saved = (step: number, phase: SpectrumRound["phase"]) => {
+      const {
+        relays: _r,
+        answers: _a,
+        whiteSeen: _w,
+        ...round
+      } = complete(nextRound(withWhite())!);
+      return withWhite({ limit: 3, round: { ...round, step, phase } });
+    };
+    const second = nextRound(saved(2, "relay"))!;
+    expect(second).toMatchObject({ phase: "synthesis", step: 3, relays: 2 });
+    expect(whiteMayContinue(withWhite({ limit: 3 }), second)).toBe(true);
+    const last = nextRound(saved(3, "relay"))!;
+    expect(whiteMayContinue(withWhite({ limit: 3 }), last)).toBe(false);
+    const synthesis = saved(4, "synthesis");
+    expect(whiteMayContinue(synthesis, synthesis.round!)).toBe(false);
+    expect(nextRound(synthesis)).toBeNull();
+  });
+
+  it.each([
+    ["CONTINUE: Which cache?", "Which cache?"],
+    ["\n  CONTINUE:\n1. Cost?\n2. Risk?\n", "1. Cost?\n2. Risk?"],
+    ["continue: use plan A", null],
+    ["Continue: use plan A", null],
+    ["CONTINUE:", null],
+    [" CONTINUE: \n ", null],
+    ["The final answer.", null],
+    ["The final answer.\nCONTINUE: no", null],
+    ["Continue with plan A.", null],
+    ["DISCONTINUE: plan A.", null],
+  ])("reads White's reply %j as questions %j", (text, questions) => {
+    expect(continueQuestions(text)).toBe(questions);
+  });
+
   it("falls back White's model only on a refused start, like a slot's", () => {
     let state = withWhite();
-    for (let step = 0; step < 3; step++)
+    for (let step = 0; step < 2; step++)
       state = Object.assign({}, state, { round: complete(nextRound(state)!) });
     const round = nextRound(state)!;
     const slot = round.slots[0]!;

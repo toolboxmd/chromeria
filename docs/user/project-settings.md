@@ -65,7 +65,7 @@ Set default slots, White, mode and limits in **Settings > Spectrum**, then ask y
 - **White**: Has its own primary Color and fallbacks, set separately from the slots. White is not a Color, so it never answers or takes a turn as one.
 - **Scope**: Settings apply to the selected environment. A project override replaces the Spectrum defaults for that project; resetting it restores inheritance. A new environment starts without configured slots.
 - **Explicit values**: You can supply values when starting. Explicit slots replace the saved slots and have no fallbacks unless supplied. With explicit slots, White copies the first Color's model unless you give White its own. Saved White applies when you use the saved slots.
-- **Council**: Collects independent answers, then each Color reads the others' answers and replies for the number of **Council: reply rounds** (at least two), then White writes the final answer.
+- **Council**: Collects independent answers, then each Color reads the others' answers and replies. After each round White writes the final answer or, if a real dispute remains, asks the Colors for another focused round. **Council: reply rounds** (at least one) is the most rounds it can run; after the last one White must write the final answer.
 - **Free**: Each Color speaks once in order; then White picks who speaks next after every turn, or ends the discussion, and writes a closing summary. It ends after **Free discussion: turns per Color** times the number of Colors, or earlier when White says it is done.
 
 The Spectrum thread shows the full discussion. Send a message there to join at the next barrier. **Stop** cancels its owned Drafter work. After the report finishes or you explicitly abandon it, reopen the thread to continue.

@@ -223,6 +223,14 @@ const drive = Effect.fn("test.Council.drive")(function* (
   return { state: current, inputs };
 });
 
+/** White asks for another round, naming the step, until its last allowed turn. */
+const continuing =
+  (limit: number, reply: (label: string, step: number) => string | null) =>
+  (label: string, step: number) =>
+    label === "White" && step < limit * 2
+      ? `CONTINUE: question after step ${step}`
+      : reply(label, step);
+
 const long = (label: string, step: number, size = 15_000) =>
   `${label} at step ${step}: ${"x".repeat(size)}`;
 
@@ -231,21 +239,21 @@ it.effect("a five-relay council with long answers keeps inputs flat and ends wit
     yield* setup;
     yield* initializeRecoveryHistory;
     const state = yield* (yield* Launch.SpectrumLaunchService).register(council(5));
-    const { state: ended, inputs } = yield* drive(state.threadId, long);
+    const { state: ended, inputs } = yield* drive(state.threadId, continuing(5, long));
     const relay = inputs.filter((entry) => entry.phase === "relay");
     assert.strictEqual(relay.length, 5 * 3);
     for (const entry of inputs)
       assert.isBelow(entry.length, LIMIT, `${entry.label} at ${entry.step}`);
     const lengths = relay.map((entry) => entry.length);
-    assert.isBelow(Math.max(...lengths) - Math.min(...lengths), 100);
-    const synthesis = inputs.find((entry) => entry.phase === "synthesis")!;
+    assert.isBelow(Math.max(...lengths) - Math.min(...lengths), 300);
+    const synthesis = inputs.filter((entry) => entry.phase === "synthesis").at(-1)!;
     for (const label of ["Blue", "Red", "Green"])
-      assert.include(synthesis.text, `${label} at step 5:`);
-    assert.notInclude(synthesis.text, "at step 4:");
+      assert.include(synthesis.text, `${label} at step 9:`);
+    assert.notInclude(synthesis.text, "at step 7:");
     assert.strictEqual(ended.status, "settled");
     assert.isAtMost(ended.report!.text.length, LIMIT);
     assert.isTrue(ended.report!.text.startsWith("Spectrum completed."));
-    assert.include(ended.report!.text, "White at step 6:");
+    assert.include(ended.report!.text, "White at step 10:");
   }).pipe(Effect.provide(runtime)),
 );
 
@@ -254,8 +262,11 @@ it.effect("a refused relay run ends the council with the completed rounds and it
     yield* setup;
     yield* initializeRecoveryHistory;
     const state = yield* (yield* Launch.SpectrumLaunchService).register(council(3));
-    const { state: ended } = yield* drive(state.threadId, (label, step) =>
-      step === 2 && label === "Blue" ? null : `${label} said ${step}`,
+    const { state: ended } = yield* drive(
+      state.threadId,
+      continuing(3, (label, step) =>
+        step === 3 && label === "Blue" ? null : `${label} said ${step}`,
+      ),
     );
     assert.strictEqual(ended.status, "retired");
     const text = ended.report!.text;
@@ -272,11 +283,12 @@ it.effect("three long answers reach every relay and White", () =>
     yield* setup;
     yield* initializeRecoveryHistory;
     const state = yield* (yield* Launch.SpectrumLaunchService).register(council(3));
-    const { state: ended, inputs } = yield* drive(state.threadId, (label, step) =>
-      long(label, step, 70_000),
+    const { state: ended, inputs } = yield* drive(
+      state.threadId,
+      continuing(3, (label, step) => long(label, step, 70_000)),
     );
     assert.strictEqual(ended.status, "settled");
-    assert.strictEqual(inputs.length, 13);
+    assert.strictEqual(inputs.length, 15);
     for (const entry of inputs) {
       assert.isBelow(entry.length, LIMIT);
       assert.lengthOf(
@@ -284,7 +296,7 @@ it.effect("three long answers reach every relay and White", () =>
         entry.phase === "independent" ? 0 : entry.phase === "relay" ? 1 : 2,
       );
     }
-    assert.include(ended.report!.text, "White at step 4:");
+    assert.include(ended.report!.text, "White at step 6:");
   }).pipe(Effect.provide(runtime)),
 );
 
@@ -298,8 +310,8 @@ it.effect("a 140,000-character reply reaches the other member intact and White f
       label === "Blue" && step === 0 ? reply : long(label, step),
     );
     assert.strictEqual(ended.status, "settled");
-    assert.include(ended.report!.text, "White at step 3:");
-    assert.lengthOf(inputs, 7);
+    assert.include(ended.report!.text, "White at step 2:");
+    assert.lengthOf(inputs, 5);
     for (const entry of inputs) {
       assert.isBelow(entry.length, LIMIT);
       assert.lengthOf(entry.attachments, entry.step === 1 && entry.label === "Red" ? 1 : 0);
@@ -431,5 +443,148 @@ it.effect("a failed round's own long reply never displaces the completed answers
     for (const label of ["Blue", "Red", "Green"])
       assert.include(text, `[${label}]\n${long(label, 0, 30_000)}`);
     assert.notInclude(text, "Blue at step 1:");
+  }).pipe(Effect.provide(runtime)),
+);
+
+const run = Effect.fn("test.Council.run")(function* (
+  limit: number,
+  white: (step: number) => string | Effect.Effect<string>,
+) {
+  yield* setup;
+  yield* initializeRecoveryHistory;
+  const state = yield* (yield* Launch.SpectrumLaunchService).register(council(limit));
+  const driven = yield* drive(state.threadId, (label, step) =>
+    label === "White" ? white(step) : `${label} said ${step}`,
+  );
+  const { messages } = yield* (yield* Projection.ProjectionStoreV2).getThreadRecords(
+    state.threadId,
+    ["messages"],
+  );
+  return {
+    ...driven,
+    phases: [...new Set(driven.inputs.map((entry) => `${entry.step}:${entry.phase}`))],
+    transcript: messages.map((message) => message.text),
+    whites: driven.inputs.filter((entry) => entry.phase === "synthesis").map((entry) => entry.text),
+  };
+});
+
+it.effect("a one-relay council never offers White another round", () =>
+  Effect.gen(function* () {
+    const { state, phases, whites } = yield* run(1, () => "Final answer.");
+    assert.deepStrictEqual(phases, ["0:independent", "1:relay", "2:synthesis"]);
+    assert.notInclude(whites[0], "CONTINUE:");
+    assert.include(whites[0], input.question);
+    assert.strictEqual(state.status, "settled");
+    assert.include(state.report!.text, "[White]\nFinal answer.");
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("White's synthesis after the first relay ends a council with rounds left", () =>
+  Effect.gen(function* () {
+    // Only a leading CONTINUE: asks for more, so a malformed request completes too.
+    const { state, phases, whites } = yield* run(3, () => "Final answer. CONTINUE: is not needed.");
+    assert.deepStrictEqual(phases, ["0:independent", "1:relay", "2:synthesis"]);
+    assert.include(whites[0], "CONTINUE:");
+    assert.include(whites[0], "reply round 1 of at most 3");
+    assert.strictEqual(state.status, "settled");
+    assert.include(state.report!.text, "Final answer. CONTINUE: is not needed.");
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("CONTINUE: runs a focused relay, then White reads only what its thread lacks", () =>
+  Effect.gen(function* () {
+    // A user message that arrives while White decides must reach the Colors and White once each.
+    const interrupt = Effect.gen(function* () {
+      yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("mid-gate"),
+        messageId: MessageId.make("mid-gate"),
+        threadId: input.threadId,
+        text: "Consider cost too.",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: { type: "start_immediately" },
+      });
+      return "\n CONTINUE: Which cache survives a restart?";
+    }).pipe(Effect.orDie);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const { state, inputs, phases, transcript, whites } = yield* run(2, (step) =>
+      step === 2
+        ? interrupt.pipe(Effect.provideService(Orchestrator.OrchestratorV2, orchestrator))
+        : "Final answer.",
+    );
+    assert.deepStrictEqual(phases, [
+      "0:independent",
+      "1:relay",
+      "2:synthesis",
+      "3:relay",
+      "4:synthesis",
+    ]);
+    const blue = inputs.find((entry) => entry.step === 3 && entry.label === "Blue")!.text;
+    for (const part of [
+      "Which cache survives a restart?",
+      "Red said 1",
+      "Green said 1",
+      "Consider cost too.",
+    ])
+      assert.include(blue, part);
+    for (const part of ["Blue said", "said 0", "CONTINUE:", input.question])
+      assert.notInclude(blue, part);
+    const last = whites[1]!;
+    for (const part of ["Blue said 3", "Red said 3", "Green said 3", "Consider cost too."])
+      assert.include(last, part);
+    for (const part of ["said 0", "said 1", "Which cache", "CONTINUE:", input.question])
+      assert.notInclude(last, part);
+    assert.include(transcript, "[White]\nWhich cache survives a restart?");
+    assert.strictEqual(state.status, "settled");
+    assert.include(state.report!.text, "[White]\nFinal answer.");
+    assert.notInclude(state.report!.text, "Which cache");
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect.each(["continue: use plan A", "CONTINUE:"])(
+  "White's reply %j before the limit spends no relay",
+  (text) =>
+    Effect.gen(function* () {
+      const { state, phases } = yield* run(3, () => text);
+      assert.deepStrictEqual(phases, ["0:independent", "1:relay", "2:synthesis"]);
+      assert.strictEqual(state.status, "settled");
+      assert.include(state.report!.text, `[White]\n${text}`);
+    }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("CONTINUE: at the limit gets one re-ask, whose synthesis is the report", () =>
+  Effect.gen(function* () {
+    const { state, phases, transcript, whites } = yield* run(1, (step) =>
+      step === 2 ? "CONTINUE: Check the migration first." : "Final answer.",
+    );
+    assert.deepStrictEqual(phases, ["0:independent", "1:relay", "2:synthesis", "3:synthesis"]);
+    assert.include(whites[1], "without CONTINUE:");
+    assert.strictEqual(state.status, "settled");
+    assert.include(state.report!.text, "Spectrum completed.");
+    assert.include(state.report!.text, "[White]\nFinal answer.");
+    assert.notInclude(transcript.join("\n"), "Check the migration first.");
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a second CONTINUE: at the limit fails the council with its completed rounds", () =>
+  Effect.gen(function* () {
+    const { state, phases } = yield* run(2, (step) => `CONTINUE: Question ${step}.`);
+    assert.deepStrictEqual(phases, [
+      "0:independent",
+      "1:relay",
+      "2:synthesis",
+      "3:relay",
+      "4:synthesis",
+      "5:synthesis",
+    ]);
+    assert.strictEqual(state.status, "retired");
+    const text = state.report!.text;
+    assert.include(text, "Spectrum could not finish: White asked for another reply round");
+    assert.notInclude(text, "Spectrum completed.");
+    for (const label of ["Blue", "Red", "Green"])
+      assert.include(text, `[${label}]\n${label} said 3`);
+    for (const refused of ["Question 4.", "Question 5."]) assert.notInclude(text, refused);
   }).pipe(Effect.provide(runtime)),
 );
