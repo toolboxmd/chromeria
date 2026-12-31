@@ -78,7 +78,9 @@ const council = (limit: number) => ({
 });
 const LIMIT = PROVIDER_SEND_TURN_MAX_INPUT_CHARS;
 
-const finish = Effect.fn("test.Council.finish")(function* (run: OrchestrationV2Run, text: string) {
+type Reply = string | ReadonlyArray<string>;
+
+const finish = Effect.fn("test.Council.finish")(function* (run: OrchestrationV2Run, reply: Reply) {
   yield* (yield* Events.EventSinkV2).write({
     events: [
       {
@@ -88,26 +90,26 @@ const finish = Effect.fn("test.Council.finish")(function* (run: OrchestrationV2R
         occurredAt: NOW,
         payload: { ...run, status: "completed", completedAt: NOW },
       },
-      {
-        id: EventId.make(`${run.id}:reply`),
-        type: "message.updated",
+      ...(typeof reply === "string" ? [reply] : reply).map((text, index) => ({
+        id: EventId.make(`${run.id}:reply:${index}`),
+        type: "message.updated" as const,
         threadId: run.threadId,
         occurredAt: NOW,
         payload: {
-          id: MessageId.make(`${run.id}:reply`),
+          id: MessageId.make(`${run.id}:reply:${index}`),
           threadId: run.threadId,
           runId: run.id,
           nodeId: null,
-          createdBy: "agent",
-          creationSource: "provider",
-          role: "assistant",
+          createdBy: "agent" as const,
+          creationSource: "provider" as const,
+          role: "assistant" as const,
           text,
           attachments: [],
           streaming: false,
           createdAt: NOW,
           updatedAt: NOW,
         },
-      },
+      })),
     ],
   });
 });
@@ -171,7 +173,7 @@ const refuse = Effect.fn("test.Council.refuse")(function* (run: OrchestrationV2R
  */
 const drive = Effect.fn("test.Council.drive")(function* (
   threadId: ThreadId,
-  answer: (label: string, step: number) => string | null | Effect.Effect<string>,
+  answer: (label: string, step: number) => Reply | null | Effect.Effect<Reply>,
 ) {
   const controller = yield* Controller.SpectrumController;
   const projections = yield* Projection.ProjectionStoreV2;
@@ -448,7 +450,7 @@ it.effect("a failed round's own long reply never displaces the completed answers
 
 const run = Effect.fn("test.Council.run")(function* (
   limit: number,
-  white: (step: number) => string | Effect.Effect<string>,
+  white: (step: number) => Reply | Effect.Effect<Reply>,
 ) {
   yield* setup;
   yield* initializeRecoveryHistory;
@@ -543,7 +545,71 @@ it.effect("CONTINUE: runs a focused relay, then White reads only what its thread
   }).pipe(Effect.provide(runtime)),
 );
 
-it.effect.each(["continue: use plan A", "CONTINUE:"])(
+it.effect("CONTINUE: in a later message of an untagged reply runs a relay", () =>
+  Effect.gen(function* () {
+    const { state, inputs, transcript } = yield* run(2, (step) =>
+      step === 2 ? ["Checking.", "CONTINUE: Which cache?"] : "Final answer.",
+    );
+    assert.strictEqual(state.status, "settled");
+    const blue = inputs.find((entry) => entry.step === 3 && entry.label === "Blue")!.text;
+    assert.include(blue, "Which cache?");
+    assert.include(transcript, "[White]\nWhich cache?");
+    assert.notInclude(transcript.join("\n"), "[White]\nChecking.");
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect.each(["Final answer.", "CONTINUE: Which cache?"])(
+  "a bare CONTINUE: before the limit is re-asked, and White may reply %j",
+  (reply) =>
+    Effect.gen(function* () {
+      const asked = reply.startsWith("CONTINUE:");
+      const { state, phases, inputs, transcript, whites } = yield* run(3, (step) =>
+        step === 2 ? "CONTINUE:" : step === 3 ? reply : "Final answer.",
+      );
+      assert.deepStrictEqual(phases, [
+        "0:independent",
+        "1:relay",
+        "2:synthesis",
+        "3:synthesis",
+        ...(asked ? ["4:relay", "5:synthesis"] : []),
+      ]);
+      assert.include(whites[1], "asked nothing");
+      assert.notInclude(whites[1], "limit is reached");
+      if (asked) {
+        // The relay after the re-ask still reads the answers White was deciding on.
+        const blue = inputs.find((entry) => entry.step === 4 && entry.label === "Blue")!.text;
+        for (const part of ["Which cache?", "Red said 1", "Green said 1"])
+          assert.include(blue, part);
+      }
+      assert.strictEqual(state.status, "settled");
+      assert.include(state.report!.text, "[White]\nFinal answer.");
+      assert.notInclude(transcript.join("\n"), "CONTINUE:");
+    }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a second bare CONTINUE: before the limit fails the council", () =>
+  Effect.gen(function* () {
+    const { state, phases } = yield* run(3, () => "CONTINUE:");
+    assert.deepStrictEqual(phases, ["0:independent", "1:relay", "2:synthesis", "3:synthesis"]);
+    assert.strictEqual(state.status, "retired");
+    const text = state.report!.text;
+    assert.include(text, "White asked for another reply round without any question twice");
+    assert.notInclude(text, "Spectrum completed.");
+    assert.notInclude(text, "CONTINUE:");
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a narrated CONTINUE: at the limit is re-asked, not taken as the synthesis", () =>
+  Effect.gen(function* () {
+    const { state, phases } = yield* run(1, (step) =>
+      step === 2 ? ["Checking.", "CONTINUE: Check the migration."] : "Final answer.",
+    );
+    assert.deepStrictEqual(phases, ["0:independent", "1:relay", "2:synthesis", "3:synthesis"]);
+    assert.include(state.report!.text, "[White]\nFinal answer.");
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect.each(["continue: use plan A"])(
   "White's reply %j before the limit spends no relay",
   (text) =>
     Effect.gen(function* () {

@@ -182,14 +182,22 @@ describe("Spectrum barriers", () => {
     ["\n  CONTINUE:\n1. Cost?\n2. Risk?\n", "1. Cost?\n2. Risk?"],
     ["continue: use plan A", null],
     ["Continue: use plan A", null],
-    ["CONTINUE:", null],
-    [" CONTINUE: \n ", null],
+    ["CONTINUE:", ""],
+    [" CONTINUE: \n ", ""],
     ["The final answer.", null],
     ["The final answer.\nCONTINUE: no", null],
     ["Continue with plan A.", null],
     ["DISCONTINUE: plan A.", null],
   ])("reads White's reply %j as questions %j", (text, questions) => {
-    expect(continueQuestions(text)).toBe(questions);
+    expect(continueQuestions([text])).toBe(questions);
+  });
+
+  it.each([
+    [["Checking.", "CONTINUE: Which cache?"], "Which cache?"],
+    [["Checking.", "\nCONTINUE:", "1. Cost?"], "1. Cost?"],
+    [["Checking.", "Then CONTINUE: no"], null],
+  ])("reads questions from the message of %j that begins with CONTINUE:", (texts, questions) => {
+    expect(continueQuestions(texts)).toBe(questions);
   });
 
   it("falls back White's model only on a refused start, like a slot's", () => {
