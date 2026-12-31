@@ -849,6 +849,11 @@ it.effect(
       assert.isTrue(
         transcript.messages.some((message) => message.text === "[Red]\nSecond answer exactly."),
       );
+      assert.include(current.report!.text, "[White]\nSummary.");
+      assert.include(current.report!.text, state.threadId);
+      assert.include(current.report!.text, "t3_thread_read");
+      assert.notInclude(current.report!.text, firstReply);
+      assert.notInclude(current.report!.text, "Second answer exactly.");
       assert.deepStrictEqual(yield* reportsFence("scheduler:run"), { kind: "waiting" });
       const caller = yield* projections.getThreadRecords(origin.threadId, ["runs"]);
       const reportRun = caller.runs.find((run) => run.userMessageId === current.report!.messageId)!;
@@ -908,6 +913,12 @@ it.effect(
         ["[Blue]\n0/0 reply", "[Red]\n0/1 reply"],
       );
       assert.include(transcript, "[White]\n3/0 reply");
+      assert.include(current.report!.text, "[White]\n3/0 reply");
+      assert.include(current.report!.text, state.threadId);
+      assert.include(current.report!.text, "t3_thread_read");
+      assert.notInclude(current.report!.text, "0/0 reply");
+      assert.notInclude(current.report!.text, "1/0 reply");
+      assert.notInclude(current.report!.text, "2/0 reply");
     }).pipe(Effect.provide(runtime)),
 );
 

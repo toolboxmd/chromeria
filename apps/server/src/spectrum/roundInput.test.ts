@@ -115,6 +115,7 @@ describe("roundInputs", () => {
           "Red",
         ),
       contains: [
+        "Preserve any unresolved minority dissent, attributed by Color label.",
         base.question,
         followUp.text,
         "round 3 answer from Blue",
@@ -122,6 +123,33 @@ describe("roundInputs", () => {
         "round 3 answer from Green",
       ],
       lacks: ["round 2 answer", "round 1 answer", "round 0 answer"],
+    },
+    {
+      row: "White's free-mode closing summary",
+      text: () =>
+        inputFor(
+          before(1, { mode: "free" }),
+          {
+            generation: 0,
+            step: 1,
+            phase: "summary",
+            slots: [
+              {
+                threadId: colors[1]!.threadId,
+                commandId: CommandId.make("s:1:Red:start"),
+                messageId: MessageId.make("s:1:Red:input"),
+                runId: null,
+                replyIds: null,
+              },
+            ],
+          },
+          "Red",
+        ),
+      contains: [
+        "Write White's closing summary of it. Preserve any unresolved minority dissent, attributed by Color label.",
+        base.question,
+      ],
+      lacks: [],
     },
   ])("$row", ({ text, contains, lacks }) => {
     const input = text();

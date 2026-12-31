@@ -49,6 +49,10 @@ const L = PROVIDER_SEND_TURN_MAX_INPUT_CHARS;
 const tooLong = inputTooLongCause("Blue", round(2, "relay"));
 const refused = "Blue's run failed: Message exceeds 120,000 characters after expanding quotes";
 
+const completedHeader = (threadId: SpectrumState["threadId"]) =>
+  `Spectrum completed. Full Spectrum transcript: thread ${threadId} (read with t3_thread_read, threadId: "${threadId}").`;
+const whiteSynthesis = "[White]\nfinal synthesis from White";
+
 describe("endingReport", () => {
   it.each<{ row: string; ending: SpectrumEnding; expected: string }>([
     {
@@ -71,30 +75,109 @@ describe("endingReport", () => {
       },
       expected: "Spectrum could not finish: Blue's run was interrupted.",
     },
-    {
-      row: "anything else: the council completes",
-      ending: { type: "completed" },
-      expected: `Spectrum completed.\n\n${said.join("\n\n")}`,
-    },
   ])("$row", ({ ending, expected }) => {
     expect(endingReport(state, ending, entries(said))).toBe(expected);
+  });
+
+  it("completed council returns only White's final synthesis and a Spectrum thread pointer", () => {
+    const text = endingReport(state, { type: "completed" }, entries([...said, whiteSynthesis]));
+    expect(text).toBe(`${completedHeader(state.threadId)}\n\n${whiteSynthesis}`);
+    expect(text).not.toContain("round 0 from Blue");
+    expect(text).not.toContain("round 0 from Red");
+    expect(text).not.toContain("round 1 from Blue");
+  });
+
+  it("completed council with legacy moderator Color returns only its final synthesis entry", () => {
+    const synthesisSlot = {
+      threadId: ThreadId.make("red"),
+      commandId: CommandId.make("spectrum:test:0:0:3:red:start"),
+      messageId: MessageId.make("s:3:input"),
+      runId: null,
+      replyIds: [MessageId.make("r:3")],
+    };
+    const legacy: SpectrumState = {
+      ...colors,
+      moderator: 1,
+      round: { generation: 0, step: 3, phase: "synthesis", slots: [synthesisSlot] },
+    };
+    const all = [
+      ...entriesFor(legacy, said),
+      { id: `${synthesisSlot.commandId}:reply`, text: "[Red]\nfinal synthesis by Red" },
+    ];
+    const text = endingReport(legacy, { type: "completed" }, all);
+    expect(text).toBe(`${completedHeader(legacy.threadId)}\n\n[Red]\nfinal synthesis by Red`);
+    expect(text).not.toContain("round 0 from Red");
+    expect(text).not.toContain("round 0 from Blue");
+  });
+
+  it("completed free mode returns only White's closing summary and omits earlier moderation", () => {
+    const summarySlot = {
+      threadId: ThreadId.make("white"),
+      commandId: CommandId.make("spectrum:test:0:0:4:white:start"),
+      messageId: MessageId.make("s:4:input"),
+      runId: null,
+      replyIds: [MessageId.make("r:4")],
+    };
+    const freeState: SpectrumState = {
+      ...state,
+      mode: "free",
+      round: { generation: 0, step: 4, phase: "summary", slots: [summarySlot] },
+    };
+    const all = [
+      ...entriesFor(freeState, [
+        "[Blue]\nBlue opens.",
+        "[Red]\nRed responds.",
+        "[White]\nRed, go deeper.",
+      ]),
+      { id: `${summarySlot.commandId}:reply`, text: "[White]\nClosing summary with dissent." },
+    ];
+    const text = endingReport(freeState, { type: "completed" }, all);
+    expect(text).toBe(
+      `${completedHeader(freeState.threadId)}\n\n[White]\nClosing summary with dissent.`,
+    );
+    expect(text).not.toContain("Blue opens.");
+    expect(text).not.toContain("Red, go deeper.");
+  });
+
+  it("completed council cuts an oversized White synthesis to fit while keeping the thread pointer", () => {
+    const text = endingReport(
+      state,
+      { type: "completed" },
+      entries([...said, `[White]\n${"W".repeat(L)}`]),
+    );
+    expect(text.length).toBeLessThanOrEqual(L);
+    expect(text).toContain(completedHeader(state.threadId));
+    expect(text).toContain("[Cut to fit this report.]");
+    expect(text).not.toContain("round 0 from Blue");
+  });
+
+  it("free mode ending without White's summary retains the partial transcript fallback", () => {
+    const freeState: SpectrumState = { ...state, mode: "free" };
+    const text = endingReport(
+      freeState,
+      { type: "failed", cause: "White's run failed", round: round(2, "summary") },
+      entries(["[Blue]\nBlue opens.", "[Red]\nRed responds."]),
+    );
+    expect(text).toBe(
+      "Spectrum ended without White's summary: White's run failed.\n\n[Blue]\nBlue opens.\n\n[Red]\nRed responds.",
+    );
   });
 
   const fill = (label: string, size: number) => `[${label}]\n${label[0]!.repeat(size)}`;
   it.each([
     {
-      row: "a report that fits is sent whole",
-      ending: { type: "completed" } as const,
+      row: "a failed report that fits is sent whole",
+      ending: { type: "failed", cause: tooLong, round: round(2, "relay") } as const,
       said: [
         ...Array.from({ length: 6 }, (_, i) => `[${i % 2 ? "B" : "A"}]\nx`),
-        fill("White", 119_890),
+        fill("White", 119_700),
       ],
-      present: ["[A]\nx", "[B]\nx", fill("White", 119_890)],
+      present: ["[A]\nx", "[B]\nx", fill("White", 119_700)],
       absent: ["left out"],
     },
     {
       row: "earlier entries go first; each member's latest stays whole",
-      ending: { type: "completed" } as const,
+      ending: { type: "failed", cause: tooLong, round: round(2, "relay") } as const,
       said: [
         fill("Blue", 50_000),
         fill("Red", 50_000),
@@ -153,14 +236,18 @@ describe("endingReport", () => {
       fill("Blue", 90_000),
       fill("Red", 90_000),
       fill("Blue", 100_000),
-      fill("Red", 58_832),
+      fill("Red", 58_700),
       fill("Blue", 30_000),
       fill("Red", 30_000),
       fill("White", 1_000),
     ];
-    const text = endingReport(state, { type: "completed" }, entries(texts));
+    const text = endingReport(
+      state,
+      { type: "failed", cause: tooLong, round: round(2, "relay") },
+      entries(texts),
+    );
     expect(text.length).toBeLessThanOrEqual(L);
-    expect(text).toContain(`${fill("Red", 58_832)}\n\n`);
+    expect(text).toContain(`${fill("Red", 58_700)}\n\n`);
     expect(text).toContain("3 transcript entries are left out and 0 cut");
   });
 
@@ -226,6 +313,7 @@ describe("endingReport", () => {
   });
 
   it("spends the room a shorter omission notice leaves on a newer entry", () => {
+    const header = `Spectrum could not finish: ${tooLong}. What the completed rounds said follows.`;
     const kept = [
       fill("Blue", 20_000),
       fill("Red", 20_000),
@@ -235,14 +323,14 @@ describe("endingReport", () => {
     ];
     const notice =
       "(1 transcript entry is left out and 0 cut to fit this report; the Spectrum thread keeps them all whole.)";
-    const rest = ["Spectrum completed.", notice, ...kept].join("\n\n").length + 2;
+    const rest = [header, notice, ...kept].join("\n\n").length + 2;
     const red = fill("Red", L - rest - "[Red]\n".length);
     const text = endingReport(
       state,
-      { type: "completed" },
+      { type: "failed", cause: tooLong, round: round(2, "relay") },
       entries([fill("Blue", 200), red, ...kept]),
     );
-    expect(text).toBe(["Spectrum completed.", notice, red, ...kept].join("\n\n"));
+    expect(text).toBe([header, notice, red, ...kept].join("\n\n"));
     expect(text.length).toBe(L);
   });
 

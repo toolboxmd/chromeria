@@ -107,7 +107,7 @@ export function roundInputs(
           user,
         );
       return join(
-        "Synthesize the council's final answer.",
+        "Synthesize the council's final answer. Preserve any unresolved minority dissent, attributed by Color label.",
         prompt,
         fromUser(transcript.filter((entry) => entry.role === "user").map((entry) => entry.id)),
         `Each Color's latest answer:\n${discussion}`,

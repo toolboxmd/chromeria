@@ -6,7 +6,7 @@ import { runOutcome } from "../orchestration-v2/RestartBackgroundNote.ts";
 import { providerPromptExceedsInputLimit } from "../scheduledTaskChecks/runPrompt.ts";
 import { isWhiteCall } from "./freeMode.ts";
 import { replyEntryId } from "./roundInput.ts";
-import { membersOf, type SpectrumRound, type SpectrumState } from "./state.ts";
+import { membersOf, whiteOf, type SpectrumRound, type SpectrumState } from "./state.ts";
 
 /** How a Spectrum ended. `round` is the round that failed or could not start. */
 export type SpectrumEnding =
@@ -147,10 +147,19 @@ function withTranscript(
   return compose([], said.length, 0);
 }
 
+function finalWhiteEntry(state: SpectrumState, said: ReadonlyArray<Said>): Said | undefined {
+  if (state.round?.phase === "synthesis" || state.round?.phase === "summary") {
+    const ids = new Set<string>(state.round.slots.map(replyEntryId));
+    const fromRound = [...said].reverse().find((entry) => ids.has(entry.id));
+    if (fromRound !== undefined) return fromRound;
+  }
+  const whiteId = whiteOf(state).threadId;
+  return [...said].reverse().find((entry) => speakerOf(state, entry).speaker === whiteId);
+}
+
 /**
- * The caller's report. `said` is the transcript's assistant entries, oldest first. A council
- * that fails after a complete round hands over what its completed rounds said, with the cause;
- * the failed round's own replies stay in the Spectrum thread.
+ * Completed Spectrums deliver only White's final entry plus a thread reference; failed councils
+ * after a complete round hand over completed rounds while leaving failed-round replies in the thread.
  */
 export function endingReport(
   state: SpectrumState,
@@ -161,7 +170,11 @@ export function endingReport(
     return state.mode === "free" ? "Spectrum stopped before White's summary." : "Spectrum stopped.";
   const attributed = (kept: ReadonlyArray<Said>) =>
     kept.map((entry) => ({ ...speakerOf(state, entry), text: entry.text }));
-  if (ending.type === "completed") return withTranscript("Spectrum completed.", attributed(said));
+  if (ending.type === "completed") {
+    const header = `Spectrum completed. Full Spectrum transcript: thread ${state.threadId} (read with t3_thread_read, threadId: "${state.threadId}").`;
+    const white = finalWhiteEntry(state, said);
+    return withTranscript(header, attributed(white === undefined ? said : [white]));
+  }
   const cause = bounded(ending.cause);
   const partial = new Set<string>(ending.round.slots.map(replyEntryId));
   const completed = attributed(said.filter((entry) => !partial.has(entry.id)));
