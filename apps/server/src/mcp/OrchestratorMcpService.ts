@@ -190,6 +190,7 @@ import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
 import { callerLinkOrigin, assertSameLink, fencingLinkOrigin } from "./linkOrigin.ts";
 import { SpectrumMcpInterrupt } from "../spectrum/mcpInterrupt.ts";
 import { SpectrumMcpSend } from "../spectrum/mcpSend.ts";
+import { formatRecoveryWaitSummary, SpectrumMcpStatus } from "../spectrum/delegatedTask.ts";
 import * as Prism from "../prism/PrismService.ts";
 import { invalidOptionSelections } from "../prism/modelOptions.ts";
 import type {
@@ -3170,6 +3171,9 @@ const make = Effect.gen(function* () {
       isTerminalTaskStatus(status) || task.completionDelivery?.state === "disposed"
         ? null
         : pendingTaskApproval(childControls, task.id, childRun);
+    const recoveryWaits = isTerminalTaskStatus(status)
+      ? []
+      : yield* (yield* SpectrumMcpStatus).recoveryWaits(task.childThreadId);
     const result = {
       taskId: task.id,
       childThreadId: task.childThreadId,
@@ -3191,7 +3195,11 @@ const make = Effect.gen(function* () {
       model: modelSelection.model,
       executedModel: runExecutedModel(childControls, executionRun),
       options: modelSelection.options ?? [],
-      summary: runWaitingForUpdate(executionRun) ? "Waiting for provider update" : derivedResult,
+      summary: runWaitingForUpdate(executionRun)
+        ? "Waiting for provider update"
+        : derivedResult === null && recoveryWaits.length > 0
+          ? formatRecoveryWaitSummary(recoveryWaits)
+          : derivedResult,
       resultContextTransferId,
       latestTerminalRunId: terminalRun?.id ?? null,
       latestTerminalStatus:
@@ -3214,6 +3222,7 @@ const make = Effect.gen(function* () {
           )),
       pendingApproval,
       waitTimedOut,
+      ...(recoveryWaits.length === 0 ? {} : { recoveryWaits }),
     } satisfies OrchestratorMcpDelegateTaskResult;
     const response: OrchestratorMcpDelegateTaskResult = pointsToThread
       ? { ...result, next: droppedResultNext(task.childThreadId) }

@@ -272,6 +272,25 @@ export const readRecoveryState = Effect.fn("Prism.readRecoveryState")(function* 
   return result;
 });
 
+/** Reads the scheduled quota reset timestamp for a run waiting on reset recovery. */
+export const readPendingRecoveryResetAt = Effect.fn("Prism.readPendingRecoveryResetAt")(function* (
+  sourceRunId: RunId,
+): Effect.fn.Return<IsoDateTime | null, SqlError.SqlError, SqlClient.SqlClient> {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ readonly reset_at: string | null }>`SELECT
+    CASE WHEN json_extract(t.payload_json,'$.limitRecovery.runId')=${sourceRunId}
+      THEN json_extract(t.payload_json,'$.limitRecovery.resetAt')
+      ELSE json_extract(c.payload_json,'$.resetAt') END AS reset_at
+    FROM orchestration_v2_projection_runs r
+    JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
+    LEFT JOIN fork_prism_recovery c ON c.thread_id=t.thread_id AND c.source_run_id=${sourceRunId}
+    WHERE r.run_id=${sourceRunId}`;
+  const resetAt = rows[0]?.reset_at;
+  return resetAt !== undefined && resetAt !== null && Number.isFinite(Date.parse(resetAt))
+    ? IsoDateTime.make(resetAt)
+    : null;
+});
+
 /** Public read projection, without observing a failure or changing recovery policy. */
 export const readRunRecovery = Effect.fn("Prism.readRunRecovery")(function* (
   run: OrchestrationV2Run,
@@ -301,15 +320,8 @@ export const readRunRecovery = Effect.fn("Prism.readRunRecovery")(function* (
         return { state: "continued_by" as const, successorRunId: decision.successorRunId };
       // Current persisted intent can re-enable a previously declined quota resume.
       if (state.pendingRecovery?.reason === "reset") {
-        const rows = yield* sql<{ reset_at: string }>`SELECT
-        CASE WHEN json_extract(t.payload_json,'$.limitRecovery.runId')=${run.id}
-          THEN json_extract(t.payload_json,'$.limitRecovery.resetAt') ELSE json_extract(c.payload_json,'$.resetAt') END AS reset_at
-        FROM orchestration_v2_projection_threads t
-        LEFT JOIN fork_prism_recovery c ON c.thread_id=t.thread_id AND c.source_run_id=${run.id}
-        WHERE t.thread_id=${run.threadId}`;
-        const resetAt = rows[0]?.reset_at;
-        if (resetAt !== undefined && resetAt !== null && Number.isFinite(Date.parse(resetAt)))
-          return { state: "waiting_on_quota" as const, resetAt: IsoDateTime.make(resetAt) };
+        const resetAt = yield* readPendingRecoveryResetAt(run.id);
+        if (resetAt !== null) return { state: "waiting_on_quota" as const, resetAt };
       }
       if (state.pendingRecovery?.reason === "retry")
         return {

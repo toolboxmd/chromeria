@@ -1,20 +1,89 @@
-import { EventId, NodeId } from "@t3tools/contracts/baseSchemas";
+import { EventId, NodeId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
   OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
+import type { OrchestratorMcpRecoveryWait } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import type { SpectrumState } from "./state.ts";
+import { followRunDetailed } from "../scheduledTaskChecks/handoff.ts";
+import { memberOf, type SpectrumState } from "./state.ts";
+import { readSpectrum } from "./store.ts";
 
 export type SpectrumTaskOutcome = "completed" | "failed" | "cancelled";
 
 export const spectrumTaskId = (state: Pick<SpectrumState, "threadId">) =>
   NodeId.make(`${state.threadId}:task`);
+
+export function formatRecoveryWaitSummary(
+  waits: ReadonlyArray<OrchestratorMcpRecoveryWait>,
+): string {
+  const describe = (wait: OrchestratorMcpRecoveryWait) =>
+    wait.reason === "reset"
+      ? `${wait.label} waiting on usage-limit recovery (${wait.resetAt !== null ? `resets at ${wait.resetAt}` : "reset time unavailable"})`
+      : `${wait.label} waiting on retry recovery`;
+  return `Waiting on Prism recovery: ${waits.map(describe).join("; ")}.`;
+}
+
+export function formatRecoveryCallerNotice(wait: OrchestratorMcpRecoveryWait): string {
+  const timing = wait.resetAt !== null ? `resets at ${wait.resetAt}` : "reset time unavailable";
+  return `Spectrum is waiting on Prism usage-limit recovery for ${wait.label} (${timing}). Spectrum will continue automatically after reset; call task_cancel (or Stop) if you do not want to wait.`;
+}
+
+/** Exposes active Spectrum participant recovery waits to `task_status` without coupling MCP to Spectrum internals. */
+export class SpectrumMcpStatus extends Context.Reference<{
+  readonly recoveryWaits: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<OrchestratorMcpRecoveryWait>>;
+}>("t3/spectrum/McpStatus", {
+  defaultValue: () => ({
+    recoveryWaits: () => Effect.succeed([]),
+  }),
+}) {}
+
+export const statusLayer = Layer.effect(
+  SpectrumMcpStatus,
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    return {
+      recoveryWaits: Effect.fn("Spectrum.recoveryWaits")(function* (threadId: ThreadId) {
+        return yield* Effect.gen(function* () {
+          const found = yield* readSpectrum(threadId);
+          if (Option.isNone(found)) return [] as ReadonlyArray<OrchestratorMcpRecoveryWait>;
+          const state = found.value;
+          if (state.status !== "active" || state.round === null)
+            return [] as ReadonlyArray<OrchestratorMcpRecoveryWait>;
+          const waits: Array<OrchestratorMcpRecoveryWait> = [];
+          for (const slot of state.round.slots) {
+            if (slot.runId === null || slot.replyIds !== null) continue;
+            const end = yield* followRunDetailed(slot.runId);
+            if (end.kind === "waiting" && end.pendingRecovery !== null) {
+              waits.push({
+                threadId: slot.threadId,
+                label: memberOf(state, slot.threadId)?.label ?? slot.threadId,
+                runId: end.pendingRecovery.runId,
+                reason: end.pendingRecovery.reason,
+                resetAt: end.pendingRecovery.resetAt,
+              });
+            }
+          }
+          return waits as ReadonlyArray<OrchestratorMcpRecoveryWait>;
+        }).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.orElseSucceed(() => [] as ReadonlyArray<OrchestratorMcpRecoveryWait>),
+        );
+      }),
+    };
+  }),
+);
 
 /**
  * The caller's row for an agent-started Spectrum. It has no completion delivery:

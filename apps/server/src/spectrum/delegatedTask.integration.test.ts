@@ -6,10 +6,12 @@ import {
   CommandId,
   EnvironmentId,
   EventId,
+  IsoDateTime,
   MessageId,
   RunId,
   ScheduledTaskId,
   ThreadId,
+  TurnItemId,
   type NodeId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
@@ -43,6 +45,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as CommandPlans from "./commandPlan.ts";
 import * as Controller from "./Controller.ts";
 import { base, input, setup, spareInstanceId } from "./controllerTestkit.ts";
+import * as DelegatedTask from "./delegatedTask.ts";
 import * as Launch from "./LaunchService.ts";
 import * as McpInterrupt from "./mcpInterrupt.ts";
 import * as Reports from "./ReportService.ts";
@@ -61,6 +64,7 @@ const services = Layer.mergeAll(
 ).pipe(Layer.provideMerge(dependencies));
 const spectrum = Layer.mergeAll(
   CommandPlans.layer.pipe(Layer.provide(dependencies)),
+  DelegatedTask.statusLayer.pipe(Layer.provide(dependencies)),
   McpInterrupt.layer.pipe(Layer.provide(dependencies)),
   Adapter.layer,
   Controller.layer.pipe(Layer.provideMerge(services)),
@@ -801,5 +805,148 @@ it.effect(
       assert.strictEqual(cancelled.status, "completed");
       assert.strictEqual((yield* read(state.threadId)).status, "settled");
       assert.isTrue(yield* reportReachedCaller(state.threadId));
+    }).pipe(Effect.provide(runtime)),
+);
+
+it.effect(
+  "usage-limit recovery wait surfaces Color label, reason, and reset time in task_status and sends one caller notice",
+  () =>
+    Effect.gen(function* () {
+      yield* setup;
+      yield* initializeRecoveryHistory;
+      const state = yield* (yield* Launch.SpectrumLaunchService).register(agentStart);
+      const taskId = state.delegatedTaskId!;
+      const controller = yield* Controller.SpectrumController;
+      const service = yield* Mcp.OrchestratorMcpService;
+      const projections = yield* Projection.ProjectionStoreV2;
+      const sink = yield* Events.EventSinkV2;
+
+      const running = yield* controller.resume(state.threadId);
+      const blueSlot = running.round!.slots[0]!;
+      const blueThread = yield* projections.getThread(blueSlot.threadId);
+      const blueRun = (yield* projections.getThreadRecords(blueSlot.threadId, ["runs"])).runs.find(
+        (run) => run.id === blueSlot.runId,
+      )!;
+      const resetAt = IsoDateTime.make("2026-12-31T20:00:00.000Z");
+
+      // Simulate Blue hitting a usage limit with Prism auto-resume scheduled for resetAt.
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${blueRun.id}:limit-failed`),
+            type: "run.updated",
+            threadId: blueRun.threadId,
+            occurredAt: NOW,
+            payload: { ...blueRun, status: "failed", completedAt: NOW },
+          },
+          {
+            id: EventId.make(`${blueRun.id}:limit-error`),
+            type: "turn-item.updated",
+            threadId: blueRun.threadId,
+            runId: blueRun.id,
+            occurredAt: NOW,
+            payload: {
+              id: TurnItemId.make(`${blueRun.id}:limit-error`),
+              type: "error",
+              threadId: blueRun.threadId,
+              runId: blueRun.id,
+              nodeId: blueRun.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "failed",
+              title: null,
+              startedAt: NOW,
+              completedAt: NOW,
+              updatedAt: NOW,
+              failure: {
+                class: "usage_limit",
+                code: null,
+                message: "Usage limit reached",
+                retryable: false,
+                resetAt,
+              },
+            },
+          },
+          {
+            id: EventId.make(`${blueRun.id}:limit-recovery`),
+            type: "thread.metadata-updated",
+            threadId: blueRun.threadId,
+            occurredAt: NOW,
+            payload: {
+              ...blueThread,
+              limitRecovery: { runId: blueRun.id, resetAt, autoResume: true, snooze: false },
+            },
+          },
+        ],
+      });
+
+      // Controller keeps the Spectrum active, does not cancel recovery, and sends one caller notice.
+      const waiting = yield* controller.resume(state.threadId);
+      assert.strictEqual(waiting.status, "active");
+      assert.isNull(waiting.report);
+      const callerMessagesAfterFirst = (yield* projections.getThreadRecords(input.callerThreadId, [
+        "messages",
+      ])).messages.filter((message) => message.role === "user");
+      assert.strictEqual(callerMessagesAfterFirst.length, 1);
+      assert.include(callerMessagesAfterFirst[0]!.text, "Blue");
+      assert.include(callerMessagesAfterFirst[0]!.text, resetAt);
+      assert.include(callerMessagesAfterFirst[0]!.text, "task_cancel");
+
+      // Repeated resume while still waiting does not send duplicate notices.
+      yield* controller.resume(state.threadId);
+      const callerMessagesAfterSecond = (yield* projections.getThreadRecords(input.callerThreadId, [
+        "messages",
+      ])).messages.filter((message) => message.role === "user");
+      assert.strictEqual(callerMessagesAfterSecond.length, 1);
+
+      // task_status surfaces structured recoveryWaits and readable summary while still running.
+      const status = yield* service.taskStatus(callerScope, taskId);
+      assert.strictEqual(status.status, "running");
+      assert.strictEqual(status.workState, "working");
+      assert.deepStrictEqual(status.recoveryWaits, [
+        {
+          threadId: blueSlot.threadId,
+          label: "Blue",
+          runId: blueRun.id,
+          reason: "reset",
+          resetAt,
+        },
+      ]);
+      assert.isNotNull(status.summary);
+      assert.include(status.summary!, "Blue");
+      assert.include(status.summary!, "usage-limit recovery");
+      assert.include(status.summary!, resetAt);
+
+      // Once Prism admits a continuation run after reset, recoveryWaits clears and council finishes.
+      const successor: OrchestrationV2Run = {
+        ...blueRun,
+        id: RunId.make(`${blueRun.id}:after-reset`),
+        ordinal: blueRun.ordinal + 1,
+        userMessageId: MessageId.make(`${blueRun.id}:after-reset:msg`),
+        forkPrismContinuationSourceRunId: blueRun.id,
+        status: "running",
+        completedAt: null,
+      };
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${successor.id}:created`),
+            type: "run.created",
+            threadId: successor.threadId,
+            occurredAt: NOW,
+            payload: successor,
+          },
+        ],
+      });
+      const resumedStatus = yield* service.taskStatus(callerScope, taskId);
+      assert.isUndefined(resumedStatus.recoveryWaits);
+      assert.isNull(resumedStatus.summary);
+
+      yield* ended(successor, "completed", "Blue after reset.");
+      const settled = yield* runToReport(state.threadId);
+      assert.strictEqual(settled.status, "settled");
     }).pipe(Effect.provide(runtime)),
 );

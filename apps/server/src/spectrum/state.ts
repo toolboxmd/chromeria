@@ -25,9 +25,9 @@ export const Participant = Schema.Struct({
   threadId: ThreadId,
   label: Schema.String,
   selection: ModelSelection,
-  /** Later candidates, tried in order only while this slot's Color run is not committed. */
+  /** Later candidates, tried in order on launch refusal or mid-run terminal failure. */
   fallbacks: Schema.Array(ModelSelection).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
-  /** Candidates that failed admission, so a restart never repeats them. */
+  /** Candidates already tried on this slot, so a restart never repeats them. */
   attempted: Schema.Array(ModelSelection).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   instructions: Schema.optional(Schema.String),
 });
@@ -115,6 +115,8 @@ const SpectrumStateValue = Schema.Struct({
       abandonedAt: Schema.DateTimeUtcFromString,
     }),
   ).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+  /** Deduplication keys for usage-limit recovery notices already surfaced to the caller. */
+  recoveryNotices: Schema.optionalKey(Schema.Array(Schema.String)),
 }).check(
   Schema.makeFilter((state) => {
     if (state.white === undefined)

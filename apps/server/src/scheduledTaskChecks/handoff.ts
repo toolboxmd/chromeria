@@ -1,6 +1,7 @@
 import {
   RunId,
   type CommandId,
+  type IsoDateTime,
   type MessageId,
   type ScheduledTaskId,
   type ThreadId,
@@ -109,6 +110,13 @@ const restartSuccessor = (sql: SqlClient.SqlClient, runId: string) =>
     LIMIT 1
   `.pipe(Effect.map((rows) => rows[0]?.run_id));
 
+/** Pending Prism automatic recovery holding a run in the waiting state. */
+export interface PendingRecoveryWait {
+  readonly runId: RunId;
+  readonly reason: "retry" | "reset";
+  readonly resetAt: IsoDateTime | null;
+}
+
 /**
  * Where a run's work stands after following its exact continuations. Nothing will continue
  * `stopped` work, which a person stopped, or `ended` work, which failed or a restart cut.
@@ -119,13 +127,20 @@ export type RunEnd =
   | { readonly kind: "stopped"; readonly runId: string }
   | { readonly kind: "ended"; readonly runId: string };
 
-export const followRun = Effect.fn("ScheduledTaskChecks.followRun")(function* (runId: string) {
+export type FollowedRun =
+  | { readonly kind: "waiting"; readonly pendingRecovery: PendingRecoveryWait | null }
+  | Exclude<RunEnd, { readonly kind: "waiting" }>;
+
+export const followRunDetailed = Effect.fn("ScheduledTaskChecks.followRunDetailed")(function* (
+  runId: string,
+) {
   const sql = yield* SqlClient.SqlClient;
   let current = runId;
   for (let hop = 0; hop < MAX_HOPS; hop += 1) {
     const run = yield* readRun(sql, { runId: current });
-    if (run === undefined) return { kind: "waiting" } satisfies RunEnd;
-    if (!TERMINAL.has(run.status)) return { kind: "waiting" } satisfies RunEnd;
+    if (run === undefined) return { kind: "waiting", pendingRecovery: null } satisfies FollowedRun;
+    if (!TERMINAL.has(run.status))
+      return { kind: "waiting", pendingRecovery: null } satisfies FollowedRun;
     const restarted = yield* restartSuccessor(sql, current);
     if (restarted !== undefined) {
       current = restarted;
@@ -147,30 +162,50 @@ export const followRun = Effect.fn("ScheduledTaskChecks.followRun")(function* (r
     const recovery = yield* Recovery.readRecoveryState(RunId.make(current));
     const [admitted, ...more] = recovery.admittedContinuations;
     if (admitted !== undefined) {
-      if (more.length > 0) return { kind: "waiting" } satisfies RunEnd;
+      if (more.length > 0) return { kind: "waiting", pendingRecovery: null } satisfies FollowedRun;
       current = admitted.successorRunId;
       continue;
     }
     const decision = recovery.decision;
-    if (restarting || recovery.pendingRecovery !== null || decision?.status === "pending")
-      return { kind: "waiting" } satisfies RunEnd;
-    if (outcome === "completed") return { kind: "completed", runId: current } satisfies RunEnd;
+    if (recovery.pendingRecovery !== null) {
+      const resetAt =
+        recovery.pendingRecovery.reason === "reset"
+          ? yield* Recovery.readPendingRecoveryResetAt(recovery.pendingRecovery.sourceRunId)
+          : null;
+      return {
+        kind: "waiting",
+        pendingRecovery: {
+          runId: recovery.pendingRecovery.sourceRunId,
+          reason: recovery.pendingRecovery.reason,
+          resetAt,
+        },
+      } satisfies FollowedRun;
+    }
+    if (restarting || decision?.status === "pending")
+      return { kind: "waiting", pendingRecovery: null } satisfies FollowedRun;
+    if (outcome === "completed") return { kind: "completed", runId: current } satisfies FollowedRun;
     // A retry is admitted with its run, so a decided retry without one is not done yet.
-    if (decision?.outcome === "retried") return { kind: "waiting" } satisfies RunEnd;
+    if (decision?.outcome === "retried")
+      return { kind: "waiting", pendingRecovery: null } satisfies FollowedRun;
     if (
       ((run.status === "completed" || run.status === "cancelled") && outcome === "interrupted") ||
       (run.status === "cancelled" &&
         (restart !== undefined || restartCut !== undefined) &&
         restartCut?.reason !== RESTART_CUT_REASONS.STOP_REQUESTED)
     )
-      return { kind: "ended", runId: current } satisfies RunEnd;
+      return { kind: "ended", runId: current } satisfies FollowedRun;
     // Prism recovers only failed runs, so a stopped one may never get a decision.
-    if (run.status !== "failed") return { kind: "stopped", runId: current } satisfies RunEnd;
-    if (decision === null) return { kind: "waiting" } satisfies RunEnd;
+    if (run.status !== "failed") return { kind: "stopped", runId: current } satisfies FollowedRun;
+    if (decision === null) return { kind: "waiting", pendingRecovery: null } satisfies FollowedRun;
     // Not retryable, or recovery abandoned it on its own: the scheduler decides now.
-    return { kind: "ended", runId: current } satisfies RunEnd;
+    return { kind: "ended", runId: current } satisfies FollowedRun;
   }
-  return { kind: "waiting" } satisfies RunEnd;
+  return { kind: "waiting", pendingRecovery: null } satisfies FollowedRun;
+});
+
+export const followRun = Effect.fn("ScheduledTaskChecks.followRun")(function* (runId: string) {
+  const followed = yield* followRunDetailed(runId);
+  return followed.kind === "waiting" ? ({ kind: "waiting" } satisfies RunEnd) : followed;
 });
 
 /** Rechecks the exact effective end before a caller commits a reply or failure. */

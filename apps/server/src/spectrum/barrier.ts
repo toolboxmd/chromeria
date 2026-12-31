@@ -1,5 +1,6 @@
-import { CommandId, MessageId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
+  OrchestrationV2Command,
   OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
   OrchestrationV2TurnItem,
@@ -60,14 +61,8 @@ export function barrierComplete(round: SpectrumRound): boolean {
   return round.slots.length > 0 && round.slots.every((slot) => slot.replyIds !== null);
 }
 
-/**
- * Replace a Color start its candidate could not get admitted for with the slot's next
- * candidate, under fresh identities: the refused command keeps its refusal receipt.
- */
-export function fallBack(state: SpectrumState, commandId: CommandId): SpectrumState | null {
-  const pending = state.outbox.find((command) => command.commandId === commandId);
-  if (pending?.type !== "message.dispatch" || state.round === null) return null;
-  const participant = memberOf(state, pending.threadId);
+function advanceParticipant(state: SpectrumState, threadId: ThreadId) {
+  const participant = memberOf(state, threadId);
   const [next, ...rest] = participant?.fallbacks ?? [];
   if (participant === undefined || next === undefined) return null;
   const replacement = {
@@ -76,6 +71,22 @@ export function fallBack(state: SpectrumState, commandId: CommandId): SpectrumSt
     fallbacks: rest,
     attempted: [...participant.attempted, participant.selection],
   };
+  return {
+    next,
+    participants: state.participants.map((color) => (color === participant ? replacement : color)),
+    ...(state.white === participant ? { white: replacement } : {}),
+  };
+}
+
+/**
+ * Replace a Color start its candidate could not get admitted for with the slot's next
+ * candidate, under fresh identities: the refused command keeps its refusal receipt.
+ */
+export function fallBack(state: SpectrumState, commandId: CommandId): SpectrumState | null {
+  const pending = state.outbox.find((command) => command.commandId === commandId);
+  if (pending?.type !== "message.dispatch" || state.round === null) return null;
+  const advanced = advanceParticipant(state, pending.threadId);
+  if (advanced === null) return null;
   const retry = {
     commandId: CommandId.make(`${pending.commandId}:fallback`),
     messageId: MessageId.make(`${pending.messageId}:fallback`),
@@ -83,8 +94,8 @@ export function fallBack(state: SpectrumState, commandId: CommandId): SpectrumSt
   return {
     ...state,
     revision: state.revision + 1,
-    participants: state.participants.map((color) => (color === participant ? replacement : color)),
-    ...(state.white === participant ? { white: replacement } : {}),
+    participants: advanced.participants,
+    ...(advanced.white === undefined ? {} : { white: advanced.white }),
     round: {
       ...state.round,
       slots: state.round.slots.map((slot) =>
@@ -92,8 +103,65 @@ export function fallBack(state: SpectrumState, commandId: CommandId): SpectrumSt
       ),
     },
     outbox: state.outbox.map((command) =>
-      command.commandId === commandId ? { ...pending, ...retry, modelSelection: next } : command,
+      command.commandId === commandId
+        ? { ...pending, ...retry, modelSelection: advanced.next }
+        : command,
     ),
+  };
+}
+
+/**
+ * Advance a started Color slot whose run ended terminally to its next fallback candidate
+ * under fresh identities, re-enqueueing the slot's original round prompt for dispatch.
+ */
+export function fallBackStartedSlot(
+  state: SpectrumState,
+  commandId: CommandId,
+  prompt: {
+    readonly text: string;
+    readonly attachments: Extract<
+      OrchestrationV2Command,
+      { type: "message.dispatch" }
+    >["attachments"];
+  },
+): SpectrumState | null {
+  if (state.round === null) return null;
+  const slot = state.round.slots.find(
+    (candidate) =>
+      candidate.commandId === commandId && candidate.runId !== null && candidate.replyIds === null,
+  );
+  if (slot === undefined) return null;
+  const advanced = advanceParticipant(state, slot.threadId);
+  if (advanced === null) return null;
+  const retry = {
+    commandId: CommandId.make(`${slot.commandId}:fallback`),
+    messageId: MessageId.make(`${slot.messageId}:fallback`),
+  };
+  const command: Extract<OrchestrationV2Command, { type: "message.dispatch" }> = {
+    type: "message.dispatch",
+    commandId: retry.commandId,
+    messageId: retry.messageId,
+    threadId: slot.threadId,
+    senderThreadId: state.threadId,
+    createdBy: "system",
+    creationSource: "server",
+    attachments: prompt.attachments,
+    modelSelection: advanced.next,
+    dispatchMode: { type: "start_immediately" },
+    text: prompt.text,
+  };
+  return {
+    ...state,
+    revision: state.revision + 1,
+    participants: advanced.participants,
+    ...(advanced.white === undefined ? {} : { white: advanced.white }),
+    round: {
+      ...state.round,
+      slots: state.round.slots.map((current) =>
+        current.commandId === commandId ? { ...current, ...retry, runId: null } : current,
+      ),
+    },
+    outbox: [...state.outbox, command],
   };
 }
 
