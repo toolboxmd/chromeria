@@ -1,4 +1,5 @@
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { unsupportedBare } from "@t3tools/provider-core/server/bareLaunch";
 import * as CodexInstallation from "./CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "./CodexManagedTokenBroker.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -1200,10 +1201,14 @@ it.layer(
       ]);
     });
 
-    it("drops cursor models a completed listing no longer returns", () => {
+    // Fork: Grok listings drop retired models the same way.
+    it.each([
+      ["grok", "warning"],
+      ["cursor", "error"],
+    ] as const)("drops %s models a completed listing no longer returns", (driver, failedStatus) => {
       const previousProvider = {
-        instanceId: ProviderInstanceId.make("cursor"),
-        driver: ProviderDriverKind.make("cursor"),
+        instanceId: ProviderInstanceId.make(driver),
+        driver: ProviderDriverKind.make(driver),
         status: "ready",
         enabled: true,
         installed: true,
@@ -1224,7 +1229,7 @@ it.layer(
       } satisfies ServerProvider;
       const failedProvider = {
         ...refreshedProvider,
-        status: "error",
+        status: failedStatus,
       } satisfies ServerProvider;
 
       assert.deepStrictEqual(
@@ -3624,15 +3629,14 @@ it.layer(
         yield* Effect.gen(function* () {
           const registry = yield* ProviderRegistry.ProviderRegistry;
 
-          assert.deepStrictEqual(yield* registry.getProviders, [
-            withBundledCompatibility(cachedProvider),
-          ]);
-          assert.deepStrictEqual(yield* registry.refresh(codexDriver), [
-            withBundledCompatibility(cachedProvider),
-          ]);
-          assert.deepStrictEqual(yield* registry.refreshInstance(codexInstanceId), [
-            withBundledCompatibility(cachedProvider),
-          ]);
+          // Fork: snapshots carry the driver's bare-launch support.
+          const expected = withBundledCompatibility({
+            ...cachedProvider,
+            bare: unsupportedBare(codexDriver),
+          });
+          assert.deepStrictEqual(yield* registry.getProviders, [expected]);
+          assert.deepStrictEqual(yield* registry.refresh(codexDriver), [expected]);
+          assert.deepStrictEqual(yield* registry.refreshInstance(codexInstanceId), [expected]);
         }).pipe(Effect.provide(runtimeServices));
       }),
     );
