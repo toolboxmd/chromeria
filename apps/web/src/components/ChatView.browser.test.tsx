@@ -26,6 +26,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadLaunchInput,
 } from "@t3tools/contracts/orchestrationV2";
+import { agreementMessageText } from "@t3tools/contracts/consultation";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
@@ -88,6 +89,7 @@ import {
   rejectPendingCommand,
   threadWithHistory,
   type FakeDriver,
+  type FakeThread,
 } from "../../test/fakeEnvironment";
 import { openApp } from "../../test/openApp";
 import { trackPendingWorkspaceDefault } from "~/lib/draftWorkspaceDefaults";
@@ -1637,6 +1639,216 @@ it("/fork in an embedded side chat forks from its last completed response", asyn
     .element(page.getByRole("textbox", { name: `Message ${sideChat.title} fork`, exact: true }))
     .toBeVisible();
   expect(readComposerDraftPrompt(sideChatRef)).toBe("");
+});
+
+/**
+ * `opener` consults a thread of the "docs" project in `sideChat`. The app keeps threads it read
+ * between tests, so `prefix` keeps the ids apart.
+ */
+function consultationFixture(prefix = "") {
+  const docs = ProjectId.make("project-docs");
+  const consulted: FakeThread = {
+    ...threadWithHistory(`${prefix}consulted`, 1),
+    title: "Design system",
+    shell: { projectId: docs },
+  };
+  const history = threadWithHistory(`${prefix}side-chat`, 1);
+  const opened = threadWithHistory(`${prefix}opener`, 1);
+  const [question, answer] = opened.items;
+  const opener: FakeThread = {
+    ...opened,
+    items: [
+      question!,
+      {
+        id: TurnItemId.make("consultation-item"),
+        threadId: opened.id,
+        runId: question!.runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        startedAt: question!.startedAt,
+        completedAt: question!.completedAt,
+        updatedAt: question!.updatedAt,
+        type: "thread_created",
+        title: consulted.title,
+        consultation: { threadId: consulted.id },
+        targetThreadId: history.id,
+        targetRunId: null,
+        targetProviderInstanceId: ProviderInstanceId.make("codex"),
+        targetModel: "gpt-5.4",
+      },
+      { ...answer!, ordinal: 2 },
+    ],
+  };
+  const sideChat = (shell: FakeThread["shell"]): FakeThread => ({
+    ...history,
+    sideChatOf: consulted.id,
+    items: history.items.map((item) =>
+      item.type === "assistant_message"
+        ? { ...item, text: "Use the success token.\n\n```bash\npnpm lint\n```" }
+        : item,
+    ),
+    shell: {
+      projectId: docs,
+      lineage: {
+        rootThreadId: consulted.id,
+        parentThreadId: consulted.id,
+        relationshipToParent: "fork",
+        sideChat: true,
+        consultation: { openerThreadId: opener.id },
+      },
+      ...shell,
+    },
+  });
+  const options = { acceptCommands: true, extraProjects: [{ id: docs, title: "docs" }] };
+  return { opener, consulted, sideChat, runId: history.runs[0]!.id, options };
+}
+
+it("follows a consultation of another project's thread and opens it beside the chat", async () => {
+  await page.viewport(1400, 900);
+  const { opener, consulted, sideChat, runId, options } = consultationFixture();
+  using _titles = answerRpc(ORCHESTRATION_V2_WS_METHODS.getThreadTitles, () => Effect.succeed({}));
+  using _talking = installFakeEnvironment(
+    [
+      opener,
+      consulted,
+      sideChat({ status: "running", activeRunId: runId, consultationMessageCount: 3 }),
+    ],
+    options,
+  );
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${opener.id}`);
+  await expect
+    .element(page.getByRole("button", { name: /^Consulting Design system\s*3 messages$/ }))
+    .toBeVisible();
+
+  using _asked = installFakeEnvironment(
+    [opener, consulted, sideChat({ status: "completed", consultationMessageCount: 4 })],
+    options,
+  );
+  const line = page.getByRole("button", { name: /^Asked Design system\s*4 messages$/ });
+  await expect.element(line).toBeVisible();
+
+  (line.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  const pane = page.getByTestId("side-thread-pane");
+  await expect.element(pane.getByText("Use the success token.")).toBeVisible();
+  await expect.element(pane.getByTestId("composer-editor")).toBeVisible();
+  // The panel's terminal is the asking project's checkout, so a command from here would run there.
+  expect(pane.getByRole("button", { name: "Run in terminal" }).all()).toHaveLength(0);
+
+  // Deleted: the line stays and leads nowhere.
+  using _deleted = installFakeEnvironment([opener, consulted], options);
+  await expect.element(page.getByText("Consulted Design system")).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: /Consulted Design system/ }))
+    .not.toBeInTheDocument();
+});
+
+it("says in the asking chat what became of the agreement", async () => {
+  await page.viewport(1400, 900);
+  for (const [state, line] of [
+    ["agreed", "Agreed with Design system"],
+    ["cancelled", "Agreement cancelled"],
+  ] as const) {
+    const { opener, consulted, sideChat, runId, options } = consultationFixture(`${state}-`);
+    const items = opener.items.map((item) =>
+      item.type === "thread_created"
+        ? {
+            ...item,
+            consultation: {
+              threadId: consulted.id,
+              agreement: { state, runId, delivery: "queued" as const },
+            },
+          }
+        : item,
+    );
+    using _environment = installFakeEnvironment(
+      [{ ...opener, items }, consulted, sideChat({ status: "completed" })],
+      options,
+    );
+    await using _app = await openApp(`/${ENVIRONMENT_ID}/${opener.id}`);
+    await page.getByRole("button", { name: line, exact: true }).click();
+    await expect
+      .element(page.getByTestId("side-thread-pane").getByText("Use the success token."))
+      .toBeVisible();
+  }
+});
+
+it("draws a delivered agreement as one line with its outcome, also once the side chat is deleted", async () => {
+  await page.viewport(1400, 900);
+  const { opener, consulted, sideChat, options } = consultationFixture("consulted-line-");
+  const outcome = ["Ship the green badge.", ...Array.from({ length: 40 }, (_, n) => `Step ${n}`)];
+  const agreed: FakeThread = {
+    ...consulted,
+    items: consulted.items.map((item) =>
+      item.type === "user_message"
+        ? {
+            ...item,
+            text: agreementMessageText(outcome.join("\n\n")),
+            createdBy: "agent",
+            senderThreadId: opener.id,
+            inputIntent: "promoted_queued_to_steer",
+            context: {
+              version: 1,
+              records: [],
+              agreement: { consultationThreadId: sideChat({}).id, askingTitle: "Site rebuild" },
+            },
+          }
+        : item,
+    ),
+  };
+  const expectLine = async () => {
+    await expect.element(page.getByText("Agreed with Site rebuild")).toBeVisible();
+    await expect.element(page.getByText("Ship the green badge.")).toBeVisible();
+    await expect.element(page.getByText(`Answer 0 for ${consulted.id}.`)).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Show full message" })).toBeVisible();
+    await expect.element(page.getByText("in a side chat:")).not.toBeInTheDocument();
+  };
+  {
+    using _environment = installFakeEnvironment(
+      [opener, agreed, sideChat({ status: "completed" })],
+      options,
+    );
+    await using _app = await openApp(`/${ENVIRONMENT_ID}/${agreed.id}`);
+    await expectLine();
+    await page.getByRole("button", { name: "Agreed with Site rebuild" }).click();
+    await expect
+      .element(page.getByTestId("side-thread-pane").getByText("Use the success token."))
+      .toBeVisible();
+  }
+
+  using _titles = answerRpc(ORCHESTRATION_V2_WS_METHODS.getThreadTitles, () => Effect.succeed({}));
+  using _deleted = installFakeEnvironment([opener, agreed], options);
+  await using _reloaded = await openApp(`/${ENVIRONMENT_ID}/${agreed.id}`);
+  await expectLine();
+  await expect
+    .element(page.getByRole("button", { name: "Agreed with Site rebuild" }))
+    .not.toBeInTheDocument();
+});
+
+it("says a consultation archived with its thread is archived, not deleted", async () => {
+  await page.viewport(1400, 900);
+  const { opener, consulted, sideChat, options } = consultationFixture("archived-");
+  const archivedAt = DateTime.makeUnsafe("2026-03-18T00:00:00.000Z");
+  const archived = sideChat({ archivedAt });
+  using _titles = answerRpc(ORCHESTRATION_V2_WS_METHODS.getThreadTitles, () =>
+    Effect.succeed({ [consulted.id]: consulted.title, [archived.id]: archived.title }),
+  );
+  using _environment = installFakeEnvironment(
+    [opener, { ...consulted, shell: { ...consulted.shell, archivedAt } }, archived],
+    options,
+  );
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${opener.id}`);
+  await page.getByRole("button", { name: /^Consulted Design system/ }).click();
+  await expect
+    .element(page.getByTestId("side-thread-pane").getByText(/^This side chat is archived/))
+    .toHaveTextContent(
+      "This side chat is archived with Design system. Unarchive that thread to bring it back.",
+    );
 });
 
 it("a model picked for an existing thread reaches the server before any message is sent", async () => {

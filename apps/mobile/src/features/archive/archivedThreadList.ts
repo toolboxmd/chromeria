@@ -7,6 +7,7 @@ import {
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { isConsultation } from "@t3tools/contracts/consultation";
 import {
   foldSearchQuery,
   projectSearchPathTerm,
@@ -55,7 +56,8 @@ export function buildArchivedThreadGroups(input: {
     const environmentLabel = input.environmentLabels[entry.environmentId] ?? null;
     const threadsByProjectId = new Map<string, EnvironmentThreadShell[]>();
     for (const thread of entry.snapshot.threads) {
-      if (thread.archivedAt === null) {
+      // A consultation comes back with its thread, so it has no row of its own.
+      if (thread.archivedAt === null || isConsultation(thread)) {
         continue;
       }
       const threads = threadsByProjectId.get(thread.projectId) ?? [];

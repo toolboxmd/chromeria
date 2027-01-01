@@ -36,12 +36,12 @@ describe("threadQueueControlPresentation", () => {
     expect(editing.canDismiss).toBe(true);
   });
 
-  it("lets the owner cancel a guest's queued message but not rewrite it", () => {
+  it("lets the owner cancel a guest's queued message or an agreement but not rewrite it", () => {
     const guest = resolveThreadQueueRowControls({
       busy: false,
       canPromoteToSteer: true,
       canSendNow: false,
-      isGuestMessage: true,
+      isReadOnly: true,
       text: "Why?",
     });
 

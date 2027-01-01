@@ -1,3 +1,4 @@
+import { agreementOutcome } from "@t3tools/contracts/consultation";
 import {
   assistantCitationsToPlainText,
   collectAssistantCitations,
@@ -53,7 +54,11 @@ export function deriveTimelineMinimapItems(
     items.push({
       id: row.id,
       rowIndex: index,
-      userText: isAttachmentOnlyBootstrapPrompt(row.message.text) ? "" : row.message.text,
+      userText: isAttachmentOnlyBootstrapPrompt(row.message.text)
+        ? ""
+        : row.message.context?.agreement === undefined
+          ? row.message.text
+          : agreementOutcome(row.message.text),
       assistantText: resolveFinalAssistantTextForTurn(rows, index),
     });
   }

@@ -27,8 +27,8 @@ export function resolveThreadQueueRowControls(input: {
   readonly isEditing?: boolean;
   /** An edit save is in flight and still owns the composer. */
   readonly isSavingEdit?: boolean;
-  /** A guest's message keeps the guest's words; the owner can cancel it, not rewrite it. */
-  readonly isGuestMessage?: boolean;
+  /** A guest's message and an agreement keep their words; the owner can cancel one, not rewrite it. */
+  readonly isReadOnly?: boolean;
   readonly text: string;
 }): ThreadQueueRowControls {
   const mutationEnabled = !input.busy;
@@ -42,7 +42,7 @@ export function resolveThreadQueueRowControls(input: {
       mutationEnabled &&
       !isEditing &&
       input.isSavingEdit !== true &&
-      input.isGuestMessage !== true &&
+      input.isReadOnly !== true &&
       input.editBlocked !== true,
     canSend: mutationEnabled && (input.canPromoteToSteer || input.canSendNow) && !isEditing,
     dismissAccessibilityLabel: REMOVE_QUEUED_MESSAGE_ACCESSIBILITY_LABEL,
