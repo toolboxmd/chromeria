@@ -131,13 +131,15 @@ function antigravityUsageOutputToLimits(
             : "Antigravity");
       const reset = DateTime.make(bucket.reset_time ?? "");
       // An untouched bucket reports the Unix epoch: its window has not started.
+      const unstarted = Option.isSome(reset) && DateTime.toEpochMillis(reset.value) === 0;
       const resetsAt =
         Option.isSome(reset) && DateTime.toEpochMillis(reset.value) > 0
           ? DateTime.formatIso(reset.value)
           : undefined;
       // Accounts without pooled quota, such as Pay-as-you-go, get a full per-model bucket with
       // no window or reset for every model. Those rows measure nothing.
-      if (!bucket.window && !resetsAt && fraction >= 1) {
+      // Fork: an untouched bucket with an epoch reset is a window that has not started.
+      if (!bucket.window && !resetsAt && !unstarted && fraction >= 1) {
         skipped = true;
         continue;
       }
@@ -150,6 +152,7 @@ function antigravityUsageOutputToLimits(
             : `${family} ${window?.kind ?? (bucket.name?.trim() || "quota")}`,
         usedPercent: clampPercent((1 - fraction) * 100),
         ...(resetsAt ? { resetsAt } : {}),
+        ...(unstarted ? { unstarted: true } : {}),
         ...(window ? { windowDurationMins: window.mins } : {}),
       });
     }
@@ -182,6 +185,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = yield* HostProcess.Platform;
   const caBundlePath = yield* resolveAntigravityCaBundle(platform, input.environment);
+  const userHome = yield* HostProcess.HomeDirectory;
   const profile = path.join(input.profileDirectory, "antigravity-acp");
   const legacy = "antigravity-oauth-token";
   const unified = `${legacy}-unified`;
@@ -227,9 +231,11 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     }
     yield* removeOldCopy;
     const token = yield* activeToken;
-    // Sessions force profile-local file token storage, so a missing profile token must not fall
-    // through to the host Keychain or a terminal login.
-    if (!token || (token === unified && !(yield* fs.exists(path.join(profile, token))))) {
+    // Legacy macOS profiles may still use the Keychain. A unified session always needs its own file.
+    if (
+      (!token && platform !== "darwin") ||
+      (token === unified && !(yield* fs.exists(path.join(profile, token))))
+    ) {
       lastRead = undefined;
       return makeUnavailableUsageLimits({
         checkedAt,
@@ -250,14 +256,24 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     }
     const usageHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-" });
     const logFile = path.join(usageHome, "usage.log");
-    const dir = path.join(usageHome, ".gemini", "antigravity-cli");
-    yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 });
-    const copy = path.join(dir, token);
-    yield* fs.copyFile(path.join(profile, token), copy);
-    yield* fs.chmod(copy, 0o600);
-    if (token === unified) yield* fs.writeFileString(path.join(dir, marker), "");
-    const stored = yield* tokenIdentity(copy);
-    const env = antigravityUsageEnvironment(platform, input.environment, usageHome, caBundlePath);
+    let copy: string | undefined;
+    if (token) {
+      const dir = path.join(usageHome, ".gemini", "antigravity-cli");
+      yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 });
+      copy = path.join(dir, token);
+      yield* fs.copyFile(path.join(profile, token), copy);
+      yield* fs.chmod(copy, 0o600);
+      if (token === unified) yield* fs.writeFileString(path.join(dir, marker), "");
+    }
+    const stored = copy ? yield* tokenIdentity(copy) : undefined;
+    const env = antigravityUsageEnvironment(
+      platform,
+      !token && !input.environment.HOME
+        ? { ...input.environment, HOME: userHome }
+        : input.environment,
+      token ? usageHome : undefined,
+      caBundlePath,
+    );
     const args = ["--log-file", logFile, "usage", "--json"];
     const resolved = yield* resolveSpawnCommand(executable.executablePath, args, { env });
     const child = yield* spawner.spawn(
@@ -282,7 +298,8 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     // even when neither credential carries an email.
     if (
       (yield* activeToken) !== token ||
-      (yield* tokenIdentity(path.join(profile, token))).fingerprint !== stored.fingerprint
+      (token &&
+        (yield* tokenIdentity(path.join(profile, token))).fingerprint !== stored?.fingerprint)
     ) {
       lastRead = undefined;
       return yield* Effect.fail("credentialChanged" as const);
@@ -298,8 +315,8 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       const email =
         log?.text.match(
           /server_oauth\.go:\d+\] applyAuthResult: email=([^,\s@]+@[^,\s@]+), authMethod=/u,
-        )?.[1] ?? stored.email;
-      lastRead = { token, fingerprint: stored.fingerprint, email };
+        )?.[1] ?? stored?.email;
+      lastRead = token && stored ? { token, fingerprint: stored.fingerprint, email } : undefined;
       return { ...limits, cliEmail: email };
     }
     if (/please sign in/i.test(stderr.text)) {
