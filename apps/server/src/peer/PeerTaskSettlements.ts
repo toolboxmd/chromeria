@@ -9,7 +9,12 @@ import {
   delegatedTaskProgress,
   subagentHoldsCompletion,
 } from "@t3tools/provider-core/server/subagentProjection";
+import {
+  latestExecutedRun,
+  usageLimitBlockedRun,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import { restartCutView } from "@t3tools/shared/restartCut";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { ProjectionStoreV2Shape } from "../orchestration-v2/ProjectionStore.ts";
@@ -103,6 +108,60 @@ export function peerTaskProgress(
   );
 }
 
+/**
+ * What the thread's latest run, stopped at its usage limit, leaves waiting for good: automatic
+ * messages queued behind it, and the finished tasks they would report. It answers like the live
+ * observer's `delegatedWaitState`, except that the caller checks for a pending resume, and tasks
+ * keep their place without their claim so the caller still visits the threads below them.
+ */
+const withoutLimitedWakes = Effect.fnUntraced(function* (
+  projections: ProjectionStoreV2Shape,
+  records: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages" | "subagents">,
+) {
+  const limited = latestExecutedRun(records.runs);
+  const queued = new Map(
+    records.runs.flatMap((run) => (run.status === "queued" ? [[run.id, run] as const] : [])),
+  );
+  if (limited?.status !== "failed" || queued.size === 0) return undefined;
+  const { turnItems, providerSessions } = yield* projections.getThreadRecords(
+    records.thread.id,
+    ["turnItems", "providerSessions"],
+    { turnItemTypes: ["error"], turnItemRunIds: [limited.id] },
+  );
+  const [session] = providerSessions
+    .filter((candidate) => candidate.providerInstanceId === limited.providerInstanceId)
+    .toSorted((a, b) => DateTime.Order(b.updatedAt, a.updatedAt));
+  if (usageLimitBlockedRun([limited], turnItems, session?.lastError ?? null) === null)
+    return undefined;
+  const limitedRunIds = new Set<RunId>();
+  const unreported = new Set<OrchestrationV2Subagent["id"]>();
+  for (const message of records.messages) {
+    const run = message.runId === null ? undefined : queued.get(message.runId);
+    if (run === undefined) continue;
+    if (!run.queueHeld) {
+      const awaited =
+        message.id.startsWith("async-answer:") ||
+        (message.createdBy === "user" &&
+          message.notification === undefined &&
+          message.delegatedCompletion === undefined &&
+          message.scheduledTaskId === undefined);
+      const { instanceId } =
+        message.delegatedCompletion !== undefined || message.followsThreadSelection === true
+          ? records.thread.modelSelection
+          : run.modelSelection;
+      if (awaited || instanceId !== limited.providerInstanceId) continue;
+      limitedRunIds.add(run.id);
+    }
+    for (const taskId of message.delegatedCompletion?.taskIds ?? []) unreported.add(taskId);
+  }
+  const subagents = records.subagents.map((task) => {
+    if (task.completionDelivery?.state !== "claimed" || !unreported.has(task.id)) return task;
+    const { completionDelivery: _, ...unclaimed } = task;
+    return unclaimed;
+  });
+  return { limitedRunIds, subagents };
+});
+
 const releasesHeldRun = (event: OrchestrationV2DomainEvent) =>
   event.type === "run.updated" &&
   event.payload.status === "queued" &&
@@ -142,16 +201,20 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
     const queue = new Set([root]);
     let result: RunId | undefined;
     for (const id of queue) {
-      const records = yield* projections.getThreadRecords(
+      let records = yield* projections.getThreadRecords(
         id,
         ["runs", "subagents", "messages", "providerThreads"],
         { messageRoles: ["user"] },
       );
       if (records.thread.archivedAt !== null || records.thread.deletedAt !== null) continue;
+      const waiting = yield* withoutLimitedWakes(projections, records);
+      if (waiting) records = { ...records, subagents: waiting.subagents };
       if (records.subagents.some(remoteWorkPending)) return;
       const runs = records.runs;
       const progress =
-        id === root ? peerTaskProgress(records, promotion) : delegatedTaskProgress(records);
+        id === root
+          ? peerTaskProgress(records, promotion, waiting?.limitedRunIds)
+          : delegatedTaskProgress(records, waiting);
       if (progress.state !== "result_available" || !progress.resultRun) return;
       const run = progress.resultRun;
       if (restartCutView(run, runs)?.state === "continuation_pending") return;
