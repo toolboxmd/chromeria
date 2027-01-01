@@ -197,6 +197,7 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
     projections: ProjectionStoreV2Shape,
     root: ThreadId,
     promotion?: RunId,
+    started?: ThreadId,
   ) {
     const queue = new Set([root]);
     let result: RunId | undefined;
@@ -207,7 +208,8 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
         { messageRoles: ["user"] },
       );
       if (records.thread.archivedAt !== null || records.thread.deletedAt !== null) continue;
-      const waiting = yield* withoutLimitedWakes(projections, records);
+      // Until new work starts on a limited thread, its resume may still come, armed or not.
+      const waiting = id === started ? yield* withoutLimitedWakes(projections, records) : undefined;
       if (waiting) records = { ...records, subagents: waiting.subagents };
       if (records.subagents.some(remoteWorkPending)) return;
       const runs = records.runs;
@@ -283,6 +285,9 @@ export const makePeerSettlementRecorder = Effect.gen(function* () {
           projections,
           root.thread_id,
           !release && event.threadId === root.thread_id ? resumedRun : undefined,
+          event.type === "run.created" && event.payload.status !== "queued"
+            ? event.threadId
+            : undefined,
         );
     }
     // Workspace retry reopens the same run, even when this batch also releases its queue.
