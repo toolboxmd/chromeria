@@ -12,10 +12,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type {
-  OrchestrationV2DomainEvent,
-  OrchestrationV2ThreadShell,
-} from "@t3tools/contracts/orchestrationV2";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ServerProvider } from "@t3tools/contracts/server";
@@ -36,328 +33,20 @@ import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../../../orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "../../../orchestration-v2/ProviderRuntimeRecoveryService.ts";
-import * as ThreadImportService from "../../../orchestration-v2/ThreadImportService.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
-import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
-import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
-import * as Project from "../../../project/ProjectService.ts";
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import * as ProviderRegistryMock from "../../../provider/testUtils/providerRegistryMock.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as ProjectHandlers from "./handlers.ts";
+// Fork: the project suites share the same service layers and launch recorder.
+import { clientLaunchHarness, providersForLaunch } from "./handlers.testkit.ts";
 import { ProjectToolkit } from "./tools.ts";
 
 const environmentId = EnvironmentId.make("environment");
-
-const clientLaunchHarness = (input: {
-  readonly runtimeModeCeiling: RuntimeMode;
-  readonly pullRequests?: boolean;
-  readonly linked?: boolean;
-  readonly defaultRuntimeMode?: RuntimeMode;
-  readonly defaultThreadEnvMode?: "local" | "worktree";
-  readonly newWorktreesStartFromOrigin?: boolean;
-  readonly fallbackModel?: ModelSelection;
-  readonly providers?: readonly ServerProvider[];
-  /** Where Settings saves a project's model; the legacy project field stays null. */
-  readonly overrideModel?: ModelSelection;
-  readonly overrideThreadEnvMode?: "local" | "worktree";
-  /** The environment's default model, for a project without its own, turned off in the model list. */
-  readonly hiddenEnvironmentModel?: ModelSelection;
-  readonly defaultAutoPull?: boolean;
-  readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
-  readonly workspaceRoot?: string;
-  readonly checkWorktreeBase?: ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"];
-  readonly hostedAppUrl?: string;
-  /** The orchestrator refuses the new thread's mode, as under a managed ceiling. */
-  readonly refusedByCeiling?: true;
-  /** A thread making the call, instead of a client. */
-  readonly callerThread?: OrchestrationV2ThreadShell;
-  readonly isScratchProject?: (projectId: ProjectId) => boolean;
-  readonly onDeleteProject?: (projectId: ProjectId) => void;
-  readonly importThread?: ThreadImportService.ThreadImportService["Service"]["importThread"];
-}) => {
-  const projectId = ProjectId.make("project:client-target");
-  const modelSelection = {
-    instanceId: ProviderInstanceId.make("claudeAgent"),
-    model: "claude-opus",
-  };
-  const projectDefaultModel =
-    input.overrideModel === undefined && input.hiddenEnvironmentModel === undefined
-      ? modelSelection
-      : null;
-  const workspaceRoot = input.workspaceRoot ?? "/projects/client-target";
-
-  const layerBase = McpToolkitSupport.makeMcpTestBaseLayer({
-    prefix: "t3-client-launch-",
-    name: "mcp-project-handlers",
-    environmentDescriptor: {
-      environmentId,
-      label: "Test",
-      platform: { os: "linux", arch: "x64" },
-      serverVersion: "0.0.0",
-      capabilities: { repositoryIdentity: false },
-    },
-    settings: {
-      fallbackModelSelection: input.fallbackModel ?? null,
-      ...(input.hiddenEnvironmentModel === undefined
-        ? {}
-        : {
-            defaultModelSelection: input.hiddenEnvironmentModel,
-            providerModelPreferences: {
-              [input.hiddenEnvironmentModel.instanceId]: {
-                hiddenModels: [input.hiddenEnvironmentModel.model],
-                modelOrder: [],
-              },
-            },
-          }),
-      ...(input.defaultAutoPull === undefined ? {} : { defaultAutoPull: input.defaultAutoPull }),
-      ...(input.defaultRuntimeMode === undefined
-        ? {}
-        : { defaultRuntimeMode: input.defaultRuntimeMode }),
-      ...(input.defaultThreadEnvMode === undefined
-        ? {}
-        : { defaultThreadEnvMode: input.defaultThreadEnvMode }),
-      ...(input.newWorktreesStartFromOrigin === undefined
-        ? {}
-        : { newWorktreesStartFromOrigin: input.newWorktreesStartFromOrigin }),
-      ...(input.overrideModel === undefined && input.overrideThreadEnvMode === undefined
-        ? {}
-        : {
-            projectSettingsFolded: true,
-            projectSettingsOverrides: {
-              [projectId]: {
-                ...(input.overrideModel === undefined
-                  ? {}
-                  : { defaultModelSelection: input.overrideModel }),
-                ...(input.overrideThreadEnvMode === undefined
-                  ? {}
-                  : { defaultThreadEnvMode: input.overrideThreadEnvMode }),
-              },
-            },
-          }),
-    },
-  });
-  const layerSeed = Layer.effectDiscard(
-    Effect.gen(function* () {
-      const projectStore = yield* ProjectStore.ProjectStoreV2;
-      yield* projectStore.apply({
-        sequence: 1,
-        eventId: EventId.make("seed:project:client-target"),
-        aggregateKind: "project",
-        aggregateId: projectId,
-        occurredAt: "2026-01-01T00:00:00.000Z",
-        commandId: null,
-        causationEventId: null,
-        correlationId: null,
-        metadata: {},
-        type: "project.created",
-        payload: {
-          projectId,
-          title: "client-target",
-          workspaceRoot,
-          defaultModelSelection: projectDefaultModel,
-          scripts: [],
-          createdAt: "2026-01-01T00:00:00.000Z",
-          updatedAt: "2026-01-01T00:00:00.000Z",
-        },
-      });
-    }),
-  );
-  const layerSupport = layerSeed.pipe(Layer.provideMerge(layerBase));
-
-  const layerWrappedThreads = Layer.effect(
-    ThreadManagement.ThreadManagementService,
-    Effect.map(ThreadManagement.ThreadManagementService, (real) =>
-      ThreadManagement.ThreadManagementService.of({
-        ...real,
-        // A thread exists once a launch started it.
-        getThreadShell: (threadId) => {
-          if (threadId === input.callerThread?.id) return Effect.succeed(input.callerThread);
-          const launch = input.launched.find((candidate) => candidate.threadId === threadId);
-          return Effect.succeed(
-            launch === undefined
-              ? null
-              : {
-                  ...liveThreadShell(launch.threadId!),
-                  projectId: launch.projectId,
-                  modelSelection: launch.modelSelection ?? modelSelection,
-                  deletedAt: null,
-                },
-          );
-        },
-      }),
-    ),
-  ).pipe(Layer.provide(layerSupport));
-
-  const layerWrappedLaunch = Layer.effect(
-    ThreadLaunch.ThreadLaunchService,
-    Effect.map(ThreadLaunch.ThreadLaunchService, (real) =>
-      ThreadLaunch.ThreadLaunchService.of({
-        ...real,
-        checkWorktreeBase: input.checkWorktreeBase ?? (() => Effect.void),
-        launch: (launch) => {
-          input.launched.push(launch);
-          if (input.refusedByCeiling) {
-            return Effect.fail(
-              new ThreadLaunch.ThreadLaunchError({
-                operation: "create-thread",
-                commandId: launch.commandId,
-                projectId: launch.projectId,
-                cause: new Orchestrator.OrchestratorRuntimeModeAboveCeilingError({
-                  commandId: launch.commandId,
-                  threadId: launch.threadId ?? ThreadId.make("thread:refused"),
-                  refused: "mode",
-                  runtimeMode: launch.runtimeMode,
-                  maxRuntimeMode: "approval-required",
-                  organization: "Example Corp",
-                }),
-              }),
-            );
-          }
-          const launchedThreadId = launch.threadId ?? ThreadId.make("thread:launched");
-          return Effect.succeed({
-            threadId: launchedThreadId,
-            projection: {
-              ...idleThreadProjection({
-                ...liveThreadShell(launchedThreadId, {
-                  runtimeMode: launch.runtimeMode,
-                  interactionMode: launch.interactionMode,
-                }),
-                projectId: launch.projectId,
-                title: launch.title,
-                modelSelection: launch.modelSelection ?? modelSelection,
-              }),
-              runs:
-                launch.initialMessage === undefined
-                  ? []
-                  : [
-                      {
-                        id: RunId.make(`run:${launchedThreadId}`),
-                        threadId: launchedThreadId,
-                        ordinal: 1,
-                        providerInstanceId: modelSelection.instanceId,
-                        modelSelection: launch.modelSelection ?? modelSelection,
-                        providerThreadId: null,
-                        userMessageId: launch.initialMessage.messageId!,
-                        rootNodeId: null,
-                        activeAttemptId: null,
-                        status: "starting",
-                        requestedAt: DateTime.makeUnsafe(0),
-                        startedAt: null,
-                        completedAt: null,
-                        checkpointId: null,
-                        contextHandoffId: null,
-                      },
-                    ],
-            },
-            resumed: false,
-          });
-        },
-      }),
-    ),
-  ).pipe(Layer.provide(layerSupport));
-
-  const layerWrappedProjects = Layer.effect(
-    Project.ProjectService,
-    Effect.map(Project.ProjectService, (real) =>
-      Project.ProjectService.of({
-        ...real,
-        workspaceScanDirectory: Effect.succeed,
-        ...(input.onDeleteProject === undefined
-          ? {}
-          : {
-              delete: (deleteInput) =>
-                Effect.sync(() => {
-                  input.onDeleteProject!(deleteInput.projectId);
-                }).pipe(Effect.andThen(real.delete(deleteInput))),
-            }),
-      }),
-    ),
-  ).pipe(Layer.provide(layerSupport));
-
-  const layerWrappedManagedFolders = Layer.effect(
-    ManagedProjectFolders.ManagedProjectFolders,
-    Effect.map(ManagedProjectFolders.ManagedProjectFolders, (real) =>
-      ManagedProjectFolders.ManagedProjectFolders.of({
-        ...real,
-        namedProjectsRoot: "/projects",
-        isScratchProject: (id) => Effect.succeed(input.isScratchProject?.(id) ?? false),
-      }),
-    ),
-  ).pipe(Layer.provide(layerSupport));
-
-  const layerWrappedImport =
-    input.importThread === undefined
-      ? Layer.empty
-      : Layer.effect(
-          ThreadImportService.ThreadImportService,
-          Effect.map(ThreadImportService.ThreadImportService, (real) =>
-            ThreadImportService.ThreadImportService.of({
-              ...real,
-              importThread: input.importThread!,
-            }),
-          ),
-        ).pipe(Layer.provide(layerSupport));
-
-  const layerDependencies = Layer.mergeAll(
-    layerSupport,
-    ProviderRegistryMock.layer(input.providers ?? []),
-    layerWrappedThreads,
-    layerWrappedLaunch,
-    layerWrappedProjects,
-    layerWrappedManagedFolders,
-    layerWrappedImport,
-    Layer.succeed(McpInvocationContext.McpInvocationContext, {
-      environmentId,
-      requestNamespace: "client:session-1",
-      thread:
-        input.callerThread === undefined
-          ? undefined
-          : {
-              threadId: input.callerThread.id,
-              providerSessionId: "provider-session-caller",
-              providerInstanceId: input.callerThread.modelSelection.instanceId,
-            },
-      client:
-        input.callerThread === undefined
-          ? {
-              sessionId: "session-1",
-              label: "Claude Code",
-              access: input.runtimeModeCeiling,
-              ...(input.linked ? { linked: true } : {}),
-              hostedAppUrl: input.hostedAppUrl,
-            }
-          : undefined,
-      issuedAt: 0,
-      capabilities: new Set([
-        "orchestration" as const,
-        ...(input.pullRequests ? ["pull-requests" as const] : []),
-      ]),
-    }),
-    DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer)),
-  );
-
-  return Effect.gen(function* () {
-    const built = yield* Layer.build(
-      McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
-        Layer.provideMerge(layerDependencies),
-      ),
-    );
-    const toolkit = yield* ProjectToolkit.pipe(Effect.provideContext(built));
-    const call = <Name extends keyof typeof ProjectToolkit.tools>(
-      name: Name,
-      params: Parameters<typeof toolkit.handle<Name>>[1],
-    ) =>
-      toolkit
-        .handle(name, params)
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provideContext(built));
-    return { projectId, modelSelection, built, call };
-  });
-};
 
 it.effect(
   "a client launches with the project's default model and mode, capped at its ceiling",
@@ -515,7 +204,8 @@ it.effect("a launch steps an inherited mode down to the provider's, and refuses 
               version: null,
               auth: { status: "authenticated" },
               checkedAt: "2026-01-01T00:00:00Z",
-              models: [],
+              // Fork: Prism requires the selected model in the adapter catalog.
+              models: [{ slug: "pi-model", name: "test", isCustom: false, capabilities: null }],
               slashCommands: [],
               skills: [],
               supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
@@ -742,8 +432,9 @@ it.effect("a launch with a model its provider does not advertise creates no thre
       }
       expect(launched).toHaveLength(0);
 
+      // Fork: Prism resolves aliases to canonical slugs.
       expect(yield* launchWith("claudeAgent", "Opus")).toMatchObject({
-        modelSelection: { instanceId: "claudeAgent", model: "Opus" },
+        modelSelection: { instanceId: "claudeAgent", model: "claude-opus" },
       });
       expect(yield* launchWith("codex", "folder-local")).toMatchObject({
         modelSelection: {
@@ -1044,13 +735,19 @@ it.effect("a launch that omits its workspace follows the new-threads-in-a-worktr
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const branch = "topic\u00a0";
-    for (const source of ["setting", "t3.json"] as const) {
+    // Fork: forwarded launches keep the checkout chosen by the peer.
+    for (const [source, linked] of [
+      ["setting", false],
+      ["t3.json", false],
+      ["setting", true],
+    ] as const) {
       const repo = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-launch-env-mode-" });
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
       const { projectId, built, call } = yield* clientLaunchHarness({
         runtimeModeCeiling: "auto",
         launched,
         workspaceRoot: repo,
+        linked,
         ...(source === "setting"
           ? { defaultThreadEnvMode: "worktree" as const, newWorktreesStartFromOrigin: false }
           : {}),
@@ -1087,9 +784,9 @@ it.effect("a launch that omits its workspace follows the new-threads-in-a-worktr
 
       expect(
         launched.map((launch) => launch.workspaceStrategy),
-        source,
+        `${source}${linked ? " linked" : ""}`,
       ).toMatchObject([
-        { type: "worktree", baseRef: branch },
+        linked ? { type: "root" } : { type: "worktree", baseRef: branch },
         { type: "root" },
         { type: "worktree", baseRef: "origin/main" },
         { type: "worktree", baseRef: "main" },
@@ -1191,7 +888,15 @@ it.effect("a client launches with the fallback for an exhausted default", () =>
         version: null,
         auth: { status: "authenticated" },
         checkedAt: "2026-01-01T00:00:00Z",
-        models: [],
+        // Fork: both provider catalogs must advertise the corresponding model.
+        models: [
+          {
+            slug: driver === "codex" ? fallbackModel.model : "claude-opus",
+            name: "test",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
         slashCommands: [],
         skills: [],
         ...(driver === "claudeAgent"
@@ -1341,7 +1046,13 @@ it.live("notifyOnCompletion wakes the caller after a restart resumes the launche
               runEffectWorker: true,
               recoverOnStartup: restarted,
             }),
-            ProviderRegistryMock.layer([]),
+            // Fork: Prism launches only a model that an enabled provider lists.
+            ProviderRegistryMock.layer(
+              providersForLaunch.map((provider) => ({
+                ...provider,
+                models: provider.models.map((model) => ({ ...model, slug: modelSelection.model })),
+              })),
+            ),
             Layer.succeed(McpInvocationContext.McpInvocationContext, {
               environmentId,
               requestNamespace: "provider-session:launch-notice",
@@ -1388,7 +1099,26 @@ it.live("notifyOnCompletion wakes the caller after a restart resumes the launche
       const { providerTurns } = yield* orchestrator.getThreadProjection(turn.threadId);
       const providerTurn = providerTurns.find((entry) => entry.runAttemptId === turn.attemptId)!;
       const completedAt = yield* DateTime.now;
+      const scope = { threadId: turn.threadId, runId: turn.runId, nodeId: turn.rootNodeId };
+      const messageId = MessageId.make(`message:reply:${turn.attemptId}`);
       yield* Queue.offerAll(events, [
+        // Fork: a turn that ends without a reply fails instead of completing.
+        {
+          type: "message.updated",
+          driver,
+          message: {
+            id: messageId,
+            ...scope,
+            role: "assistant",
+            text: "Done",
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "provider",
+            createdAt: completedAt,
+            updatedAt: completedAt,
+          },
+        },
         {
           type: "provider_turn.updated",
           driver,
