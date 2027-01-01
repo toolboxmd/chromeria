@@ -17,11 +17,15 @@ API keys are stored outside `settings.json`, and ambient `GEMINI_API_KEY` / Goog
 
 ## Skills and attachments
 
-Project skills load from `.gemini/skills`, `.agents/skills` then `.agent/skills`. Global skills live in `~/.gemini/config/skills` or `~/.gemini/antigravity-cli/skills`. When `~/.gemini/config/mcp_config.json` lists servers, another available provider handles titles and commit messages.
+Project skills load from `.gemini/skills`, `.agents/skills` then `.agent/skills`. Global skills live in `~/.gemini/config/skills` or `~/.gemini/antigravity-cli/skills`.
 
 Supported Gemini models take video directly. Audio requires a compatible runtime and up to 20 MiB per file. Images, documents and audio share 50 MiB per message. Other files pass by path.
 
 For native `/goal`, **Stop** interrupts work. Tell Antigravity to drop the goal before starting another task.
+
+### User configuration
+
+Chromeria's Antigravity chat profile inherits `~/.gemini/AGENTS.md`, `~/.gemini/GEMINI.md`, the global skill directories and `~/.gemini/config/skills.json`, global MCP servers from `~/.gemini/config/mcp_config.json`, and global hooks from `~/.gemini/config/hooks.json`. Files already owned by the profile take precedence. Chromeria keeps installed plugins and sign-in state separate from your terminal or IDE. Model refresh and background text generation use a separate profile with only the instance's authentication.
 
 ## Multiple accounts and removal
 
