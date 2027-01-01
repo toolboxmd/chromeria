@@ -37,6 +37,7 @@ import {
   EventId,
   MessageId,
   NodeId,
+  type RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
@@ -1400,36 +1401,54 @@ it.live("keeps a settled result when a remote grandchild finishes while disconne
   ).pipe(Effect.provide(lifecycleServices)),
 );
 
-const failAtQuota = Effect.fnUntraced(function* (b: Node, recovering: ThreadId) {
-  const sourceRunId = yield* activate(b, recovering);
+const failAtQuota = Effect.fnUntraced(function* (
+  b: Node,
+  recovering: ThreadId,
+  options: {
+    /** The saved resume choice; "undecided" saves none, as before the first sweep. */
+    readonly autoResume?: boolean | "undecided";
+    /** A run already activated there. */
+    readonly activeRunId?: RunId;
+    /** The provider's reset is already over, so a resume may start. */
+    readonly resetPassed?: boolean;
+  } = {},
+) {
+  const { autoResume = true } = options;
+  const sourceRunId = options.activeRunId ?? (yield* activate(b, recovering));
   const records = yield* b.threads.getThreadRecords(recovering, ["runs"]);
   const now = yield* DateTime.now;
-  const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 1 }));
-  const failed = { ...records.runs.at(-1)!, status: "failed" as const, completedAt: now };
+  const completedAt = options.resetPassed ? DateTime.subtract(now, { hours: 2 }) : now;
+  const resetAt = DateTime.formatIso(DateTime.add(completedAt, { hours: 1 }));
+  const source = records.runs.find((run) => run.id === sourceRunId)!;
+  const failed = { ...source, status: "failed" as const, completedAt };
   const item = errorFor(failed);
   if (item.type !== "error") return yield* Effect.die("Expected failure");
   const base = { threadId: recovering, occurredAt: now };
   yield* b.sink.write({
     events: [
+      ...(autoResume === "undecided"
+        ? []
+        : [
+            {
+              ...base,
+              id: EventId.make(`local-reset-limit:${sourceRunId}`),
+              type: "thread.metadata-updated" as const,
+              payload: {
+                ...records.thread,
+                limitRecovery: { runId: sourceRunId, resetAt, autoResume, snooze: false },
+              },
+            },
+          ]),
       {
         ...base,
-        id: EventId.make("local-reset-limit"),
-        type: "thread.metadata-updated",
-        payload: {
-          ...records.thread,
-          limitRecovery: { runId: sourceRunId, resetAt, autoResume: true, snooze: false },
-        },
-      },
-      {
-        ...base,
-        id: EventId.make("local-reset-error"),
+        id: EventId.make(`local-reset-error:${sourceRunId}`),
         type: "turn-item.updated",
         runId: sourceRunId,
         payload: { ...item, failure: { ...item.failure, class: "usage_limit", resetAt } },
       },
       {
         ...base,
-        id: EventId.make("local-reset-failure"),
+        id: EventId.make(`local-reset-failure:${sourceRunId}`),
         type: "run.updated",
         runId: sourceRunId,
         payload: failed,
@@ -1438,6 +1457,220 @@ const failAtQuota = Effect.fnUntraced(function* (b: Node, recovering: ThreadId) 
   });
   return { sourceRunId, resetAt };
 });
+
+/** Queues an automatic wake behind the child's running turn. */
+const queueOwnWake = (b: Node, childId: ThreadId) =>
+  b.threads.dispatch({
+    type: "message.dispatch",
+    threadId: childId,
+    commandId: CommandId.make("own-wake"),
+    messageId: MessageId.make("own-wake"),
+    text: "Background work done",
+    attachments: [],
+    dispatchMode: { type: "queue_after_active" },
+    notification: { source: { kind: "subagent" }, outcome: "completed", summary: "Done" },
+    createdBy: "agent",
+    creationSource: "server",
+  });
+
+const settledRuns = (b: Node) =>
+  Context.get(b.database, SqlClient.SqlClient)<{
+    run_id: string;
+  }>`SELECT run_id FROM peer_task_settlements`.pipe(
+    Effect.map((rows) => rows.map((row) => row.run_id)),
+  );
+
+it.live.each(["was never armed", "was turned off"])(
+  "keeps the failure of a limited task whose own wake stays queued when its resume %s",
+  (resume) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { b, childId, observe } = yield* observedJob("limited-wake");
+        yield* b.fixtureSettings.updateSettings({ autoResumeLimitedThreads: false });
+        const original = yield* activate(b, childId);
+        yield* queueOwnWake(b, childId);
+        yield* failAtQuota(b, childId, {
+          autoResume: resume === "was turned off" ? false : "undecided",
+          activeRunId: original,
+        });
+        const { runs } = yield* b.threads.getThreadRecords(childId, ["runs"]);
+        expect(runs.map((run) => run.status)).toEqual(["failed", "queued"]);
+
+        // The source is away until the user has continued the child.
+        yield* startDirectWork(b, childId, "continued");
+        expect(yield* settledRuns(b)).toEqual([original]);
+        const reconnected = yield* observe(0);
+        expect(reconnected.snapshot.workState).toBe("working");
+        expect(reconnected.result).toMatchObject({ runId: original, status: "failed" });
+        expect((yield* observe(reconnected.cursor)).result).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(lifecycleServices)),
+);
+
+it.live.each(["local", "linked"])(
+  "keeps no limited failure while a finished %s descendant works again",
+  (kind) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { b, childId, observe } = yield* observedJob("limited-descendant");
+        const original = yield* activate(b, childId);
+        let leafNode = b;
+        let leaf: { readonly taskId: NodeId; readonly childId: ThreadId };
+        if (kind === "linked") {
+          leafNode = yield* makeNode(descriptorOf("limited-descendant-c", "C"));
+          yield* linkTo(b.links, leafNode, "full-access");
+          leaf = yield* delegate(b, leafNode, childId, "limited-leaf");
+        } else {
+          const receipt = yield* nativeCall(b, childId, "delegate_task", {
+            task: "Leaf work",
+            target: { providerInstanceId: instanceId, model: selection.model },
+            clientRequestId: "limited-leaf",
+          });
+          const { taskId } = yield* decodeTaskReceipt(receipt.structuredContent);
+          const { subagents } = yield* b.threads.getThreadRecords(childId, ["subagents"]);
+          leaf = { taskId, childId: subagents[0]!.childThreadId! };
+        }
+        const leafRecorded = (
+          predicate: (task: OrchestrationV2Subagent) => boolean,
+          afterSequence = 0,
+        ) =>
+          b.orchestrator
+            .streamStoredEventsFrom({
+              threadId: childId,
+              afterSequence,
+              eventType: "subagent.updated",
+            })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "subagent.updated" &&
+                  event.payload.id === leaf.taskId &&
+                  predicate(event.payload),
+              ),
+              Stream.runHead,
+            );
+        yield* finishLifecycleRun(leafNode, leaf.childId, "leaf-done");
+        yield* leafRecorded((task) => task.completionDelivery?.state === "claimed");
+        // ProviderContinuationService queues a reserved wake; this fixture does not run it.
+        const { runs } = yield* b.threads.getThreadRecords(childId, ["runs"]);
+        const wake = runs[0]!.delegatedCompletion!.delivery!;
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          threadId: childId,
+          commandId: CommandId.make("leaf-wake"),
+          messageId: wake.messageId,
+          text: "Delegated task finished",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+          delegatedCompletion: {
+            parentRunId: original,
+            generation: wake.generation,
+            taskIds: wake.taskIds,
+          },
+        });
+        yield* startDirectWork(leafNode, leaf.childId, "leaf-more");
+        if (kind === "linked")
+          yield* leafRecorded((task) => task.remoteChild?.snapshot?.workState === "working");
+        yield* failAtQuota(b, childId, { autoResume: false, activeRunId: original });
+        yield* startDirectWork(b, childId, "continued");
+        expect(yield* settledRuns(b)).toEqual([]);
+
+        // The leaf no longer works: the linked one finishes, the local one is archived.
+        if (kind === "linked") {
+          const workingAt = yield* b.threads.getThreadEventSequence(childId);
+          yield* finishLifecycleRun(leafNode, leaf.childId, "leaf-more-done");
+          yield* leafRecorded(
+            (task) => task.remoteChild?.snapshot?.workState === "result_available",
+            workingAt,
+          );
+        } else
+          yield* b.threads.dispatch({
+            type: "thread.archive",
+            threadId: leaf.childId,
+            commandId: CommandId.make("archive-leaf"),
+          });
+        const { sourceRunId } = yield* failAtQuota(b, childId, { autoResume: false });
+        expect(sourceRunId).not.toBe(original);
+        yield* startDirectWork(b, childId, "continued-again");
+        expect(yield* settledRuns(b)).toEqual([sourceRunId]);
+        expect((yield* observe(0)).result?.runId).toBe(sourceRunId);
+      }),
+    ).pipe(Effect.provide(lifecycleServices)),
+);
+
+it.live("keeps no limited failure from before its first arm until its resumed run stops", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { b, childId, observe } = yield* observedJob("limited-resume");
+      const original = yield* activate(b, childId);
+      const receipt = yield* nativeCall(b, childId, "delegate_task", {
+        task: "Leaf work",
+        target: { providerInstanceId: instanceId, model: selection.model },
+        clientRequestId: "resume-leaf",
+      });
+      const { taskId } = yield* decodeTaskReceipt(receipt.structuredContent);
+      const { subagents } = yield* b.threads.getThreadRecords(childId, ["subagents"]);
+      const leaf = subagents[0]!.childThreadId!;
+      yield* finishLifecycleRun(b, leaf, "leaf-done");
+      yield* nestedCompleted(b, childId, taskId);
+      yield* readTaskResult(b, childId, taskId);
+      yield* queueOwnWake(b, childId);
+      const { resetAt } = yield* failAtQuota(b, childId, {
+        autoResume: "undecided",
+        activeRunId: original,
+        resetPassed: true,
+      });
+
+      // No choice is saved yet, and a descendant starts more work.
+      yield* startDirectWork(b, leaf, "leaf-more");
+      expect(yield* settledRuns(b)).toEqual([]);
+      yield* b.threads.dispatch({
+        type: "thread.archive",
+        threadId: leaf,
+        commandId: CommandId.make("archive-leaf"),
+      });
+      yield* b.orchestrator.autoArmLimitRecovery({
+        commandId: CommandId.make("first-arm"),
+        threadId: childId,
+        limitRecovery: { runId: original, resetAt, autoResume: true, snooze: false },
+      });
+      const { thread } = yield* b.threads.getThreadRecords(childId, []);
+      expect(thread.limitRecovery).toMatchObject({ runId: original, autoResume: true });
+      expect(yield* settledRuns(b)).toEqual([]);
+
+      yield* b.threads.dispatch({
+        type: "message.dispatch",
+        threadId: childId,
+        commandId: CommandId.make("limit-resume"),
+        messageId: MessageId.make("limit-resume"),
+        usageLimitContinuationOfRunId: original,
+        usageLimitRecoveryRequestId: thread.limitRecovery!.requestId!,
+        text: "Continue where you left off.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const resumed = yield* activate(b, childId);
+      const { runs } = yield* b.threads.getThreadRecords(childId, ["runs"]);
+      expect(runs.map((run) => [run.id, run.status, run.usageLimitContinuationOfRunId])).toEqual([
+        [original, "failed", undefined],
+        [expect.any(String), "queued", undefined],
+        [resumed, "running", original],
+      ]);
+      expect(yield* settledRuns(b)).toEqual([]);
+
+      yield* failAtQuota(b, childId, { autoResume: false, activeRunId: resumed });
+      yield* startDirectWork(b, childId, "continued");
+      expect(yield* settledRuns(b)).toEqual([resumed]);
+      const reconnected = yield* observe(0);
+      expect(reconnected.result).toMatchObject({ runId: resumed, status: "failed" });
+      expect((yield* observe(reconnected.cursor)).result).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(lifecycleServices)),
+);
 
 const prepareWorktree = (b: Node, threadId: ThreadId, key: string) =>
   b.threads.dispatch({
