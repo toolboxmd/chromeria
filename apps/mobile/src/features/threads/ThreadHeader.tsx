@@ -1,7 +1,7 @@
 import { useGT, useMessages } from "gt-react-native";
 import { useAtomValue } from "@effect/atom-react";
 import { useState } from "react";
-import { View } from "react-native";
+import { Platform, View } from "react-native";
 import { atomCommandFailureMessage } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
@@ -10,7 +10,7 @@ import {
   threadTitleDeadline,
 } from "@t3tools/client-runtime/state/thread-list";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import * as Dialog from "../../components/ui/Dialog";
@@ -35,15 +35,25 @@ import {
 } from "../layout/AdaptiveWorkspaceLayout";
 import type { ThreadInspectorMode } from "./thread-inspector-navigation";
 import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
+
+import { usePromachosChatModels } from "../promachos/promachosHome";
+import { PromachosTitlePill } from "../promachos/PromachosTitlePill";
 import {
   threadTerminalMenu,
   useThreadGitMenuDefinition,
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
+import { useThreadIdleModeMenu } from "./useThreadIdleModeMenu";
 import { useThreadServersMenu } from "./useThreadServersMenu";
+
+// iosThreadMenuTitle takes 56 pt per button from the title. Every iPhone in portrait is narrower
+// than this; with all four buttons a title there keeps one to five letters.
+const NARROW_PANE_WIDTH = 450;
 
 export function ThreadHeader(props: {
   readonly thread?: EnvironmentThreadShell;
+  /** Fork: the thread whose idle mode the menu sets, listed or not (toolboxmd/chromeria#928). */
+  readonly idleThread?: EnvironmentThreadShell;
   readonly title: string;
   readonly subtitle: string;
   readonly subtitleAccent?: boolean;
@@ -55,6 +65,9 @@ export function ThreadHeader(props: {
   readonly cwd: string | null;
   readonly inspectorMode: ThreadInspectorMode | null;
   readonly onOpenFilesInspector: () => void;
+  /** Fork: a Promachos chat shows his name pill and one "…" menu (toolboxmd/chromeria#898). */
+  readonly projectId?: ProjectId;
+  /** Fork: what the thread does while idle (toolboxmd/chromeria#928). */
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -178,18 +191,43 @@ export function ThreadHeader(props: {
     gitMenu && props.activityMenu
       ? { ...gitMenu, items: [...props.activityMenu.items, ...gitMenu.items] }
       : (gitMenu ?? props.activityMenu);
+  const idleMenu = useThreadIdleModeMenu(props.idleThread ?? props.thread ?? null);
   const menus = [
+    idleMenu,
     threadMenu,
     terminalMenu && serversMenu
       ? { ...terminalMenu, items: [...terminalMenu.items, serversMenu] }
       : terminalMenu,
   ].filter((menu): menu is AppBarMenu => menu != null);
+  const promachos =
+    usePromachosChatModels(
+      props.projectId === undefined
+        ? null
+        : {
+            environmentId: EnvironmentId.make(String(props.gitControls.environmentId)),
+            projectId: props.projectId,
+          },
+    ) !== null;
+
+  // Git controls stay: they hold the linked pull requests, agents and review.
+  const foldsTools =
+    Platform.OS === "ios" &&
+    panes.contentPaneWidth < NARROW_PANE_WIDTH &&
+    actions.length + menus.length > 2;
+  const barActions = foldsTools
+    ? actions.map((action) => ({ ...action, overflowOnly: true }))
+    : actions;
+  const barMenus = foldsTools
+    ? menus.map((menu) => (menu === threadMenu ? menu : { ...menu, overflowOnly: true }))
+    : menus;
 
   const bar = (
     <AppBar
       title={props.title}
       titleMenu={{ items: titleMenu, paneWidth: panes.contentPaneWidth }}
-      subtitle={props.subtitle}
+      {...(promachos
+        ? { titleContent: <PromachosTitlePill title={props.title} />, centerTitleContent: true }
+        : { subtitle: props.subtitle })}
       subtitleAccent={props.subtitleAccent}
       onBackToList={goBack}
       backInSplitView={
@@ -201,8 +239,8 @@ export function ThreadHeader(props: {
             }
           : undefined
       }
-      actions={actions}
-      menus={menus}
+      actions={promachos ? [] : barActions}
+      menus={promachos ? promachosMenu(gt`More`, actions, menus) : barMenus}
       hideBottomBorder
     />
   );
@@ -218,4 +256,22 @@ export function ThreadHeader(props: {
       </View>
     </>
   );
+}
+
+/** Every header control of the standard view, folded into one "…" menu. */
+function promachosMenu(
+  title: string,
+  actions: ReadonlyArray<AppBarAction>,
+  menus: ReadonlyArray<AppBarMenu>,
+): AppBarMenu[] {
+  const items: AppBarMenuItem[] = [
+    ...actions.map((action) => ({
+      id: action.accessibilityLabel,
+      title: action.accessibilityLabel,
+      ...(action.disabled ? { disabled: true } : {}),
+      onPress: action.onPress,
+    })),
+    ...menus.map((menu) => ({ id: menu.title, title: menu.title, items: menu.items })),
+  ];
+  return items.length === 0 ? [] : [{ title, icon: "ellipsis", items }];
 }

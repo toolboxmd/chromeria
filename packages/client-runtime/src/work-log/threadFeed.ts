@@ -2,6 +2,7 @@ import type { WorkflowAgentCounts } from "@t3tools/shared/orchestrationV2Pending
 import type { ThreadPendingApproval, ThreadPendingUserInput } from "../state/threadRequests.ts";
 import { getProjectionArrayReplacementIndex } from "../state/orchestrationV2Projection.ts";
 import type { CutOffRun, ThreadHistoryRow } from "../state/threadHistoryMerge.ts";
+import { isConsultationItem } from "../state/consultation.ts";
 import { linkRequestTargetName } from "../linkRequest.ts";
 import {
   selectRetainedTurnFoldAssistantIds,
@@ -57,6 +58,7 @@ import {
   type WorkLogPresentationEntry,
   type WorkLogToolLifecycleStatus,
   workEntryHiddenByToolCallVisibility,
+  createTurnItemAttemptResolver,
 } from "./presentation.ts";
 import type { ToolCallVisibility } from "@t3tools/contracts/settings";
 import {
@@ -88,7 +90,9 @@ import {
   type OrchestrationV2UserMessageInputIntent,
   idleCompactionOf,
   isCompactionCommandMessage,
+  requestAnsweredByLabel,
 } from "@t3tools/contracts/orchestrationV2";
+import type { VoiceCallReceipt } from "@t3tools/contracts/promachosVoice";
 import {
   classifyToolActivity,
   collectToolFilePaths,
@@ -111,10 +115,12 @@ import {
   sentMessageFromToolItem,
   mcpAppFromToolItem,
 } from "@t3tools/shared/toolOutput";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import * as DateTime from "effect/DateTime";
 import { mSource, msg, plural, part, type M, type Msg } from "gt-i18n";
 import { runStopReasonLabel, systemNoticeLabel } from "../contractLabels.ts";
 import { IDLE_COMPACTION_TITLES, IDLE_COMPACTING_LABELS } from "../userMessage.ts";
+import { keepWarmPingRunIds, keepWarmPingsLabel } from "../threadIdleMode.ts";
 
 export type PendingApproval = ThreadPendingApproval;
 export type PendingUserInput = ThreadPendingUserInput;
@@ -339,12 +345,66 @@ type ThreadFeedEntryContent =
       readonly label?: string;
       /** The label says the run waits on its foreground subagents, not a thought preview. */
       readonly waitingOnSubagents?: true;
+      /** Structured Promachos inline notice metadata (tone + optional child thread target). */
+      readonly promachosNotice?: import("../promachos/items.ts").PromachosNotice;
+      /** How many agents run now, on the phone's Promachos status row; tapping it opens them. */
+      readonly promachosAgentsLabel?: string;
+      /** Completed Promachos voice call receipt metadata for clickable receipt rows. */
+      readonly voiceCallReceipt?: VoiceCallReceipt;
       /** Shown instead of "Thinking" while the provider has not started a turn. */
       readonly providerStartingLabel?: string;
       /** The starting provider's driver, whose logo replaces the thinking icon. */
       readonly providerStartingDriver?: string;
       readonly streamingSource?: ThreadFeedStreamingTextSource;
+    }
+  | {
+      /** Consecutive keep-warm pings, folded with their replies into one gray line. */
+      readonly type: "keep-warm";
+      readonly id: string;
+      readonly createdAt: string;
+      readonly runId: null;
+      readonly label: string;
     };
+
+/** Keep-warm pings fold into one line per run of consecutive pings, placed where the first was. */
+export function foldKeepWarmPings(
+  rows: ReadonlyArray<ThreadFeedEntry>,
+  resolve: M = mSource,
+): ReadonlyArray<ThreadFeedEntry> {
+  const pingRunIds = keepWarmPingRunIds(
+    rows.flatMap((row) => (row.type === "message" ? [row.message] : [])),
+  );
+  if (pingRunIds.size === 0) return rows;
+  const folded: ThreadFeedEntry[] = [];
+  let open: { index: number; id: string; createdAt: string; count: number } | null = null;
+  for (const row of rows) {
+    const runId = row.type === "message" ? row.message.runId : row.runId;
+    if (runId === null || !pingRunIds.has(runId)) {
+      open = null;
+      folded.push(row);
+      continue;
+    }
+    if (row.type !== "message" || row.message.role !== "user") continue;
+    if (open === null) {
+      open = {
+        index: folded.length,
+        id: `keep-warm:${row.id}`,
+        createdAt: row.createdAt,
+        count: 0,
+      };
+      folded.push(row);
+    }
+    open.count += 1;
+    folded[open.index] = {
+      type: "keep-warm",
+      id: open.id,
+      createdAt: open.createdAt,
+      runId: null,
+      label: keepWarmPingsLabel(open.count, resolve),
+    };
+  }
+  return folded;
+}
 
 export interface ThreadFeedLatestRun {
   readonly runId: RunId;
@@ -608,6 +668,8 @@ function itemIsProminent(item: OrchestrationV2TurnItem): boolean {
     item.type === "thread_created" ||
     item.type === "system_notice" ||
     item.type === "proposed_plan" ||
+    item.type === "outbound_message" ||
+    item.type === "inbound_message" ||
     item.type === "secret_request" ||
     item.type === "feedback_request" ||
     item.type === "handoff_request" ||
@@ -703,6 +765,8 @@ function itemIcon(item: OrchestrationV2TurnItem): ThreadFeedActivity["icon"] {
       return "globe";
     case "approval_request":
       return item.requestKind === "permission" ? "lock" : "message";
+    case "outbound_message":
+    case "inbound_message":
     case "user_input_request":
     case "user_message":
     case "assistant_message":
@@ -729,8 +793,9 @@ function itemIcon(item: OrchestrationV2TurnItem): ThreadFeedActivity["icon"] {
     case "compaction":
     case "handoff":
     case "fork":
-    case "thread_created":
       return "zap";
+    case "thread_created":
+      return isConsultationItem(item) ? "message" : "zap";
     case "secret_request":
       return "lock";
     case "feedback_request":
@@ -765,6 +830,10 @@ function itemSummary(
   if (item.type === "system_notice") return systemNoticeLabel(item.message, resolve);
   if (item.type === "compaction") return contextCompactionLabel(item, resolve, locale);
   if (item.type === "error") return providerErrorPresentation(item, resolve, locale).label;
+  if (isConsultationItem(item))
+    return resolve(
+      msg`Consulted ${{ title: item.title?.trim() || resolve(msg("Untitled thread")) }}`,
+    );
   const title =
     (item.type === "dynamic_tool"
       ? dynamicToolTitle(item.toolName, item.input, item.title, resolve)
@@ -796,9 +865,19 @@ function itemSummary(
     case "web_search":
       return resolve(msg("Searched the web"));
     case "approval_request":
-      return resolve(msg("Approval requested"));
+      return item.answeredBy
+        ? requestAnsweredByLabel(item.answeredBy)
+        : resolve(msg("Approval requested"));
+    case "outbound_message":
+      return item.title ?? item.outboundMessage.envelope.subject;
+    case "inbound_message":
+      return (
+        item.title ?? (item.inboundMessage.envelope.subject || item.inboundMessage.envelope.from)
+      );
     case "user_input_request":
-      return resolve(msg("Input requested"));
+      return item.answeredBy
+        ? requestAnsweredByLabel(item.answeredBy)
+        : resolve(msg("Input requested"));
     case "checkpoint":
       return resolve(msg("Checkpoint captured"));
     case "run_interrupt_request":
@@ -862,6 +941,10 @@ function itemPreview(item: OrchestrationV2TurnItem, resolve: M, locale?: string)
       return item.patterns?.join(", ") ?? null;
     case "approval_request":
       return item.prompt ?? null;
+    case "outbound_message":
+      return item.outboundMessage.envelope.subject;
+    case "inbound_message":
+      return item.inboundMessage.envelope.subject || item.inboundMessage.envelope.from;
     case "user_input_request":
       return item.questions.map((question) => question.question).join(" · ") || null;
     case "checkpoint": {
@@ -889,8 +972,9 @@ function itemPreview(item: OrchestrationV2TurnItem, resolve: M, locale?: string)
     case "handoff":
       return item.summary ?? null;
     case "fork":
-    case "thread_created":
       return item.targetThreadId;
+    case "thread_created":
+      return isConsultationItem(item) ? null : item.targetThreadId;
     case "secret_request":
     case "link_request":
       return item.reason || null;
@@ -1215,6 +1299,7 @@ function toFeedActivity(
   const getCopyText = memoizeValue(() => {
     if (item.type === "proposed_plan") return `${item.markdown.trimEnd()}\n`;
     if (workEntry.questionAnswer) return getFullDetail() ?? "";
+    if (isConsultationItem(item)) return summary;
     return [summary, detail, getFullDetail()]
       .filter(
         (value, index, values): value is string =>
@@ -1274,7 +1359,12 @@ function isEmptyMessage(entry: RawThreadFeedEntry): boolean {
   return (
     entry.type === "message" &&
     entry.message.text.trim().length === 0 &&
-    entry.message.attachments.length === 0
+    entry.message.attachments.length === 0 &&
+    // Fork: a quiet reply the server marked noReply shows a "No reply" note.
+    !(
+      entry.message.projectedItem?.item.type === "assistant_message" &&
+      entry.message.projectedItem.item.noReply === true
+    )
   );
 }
 
@@ -1498,8 +1588,9 @@ export function threadFeedEntryMatchesSource(
   sourceId: string,
 ): boolean {
   if (entry.type === "message") return entry.id === sourceId;
-  if (entry.type === "sent-message" || entry.type === "html-render")
-    return entry.itemId === sourceId;
+  // Fork: a quote of a sent message names its feed row (toolboxmd/chromeria#1206).
+  if (entry.type === "sent-message") return entry.id === sourceId || entry.itemId === sourceId;
+  if (entry.type === "html-render") return entry.itemId === sourceId;
   if (entry.type !== "activity-group") return false;
   const item = entry.activities?.[0]?.projectedItem.item;
   return item?.type === "proposed_plan" && item.id === sourceId;
@@ -1602,6 +1693,8 @@ function finalAnswerIds(feed: ReadonlyArray<ThreadFeedEntry>): ReadonlySet<Messa
 
 function feedEntryToTurnFoldReplyEntries(entry: ThreadFeedEntry): TurnFoldReplyEntry[] {
   if (entry.type === "message" && entry.message.role === "assistant") {
+    // Fork: a "No reply" note has no text and answers nothing. Web skips blank replies too.
+    if (!/\S/.test(entry.message.text) && entry.message.attachments.length === 0) return [];
     const assistantItem =
       entry.message.projectedItem?.item.type === "assistant_message"
         ? entry.message.projectedItem.item
@@ -2410,7 +2503,11 @@ function liveAnswerPreview(feed: ReadonlyArray<ThreadFeedEntry>): {
               itemId: projected.item.id,
             }
           : undefined;
-      const line = formatLiveThoughtPreview(entry.message.text);
+      // Fork: a no-reply marker is never a thought line.
+      const presented = presentAssistantReply(entry.message.text, {
+        streaming: entry.message.streaming,
+      });
+      const line = presented.kind === "text" ? formatLiveThoughtPreview(presented.text) : "";
       if (line === "") {
         pendingStreamingSource ??= streamingSource;
         continue;
@@ -3071,7 +3168,10 @@ type ThreadFeedRunFoldRow = Extract<ThreadFeedEntry, { readonly type: "run-fold"
 const threadActiveAgentRows = new WeakMap<ThreadFeedRunFoldRow, ThreadFeedRunFoldRow>();
 
 /** Leaves `rows` alone: the next build reuses them, and by then another fold can be the latest. */
-function withThreadActiveAgents(rows: ThreadFeedEntry[], count: number): ThreadFeedEntry[] {
+export function withThreadActiveAgents<Rows extends ReadonlyArray<ThreadFeedEntry>>(
+  rows: Rows,
+  count: number,
+): Rows | ThreadFeedEntry[] {
   const index = rows.findLastIndex((row) => row.type === "run-fold");
   const fold = rows[index];
   if (fold?.type !== "run-fold") return rows;
@@ -3085,6 +3185,14 @@ function withThreadActiveAgents(rows: ThreadFeedEntry[], count: number): ThreadF
   return next;
 }
 
+export const activeAgentsLabel = (count: number, resolve: M): string =>
+  resolve(
+    msg`${plural(
+      { count },
+      { one: part`${{ count }} active agent`, other: part`${{ count }} active agents` },
+    )}`,
+  );
+
 /** A fold's agents link. An open fold lists its own agents, so it only counts ones running elsewhere. */
 export function runFoldAgentsLink(
   fold: ThreadFeedRunFoldRow,
@@ -3093,18 +3201,7 @@ export function runFoldAgentsLink(
   const own = fold.agents?.active ?? 0;
   const running = fold.threadActiveAgents ?? own;
   if (running > (fold.expanded ? own : 0)) {
-    return {
-      label: resolve(
-        msg`${plural(
-          { count: running },
-          {
-            one: part`${{ count: running }} active agent`,
-            other: part`${{ count: running }} active agents`,
-          },
-        )}`,
-      ),
-      active: true,
-    };
+    return { label: activeAgentsLabel(running, resolve), active: true };
   }
   if (fold.agentsOnly) return { label: fold.label, active: false };
   const count = fold.agents?.total ?? 0;
@@ -3684,44 +3781,7 @@ export function buildThreadFeed(
   ) {
     return previous.feed;
   }
-  const hasAttempts = (options?.attempts?.length ?? 0) > 0;
-  let attemptByRootNodeId:
-    | Map<OrchestrationV2ExecutionNode["id"], OrchestrationV2RunAttempt>
-    | undefined;
-  let nodeById: Map<OrchestrationV2ExecutionNode["id"], OrchestrationV2ExecutionNode> | undefined;
-  const resolveAttemptId = (item: OrchestrationV2TurnItem): RunAttemptId | null => {
-    if (!hasAttempts || item.nodeId === null || item.runId === null) return null;
-    if (attemptByRootNodeId === undefined) {
-      attemptByRootNodeId = new Map();
-      for (const attempt of options?.attempts ?? []) {
-        attemptByRootNodeId.set(attempt.rootNodeId, attempt);
-      }
-      nodeById = new Map();
-      for (const node of options?.nodes ?? []) {
-        nodeById.set(node.id, node);
-      }
-    }
-    const firstAttempt = attemptByRootNodeId.get(item.nodeId);
-    if (firstAttempt?.runId === item.runId) return firstAttempt.id;
-    let node = nodeById!.get(item.nodeId);
-    if (node === undefined) return null;
-    const firstRootAttempt = attemptByRootNodeId.get(node.rootNodeId);
-    if (firstRootAttempt?.runId === item.runId) return firstRootAttempt.id;
-    let nodeId = node.parentNodeId;
-    if (nodeId === null) return null;
-    const visited = new Set<OrchestrationV2ExecutionNode["id"]>([item.nodeId]);
-    while (nodeId !== null && !visited.has(nodeId)) {
-      visited.add(nodeId);
-      const directAttempt = attemptByRootNodeId.get(nodeId);
-      if (directAttempt?.runId === item.runId) return directAttempt.id;
-      node = nodeById!.get(nodeId);
-      if (node === undefined) return null;
-      const rootAttempt = attemptByRootNodeId.get(node.rootNodeId);
-      if (rootAttempt?.runId === item.runId) return rootAttempt.id;
-      nodeId = node.parentNodeId;
-    }
-    return null;
-  };
+  const resolveAttempt = createTurnItemAttemptResolver(options?.attempts, options?.nodes);
   // Thread-wide facts that change rows anywhere in the feed. A cached prefix
   // is reused only while these match the build that produced it.
   // An answer that started a later run stays a normal message at that run's position.
@@ -3806,7 +3866,7 @@ export function buildThreadFeed(
     ) {
       continue;
     }
-    const attemptId = resolveAttemptId(item);
+    const attemptId = resolveAttempt(item)?.id ?? null;
     const cached = projectedEntriesCache.get(row);
     if (cached?.attemptId === attemptId && cached.locale === locale) {
       for (const entry of cached.entries) {

@@ -1,3 +1,4 @@
+import { isConsultationItem } from "@t3tools/client-runtime/state/consultation";
 import { useGT } from "gt-react";
 import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import { WorkLogBlock } from "./WorkLog";
@@ -5,7 +6,9 @@ import { use } from "react";
 import { V2LifecycleRow } from "./V2LifecycleRow";
 import { FeedbackRequestCard } from "./FeedbackRequestCard";
 import { HandoffRequestCard } from "./HandoffRequestCard";
+import { InboundMessageCard } from "./InboundMessageCard";
 import { LinkRequestCard } from "./LinkRequestCard";
+import { OutboundMessageCard } from "./OutboundMessageCard";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { TimelineRowCtx, type TimelineRow } from "./timelineRowContext";
 
@@ -58,6 +61,12 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
       />
     );
   }
+  if (item.type === "outbound_message") {
+    return <OutboundMessageCard environmentId={ctx.activeThreadEnvironmentId} item={item} />;
+  }
+  if (item.type === "inbound_message") {
+    return <InboundMessageCard environmentId={ctx.activeThreadEnvironmentId} item={item} />;
+  }
   if (item.type === "feedback_request") {
     return (
       <FeedbackRequestCard
@@ -98,7 +107,7 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
       }
     />
   );
-  return item.type === "run_interrupt_result" ? (
+  return item.type === "run_interrupt_result" || isConsultationItem(item) ? (
     <WorkLogBlock continues={row.continuesWorkLog}>{lifecycleRow}</WorkLogBlock>
   ) : (
     lifecycleRow

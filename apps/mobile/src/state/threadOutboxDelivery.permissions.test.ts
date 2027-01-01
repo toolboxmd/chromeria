@@ -450,6 +450,31 @@ describe("queued task operation access", () => {
   });
 });
 
+describe("queued Promachos first send", () => {
+  it("launches with Prism picking the model even when the placeholder is unavailable", async () => {
+    setOperateGrant("secondary", true);
+    state.modelUnavailable.mockReturnValue(true);
+    await state.manager.enqueue(
+      message({
+        threadId: ThreadId.make("promachos-thread"),
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "retired-model" },
+        creation: {
+          projectId: ProjectId.make("project"),
+          projectCwd: "/repo",
+          workspaceMode: "local",
+          branch: null,
+          worktreePath: null,
+          prismRole: "promachos",
+        },
+      }),
+    );
+    await runDrain();
+    expect(state.start).toHaveBeenCalledOnce();
+    expect(state.start.mock.calls[0]?.[0].input).toMatchObject({ prismRole: "promachos" });
+    expect(remaining()).toEqual([]);
+  });
+});
+
 describe("queued task launches", () => {
   const queuedTask = (creation: Partial<NonNullable<QueuedThreadMessage["creation"]>> = {}) =>
     message({
@@ -530,8 +555,9 @@ describe("queued task launches", () => {
     await settled.promise.finally(release);
   }
 
-  it("resends an unedited launch from its Unsent row instead of handing its text back", async () => {
-    const queued = queuedTask();
+  it("resends an unedited launch from its Unsent row with its queued purpose instead of handing its text back", async () => {
+    const purposeIntent = { version: 1, intent: { type: "unscoped" } } as const;
+    const queued = { ...queuedTask(), purposeIntent };
     await loseLaunchReply(queued);
     const retrying = () => appAtomRegistry.get(retryingQueuedMessageIdsAtom);
     let retryingDuringResend = {};
@@ -548,6 +574,8 @@ describe("queued task launches", () => {
     // The resend reuses the launch's command and message ids, so the server replays it.
     const [first, resent] = state.start.mock.calls.map(([call]) => call.input);
     expect(state.start).toHaveBeenCalledTimes(2);
+    expect(first.purposeIntent).toEqual(purposeIntent);
+    expect(resent.purposeIntent).toEqual(purposeIntent);
     expect(resent.commandId).toBe(first.commandId);
     expect(resent.message.messageId).toBe(first.message.messageId);
     expect(remaining()).toEqual([]);
