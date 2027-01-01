@@ -227,7 +227,7 @@ export function ThreadHeader(props: {
       titleMenu={{ items: titleMenu, paneWidth: panes.contentPaneWidth }}
       {...(promachos
         ? { titleContent: <PromachosTitlePill title={props.title} />, centerTitleContent: true }
-        : { subtitle: props.subtitle })}
+        : { centerTitleContent: false, subtitle: props.subtitle })}
       subtitleAccent={props.subtitleAccent}
       onBackToList={goBack}
       backInSplitView={

@@ -90,6 +90,27 @@ it("turns swipe-back on again when a guarded form has nothing left to lose", () 
   expect(header.options).toMatchObject({ gestureEnabled: true, headerBackVisible: true });
 });
 
+it("drops the centered title content when the same screen moves to a chat without it", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const appBarRoot = createRoot(document.createElement("div"));
+  root = appBarRoot;
+  const promachos = <AppBar title="Morning briefing" titleContent="pill" centerTitleContent />;
+  const pill = { headerTitle: expect.any(Function), headerTitleAlign: "center" };
+
+  act(() => appBarRoot.render(promachos));
+  expect(header.options).toMatchObject(pill);
+
+  act(() => appBarRoot.render(<AppBar title="Ordinary chat" centerTitleContent={false} />));
+  expect(header.options).toMatchObject({
+    title: "Ordinary chat",
+    headerTitle: undefined,
+    headerTitleAlign: undefined,
+  });
+
+  act(() => appBarRoot.render(promachos));
+  expect(header.options).toMatchObject(pill);
+});
+
 it("keeps every overflowOnly action and menu reachable in one overflow menu", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const appBarRoot = createRoot(document.createElement("div"));
