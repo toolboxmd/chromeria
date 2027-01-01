@@ -78,6 +78,27 @@ describe("Spec: Delegated Completion Delivery", () => {
 
   const taskReference = /^.*task_status .*"taskId":"node:delegated-task:[^"]+"}$/;
 
+  it.effect("[#1520] stores a quiet child reply without its marker", () => {
+    const parent = Thread.ref("quiet-child-parent");
+    const child = Thread.ref("quiet-child");
+    return story(
+      Story.runningTurn(parent, "delegate a check"),
+      Story.when(Thread.delegate(parent, "check quietly", { as: child, completionWake: "always" })),
+      Story.turnStarts(child),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.emit(Provider.assistantMessage(child, "[[no-reply]]")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.turnStarts(parent),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.projection(child, (p) => {
+        const reply = p.messages.find((message) => message.role === "assistant");
+        assert.equal(reply?.text, "");
+        // A delegated run hides its quiet reply; no person is owed a note.
+        assert.isUndefined(reply?.noReply);
+      }),
+    );
+  });
+
   it.effect("waits for an unread child steer before waking the parent", () => {
     const parent = Thread.ref("steer-parent");
     const child = Thread.ref("steer-child");
@@ -98,9 +119,10 @@ describe("Spec: Delegated Completion Delivery", () => {
       Story.emit(Provider.steerUpdated(child, { status: "pending" })),
       Story.emit(Provider.turnCompleted(child)),
       Story.turnStarts(child, "check the tests too"),
+      // Fork: a follow-up stays on the original task, so the parent has only its first wake.
       Story.projection(parent, (p) => {
-        assert.lengthOf(p.subagents, 2);
-        assert.isNull(p.subagents[1]?.result);
+        assert.lengthOf(p.subagents, 1);
+        assert.lengthOf(p.runs, 2);
       }),
       Story.emit(Provider.assistantMessage(child, "TESTS_REVIEWED")),
       Story.emit(Provider.turnCompleted(child)),
@@ -135,12 +157,12 @@ describe("Spec: Delegated Completion Delivery", () => {
       Story.turnStarts(child, /clear the old copies/),
       Story.projection(parent, (p) => {
         assert.equal(p.thread.settledOverride, "settled");
-        assert.equal(p.subagents[1]?.status, "running");
       }),
       Story.emit(Provider.assistantMessage(child, "CLEARED")),
       Story.emit(Provider.turnCompleted(child)),
       Story.projection(parent, (p) => {
-        assert.equal(p.subagents[1]?.result, "CLEARED");
+        // Fork: a follow-up reports on the original task.
+        assert.equal(p.subagents[0]?.followUpResult, "CLEARED");
         assert.equal(p.thread.settledOverride, "settled");
         assert.isNotNull(p.thread.settledAt);
         assert.lengthOf(p.runs, 2);
@@ -196,16 +218,16 @@ describe("Spec: Delegated Completion Delivery", () => {
             RuntimeRequestId.make("node"),
           ]),
         ),
-        // The result names the card, in the turn that is already running.
-        Story.call(Provider.steerTurn, {
-          threadId: parent,
-          text: /^Delegated task \(….{4}\) left a question open\. .*"requestId":"node".*\n\nDelegated task finished\. /,
-        }),
-        Story.succeed(Provider.steerTurn),
+        // Fork: this result's purpose is unknown, so it waits for the running turn to end.
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.turnStarts(
+          parent,
+          /^Delegated task \(….{4}\) left a question open\. .*"requestId":"node".*\n\nDelegated task finished\. /,
+        ),
         Story.emit(Provider.assistantMessage(parent, "RELEASE_READY")),
         Story.emit(Provider.turnCompleted(parent)),
         Story.turnStarts(supervisor, taskReference),
-        Story.runs(parent, ["completed"]),
+        Story.runs(parent, ["completed", "completed"]),
         Story.projection(supervisor, (p) => {
           assert.equal(p.subagents[0]?.result, "RELEASE_READY");
         }),
@@ -380,9 +402,8 @@ describe("Spec: Delegated Completion Delivery", () => {
         Story.when(Thread.delegate(parent, "tests", { remoteChild })),
 
         // Both follow-ups landed in one remote turn. The second caller claims its reply first.
+        // Fork: the reply's purpose differs from the running turn's, so it queues without a steer.
         Story.when(Thread.completeRemoteDelegated(parent, 1, answer, "BOTH_DONE")),
-        Story.call(Provider.steerTurn, { threadId: parent, delegatedCompletion: true }),
-        Story.fail(Provider.steerTurn, Provider.steerDeclined()),
         Story.when(Thread.completeRemoteDelegated(parent, 0, answer, "BOTH_DONE")),
         Story.when(Thread.interrupt(parent, { holdQueue: stop })),
         Story.turnInterrupts(parent),
@@ -598,7 +619,8 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
           // Nothing stays pending for a later restart to find.
           assert.deepEqual(
             p.turnItems.flatMap((item) => (item.type === "notification" ? [item.status] : [])),
-            stopped ? ["cancelled"] : ["interrupted", "completed"],
+            // Fork: a restart settles the unread wake as cancelled; its result went out again.
+            stopped ? ["cancelled"] : ["cancelled", "completed"],
           );
         }),
       );
@@ -666,10 +688,14 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
         Story.reconcile("startup"),
         Story.turnStarts(child, /build/),
         Story.projection(parent, (p) => {
-          assert.deepEqual(
-            p.subagents.map((task) => task.result),
-            ["READY", null, "NOTED"],
-          );
+          // Chromeria stores the first result and each later reply on the same task.
+          assert.lengthOf(p.subagents, 1);
+          assert.equal(p.subagents[0]?.result, "READY");
+          assert.equal(p.subagents[0]?.followUpResult, "NOTED");
+          // The parent's row shows the latest result.
+          const row = p.turnItems.find((item) => item.type === "subagent");
+          assert.equal(row?.type === "subagent" ? row.result : undefined, "NOTED");
+          assert.isFalse(p.messages.some((message) => message.text.includes("INTERIM")));
         }),
         Story.emit(Provider.assistantMessage(child, "FINAL")),
         Story.emit(Provider.turnCompleted(child)),
@@ -712,9 +738,10 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
         loseBackgroundTasks(child, [{ taskId: "build", kind: "command", awaited: true }]),
         Story.turnStarts(child, /build/),
         Story.projection(parent, (p) => {
+          // Fork: follow-ups stay on one task, whose latest result is the note's, not "INTERIM".
           assert.deepEqual(
-            p.subagents.map((task) => task.result),
-            ["READY", null, "NOTED"],
+            p.subagents.map((task) => [task.result, task.followUpResult]),
+            [["READY", "NOTED"]],
           );
         }),
         Story.emit(Provider.assistantMessage(child, "FINAL")),
@@ -959,10 +986,13 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
         notification: { source: { kind: "subagent" }, outcome: "completed", summary: "Done" },
       },
     ],
-    ["an unread user steer", "keeps", undefined],
+    // Fork: follow-ups share the task and report per requested turn; the steer is the next turn.
+    ["an unread user steer", "releases", undefined],
+    // Fork: a message the child sent itself belongs to the limited turn, and must not hide it.
+    ["its own message", "releases", { createdBy: "agent", creationSource: "mcp" }],
   ] as const)(
     "a usage-limited follow-up task with %s queued %s its parent's wait",
-    ([, outcome, wake]) => {
+    ([, , wake]) => {
       const parent = Thread.ref("limit-follow-up-parent");
       const child = Thread.ref("limit-follow-up-child");
       return noContinueStory(
@@ -985,7 +1015,19 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
               Story.succeed(Provider.steerTurn),
               Story.emit(Provider.steerUpdated(child, { status: "pending" })),
             ]
-          : [Story.when(Thread.queue(child, "Background work done", wake))]),
+          : [
+              Story.when({
+                _tag: "CommandBuilder",
+                label: "queue the child's own work",
+                threadId: child,
+                peerId: child,
+                build: (ctx, threadId, peerId) =>
+                  Thread.queue(threadId, "Background work done", {
+                    ...wake,
+                    ...(wake.creationSource === "mcp" ? { senderThreadId: threadId } : {}),
+                  }).build(ctx, threadId, peerId),
+              }),
+            ]),
         Story.emit(
           Provider.turnFailed(child, {
             message: "Usage limit reached",
@@ -995,12 +1037,8 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
           }),
         ),
         Story.runs(child, ["completed", "failed", "queued"]),
-        ...(outcome === "releases"
-          ? [
-              Story.turnStarts(parent, /Usage limit reached/),
-              Story.emit(Provider.turnCompleted(parent)),
-            ]
-          : [Story.projection(parent, (p) => assert.isNull(p.subagents[1]?.result))]),
+        Story.turnStarts(parent, /Usage limit reached/),
+        Story.emit(Provider.turnCompleted(parent)),
       );
     },
   );
@@ -1646,21 +1684,17 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
         Story.emit(Provider.turnCompleted(parent)),
         Story.when(Thread.send(child, "clear the old copies", from)),
         Story.turnStarts(child, /clear the old copies/),
-        // The parent still shows the child's work while it runs.
-        Story.projection(parent, (p) => {
-          assert.lengthOf(p.subagents, 2);
-          assert.equal(p.subagents[1]?.status, "running");
-        }),
         Story.emit(Provider.assistantMessage(child, "CLEARED")),
         Story.emit(Provider.turnCompleted(child)),
         ...(wakes
           ? [Story.turnStarts(parent, /CLEARED/), Story.emit(Provider.turnCompleted(parent))]
           : []),
         Story.runs(parent, ["completed", "completed", ...(wakes ? ["completed" as const] : [])]),
+        // Fork: a follow-up reports on the original task, which keeps its first result.
         Story.projection(parent, (p) => {
-          assert.equal(p.subagents[1]?.status, "completed");
-          assert.equal(p.subagents[1]?.result, "CLEARED");
-          assert.equal(p.subagents[1]?.completionDelivery?.state, wakes ? "delivered" : "disposed");
+          assert.lengthOf(p.subagents, 1);
+          assert.equal(p.subagents[0]?.result, "BUILT");
+          assert.equal(p.subagents[0]?.followUpResult, "CLEARED");
         }),
       );
     },
@@ -1678,7 +1712,8 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
         Story.turnStarts(child, /build it/),
         Story.emit(Provider.assistantMessage(child, "BUILT")),
         Story.emit(Provider.turnCompleted(child)),
-        Story.when(Thread.stop(parent)),
+        // Fork: only a Stop that leaves the queue running drops the results owed at the time.
+        Story.when(Thread.interrupt(parent, { holdQueue: false })),
         Story.call(Provider.interruptTurn, { threadId: parent }),
         Story.succeed(Provider.interruptTurn),
         Story.emit(Provider.turnCompleted(parent)),
@@ -1696,8 +1731,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
         ),
         Story.turnStarts(child, /peer check/),
         Story.projection(parent, (p) => {
-          assert.lengthOf(p.subagents, 2);
-          assert.equal(p.subagents[1]?.status, "running");
+          assert.lengthOf(p.subagents, 1);
           assert.equal(p.runs[0]?.delegatedCompletion?.disposition, "stopped");
         }),
         ...(joined
@@ -1714,12 +1748,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
           : []),
         Story.runs(parent, ["interrupted", ...(joined ? ["completed" as const] : [])]),
         Story.projection(parent, (p) => {
-          assert.equal(p.subagents[1]?.status, "completed");
-          assert.equal(p.subagents[1]?.result, "PEER_OK");
-          assert.equal(
-            p.subagents[1]?.completionDelivery?.state,
-            joined ? "delivered" : "disposed",
-          );
+          assert.equal(p.subagents[0]?.followUpResult, "PEER_OK");
           if (!joined) assert.equal(p.runs[0]?.delegatedCompletion?.disposition, "stopped");
         }),
       );

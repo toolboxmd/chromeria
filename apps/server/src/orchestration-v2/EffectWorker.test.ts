@@ -21,6 +21,7 @@ import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 import * as Cause from "effect/Cause";
+import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -103,6 +104,8 @@ function makeExecutorLayer(input: {
       ProviderTurnStartService.ProviderTurnStartServiceV2,
       ProviderTurnStartService.ProviderTurnStartServiceV2.of({
         failStartingRun: () => Effect.void,
+        // Fork: refused or unconfirmed restarts settle the run that never started.
+        settleUnstartedRun: () => Effect.void,
         start: () => Effect.void,
       }),
     ),
@@ -419,11 +422,15 @@ it.effect("settles a delegated child once its restart continuation fails for goo
   Effect.gen(function* () {
     const timestamp = DateTime.formatIso(yield* DateTime.now);
     const recovered = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
+    const declined = yield* Ref.make<ReadonlyArray<string>>([]);
     const layer = makeExecutorLayer({
       continueAfterRestart: true,
       decorateThreads: (threads) => ({
         ...threads,
         getThreadRecords: () => Effect.fail(new Error("provider instance removed") as never),
+        // Fork: restart cut declines are recorded per source run.
+        recordRestartCutDecline: (_threadId, sourceRunId, reason) =>
+          Ref.update(declined, (declines) => [...declines, `${sourceRunId}:${reason}`]),
         recoverDelegatedTask: (childThreadId) =>
           Ref.update(recovered, (ids) => [...ids, childThreadId]),
       }),
@@ -452,6 +459,7 @@ it.effect("settles a delegated child once its restart continuation fails for goo
         Exit.isFailure(yield* Effect.exit(executor.execute(effect, { willRetry: false }))),
       );
       assert.deepEqual(yield* Ref.get(recovered), [threadId]);
+      assert.deepEqual(yield* Ref.get(declined), [`${runId}:${RESTART_CUT_REASONS.EFFECT_FAILED}`]);
     }).pipe(Effect.provide(layer));
   }),
 );

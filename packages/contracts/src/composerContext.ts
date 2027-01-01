@@ -10,10 +10,12 @@ import {
   GuestShareId,
   NonNegativeInt,
   PositiveInt,
+  RuntimeRequestId,
   ThreadId,
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import { AgreementMark } from "./consultation.ts";
 import { GUEST_MESSAGE_MAX_LENGTH, GUEST_NAME_MAX_LENGTH } from "./guestShare.ts";
 
 /** Image and file records reference `ChatAttachment` ids, never bytes. */
@@ -327,10 +329,34 @@ export const GuestMessageAttribution = Schema.Struct({
 });
 export type GuestMessageAttribution = typeof GuestMessageAttribution.Type;
 
+/** Fork: marks T3 Code's wake about a descendant's pending request so clients can name that thread. */
+export const ChildRequestNoticeAttribution = Schema.Struct({
+  childThreadId: ThreadId,
+  requestId: RuntimeRequestId,
+  kind: Schema.Literals(["approval", "question"]),
+});
+export type ChildRequestNoticeAttribution = typeof ChildRequestNoticeAttribution.Type;
+
+export const OutboundMessageAttribution = Schema.Union([
+  Schema.Struct({ itemId: TurnItemId, action: Schema.Literal("send") }),
+  Schema.Struct({
+    itemId: TurnItemId,
+    action: Schema.Literal("chip"),
+    chip: TrimmedNonEmptyString,
+  }),
+]);
+export type OutboundMessageAttribution = typeof OutboundMessageAttribution.Type;
+
 /** Structured context riding on a user message. Undecodable records are dropped, not fatal. */
 export const OrchestrationMessageContext = Schema.Struct({
   version: Schema.Literal(1),
   guest: Schema.optional(GuestMessageAttribution),
+  childRequest: Schema.optional(ChildRequestNoticeAttribution),
+  outboundMessage: Schema.optional(OutboundMessageAttribution),
+  /** Fork: the opener's agent sent this to its consultation, set by the server (toolboxmd/chromeria#1601). */
+  consultation: Schema.optional(Schema.Literal(true)),
+  /** Fork: the outcome of a consultation, set by the server (toolboxmd/chromeria#1602). */
+  agreement: Schema.optional(AgreementMark),
   records: Schema.Array(Schema.Unknown)
     .check(
       Schema.isMaxLength(COMPOSER_CONTEXT_MAX_RECORDS),
