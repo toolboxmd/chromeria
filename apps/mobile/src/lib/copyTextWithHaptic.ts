@@ -34,22 +34,9 @@ interface CopyTextWithHapticOptions {
   readonly feedback?: "light-impact" | "selection";
 }
 
-export async function tryCopyTextWithHaptic(
-  value: string,
-  options: CopyTextWithHapticOptions = {},
-): Promise<boolean> {
-  notifyClipboardWriteStart();
+export async function triggerCopyHaptic(options: CopyTextWithHapticOptions = {}): Promise<void> {
   const target = options.target ?? "text";
   const feedback = options.feedback ?? "light-impact";
-
-  try {
-    await Clipboard.setStringAsync(value);
-    if (!canWriteClipboard()) throw new Error("Android blocked the clipboard write.");
-  } catch (cause) {
-    const error = new CopyTextClipboardWriteError({ target, cause });
-    console.error(error.message, { _tag: error._tag, target, stack: error.stack });
-    return false;
-  }
 
   try {
     if (feedback === "selection") {
@@ -61,6 +48,25 @@ export async function tryCopyTextWithHaptic(
     const error = new CopyTextHapticFeedbackError({ target, feedback, cause });
     console.error(error.message, { _tag: error._tag, target, feedback, stack: error.stack });
   }
+}
+
+export async function tryCopyTextWithHaptic(
+  value: string,
+  options: CopyTextWithHapticOptions = {},
+): Promise<boolean> {
+  notifyClipboardWriteStart();
+  const target = options.target ?? "text";
+
+  try {
+    await Clipboard.setStringAsync(value);
+    if (!canWriteClipboard()) throw new Error("Android blocked the clipboard write.");
+  } catch (cause) {
+    const error = new CopyTextClipboardWriteError({ target, cause });
+    console.error(error.message, { _tag: error._tag, target, stack: error.stack });
+    return false;
+  }
+
+  await triggerCopyHaptic(options);
 
   return true;
 }
