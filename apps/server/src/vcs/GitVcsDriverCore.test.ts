@@ -1621,6 +1621,83 @@ describe("pullCurrentBranch", () => {
     ).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("runs two status polls' fetches at a time and a requested one ahead of them", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const repositories = yield* Effect.all(
+          Array.from({ length: 4 }, () => cloneBehindRemote),
+          { concurrency: 1 },
+        );
+        const [first, second, target, waiting] = repositories.map(({ cwd }) =>
+          NodeFS.realpathSync.native(cwd),
+        );
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const release = yield* Deferred.make<void>();
+        const pollsStarted = yield* Deferred.make<void>();
+        const queued = yield* Deferred.make<void>();
+        const fetched: string[] = [];
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            const handle = yield* delegate.spawn(command);
+            if (
+              !ChildProcess.isStandardCommand(command) ||
+              !command.args.includes("--no-write-fetch-head")
+            )
+              return handle;
+            const cwd = NodeFS.realpathSync.native(String(command.options.cwd));
+            fetched.push(cwd);
+            if (cwd === first || cwd === second) {
+              if (fetched.length === 2) yield* Deferred.succeed(pollsStarted, undefined);
+              yield* Deferred.await(release);
+            }
+            return handle;
+          }),
+        );
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        let joined = 0;
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const attribute = span.attribute.bind(span);
+            span.attribute = (key, value) => {
+              attribute(key, value);
+              if (key === "statusFetch.joining" && ++joined === 2)
+                Deferred.doneUnsafe(queued, Effect.void);
+            };
+            return span;
+          },
+        });
+        const poll = (cwd: string | undefined) =>
+          driver
+            .statusDetailsRemote(cwd!)
+            .pipe(
+              Effect.provideService(GitVcsDriver.BackgroundStatusFetch, true),
+              Effect.forkChild({ startImmediately: true }),
+            );
+        yield* Effect.gen(function* () {
+          yield* poll(first);
+          yield* poll(second);
+          yield* Deferred.await(pollsStarted);
+          const polls = yield* Effect.all([poll(target), poll(waiting)]).pipe(
+            Effect.withTracer(tracer),
+          );
+          yield* Deferred.await(queued);
+
+          // Both slots stay taken, so only the request can have let this one through.
+          assert.equal((yield* driver.statusDetailsRemote(target!)).behindCount, 1);
+          assert.deepEqual(new Set(fetched), new Set([first, second, target]));
+          assert.equal(fetched.length, 3);
+
+          yield* Deferred.succeed(release, undefined);
+          assert.equal((yield* Fiber.join(polls[1])).behindCount, 1);
+          assert.equal(fetched.at(-1), waiting);
+        }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+      }),
+    ).pipe(Effect.provide(layerTest)),
+  );
+
   const claimedFetchFallbacks = ["diverged", "interrupted", "upstream-only"] as const;
 
   it.effect.each(claimedFetchFallbacks)(
@@ -6087,6 +6164,9 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         }
         yield* git(cwd, ["add", "."]);
         yield* git(cwd, ["update-index", "--chmod=+x", "mode-only.sh"]);
+        const fileSystem = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        yield* fileSystem.chmod(pathService.join(cwd, "mode-only.sh"), 0o755);
         yield* git(cwd, ["commit", "-m", "rename and add files"]);
         const preview = yield* driver.getReviewDiffPreview({
           cwd,
@@ -10991,6 +11071,27 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         });
         assert.equal(addedForFork, "octocat");
         assert.equal(yield* git(cwd, ["remote"]), "octocat\norigin");
+      }),
+    );
+
+    it.effect("ensureRemote reuses a partial-clone remote whose fetch line carries a filter", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+
+        yield* git(cwd, ["remote", "add", "origin", "https://github.com/pingdotgg/t3code.git"]);
+        yield* git(cwd, ["config", "remote.origin.promisor", "true"]);
+        yield* git(cwd, ["config", "remote.origin.partialclonefilter", "blob:none"]);
+        assert.include(yield* git(cwd, ["remote", "-v"]), "(fetch) [blob:none]");
+
+        const reused = yield* driver.ensureRemote({
+          cwd,
+          preferredName: "pingdotgg",
+          url: "git@github.com:pingdotgg/t3code.git",
+        });
+        assert.equal(reused, "origin");
+        assert.equal(yield* git(cwd, ["remote"]), "origin");
       }),
     );
   });

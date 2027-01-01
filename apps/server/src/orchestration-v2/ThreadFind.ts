@@ -1,4 +1,5 @@
 import { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { agreementOutcome } from "@t3tools/contracts/consultation";
 import {
   OrchestrationV2TurnItemJson,
   OrchestrationV2SearchThreadInput,
@@ -12,7 +13,7 @@ import {
 } from "@t3tools/shared/threadSearch";
 import { claudeResumeCompactionAge } from "@t3tools/shared/claudeCompaction";
 import { questionAnswerEntries } from "@t3tools/shared/questionAnswers";
-import { htmlRenderFromToolItem, mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
+import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Cache from "effect/Cache";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
@@ -98,9 +99,11 @@ function textKey(
     text:
       item.type === "proposed_plan"
         ? item.markdown
-        : item.type === "user_message" || item.type === "assistant_message"
-          ? item.text
-          : "",
+        : item.type === "user_message" && item.context?.agreement !== undefined
+          ? agreementOutcome(item.text)
+          : item.type === "user_message" || item.type === "assistant_message"
+            ? item.text
+            : "",
     role:
       item.type === "proposed_plan" ? "plan" : item.type === "user_message" ? "user" : "assistant",
     streaming: item.type === "assistant_message" && item.streaming,
@@ -143,6 +146,21 @@ function parseText(
         windowsDrivePaths,
         homeDirectory,
       ) ?? []);
+}
+
+function searchableRows(items: readonly OrchestrationV2ProjectedTurnItem[]) {
+  const foldedAnswers = new Set(
+    items.flatMap(({ item }) =>
+      item.type === "user_input_request" && item.questionAnswer
+        ? [`async-answer:${item.questionAnswer.requestId}`]
+        : [],
+    ),
+  );
+  return items.filter(
+    ({ item }) =>
+      ["user_message", "assistant_message", "proposed_plan"].includes(item.type) &&
+      !(item.type === "user_message" && foldedAnswers.has(item.messageId)),
+  );
 }
 
 function documentFor(row: OrchestrationV2ProjectedTurnItem, count: number): FindDocument {
@@ -281,6 +299,35 @@ function selectMatch(
     occurrence -= document.count;
   }
   return { totalMatches, activeIndex, document: null, occurrence: 0 };
+}
+
+export function findProjectedThreadItems(
+  items: readonly OrchestrationV2ProjectedTurnItem[],
+  input: OrchestrationV2SearchThreadInput,
+  snapshotSequence: number,
+  cwd: string | undefined,
+  windowsDrivePaths: boolean,
+  homeDirectory: string,
+): Effect.Effect<OrchestrationV2SearchThreadResult> {
+  return loadThreadFindText.pipe(
+    Effect.map((threadFindText) => {
+      const docs = searchableRows(items).map((row) =>
+        documentFor(
+          row,
+          countSegments(
+            parseText(
+              threadFindText,
+              textKey(row.item, cwd, input.skills ?? [], input.theme),
+              windowsDrivePaths,
+              homeDirectory,
+            ),
+            input.query,
+          ),
+        ),
+      );
+      return resultForSelection(selectMatch(docs, input), docs, snapshotSequence);
+    }),
+  );
 }
 
 function resultForSelection(
@@ -542,25 +589,6 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
           ),
         );
       const payloads = yield* loadAll(threadId, candidates);
-      // Only runs with an empty reply can hide its fallback, so other tool payloads stay unread.
-      const emptyReplyRunIds = new Set(
-        payloads.flatMap((row) =>
-          row.type === "assistant_message" && row.emptyText && row.runId !== null
-            ? [row.runId]
-            : [],
-        ),
-      );
-      const toolPayloads = yield* loadAll(
-        threadId,
-        index
-          .map((row, position) => ({ ...row, position }))
-          .filter(
-            (row) =>
-              row.item.type === "dynamic_tool" &&
-              row.item.runId !== null &&
-              emptyReplyRunIds.has(row.item.runId),
-          ),
-      );
       const compactedRunIds = new Set(
         index.flatMap((row) =>
           row.item.type === "compaction" && row.item.runId !== null ? [row.item.runId] : [],
@@ -568,7 +596,6 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       );
       return {
         payloads,
-        toolPayloads,
         visuals,
         compactedRunIds,
         cwd,
@@ -596,7 +623,6 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         if (data.result) return Stream.succeed(data.result);
         const { cwd, sequence, cacheKey, documentKey } = data;
         const payloads = data.payloads ?? [];
-        const toolPayloads = data.toolPayloads ?? [];
         const decode = (row: FindPayload) =>
           decodeItem(row.payload).pipe(
             Effect.map((item) => ({ ...row, item })),
@@ -636,17 +662,6 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
             segments,
             sourceLength: segments.reduce((sum, text) => sum + text.length, 0),
           });
-        }
-        // The timeline hides an empty reply's fallback when its run shows an HTML render or MCP app.
-        const embeddedResultRunIds = new Set<OrchestrationV2TurnItem["runId"]>();
-        for (const payload of toolPayloads) {
-          const { item } = yield* decode(payload);
-          if (
-            item.type === "dynamic_tool" &&
-            ((item.status === "completed" && htmlRenderFromToolItem(item)) ||
-              mcpAppFromToolItem(item))
-          )
-            embeddedResultRunIds.add(item.runId);
         }
         const uncached: Array<FindPayload | RenderedDocument> = payloads.filter(
           (row) =>
@@ -715,13 +730,9 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
             const decoded = yield* decode(row);
             const key = textKey(decoded.item, cwd, input.skills ?? [], input.theme);
             const segments =
-              decoded.item.type === "assistant_message" &&
-              row.emptyText &&
-              embeddedResultRunIds.has(decoded.item.runId)
-                ? []
-                : key.text.length <= 32_768
-                  ? yield* Cache.get(textCache.text, key)
-                  : yield* largeSegments(key);
+              key.text.length <= 32_768
+                ? yield* Cache.get(textCache.text, key)
+                : yield* largeSegments(key);
             rendered = { ...documentFor(decoded, 0), segments, sourceLength: key.text.length };
           }
           const hits = countSegments(rendered.segments, input.query);
