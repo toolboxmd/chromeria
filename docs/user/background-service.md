@@ -47,6 +47,18 @@ If an agent is missing, set **Settings → Providers → Command** to its absolu
 - Linux needs systemd user services and lingering. For memory pressure run `t3 service protect` as your user, review the changes before granting sudo, then restart the service. Reverse with `t3 service protect --undo`.
 - On macOS and Windows stay logged in and lock the screen. On macOS, if protected folders fail, grant Full Disk Access to the `t3` path in `~/Library/LaunchAgents/com.t3tools.t3code.service.plist`.
 
+Each agent's processes share a limit of 12 GiB of memory or 35% of the machine's, whichever is less,
+and 1 GiB of swap. A command that exceeds it is ended, and the agent goes on. All agents together
+use at most 4 GiB of swap, and each browser T3 Code runs gets 4 GiB of memory. To change a limit, set
+its variable in the server's environment to a size such as `20G`, or to `infinity`, then restart:
+
+| Variable                          | Limit                  |
+| --------------------------------- | ---------------------- |
+| `T3CODE_AGENT_SCOPE_MEMORY_MAX`   | Memory for one agent   |
+| `T3CODE_AGENT_SCOPE_SWAP_MAX`     | Swap for one agent     |
+| `T3CODE_AGENTS_SWAP_MAX`          | Swap for all agents    |
+| `T3CODE_BROWSER_SCOPE_MEMORY_MAX` | Memory for one browser |
+
 ## Troubleshooting
 
 Run `t3 service status` on the host to see the log path and health checks:
