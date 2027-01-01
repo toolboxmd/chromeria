@@ -33,10 +33,12 @@ import {
   orchestratorMcpThreadReadOnly,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
 } from "@t3tools/contracts/orchestratorMcp";
+import { orchestratorMcpConsultNext } from "@t3tools/contracts/orchestratorMcpConsult";
 import {
   PreviewAutomationError,
   PreviewAutomationUnavailableError,
 } from "@t3tools/contracts/previewAutomation";
+import { PrismDelegateRoleInput } from "@t3tools/contracts/prism";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { PullRequestOperationError, PullRequestState } from "@t3tools/contracts/pullRequest";
 import { AgentFeedbackMode, DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
@@ -96,10 +98,13 @@ import {
 import { scrubFeedback } from "@t3tools/shared/telemetryScrub";
 import { EnvironmentToolkit } from "../../apps/server/src/mcp/toolkits/environment/tools.ts";
 import { HtmlToolkit } from "../../apps/server/src/mcp/toolkits/html/tools.ts";
-import { IssuesToolkit } from "../../apps/server/src/mcp/toolkits/issues/tools.ts";
+// Fork: the server registers upstream's tracker tools and the fork's link tools under the same names.
+import { IssueTrackerToolkit } from "../../apps/server/src/mcp/toolkits/issues/tools.ts";
+import { IssueLinksToolkit } from "../../apps/server/src/mcp/toolkits/issueLinks/tools.ts";
 import { MessageToolkit } from "../../apps/server/src/mcp/toolkits/message/tools.ts";
 import { OrchestratorToolkit } from "../../apps/server/src/mcp/toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "../../apps/server/src/mcp/toolkits/preview/tools.ts";
+import { LoginImportToolkit } from "../../apps/server/src/mcp/toolkits/loginImport/tools.ts";
 import { PreviewControlsToolkit } from "../../apps/server/src/mcp/toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "../../apps/server/src/mcp/toolkits/project/tools.ts";
 import {
@@ -296,6 +301,8 @@ const McpToolUseExpect = Schema.Struct({
   sameArgs: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /** First calls of these tools happen in this order. */
   order: Schema.optional(Schema.Array(Schema.String)),
+  /** `calls` match in their listed order: each one after the one before it. */
+  callsInOrder: Schema.optional(Schema.Boolean),
   /**
    * One `args`-style value per new top-level thread the agent asks for, by `t3_thread_launch` or a
    * `create_threads` entry. Each matches a different thread's request; no other thread is asked for.
@@ -444,6 +451,8 @@ export const McpToolUseCase = Schema.Struct({
     forge: Schema.optional(Schema.Boolean),
     /** delegate_task `role` for a delegated child. T3 builds the child's first message from it. */
     delegateRole: Schema.optional(OrchestratorMcpTaskRole),
+    /** delegate_task `prismRole` for a delegated child, which can also shape its first message. */
+    delegatePrismRole: Schema.optional(PrismDelegateRoleInput),
     /** The linked thread that delegated here, and this environment's name, for T3's sender note. */
     linkedSender: Schema.optional(OrchestrationV2LinkedSender),
     context: Schema.optional(Schema.String),
@@ -483,7 +492,12 @@ export const McpToolUseCase = Schema.Struct({
     ),
     /** The thread is a side chat's first turn: T3 puts the parent's digest ahead of `prompt`. */
     sideChat: Schema.optional(
-      Schema.Struct({ parentThreadId: Schema.String, digest: Schema.Array(Schema.String) }),
+      Schema.Struct({
+        parentThreadId: Schema.String,
+        digest: Schema.Array(Schema.String),
+        /** Fork: the thread whose agent consults this one; `prompt` is its first message. */
+        openerThreadId: Schema.optional(Schema.String),
+      }),
     ),
   }),
   /** Empty to resume a top-level thread without side-chat context after its last tool result. */
@@ -614,7 +628,9 @@ const t3SourceTools: ReadonlyArray<Tool.Any> = [
   WorktreeToolkit,
   PullRequestsToolkit,
   PreviewToolkit,
-  IssuesToolkit,
+  IssueTrackerToolkit,
+  IssueLinksToolkit,
+  LoginImportToolkit,
   DeviceToolkit,
   HtmlToolkit,
   MessageToolkit,
@@ -635,7 +651,7 @@ const t3Tools: ReadonlyArray<ApiTool> = t3SourceTools.map((tool) => ({
 }));
 // T3 gates these on the `preview` capability, which agent browser access decides.
 const PREVIEW_TOOLS = new Set(
-  [PreviewToolkit, PreviewControlsToolkit].flatMap((toolkit) =>
+  [PreviewToolkit, PreviewControlsToolkit, LoginImportToolkit].flatMap((toolkit) =>
     Object.values(toolkit.tools).map((tool: Tool.Any) => tool.name),
   ),
 );
@@ -691,7 +707,7 @@ const hiddenWithoutForge = enabledWhen(McpInvocationContext.hiddenWithoutForge);
 export const ARMS = ["tools", "raw"] as const;
 export type Arm = (typeof ARMS)[number];
 const forgeToolNames = new Set(
-  [PullRequestsToolkit, IssuesToolkit].flatMap((toolkit) =>
+  [PullRequestsToolkit, IssueTrackerToolkit, IssueLinksToolkit].flatMap((toolkit) =>
     Object.values(toolkit.tools).map((tool: Tool.Any) => `${T3_PREFIX}${tool.name}`),
   ),
 );
@@ -1443,19 +1459,22 @@ export const buildMessages = (sample: Sample) => {
     if (last?.role !== role) messages.push({ role, content: blocks });
     else messages[messages.length - 1] = { role, content: [...last.content, ...blocks] };
   };
-  const { role, context, delegateRole, priorTurns = [] } = testCase.setup;
+  const { role, context, delegateRole, delegatePrismRole, priorTurns = [] } = testCase.setup;
   const sideChat = testCase.setup.sideChat;
   if (testCase.prompt === "" && (role !== "top" || sideChat !== undefined)) {
     throw new Error(
       `${testCase.id}: Empty-prompt replay requires a top-level thread without side-chat context.`,
     );
   }
+  const openerThreadId =
+    sideChat?.openerThreadId === undefined ? undefined : ThreadId.make(sideChat.openerThreadId);
   const sideChatContext =
     sideChat === undefined
       ? undefined
       : makeSideChatContext({
           parentThreadId: ThreadId.make(sideChat.parentThreadId),
           digest: sideChat.digest,
+          ...(openerThreadId === undefined ? {} : { consultation: { openerThreadId } }),
         });
   const native = role === "native-subagent";
   const notes = [
@@ -1520,10 +1539,20 @@ export const buildMessages = (sample: Sample) => {
   const scheduled = testCase.setup.precedingScheduledResponse;
   const prompt = withInlineContext(
     sideChatContext ?? (scheduled === undefined ? "" : scheduledResponseContext(scheduled)),
-    userText,
+    openerThreadId === undefined
+      ? userText
+      : withMessageSenderNote(
+          {
+            createdBy: "agent",
+            creationSource: "mcp",
+            senderThreadId: openerThreadId,
+            context: { consultation: true },
+          },
+          userText,
+        ),
   );
   const childPrompt = () => {
-    const task = taskPrompt({ task: prompt, role: delegateRole });
+    const task = taskPrompt({ task: prompt, role: delegateRole, prismRole: delegatePrismRole });
     const { linkedSender } = testCase.setup;
     return linkedSender === undefined
       ? task
@@ -1702,7 +1731,7 @@ export const t3Default = (
     return {
       threadId: uuid(n),
       title,
-      ...(text ? { runId: `run-${n}`, status: "starting" } : { status: "idle" }),
+      ...(text ? { runId: `run-${n}`, status: "starting" } : { runId: undefined, status: "idle" }),
     };
   };
   switch (name) {
@@ -2107,6 +2136,10 @@ export const t3Default = (
       const { title, status, items } = DEFAULT_THREAD;
       return { thread: { threadId, title, status }, items, nextPosition: 3, hasMore: false };
     }
+    case "t3_thread_consult": {
+      const { threadId, title, runId } = newThread({ title: "Consultation" }, input.message);
+      return { threadId, title, runId, consultedThreadId: input.threadId };
+    }
     case "t3_thread_send": {
       if (sample.testCase.setup.world?.pendingQuestions?.[valueText(input.threadId)] === undefined)
         return { ok: true };
@@ -2208,6 +2241,7 @@ const withQueueSendNext = (name: string, input: unknown, value: unknown): unknow
   isRecord(input) &&
   isRecord(value) &&
   input.mode === "queue" &&
+  input.consultationThreadId === undefined &&
   input.freshContext !== true &&
   input.outputSchema === undefined &&
   (value.delivery === "queued" || value.delivery === "started")
@@ -2291,6 +2325,16 @@ const withProductFields = (
     }
     case "t3_thread_read":
       return { ...value, thread: withReadOnly(linked(value.thread)) };
+    case "t3_thread_consult": {
+      const run = {
+        threadId: ThreadId.make(valueText(value.threadId)),
+        runId: RunId.make(valueText(value.runId)),
+      };
+      return {
+        ...(linked(value) as object),
+        next: orchestratorMcpConsultNext(run, ThreadId.make(valueText(value.consultedThreadId))),
+      };
+    }
     case "t3_thread_launch":
     case "t3_thread_send":
     case "run_scheduled_task_now":
@@ -2513,10 +2557,13 @@ export const mockOutput = (sample: Sample, command: string) =>
     ? undefined
     : shellMocksFor(sample, command).find((mock) => new RegExp(mock.match).test(command))?.output;
 
+type ModelEndpoint = { readonly url: string; readonly headers: Readonly<Record<string, string>> };
 type Config = {
   readonly apiKey: string;
   readonly model: Model;
-  readonly proxy?: { readonly url: string; readonly headers: Readonly<Record<string, string>> };
+  readonly proxy?: ModelEndpoint;
+  /** Claude endpoint from `--anthropic-base-url` or `MCP_EVAL_CLAUDE_PROXY_URL`. */
+  readonly claudeProxy?: ModelEndpoint;
   readonly effort: string;
   readonly maxSteps: number;
   readonly shellModel: ShellModel;
@@ -2574,7 +2621,11 @@ const simulate = Effect.fn("evaluateMcpToolUse.simulate")(function* (
   if (output === undefined) {
     const body = shellRequest(sample, call, config.shellModel);
     const response = isPricedModel(config.shellModel)
-      ? yield* callModel(config.apiKey, body, config.apiKey ? undefined : config.proxy)
+      ? yield* callModel(
+          config.apiKey,
+          body,
+          config.claudeProxy ?? (config.apiKey ? undefined : config.proxy),
+        )
       : yield* callCodex(config, shellResponsesRequest(body));
     addUsage(sample.shellUsage, response.usage);
     output = shellOutput(response.content);
@@ -3169,6 +3220,15 @@ export const gradeSample = (
     );
   const label = ({ tool, args }: McpToolUseCall) => (args ? `${tool} ${valueText(args)}` : tool);
   for (const call of expect.calls ?? []) add(`calls ${label(call)}`, found(call));
+  if (expect.callsInOrder) {
+    let at = -1;
+    for (const call of expect.calls ?? []) {
+      const later = calls.slice(at + 1);
+      const index = later.findIndex((each) => found(call, [each]));
+      at = index === -1 ? calls.length : at + 1 + index;
+    }
+    add("callsInOrder", at < calls.length);
+  }
   if (expect.distinctCalls !== undefined) {
     const expected = expect.distinctCalls.map(({ tool, args }) => ({ tool, input: args ?? {} }));
     add(
@@ -3435,7 +3495,7 @@ const RETRY = Schedule.min([Schedule.exponential("2 seconds"), Schedule.spaced("
 const postModel = Effect.fn("evaluateMcpToolUse.postModel")(function* (
   apiKey: string,
   body: unknown,
-  proxy?: Config["proxy"],
+  proxy?: ModelEndpoint,
   responses = false,
 ) {
   const client = (yield* HttpClient.HttpClient).pipe(
@@ -3471,7 +3531,7 @@ const postModel = Effect.fn("evaluateMcpToolUse.postModel")(function* (
   }
   return yield* response.text;
 });
-const callModel = (apiKey: string, body: unknown, proxy?: Config["proxy"]) =>
+const callModel = (apiKey: string, body: unknown, proxy?: ModelEndpoint) =>
   postModel(apiKey, body, proxy).pipe(
     Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ApiResponse))),
   );
@@ -3540,7 +3600,11 @@ const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
     modelCalls++;
     const response = input
       ? yield* callCodex(config, codexRequest(base, input))
-      : yield* callModel(config.apiKey, requestBody(sample, config.effort, messages));
+      : yield* callModel(
+          config.apiKey,
+          requestBody(sample, config.effort, messages),
+          config.claudeProxy,
+        );
     addUsage(usage, response.usage);
     if ("raw" in response) {
       input?.push(...response.raw);
@@ -3776,6 +3840,52 @@ export const summarize = (
   ].join("\n");
 };
 
+/** Largest planned samples without an explicit --max-samples. */
+export const DEFAULT_MAX_SAMPLES = 30;
+/** Worst case without --samples: a case whose 2 samples disagree gets a 3rd. */
+export const plannedSamples = (caseCount: number, samples: number | undefined) =>
+  caseCount * (samples ?? 3);
+/** Refusal message when a run plans more samples than the cap, else undefined. */
+export const sampleCapMessage = (planned: number, maxSamples: number | undefined) => {
+  const max = maxSamples ?? DEFAULT_MAX_SAMPLES;
+  return planned > max
+    ? `Planned ${planned} samples exceeds the cap of ${max}. Pass --max-samples <n> to raise it for an approved run.`
+    : undefined;
+};
+
+/** `postModel` appends `/messages`, so the base ends in `/v1`. */
+const anthropicEndpoint = (base: string) => {
+  const trimmed = base.trim().replace(/\/+$/, "");
+  return trimmed.endsWith("/v1") ? trimmed : `${trimmed}/v1`;
+};
+class OpenBaoReadError extends Schema.TaggedError<OpenBaoReadError>()("OpenBaoReadError", {
+  message: Schema.String,
+}) {}
+const isOpenBaoReadError = Schema.is(OpenBaoReadError);
+/** Rocky has `bao-agent`. The other machines have `bao`, which reads Rocky over SSH. */
+const readOpenBaoField = (secretPath: string, field: string) =>
+  Effect.try({
+    try: () => {
+      const attempts: ReadonlyArray<readonly [string, ReadonlyArray<string>]> = [
+        ["bao-agent", ["kv", "get", `-field=${field}`, secretPath]],
+        ["bao", ["get", secretPath, field]],
+      ];
+      for (const [command, args] of attempts) {
+        try {
+          return NodeChildProcess.execFileSync(command, args, { encoding: "utf8" }).trim();
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+          throw new OpenBaoReadError({
+            message: `OpenBao read of ${secretPath} ${field} failed via ${command}.`,
+          });
+        }
+      }
+      throw new OpenBaoReadError({ message: "Neither bao-agent nor bao is installed." });
+    },
+    catch: (error) =>
+      isOpenBaoReadError(error) ? error : new OpenBaoReadError({ message: String(error) }),
+  });
+
 const PositiveInt = Schema.FiniteFromString.check(Schema.isInt(), Schema.isGreaterThan(0));
 const PositiveIntOrZero = Schema.FiniteFromString.check(
   Schema.isInt(),
@@ -3791,6 +3901,7 @@ const Flags = Schema.Struct({
   samples: Schema.optional(PositiveInt),
   concurrency: PositiveInt,
   "max-steps": Schema.optional(PositiveInt),
+  "max-samples": Schema.optional(PositiveInt),
   effort: Schema.optional(Schema.Literals(EFFORTS)),
   "shell-model": Schema.Literals([
     ...(Object.keys(PRICES) as Array<PricedModel>),
@@ -3803,6 +3914,7 @@ const Flags = Schema.Struct({
   "stop-on-regression": Schema.Boolean,
   "regression-budget": Schema.optional(PositiveIntOrZero),
   context: Schema.Boolean,
+  "anthropic-base-url": Schema.optional(Schema.String),
 });
 const decodeFlags = Schema.decodeUnknownEffect(Flags);
 const decodeCapture = Schema.decodeUnknownEffect(Schema.fromJsonString(Capture));
@@ -3835,6 +3947,8 @@ const main = Effect.gen(function* () {
       concurrency: { ...string, default: "8" },
       // Unset: 6 for Claude, 10 for Codex, whose code-mode cells take more steps.
       "max-steps": string,
+      // Unset: 30.
+      "max-samples": string,
       effort: string,
       "shell-model": { ...string, default: "claude-haiku-5-5" },
       // T3's text must work for every user, so the captured CLAUDE.md is dropped by default.
@@ -3848,6 +3962,8 @@ const main = Effect.gen(function* () {
       "regression-budget": string,
       // Prints the size of T3's text and tool schemas, then exits. Needs no template or key.
       context: { type: "boolean", default: false },
+      // Opt-in. ANTHROPIC_BASE_URL stays ignored so a shell setting cannot redirect a paid run.
+      "anthropic-base-url": string,
     },
   });
   const flags = yield* decodeFlags({ template: "", ...values });
@@ -3903,6 +4019,14 @@ const main = Effect.gen(function* () {
   const armCases = selectedCases.filter(({ id }) => !unreplayable.includes(id));
   if (armCases.length === 0)
     return yield* Effect.die(new Error("No selected case can run with --arm raw."));
+  // Dry runs make no model calls, so the cap does not apply.
+  if (!flags["dry-run"]) {
+    const overCap = sampleCapMessage(
+      plannedSamples(armCases.length, flags.samples),
+      flags["max-samples"],
+    );
+    if (overCap !== undefined) return yield* Effect.die(new Error(overCap));
+  }
   const selected = yield* Effect.forEach(armCases, (testCase) =>
     Effect.gen(function* () {
       const question = testCase.setup.remoteQuestion;
@@ -4053,17 +4177,48 @@ const main = Effect.gen(function* () {
     }
     return;
   }
+  const proxyBase = yield* Config.String("MCP_EVAL_CLAUDE_PROXY_URL").pipe(
+    Config.withDefault(""),
+    Effect.map((value) => value.trim()),
+  );
+  const requestedBase = flags["anthropic-base-url"] ?? (!codex ? proxyBase : undefined);
+  if (!codex && !requestedBase?.trim())
+    return yield* Effect.die(
+      new Error("Set MCP_EVAL_CLAUDE_PROXY_URL or pass --anthropic-base-url for Claude evals."),
+    );
+  if (requestedBase !== undefined && codex) {
+    return yield* Effect.die(
+      new Error("--anthropic-base-url applies to Claude models. Codex already uses its own proxy."),
+    );
+  }
+  const claudeProxy =
+    requestedBase === undefined
+      ? undefined
+      : { url: anthropicEndpoint(requestedBase), headers: {} };
   // oxlint-disable-next-line t3code/prefer-redacted-config -- the runner strips this key from its own output through privateValues
-  const apiKey = yield* Config.String("ANTHROPIC_API_KEY").pipe(Config.withDefault(""));
+  let apiKey = yield* Config.String("ANTHROPIC_API_KEY").pipe(Config.withDefault(""));
+  if (
+    claudeProxy !== undefined &&
+    proxyBase !== "" &&
+    claudeProxy.url === anthropicEndpoint(proxyBase)
+  ) {
+    apiKey = yield* readOpenBaoField("shared/cliproxyapi", "api_key");
+    if (apiKey === "") {
+      return yield* Effect.die(
+        new Error("Claude proxy evals need shared/cliproxyapi api_key in OpenBao."),
+      );
+    }
+  }
   const out = flags.out;
   if ((!apiKey && !codex) || out === undefined) {
     const message =
-      "Set ANTHROPIC_API_KEY and pass --out <directory>. ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL are never used; set T3CODE_EVAL_ANTHROPIC_URL to use another endpoint.";
+      "Set ANTHROPIC_API_KEY and pass --out <directory>. ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL are ignored. Claude evals use MCP_EVAL_CLAUDE_PROXY_URL. --anthropic-base-url overrides that.";
     return yield* Effect.die(new Error(message));
   }
   const config: Config = {
     apiKey,
     model: flags.model,
+    ...(claudeProxy ? { claudeProxy } : {}),
     ...(codex || !isPricedModel(flags["shell-model"]) ? { proxy: proxyConfig() } : {}),
     effort,
     maxSteps: flags["max-steps"] ?? (codex ? 10 : 6),
@@ -4103,7 +4258,11 @@ const main = Effect.gen(function* () {
       shellModel: config.shellModel,
     };
     const usage = { usage: emptyUsage(), shellUsage: emptyUsage() };
-    const privateValues = [config.apiKey, ...Object.values(config.proxy?.headers ?? {})]
+    const privateValues = [
+      config.apiKey,
+      ...Object.values(config.proxy?.headers ?? {}),
+      ...Object.values(config.claudeProxy?.headers ?? {}),
+    ]
       .flatMap((value) => [value, value.replace(/^Bearer /i, "")])
       .filter(Boolean);
     return runSample(testCase, config, baseFor(testCase), usage).pipe(
@@ -4179,7 +4338,8 @@ const main = Effect.gen(function* () {
     { concurrency: flags.concurrency, discard: true },
   ).pipe(Effect.ignore);
   const samples = flags.samples === undefined ? "2-3 (adaptive)" : flags.samples;
-  const header = `Commit \`${commit}\`, ${flags.model} at ${effort} effort, user instructions ${flags["user-instructions"]}, arm ${flags.arm}, ${samples} samples per case, template \`${path.basename(templatePath)}\``;
+  const via = config.claudeProxy ? ` via ${config.claudeProxy.url}` : "";
+  const header = `Commit \`${commit}\`, ${flags.model} at ${effort} effort${via}, user instructions ${flags["user-instructions"]}, arm ${flags.arm}, ${samples} samples per case, template \`${path.basename(templatePath)}\``;
   const finished = new Set(rows.map((row) => row.id)).size;
   const stopped =
     regressions.length === 0

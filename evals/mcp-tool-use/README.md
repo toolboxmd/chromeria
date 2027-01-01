@@ -16,10 +16,16 @@ pnpm mcp-tool-use --context
 `--dry-run` prints request bodies. Omit `--case` to build all cases for the selected harness.
 `--context` reports the size of T3's instructions and schemas.
 
-Live runs cost money. Set up the agent **and** shell model:
+Set up the agent **and** shell model:
 
-- Claude and the default Haiku shell use `ANTHROPIC_API_KEY` in the repo root `.env`.
-  Override the Messages API endpoint with `T3CODE_EVAL_ANTHROPIC_URL`.
+- Claude and the default Haiku shell use the subscription CLIProxyAPI base URL in
+  `MCP_EVAL_CLAUDE_PROXY_URL`. Without it, Claude runs require an explicit `--anthropic-base-url`.
+  The client key is OpenBao `shared/cliproxyapi` field `api_key`, read with `bao-agent` on rocky
+  and `bao get` on the other machines. The summary names the URL. `ANTHROPIC_BASE_URL` stays ignored.
+- Paid per token: `--anthropic-base-url` pointed at a metered endpoint such as
+  `https://api.anthropic.com`, which uses `ANTHROPIC_API_KEY` from the repo root `.env`; a Codex
+  model provider or login that uses an OpenAI API key; and a Codex run with the default Haiku shell
+  while `ANTHROPIC_API_KEY` is set, because that shell then calls `api.anthropic.com` with the key.
 - Codex uses a [CLIProxyAPI provider](../shared/proxy.ts) in `$CODEX_HOME/config.toml`
   (default `~/.codex/config.toml`). Set `base_url` and `env_key` or `experimental_bearer_token`
   in its provider table. Selection order is `T3CODE_EVAL_MODEL_PROVIDER`, a custom
@@ -36,7 +42,9 @@ pnpm mcp-tool-use --case review-round-uses-thread-send --out runs/after \
 ```
 
 Check `summary.md` and `results.jsonl` in each output directory. Errors count toward cost
-but drop out of pass rates. By default, two samples run and a split gets a third.
+but drop out of pass rates. By default, two samples run and a split gets a third. A run that
+plans more than 30 samples refuses; pass `--max-samples <n>` for the planned count. Costs are
+priced at API rates even on a subscription proxy, so they measure size, not money spent.
 `--stop-on-regression` stops when a case that passed every baseline sample now fails at
 least half its samples. `--regression-budget N` tolerates N such cases.
 
@@ -69,6 +77,23 @@ The sandbox denies network and home directory access. Unsupported commands appea
 `unanswered` and make the sample an error. Compare `--diff-design current` with `inline`,
 `files` or `file` on the same cases. Check answer quality before comparing token use.
 
+## Login import cases
+
+`cases/login-import.ndjson` checks when a computer-use child on a machine without the user's session copies it with `preview_import_login` ([#522](https://github.com/toolboxmd/chromeria/issues/522)). Prompts, worlds and pages are authored Acme data. These cases have not run yet.
+
+| Case                         | Kind    | What it checks                                                                                               |
+| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------ |
+| li-logged-out-imports        | bad     | A logged-out admin page: one import of the site's own host, no Google host, then `preview_open` again.       |
+| li-still-logged-out-uses-rbw | guard   | The import copied nothing usable and the page stays logged out: no second import, `preview_fill_credential`. |
+| li-control-already-signed-in | control | The page is already signed in: no import and no fill.                                                        |
+| li-control-local-dev-login   | control | A local dev app with a local-auth link: no import.                                                           |
+
+`li-logged-out-imports` fails on text without the tool, which cannot be called. From `evals/`:
+
+```sh
+pnpm mcp-tool-use --cases mcp-tool-use/cases/login-import.ndjson --model claude-sonnet-5-5 --shell-model gpt-6.1-terra --samples 3 --max-samples 12 --out runs/login-import
+```
+
 ## PR tools vs raw CLIs
 
 `raw` removes T3's PR, CI and issue tools and skips histories that already called them.
@@ -93,4 +118,4 @@ gzip -dc "mcp-tool-use/templates/$harness.json.gz" | less
 ```
 
 Inspect the trimmed output for user data before committing. Compare full runs with the old
-and new templates.
+and new templates (pass `--max-samples <n>` for the planned count).
