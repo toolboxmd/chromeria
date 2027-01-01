@@ -18,28 +18,6 @@ import * as OpenCode2TextGeneration from "@t3tools/provider-opencode/server/v2/t
 import { OPENCODE2_TITLE_GENERATION } from "./OpenCode2TextGeneration.fixture.ts";
 
 const layer = TestProviderHost.layer().pipe(Layer.provideMerge(NodeServices.layer));
-const modelCatalog = {
-  location: { directory: "/work" },
-  data: [
-    {
-      id: "big-pickle",
-      modelID: "big-pickle",
-      providerID: "opencode",
-      family: "big-pickle",
-      name: "Big Pickle",
-      package: "@opencode/ai/providers/openai-compatible",
-      settings: {},
-      capabilities: { tools: true, input: ["text"], output: ["text"] },
-      variants: [],
-      time: { released: 1760659200000 },
-      cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
-      status: "active",
-      enabled: true,
-      limit: { context: 200000, output: 32000 },
-    },
-  ],
-};
-
 it.layer(layer)("OpenCode2TextGeneration", (it) => {
   it.effect("generates a title in a temporary session on the free tier and removes it", () =>
     Effect.gen(function* () {
@@ -79,7 +57,8 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
         attachments: [screenshot, missing, unsupported],
         modelSelection: {
           instanceId: ProviderInstanceId.make("opencode"),
-          model: "opencode/big-pickle",
+          model: "opencode/space-bunny-free",
+          options: [{ id: "variant", value: "t3:default" }],
         },
       });
       assert.equal(title.title, "Fix OAuth Login Redirect Loop");
@@ -91,7 +70,7 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
 
   it.effect("times out when the prompt request and its interrupt never answer", () =>
     Effect.gen(function* () {
-      const [subscribe, connected, create, created] = OPENCODE2_TITLE_GENERATION;
+      const opening = OPENCODE2_TITLE_GENERATION.slice(0, 6);
       const sessionId = "ses_f0ec85cf6ffebfalpvV2E9nocu";
       const prompted = yield* Deferred.make<void>();
       const server = yield* OpenCode2AdapterTestkit.replayServer(
@@ -101,10 +80,7 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
           version: "2.0.18",
           scenario: "opencode2_title_generation_stalled",
           entries: [
-            subscribe!,
-            connected!,
-            create!,
-            created!,
+            ...opening,
             {
               type: "expect_outbound",
               frame: { type: "session.prompt", input: { sessionID: sessionId, text: "<any>" } },
@@ -143,7 +119,7 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
           message: "fix the login redirect loop after oauth",
           modelSelection: {
             instanceId: ProviderInstanceId.make("opencode"),
-            model: "opencode/big-pickle",
+            model: "opencode/space-bunny-free",
           },
         })
         .pipe(Effect.flip, Effect.forkScoped);
@@ -209,7 +185,7 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
           message: "fix the login redirect loop after oauth",
           modelSelection: {
             instanceId: ProviderInstanceId.make("opencode"),
-            model: "opencode/big-pickle",
+            model: "opencode/space-bunny-free",
           },
         })
         .pipe(Effect.flip);
@@ -252,11 +228,7 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
             },
           },
           ...OPENCODE2_TITLE_GENERATION.slice(-2),
-          { type: "expect_outbound", frame: { type: "model.list", input: "<any>" } },
-          {
-            type: "emit_inbound",
-            frame: { type: "sdk.response", operation: "model.list", data: modelCatalog },
-          },
+          ...OPENCODE2_TITLE_GENERATION.slice(2, 4),
           ...OPENCODE2_TITLE_GENERATION,
           { type: "runtime_exit", status: "success" },
         ],
@@ -269,7 +241,7 @@ it.layer(layer)("OpenCode2TextGeneration", (it) => {
         message: "fix the login redirect loop after oauth",
         modelSelection: {
           instanceId: ProviderInstanceId.make("opencode"),
-          model: "opencode/big-pickle",
+          model: "opencode/space-bunny-free",
         },
       });
       assert.equal(title.title, "Fix OAuth Login Redirect Loop");
