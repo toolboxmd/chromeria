@@ -2,8 +2,12 @@ import { describe, expect, it } from "vite-plus/test";
 import { ProjectId, ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import {
+  scheduledTaskDefaultModel,
   changeDraftProject,
+  createDraft,
   editDraft,
   DEFAULT_SCHEDULE,
   scheduleDraftForTask,
@@ -103,6 +107,78 @@ describe("scheduleFromDraft", () => {
   });
 });
 
+it("replaces a checkout from the old project with a new worktree in the destination", () => {
+  const draft = {
+    ...createDraft(ProjectId.make("old"), null),
+    workspace: "existing_worktree" as const,
+    checkoutPath: "/repos/old-checkout",
+  };
+  const destination = ProjectId.make("new");
+  expect(changeDraftProject(draft, destination)).toMatchObject({
+    projectId: destination,
+    workspace: "worktree",
+    baseRef: "",
+    checkoutPath: "",
+  });
+});
+
+describe("scheduled task model defaults", () => {
+  const instanceId = ProviderInstanceId.make("codex");
+  const projectId = ProjectId.make("project");
+  const environmentSelection = {
+    instanceId,
+    model: "environment-model",
+    options: [{ id: "reasoning", value: "high" }],
+  };
+  const projectSelection = { instanceId, model: "project-model" };
+  const config = {
+    settings: { ...DEFAULT_SERVER_SETTINGS, defaultModelSelection: environmentSelection },
+    providers: [
+      {
+        instanceId,
+        driver: "codex",
+        displayName: "Codex",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
+        models: [
+          { slug: "first-model", name: "First", isCustom: false, capabilities: null },
+          {
+            slug: "catalog-default",
+            name: "Default",
+            isDefault: true,
+            isCustom: false,
+            capabilities: null,
+          },
+          { slug: "environment-model", name: "Environment", isCustom: false, capabilities: null },
+          { slug: "project-model", name: "Project", isCustom: false, capabilities: null },
+        ],
+      },
+    ],
+  } as unknown as ServerConfig;
+  const resolve = scheduledTaskDefaultModel;
+  it("prefers the project's configured model", () => {
+    expect(resolve(config, { id: projectId, defaultModelSelection: projectSelection })).toEqual(
+      projectSelection,
+    );
+    expect(
+      resolve(
+        {
+          ...config,
+          settings: {
+            ...config.settings,
+            projectSettingsOverrides: {
+              [projectId]: { defaultModelSelection: projectSelection },
+            },
+          },
+        },
+        { id: projectId },
+      ),
+    ).toEqual(projectSelection);
+  });
+});
+
 describe("scheduled task worktree base", () => {
   const rootTask = {
     id: ScheduledTaskId.make("task"),
@@ -145,8 +221,9 @@ describe("scheduled task worktree base", () => {
       ...rootTask,
       workspaceStrategy: { type: "existing_worktree", worktreePath: "/work/project-a" },
     });
+    // Fork: another project's checkout cannot be reused, so the task starts a new worktree.
     const movedCheckout = changeDraftProject(checkout, other);
-    expect(movedCheckout).toMatchObject({ workspace: "existing_worktree", checkoutPath: "" });
+    expect(movedCheckout).toMatchObject({ workspace: "worktree", checkoutPath: "" });
     expect(changeDraftProject(movedCheckout, rootTask.projectId).checkoutPath).toBe(
       "/work/project-a",
     );
