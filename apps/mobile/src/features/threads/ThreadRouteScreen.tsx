@@ -3,6 +3,10 @@ import { projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
 import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useRememberThreadProject } from "./useRememberThreadProject";
+import {
+  executionPurposeOf,
+  savedPurposeIntentForScope,
+} from "@t3tools/contracts/executionPurpose";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import { buildProjectThreadStartTurnInput } from "../../lib/projectThreadStartTurn";
@@ -131,8 +135,10 @@ import { scratchProjectDefaultLabel } from "@t3tools/client-runtime/state/scratc
 import {
   type EnvironmentProject,
   SYNCING_SHOW_DELAY_MS,
+  type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-workflows";
+import { threadStopInput } from "@t3tools/client-runtime/spectrum-stop";
 import { threadEnvironment, unconfirmedEnvironmentAtom } from "../../state/threads";
 import { threadErrorText, type ThreadSyncError } from "@t3tools/client-runtime/state/threads";
 import { workspacePreparationRetryRunIds } from "@t3tools/client-runtime/state/turn-item-presentation";
@@ -483,6 +489,22 @@ function ReopenedThreadClose(props: {
   return <OpeningThreadLoadingScreen />;
 }
 
+/**
+ * Stop asks once per run. A Spectrum stop carries no run id, so it keys on the
+ * thread's latest run; a transport-recovery stop keys on the run it recovers.
+ */
+function stopConfirmationKey(
+  thread: Pick<EnvironmentThreadShell, "environmentId" | "id" | "latestRun">,
+  input: ReturnType<typeof threadStopInput>,
+  setupStartedAt?: string,
+) {
+  const runId =
+    input?.runId ??
+    (input?.forkSpectrumRunning ? thread.latestRun?.runId : undefined) ??
+    setupStartedAt;
+  return JSON.stringify([thread.environmentId, thread.id, runId ?? null]);
+}
+
 export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
   return (
     <ThreadScreenHost>
@@ -714,19 +736,28 @@ function ThreadRouteHeader(
     readonly statusAccent: boolean;
     readonly environmentLabel: string | null;
     readonly originLabel: string | null;
+    readonly bareLabel: string | null;
   },
 ) {
   const m = useMessages();
   const projects = useProjects();
   const projectGroupingSettings = useMobileProjectGroupingSettings();
-  const { project, statusLabel, statusAccent, environmentLabel, originLabel, ...headerProps } =
-    props;
+  const {
+    project,
+    statusLabel,
+    statusAccent,
+    environmentLabel,
+    originLabel,
+    bareLabel,
+    ...headerProps
+  } = props;
   const projectTitle = project
     ? (scratchProjectDefaultLabel(project, m) ??
       resolveProjectDisplayTitle(project, projects, projectGroupingSettings))
     : null;
   const subtitle =
-    statusLabel ?? [projectTitle, environmentLabel, originLabel].filter(Boolean).join(" · ");
+    statusLabel ??
+    [bareLabel, projectTitle, environmentLabel, originLabel].filter(Boolean).join(" · ");
   return (
     <ThreadHeader
       {...headerProps}
@@ -952,6 +983,8 @@ function ThreadRouteContent(
       : scopeThreadRef(delegatedFrom.environmentId, delegatedFrom.threadId);
   // The title it had at delegation, until this client sees the parent itself.
   const delegatedFromThread = useQuietThreadShell(delegatedFromRef);
+  // Fork (toolboxmd/chromeria#319): the thread started as a bare launch.
+  const headerBareLabel = selectedThreadDetail?.thread.bare ? gt`Bare` : null;
   // A linked environment's delegated task names its parent; other linked work its origin.
   const headerOriginLabel =
     delegatedFrom !== null
@@ -1123,29 +1156,18 @@ function ThreadRouteContent(
   };
   const confirmedStopTargetsRef = useRef(new Set<string>());
   const handleStopThread = useStableCallback((threadKey: string, confirmedRunId: RunId | null) => {
+    const input = selectedThread && threadStopInput(selectedThread, composer.interruptibleRunId);
     if (
       !selectedThread ||
       scopedThreadKey(selectedThread.environmentId, selectedThread.id) !== threadKey ||
       !readEnvironmentScope(selectedThread.environmentId, AuthOrchestrationOperateScope) ||
-      composer.interruptibleRunId === null ||
+      !input ||
       (confirmedRunId !== null && confirmedRunId !== composer.interruptibleRunId)
     ) {
       return;
     }
-    confirmedStopTargetsRef.current.add(
-      JSON.stringify([
-        selectedThread.environmentId,
-        selectedThread.id,
-        composer.interruptibleRunId,
-      ]),
-    );
-    return interruptThreadTurn({
-      environmentId: selectedThread.environmentId,
-      input: {
-        threadId: selectedThread.id,
-        runId: composer.interruptibleRunId,
-      },
-    });
+    confirmedStopTargetsRef.current.add(stopConfirmationKey(selectedThread, input));
+    return interruptThreadTurn({ environmentId: selectedThread.environmentId, input });
   });
 
   const handleResumeQueue = async () => {
@@ -1323,6 +1345,7 @@ function ThreadRouteContent(
           environmentId: String(creation.environmentId),
           projectId: String(creation.creation.projectId),
           ...(selectedThreadProject ? { title: selectedThreadProject.title } : {}),
+          ...(creation.creation.promachos === true ? { promachos: "1" } : {}),
         },
       }),
     );
@@ -1378,13 +1401,12 @@ function ThreadRouteContent(
       input: { threadId: selectedThread.id },
     });
   };
+  const stopInput = selectedThread
+    ? threadStopInput(selectedThread, composer.interruptibleRunId)
+    : null;
   const stopTarget =
-    selectedThread && (awaitingBootstrapTurn || composer.interruptibleRunId !== null)
-      ? JSON.stringify([
-          selectedThread.environmentId,
-          selectedThread.id,
-          composer.interruptibleRunId ?? worktreeSetup?.startedAt,
-        ])
+    selectedThread && (awaitingBootstrapTurn || stopInput !== null)
+      ? stopConfirmationKey(selectedThread, stopInput, worktreeSetup?.startedAt)
       : null;
   const stopConfirmedRun = useStableCallback(async (target: string) => {
     if (!selectedThread || target !== stopTarget) return;
@@ -1431,25 +1453,33 @@ function ThreadRouteContent(
     const metadata = makeTurnCommandMetadata();
     const launched = await startLocalThread({
       environmentId: selectedThread.environmentId,
-      input: buildProjectThreadStartTurnInput(
-        {
-          ...metadata,
-          projectId: selectedThread.projectId,
-          projectCwd: selectedThreadProject.workspaceRoot,
-          text: setupMessage.text,
-          titleText: selectedThread.title,
-          ...(setupMessage.context ? { context: setupMessage.context } : {}),
-          uploadedAttachments: setupMessage.attachments,
-          modelSelection: selectedThread.modelSelection,
-          runtimeMode: selectedThread.runtimeMode,
-          interactionMode: selectedThread.interactionMode,
-          workspaceMode: "local",
-          branch: null,
-          worktreePath: null,
-          startFromOrigin: false,
-        },
-        m,
-      ),
+      input: {
+        ...buildProjectThreadStartTurnInput(
+          {
+            ...metadata,
+            projectId: selectedThread.projectId,
+            projectCwd: selectedThreadProject.workspaceRoot,
+            text: setupMessage.text,
+            titleText: selectedThread.title,
+            ...(setupMessage.context ? { context: setupMessage.context } : {}),
+            uploadedAttachments: setupMessage.attachments,
+            modelSelection: selectedThread.modelSelection,
+            runtimeMode: selectedThread.runtimeMode,
+            interactionMode: selectedThread.interactionMode,
+            workspaceMode: "local",
+            branch: null,
+            worktreePath: null,
+            startFromOrigin: false,
+            bare: selectedThreadDetail?.thread.bare !== undefined,
+          },
+          m,
+        ),
+        purposeIntent: savedPurposeIntentForScope(
+          executionPurposeOf(
+            selectedThreadDetail?.runs.find((run) => run.id === setupMessage.runId) ?? {},
+          ).scope,
+        ),
+      },
     });
     localResendBusy.current = false;
     if (launched._tag !== "Success") return;
@@ -1668,7 +1698,10 @@ function ThreadRouteContent(
         header={
           props.inspectorPresentation ? null : (
             <ThreadRouteHeader
+              projectId={selectedThread.projectId}
               {...(selectedThreadListed ? { thread: selectedThread } : {})}
+              idleThread={selectedThread}
+              bareLabel={headerBareLabel}
               title={selectedThread.title}
               project={selectedThreadProject}
               statusLabel={threadStatusLabel}
