@@ -1,15 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
-
-import {
-  type EnvironmentId,
-  type ThreadId,
-  RuntimeRequestId,
-} from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, type ThreadId, RuntimeRequestId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
-
 import { projectThreadAwarenessV2, subagentUserWait } from "./agentAwareness.ts";
 
 const NOW = "2026-05-22T12:00:00.000Z";
@@ -49,6 +43,22 @@ describe("projectThreadAwarenessV2", () => {
     updatedAt,
     ...overrides,
   });
+
+  it.each([
+    ["approval", "waiting_for_approval"],
+    ["user_input", "waiting_for_input"],
+  ] as const)(
+    "publishes remote %s attention on the source parent",
+    (remotePendingRequest, phase) => {
+      expect(
+        projectThreadAwarenessV2({
+          environmentId: EnvironmentId.make("source-only-A"),
+          project,
+          thread: { ...v2Thread({ status: "completed" }), remotePendingRequest },
+        }),
+      ).toMatchObject({ phase, threadId: "thread-2", deepLink: "/threads/source-only-A/thread-2" });
+    },
+  );
 
   it.each([
     ["holds a wake run", true, [{ taskId: "watch", kind: "monitor" as const }], "running"],
@@ -127,6 +137,38 @@ describe("projectThreadAwarenessV2", () => {
         },
       }),
     ).toBeNull();
+  });
+
+  it.each([
+    ["command", false],
+    ["user_input", true],
+  ] as const)("sends a consultation's %s to its parent, and never a result", (kind, input) => {
+    const lineage = {
+      rootThreadId: "parent" as ThreadId,
+      parentThreadId: "parent" as ThreadId,
+      relationshipToParent: "fork" as const,
+      sideChat: true,
+      consultation: { openerThreadId: "opener" as ThreadId },
+    };
+    const id = RuntimeRequestId.make("consultation-request");
+    expect(
+      subagentUserWait({
+        creationSource: "mcp",
+        ...v2Thread({
+          lineage,
+          activityRunStatus: "running",
+          pendingRuntimeRequest: { id, kind, createdAt: updatedAt },
+        }),
+      }),
+    ).toEqual({ id, waitsForInput: input });
+    for (const status of ["completed", "failed"] as const)
+      expect(
+        projectThreadAwarenessV2({
+          environmentId: "env-1" as EnvironmentId,
+          project,
+          thread: v2Thread({ status, lineage }),
+        }),
+      ).toBeNull();
   });
 
   it("keeps what outlives a subagent's run waiting on the user after that run ends", () => {

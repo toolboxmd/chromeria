@@ -1,11 +1,5 @@
-export const REMOTE_QUESTION_MESSAGE_PREFIX = "message:remote-question:";
-
-export function remoteQuestionPrefix(taskId: string) {
-  return `remote-question:${encodeURIComponent(taskId)}:`;
-}
-
 export function remoteQuestionMessagePrefix(taskId: string) {
-  return `message:${remoteQuestionPrefix(taskId)}`;
+  return `message:remote-question:${encodeURIComponent(taskId)}:`;
 }
 
 const answerIt = (environmentId: string, threadId: string, requestId: string) =>
@@ -26,21 +20,22 @@ export function openQuestionsText(
     readonly id: string;
     readonly status: string;
     readonly remoteChild?:
-      | { readonly environmentId: string; readonly threadId: string }
+      | { readonly environmentId: string; readonly threadId?: string | undefined }
       | undefined;
     readonly openQuestionRequestIds?: ReadonlyArray<string> | undefined;
   }>,
 ) {
   return tasks
-    .flatMap(({ id, status, remoteChild, openQuestionRequestIds = [] }) =>
+    .flatMap(({ id, status, remoteChild, openQuestionRequestIds = [] }) => {
+      const threadId = remoteChild?.threadId;
       // Someone stopped an interrupted task on purpose, and an answer would start it again.
-      remoteChild === undefined || (status !== "completed" && status !== "failed")
+      return threadId === undefined || (status !== "completed" && status !== "failed")
         ? []
         : openQuestionRequestIds.map(
             (requestId) =>
-              `Delegated task (…${id.slice(-4)}) left a question open. ${answerIt(remoteChild.environmentId, remoteChild.threadId, requestId)}\n\n`,
-          ),
-    )
+              `Delegated task (…${id.slice(-4)}) left a question open. ${answerIt(remoteChild!.environmentId, threadId, requestId)}\n\n`,
+          );
+    })
     .join("");
 }
 
