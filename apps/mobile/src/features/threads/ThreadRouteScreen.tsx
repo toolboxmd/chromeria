@@ -231,6 +231,7 @@ function ThreadRouteFallbackLayout(props: {
         inspectorHeaderShown ? undefined : (
           <AppBar
             title={gt`Thread`}
+            centerTitleContent={false}
             {...(props.subtitle === undefined ? {} : { subtitle: props.subtitle })}
             onBackToList={goBack}
             hideBottomBorder

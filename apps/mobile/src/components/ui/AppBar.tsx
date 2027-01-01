@@ -211,8 +211,11 @@ export function AppBar(props: AppBarProps) {
           headerSubtitleStyle: props.subtitleAccent
             ? { color: colors["--color-primary-text"], fontSize: 13 }
             : undefined,
-          ...(props.centerTitleContent && props.titleContent
-            ? { headerTitle: () => props.titleContent, headerTitleAlign: "center" as const }
+          // Header options merge, so a screen that stops centering must clear the old content.
+          ...(props.centerTitleContent !== undefined
+            ? props.centerTitleContent && props.titleContent
+              ? { headerTitle: () => props.titleContent, headerTitleAlign: "center" as const }
+              : { headerTitle: undefined, headerTitleAlign: undefined }
             : undefined),
           ...(props.matchSearchSurface
             ? { contentStyle: { backgroundColor: themeVariables["--color-sheet-solid"] } }
