@@ -13,11 +13,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-
 import type { ShellEnvironmentPatch } from "@t3tools/contracts/resourceTelemetry";
 import * as HostProcess from "./HostProcess.ts";
 import * as Context from "effect/Context";
 import { routineSpan } from "./observability.ts";
+
 const SHELL_ENV_NAME_PATTERN = /^[A-Z0-9_]+$/;
 const WINDOWS_PATH_DELIMITER = ";";
 const POSIX_PATH_DELIMITER = ":";
@@ -26,7 +26,6 @@ const WINDOWS_SHELL_PROBE_TIMEOUT_MS = 5000;
 // A shell stuck in the kernel survives the kill and holds stdout, so execFile's callback never fires.
 const WINDOWS_SHELL_PROBE_DEADLINE = Duration.millis(WINDOWS_SHELL_PROBE_TIMEOUT_MS + 1000);
 
-const LOGIN_SHELL_PROBE_TIMEOUT = Duration.seconds(5);
 // execFileSync's default maxBuffer.
 const POSIX_PROBE_MAX_OUTPUT_BYTES = 1024 * 1024;
 
@@ -272,6 +271,11 @@ export const SpawnExecutableResolution = Context.Reference<SpawnExecutableResolv
 export interface WindowsEnvironmentProbeOptions {
   readonly loadProfile?: boolean;
 }
+
+// A warm interactive zsh already takes about 3.5s, and the old 5s cap killed
+// probes that had not finished. 12s covers that startup with headroom and
+// still stops a hang.
+export const LOGIN_SHELL_CAPTURE_TIMEOUT_MS = 12_000;
 
 function trimNonEmpty(value: string | null | undefined): string | undefined {
   const trimmed = value?.trim();
@@ -534,7 +538,7 @@ export const readEnvironmentFromLoginShell = Effect.fn("shell.readEnvironmentFro
     shell: string,
     names: ReadonlyArray<string>,
     probe: PosixProbe,
-    timeout = LOGIN_SHELL_PROBE_TIMEOUT,
+    timeout = Duration.millis(LOGIN_SHELL_CAPTURE_TIMEOUT_MS),
   ) {
     const output = yield* probe(
       shell,
