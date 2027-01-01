@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CheckpointId,
+  CommandId,
   EnvironmentId,
   MessageId,
   ProjectId,
@@ -58,6 +59,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -69,9 +71,13 @@ import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTur
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
+import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
+import * as EffectWorker from "../EffectWorker.ts";
 import * as EventSink from "../EventSink.ts";
 import * as EventStore from "../EventStore.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
+import * as Orchestrator from "../Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import {
@@ -1848,6 +1854,11 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       const agy = yield* openRunningCommand({ IsDaemon: true, WaitMsBeforeAsync: 500 });
       assert.equal((yield* agy.thread.turn("chart")).terminal.status, "completed");
 
+      const daemon = agy.harness
+        .turnItems()
+        .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId);
+      assert.equal(daemon?.type, "command_execution");
+      assert.notProperty(daemon!, "completionWake");
       yield* agy.send(u.cmdDone(agy.command));
       assert.lengthOf(agy.offers, 1);
       const followUp = {
@@ -1887,6 +1898,258 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       );
       assert.lengthOf(agy.offers, 1);
     }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("names a continuation's turn by the last step of a reply buffered before it", () =>
+    Effect.gen(function* () {
+      const agy = yield* openRunningCommand({ IsDaemon: true, WaitMsBeforeAsync: 500 });
+      assert.equal((yield* agy.thread.turn("chart")).terminal.status, "completed");
+
+      yield* agy.send(u.cmdDone(agy.command));
+      for (const messageId of ["step-6", "step-8"]) {
+        yield* agy.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: messageId },
+          messageId,
+        });
+      }
+      yield* agy.send(AGY_USAGE);
+      yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+      const cont = yield* agy.thread.startTurn("chart", agy.continuation);
+      yield* TestClock.adjust("3 seconds");
+      const { providerTurnId } = yield* cont.awaitTerminal();
+      assert.deepInclude(
+        agy.harness.providerTurns().find((turn) => turn.id === providerTurnId)?.nativeTurnRef,
+        { nativeId: "step-8", strength: "strong" },
+      );
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect.each([
+    { version: "1.5.27", fromTurn: false, busy: false },
+    { version: "1.5.28", fromTurn: true, busy: false },
+    { version: "1.6.6", fromTurn: true, busy: false },
+    { version: "1.6.7", fromTurn: true, busy: true },
+  ])(
+    "agy $version forks from a turn: $fromTurn, and while the source runs: $busy",
+    ({ version, fromTurn, busy }) =>
+      Effect.gen(function* () {
+        const forks: Array<unknown> = [];
+        let step = 1;
+        const agy = yield* openAgyHarness({
+          runtime: {
+            initializeResult: agyInit(version, {
+              agentCapabilities: {
+                loadSession: true,
+                sessionCapabilities: { resume: {}, fork: {} },
+              },
+            }),
+            onPrompt: Effect.fn("forkable.onPrompt")(function* (_payload, _options, ctrl) {
+              step += 2;
+              yield* ctrl.emitSessionUpdate({
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "done" },
+                messageId: `step-${step}`,
+              });
+              return END_TURN;
+            }),
+            onForkSession: (id, _activation, meta) => {
+              forks.push(meta);
+              return Effect.succeed(agyStartResult(`${id}-fork-${forks.length}`, { version }));
+            },
+          },
+        });
+        const { threads, turns } = agy.harness.session.providerSession.capabilities;
+        assert.isTrue(threads.canForkThread);
+        assert.equal(threads.canForkFromTurn, fromTurn);
+        assert.equal(threads.canForkWhileSourceRunning ?? false, busy);
+        assert.equal(turns.exposesNativeTurnId, busy);
+
+        yield* agy.thread.turn("one");
+        yield* agy.thread.turn("two");
+        const source = agy.thread.currentProviderThread();
+        const [first, second] = ["step-3", "step-5"].map((nativeId) =>
+          agy.harness
+            .providerTurns()
+            .findLast((turn) => turn.nativeTurnRef?.nativeId === nativeId)!,
+        );
+        const fork = (
+          turn: typeof first,
+          sourceProviderTurns: ReadonlyArray<NonNullable<typeof first>>,
+        ) =>
+          agy.harness.session
+            .forkThread({
+              sourceProviderThread: source,
+              targetThreadId: ThreadId.make("thread-antigravity-fork"),
+              providerTurnId: turn!.id,
+              sourceProviderTurns,
+            })
+            .pipe(Effect.exit);
+        const at = (messageId: string) => ({ jetbrains: { air: { fork: { messageId } } } });
+
+        const earlier = yield* fork(first, [first!, second!]);
+        assert.equal(Exit.isSuccess(earlier), fromTurn);
+        assert.deepEqual(forks.splice(0), fromTurn ? [at("step-3")] : []);
+
+        // The session head may be a turn that started after this list was read.
+        assert.isTrue(Exit.isSuccess(yield* fork(second, [first!, second!])));
+        assert.deepEqual(forks.splice(0), [busy ? at("step-5") : undefined]);
+
+        const unnamed = (turn: typeof first) => ({
+          ...turn!,
+          nativeTurnRef: { ...turn!.nativeTurnRef!, strength: "weak" as const },
+        });
+        assert.isTrue(Exit.isSuccess(yield* fork(unnamed(second), [first!, unnamed(second)])));
+        assert.deepEqual(forks.splice(0), [undefined]);
+        assert.isTrue(Exit.isFailure(yield* fork(unnamed(first), [unnamed(first), second!])));
+        assert.lengthOf(forks, 0);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.live.each([
+    { source: "is idle", busy: undefined, native: true },
+    { source: "starts a turn after the fork is planned", busy: "after", native: false },
+    { source: "is already running a turn", busy: "before", native: false },
+  ] as const)(
+    "a fork at a finished turn agy never named, whose source $source: native $native, no notice",
+    ({ busy, native }) =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("antigravity");
+        const modelSelection = { instanceId, model: "gemini-test-low" };
+        const forks: Array<unknown> = [];
+        const running = yield* Deferred.make<void>();
+        const adapter = yield* makeAntigravityAdapter({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+          models: Effect.succeed([]),
+          makeRuntime: (runtimeInput) =>
+            Effect.gen(function* () {
+              const fake = yield* makeFakeAcpRuntime({
+                sessionId: SESSION_ID,
+                initializeResult: agyInit("1.6.7", {
+                  agentCapabilities: {
+                    loadSession: true,
+                    sessionCapabilities: { resume: {}, fork: {} },
+                  },
+                }),
+                configOptions: agyConfigOptions(),
+                modes: agyModes(),
+                models: agyModels(),
+                // Only the source's second turn stays open. No reply carries a `step-<n>` id.
+                onPrompt: Effect.fn("unnamed.onPrompt")(function* (payload, _options, ctrl) {
+                  if (encodeJson(payload.prompt).includes("KEEP_RUNNING")) {
+                    yield* Deferred.succeed(running, undefined);
+                    return yield* Effect.never;
+                  }
+                  yield* ctrl.emitSessionUpdate(u.msg("done"));
+                  return END_TURN;
+                }),
+                onForkSession: (id, _activation, meta) => {
+                  forks.push(meta);
+                  return Effect.succeed(agyStartResult(`${id}-fork`, { version: "1.6.7" }));
+                },
+              });
+              yield* Effect.addFinalizer(() => fake.controller.close());
+              return fake.attach(runtimeInput);
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const sourceId = ThreadId.make("unnamed-source");
+          const targetId = ThreadId.make("unnamed-target");
+          const send = (threadId: ThreadId, text: string) =>
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`${threadId}:${text}`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:${text}`),
+              text,
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+          const firstRunCompleted = Effect.fnUntraced(function* (threadId: ThreadId) {
+            yield* worker.drain();
+            yield* orchestrator.streamDomainEventsFrom(0).pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "run.updated" &&
+                  event.threadId === threadId &&
+                  event.payload.status === "completed",
+              ),
+              Stream.runHead,
+            );
+            // The settled run queued its checkpoint, which the thread's next start waits for.
+            yield* worker.drain();
+            return yield* orchestrator.getThreadProjection(threadId);
+          });
+          const keepRunning = send(sourceId, "KEEP_RUNNING").pipe(Effect.asVoid);
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("unnamed-create"),
+            threadId: sourceId,
+            projectId: ProjectId.make("unnamed-project"),
+            title: "Source",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* send(sourceId, "SOURCE_MARKER");
+          const source = yield* firstRunCompleted(sourceId);
+          // ACP leaves the thread "active"; the server stores "idle" when the run finishes.
+          assert.equal(source.providerThreads[0]?.status, "idle");
+          assert.notEqual(source.providerTurns[0]?.nativeTurnRef?.strength, "strong");
+
+          if (busy === "before") {
+            yield* keepRunning;
+            yield* worker.drain();
+            yield* Deferred.await(running);
+          }
+          yield* orchestrator.dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make("unnamed-fork"),
+            sourceThreadId: sourceId,
+            targetThreadId: targetId,
+            sourcePoint: { type: "run", runId: source.runs[0]!.id },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* send(targetId, "Continue");
+          if (busy === "after") yield* keepRunning;
+
+          const target = yield* firstRunCompleted(targetId);
+          assert.deepEqual(forks, native ? [undefined] : []);
+          assert.deepEqual(
+            target.contextHandoffs.map((handoff) => handoff.strategy),
+            native ? [] : ["full_thread_summary"],
+          );
+          assert.deepEqual(
+            target.turnItems.flatMap((item) =>
+              item.type === "system_notice" ? [item.message] : [],
+            ),
+            [],
+          );
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              { name: "antigravity-unnamed-fork" },
+              ProviderAdapterRegistry.layerFromAdapters([adapter]),
+              { runEffectWorker: false },
+            ),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerSession)),
   );
 
   const abortAfter = (reason: string) =>
@@ -2015,12 +2278,12 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       assert.equal(terminal.status, "completed");
       assert.isNull(terminal.failure);
       assert.lengthOf(agy.offers, 0);
-      const commandStatus = () =>
-        agy.harness
-          .turnItems(turn)
-          .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId)?.status;
       // The command still runs in agy; its own exit settles the row.
-      assert.equal(commandStatus(), "running");
+      const command = agy.harness
+        .turnItems(turn)
+        .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId);
+      assert.equal(command?.status, "running");
+      assert.notProperty(command!, "completionWake");
       // Its exit may never be reported, so it must not pin the session or block worktree switches.
       assert.isFalse(yield* agy.harness.session.hasPendingBackgroundWork!);
       assert.isTrue(yield* agy.harness.session.hasRunningDetachedCommand!);
@@ -2178,10 +2441,9 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       yield* TestClock.adjust("5 seconds");
       assert.equal((yield* turn.awaitTerminal()).status, "completed");
       assert.equal(agy.controller().cancels(), 0);
-      assert.equal(
-        agy.harness.turnItems(turn).find((i) => i.id === original!.id)?.status,
-        "running",
-      );
+      const released = agy.harness.turnItems(turn).find((i) => i.id === original!.id);
+      assert.equal(released?.status, "running");
+      assert.notProperty(released!, "completionWake");
 
       yield* agy.send(u.cmdDone(agy.command));
       const completed = yield* agy.harness.awaitEventOf(
@@ -3724,7 +3986,11 @@ describe("AntigravityAdapter session system prompt", () => {
         const sent = encodeJson(agy.controller().prompts()[0]?.prompt);
         assert.include(sent, "through the Antigravity harness, as gemini-test-low");
         assert.include(sent, "<pull_request_linking>");
-        assert.isUndefined(agy.controller().attachedInput().sessionMeta?.(agyInit("1.5.1")));
+        // Fork: sessionMeta may also be a fixed object (bare Grok sessions).
+        const sessionMeta = agy.controller().attachedInput().sessionMeta;
+        assert.isUndefined(
+          typeof sessionMeta === "function" ? sessionMeta(agyInit("1.5.1")) : sessionMeta,
+        );
       }).pipe(Effect.provide(layerSession)),
   );
 });
@@ -3912,6 +4178,7 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
           .turnItems(turn1)
           .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId);
         assert.isDefined(origCmd);
+        assert.propertyVal(origCmd!, "completionWake", "always");
         yield* profile.writePlannerStep(0, {
           status: 3,
           usage: { uncachedInput: 10, cachedRead: 100, output: 8, reasoning: 3 },
@@ -3938,10 +4205,9 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
         });
         assert.equal(agy.controller().cancels(), 0);
         assert.isTrue(yield* Deferred.isDone(agy.prompts[0]!.released!));
-        assert.equal(
-          agy.harness.turnItems(turn1).find((i) => i.id === origCmd!.id)?.status,
-          "running",
-        );
+        const detached = agy.harness.turnItems(turn1).find((i) => i.id === origCmd!.id);
+        assert.equal(detached?.status, "running");
+        assert.propertyVal(detached!, "completionWake", "always");
         assert.deepEqual(
           agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
             .pendingBackgroundTasks,
@@ -3951,6 +4217,32 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
 
         const turn2 = yield* agy.thread.startTurn("turn 2");
         yield* Deferred.await(turn2UsageSent);
+        for (const awaited of [false, true]) {
+          const previous = new Set(agy.harness.eventsOf("provider_thread.updated"));
+          const taskIds = [agy.command.toolCallId];
+          const result = yield* agy.harness.session.awaitBackgroundTasks!({
+            providerThread: agy.thread.currentProviderThread(),
+            taskIds,
+            awaited,
+          });
+          assert.deepEqual(result.matched, taskIds);
+          yield* agy.harness.awaitEventOf(
+            "provider_thread.updated",
+            (event) =>
+              !previous.has(event) &&
+              event.providerThread.pendingBackgroundTasks?.length === (awaited ? 1 : 0),
+          );
+          const command = agy.harness.turnItems(turn1).find((item) => item.id === origCmd!.id);
+          assert.equal(
+            command?.type === "command_execution" && command.completionWake,
+            awaited ? "always" : undefined,
+          );
+          assert.deepEqual(
+            agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
+              .pendingBackgroundTasks,
+            awaited ? pendingTask : [],
+          );
+        }
         yield* TestClock.adjust("10 seconds");
         assert.equal((yield* turn2.awaitTerminal()).status, "completed");
         assert.deepEqual(yield* completedUsageOf(turn2), {
@@ -4213,6 +4505,7 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
           1,
         );
 
+        const beforeCompletion = new Set(agy.harness.eventsOf("provider_thread.updated"));
         yield* agy.send(u.cmdDone(agy.command));
         yield* agy.harness.awaitEventOf(
           "turn_item.updated",
@@ -4220,12 +4513,24 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
             e.turnItem.nativeItemRef?.nativeId === agy.command.toolCallId &&
             e.turnItem.status === "completed",
         );
+        yield* agy.harness.awaitEventOf(
+          "provider_thread.updated",
+          (event) => !beforeCompletion.has(event),
+        );
         assert.lengthOf(agy.offers, 1);
         // While the wake is still pending, the roster keeps holding the thread until it runs.
-        assert.lengthOf(
+        assert.deepEqual(
           agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
-            .pendingBackgroundTasks ?? [],
-          1,
+            .pendingBackgroundTasks,
+          [
+            {
+              taskId: agy.command.toolCallId,
+              kind: "command",
+              description: agy.command.title,
+              awaited: true,
+              awaitingWake: true,
+            },
+          ],
         );
 
         // The queued continuation ends before starting, so no wake turn will clear the roster.
@@ -4327,6 +4632,12 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
             !settledUpdates.has(event) &&
             (event.providerThread.pendingBackgroundTasks ?? []).length === 0,
         );
+      assert.notProperty(
+        agy.harness
+          .turnItems(turn1)
+          .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId)!,
+        "completionWake",
+      );
       assert.isDefined(released, "the thread still awaits a command silent for 3 hours");
     }).pipe(Effect.provide(layerSession)),
   );

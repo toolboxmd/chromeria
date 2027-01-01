@@ -27,18 +27,22 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  withMessageSenderNote,
   RUN_STOPPED_BY_USER_REASON,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   classifyCodexManagedError,
   isCodexRejectedAudioInput,
 } from "../provider/CodexManagedErrors.ts";
+import { BareLaunchError } from "@t3tools/provider-core/server/bareLaunch";
+import * as BareLaunch from "./BareLaunch.ts";
 import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
-import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
+import { bareMessageText } from "../consultation/consultationFraming.ts";
+import { providerPromptExceedsInputLimit } from "../scheduledTaskChecks/runPrompt.ts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -50,11 +54,12 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import { makeTurnInstallationWait } from "./turnInstallationWait.ts";
+import { ProviderUpdateWaitEnded } from "../provider/ProviderInstallationGate.ts";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
-
 import * as ServerConfig from "../config.ts";
 import {
   CLAUDE_PROVIDER,
@@ -75,6 +80,7 @@ import {
 } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
+import * as ContextmdServing from "../contextmd/ContextmdServing.ts";
 import * as EventSink from "./EventSink.ts";
 import { withMessageReferences } from "./NotificationMailbox.ts";
 import {
@@ -87,6 +93,7 @@ import {
 import * as BackgroundCompactionService from "./BackgroundCompactionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
+import * as PromachosVoiceStore from "../promachos/voice/PromachosVoiceStore.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
 import {
@@ -127,6 +134,7 @@ import { SNOOZED_WAKE_NOTE } from "./pullRequestWatch.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import { steeringRestartNote } from "./SteeringInterruption.ts";
 import {
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
@@ -494,6 +502,8 @@ const RESUME_PROMPT = "Continue where you left off.";
 const START_GAVE_UP_MESSAGE =
   "T3 Code could not start this turn. Send the message again; if it keeps failing, check the server logs.";
 
+const isProviderUpdateWaitEnded = Schema.is(ProviderUpdateWaitEnded);
+
 const startFailureMessage = (error: Error): string => {
   const nestedCause = "cause" in error ? error.cause : undefined;
   return (
@@ -507,6 +517,21 @@ const startFailureMessage = (error: Error): string => {
 };
 
 export interface ProviderTurnStartServiceV2Shape {
+  /** Fails only the current starting attempt once its delivery can no longer happen. */
+  readonly settleUnstartedRun: (input: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly cause: unknown;
+    readonly reason:
+      | { readonly type: "stop-unconfirmed" }
+      | { readonly type: "refused"; readonly message: string };
+  }) => Effect.Effect<void, ProviderTurnStartError>;
+
+  /**
+   * Starts the run's provider turn. When `willRetry` is true, a session open
+   * failure is returned so the caller can retry. Otherwise the run is settled
+   * as failed.
+   */
   readonly start: (input: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
@@ -530,11 +555,14 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2Shape
 >()("t3/orchestration-v2/ProviderTurnStartService/ProviderTurnStartServiceV2") {}
 
+const isTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
+
 export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   never,
   | BackgroundCompactionService.BackgroundCompactions
   | DelegateLaunches.DelegateLaunches
+  | BareLaunch.BareLaunch
   | EventSink.EventSinkV2
   | ContextHandoffService.ContextHandoffServiceV2
   | IdAllocator.IdAllocatorV2
@@ -554,10 +582,12 @@ export const layer: Layer.Layer<
   | TurnItemPositionStore.TurnItemPositionStoreV2
   | TaskFolders.TaskFolders
   | ThreadWorktreeRestore
+  | ContextmdServing.ContextmdServing
 > = Layer.effect(
   ProviderTurnStartServiceV2,
   Effect.gen(function* () {
     const launches = yield* DelegateLaunches.DelegateLaunches;
+    const bareLaunch = yield* BareLaunch.BareLaunch;
     const eventSink = yield* EventSink.EventSinkV2;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
@@ -582,6 +612,10 @@ export const layer: Layer.Layer<
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const backgroundCompactions = yield* BackgroundCompactionService.BackgroundCompactions;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const contextmdServing = yield* ContextmdServing.ContextmdServing;
+    const promachosVoiceStore = yield* Effect.serviceOption(
+      PromachosVoiceStore.PromachosVoiceStore,
+    );
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -636,6 +670,35 @@ export const layer: Layer.Layer<
                 }).pipe(Effect.as(fallback)),
               ),
             ),
+        hasPersistedRunActionItem: () =>
+          projectionStore
+            .getThreadRecords(input.threadId, ["turnItems"], { turnItemRunId: input.runId })
+            .pipe(
+              Effect.map(({ turnItems }) =>
+                turnItems.some((item) => RunExecutionService.isRunActionTurnItem(item)),
+              ),
+              Effect.orElseSucceed(() => false),
+            ),
+        // Fork: a steer into a wake is a person's message the quiet-reply note counts.
+        hasPersistedRunUserMessage: () =>
+          projectionStore
+            .getThreadRecords(input.threadId, ["turnItems"], {
+              turnItemRunId: input.runId,
+              turnItemTypes: ["user_message"],
+            })
+            .pipe(
+              Effect.map(({ turnItems }) =>
+                turnItems.some(
+                  (item) =>
+                    item.type === "user_message" &&
+                    item.createdBy === "user" &&
+                    item.scheduledTaskId === undefined &&
+                    item.senderThreadId === undefined &&
+                    item.idleCompaction === undefined,
+                ),
+              ),
+              Effect.orElseSucceed(() => false),
+            ),
         readLatestProviderTurnOrdinal: (turn: {
           readonly threadId: ThreadId;
           readonly providerThreadId: OrchestrationV2ProviderThread["id"];
@@ -656,6 +719,20 @@ export const layer: Layer.Layer<
             ),
         shouldStartProviderTurn: () => isCurrentAttemptInStatus("running"),
         shouldFinalizeRun: () => isCurrentAttemptIn(["starting", "running"]),
+        hasReplacementAttempt: () =>
+          projectionStore
+            .getThreadRecords(input.threadId, ["runs"], { runIds: [input.runId] })
+            .pipe(
+              Effect.map((current) => {
+                const run = current.runs.find((candidate) => candidate.id === input.runId);
+                return (
+                  run !== undefined &&
+                  run.activeAttemptId !== null &&
+                  run.activeAttemptId !== input.attemptId &&
+                  (run.status === "starting" || run.status === "running")
+                );
+              }),
+            ),
         hasUnpairedRunInterruptRequest: () =>
           projectionStore
             .hasUnpairedRunInterruptRequest(
@@ -1278,9 +1355,12 @@ export const layer: Layer.Layer<
       admissionValid: Effect.Effect<boolean> | undefined,
       sharedPaths: ReadonlySet<string> | undefined,
       nativeFork: Effect.Success<ReturnType<typeof makeNativeFork>>,
+      onInstructionsStaged: (reservation: string | null) => void,
+      workspacePreparation?: Semaphore.Semaphore,
     ) {
       const { runId, threadId } = input;
       let projection = yield* projectionStore.getTurnStartContext(input.threadId, runId);
+      const contextmd = projection.thread.bare === undefined ? contextmdServing : undefined;
       const run = projection.runs.find((candidate) => candidate.id === runId);
       if (run === undefined) {
         return yield* new ProviderTurnStartError({ runId, cause: `Run ${runId} was not found.` });
@@ -1299,6 +1379,9 @@ export const layer: Layer.Layer<
         const policyPaths = workspace?.folders.map((folder) => folder.path) ?? [];
         if (cwd !== null) policyPaths.push(cwd);
         if (policyPaths.some((folder) => !sharedPaths.has(folder))) {
+          const current = yield* projectionStore.getRun(threadId, runId);
+          if (current?.activeAttemptId !== run.activeAttemptId || current?.status !== "starting")
+            return;
           return { retryCheckout: { thread: projection.thread, policyPaths } };
         }
       }
@@ -1601,10 +1684,7 @@ export const layer: Layer.Layer<
           });
         },
       );
-      if (
-        expandAssistantCitationsForProvider(providerMessage.text).length >
-        PROVIDER_SEND_TURN_MAX_INPUT_CHARS
-      ) {
+      if (providerPromptExceedsInputLimit(providerMessage)) {
         yield* writeBeforeStart({
           run,
           rootNode,
@@ -1769,7 +1849,17 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
+      // The setup marker lands under the preparation permit, so a sibling start cannot miss it.
+      const restore = restoreMissingWorktree(projection.thread).pipe(
+        Effect.tap((result) =>
+          result === undefined
+            ? Effect.void
+            : worktreeRestore.markSetupPending(result.worktreePath),
+        ),
+      );
+      const recreateResult = yield* Effect.result(
+        workspacePreparation ? workspacePreparation.withPermit(restore) : restore,
+      );
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
         const { worktreePath } = projection.thread;
@@ -1788,8 +1878,6 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      if (recreateResult.success !== undefined)
-        yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
       const recreated =
         recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread));
       if (recreated !== undefined) {
@@ -1900,7 +1988,23 @@ export const layer: Layer.Layer<
       // running when the agent ignored Stop or an interrupt timed out. Every attempt
       // of such a run owns a possible abandoned turn, including attempts a steering
       // restart superseded, and the session cannot be reused until those turns stop.
-      const abandonedTurns = abandonedProviderTurns(projection, run, providerThread.id);
+      const abandonedTurns = yield* Effect.filter(
+        abandonedProviderTurns(projection, run, providerThread.id),
+        // Fork: a cut-in that could not stop its cohort leaves the superseded turns to the
+        // adapter, which Stop or a later cut-in still reaches; a new message must not take them.
+        ({ turn, run: previous }) =>
+          previous.status !== "failed" || turn.runAttemptId === previous.activeAttemptId
+            ? Effect.succeed(true)
+            : projectionStore
+                .getTurnItem({
+                  threadId: projection.thread.id,
+                  itemId: idAllocator.derive.runSignalTurnItem({
+                    runId: previous.id,
+                    signal: "cut-in-cancellation-failure",
+                  }),
+                })
+                .pipe(Effect.map((item) => item === null)),
+      );
       const abandonedTurn = abandonedTurns.at(-1)?.turn;
       let providerTurns = projection.providerTurns;
       if (abandonedTurn !== undefined) {
@@ -2026,8 +2130,32 @@ export const layer: Layer.Layer<
         brokenNativeThread &&
         providerThread.nativeThreadRef !== null &&
         !(yield* providerSessions.isLive(providerSessionId));
+      const instructionStage =
+        contextmd !== undefined && providerThread.driver === "grok"
+          ? yield* contextmd.stageSessionInstructions({
+              driver: providerThread.driver,
+              threadId: projection.thread.id,
+              runId: run.id,
+            })
+          : undefined;
+      if (instructionStage !== undefined) onInstructionsStaged(instructionStage.reservation);
+      const publishWait = makeTurnInstallationWait(run, attempt.id, eventSink, idAllocator);
+      let waitedForUpdate = false;
       const sessionResult = yield* Effect.result(
         providerSessions.open({
+          waitForInstallation: (permit) => {
+            waitedForUpdate = true;
+            return publishWait(permit);
+          },
+          canRetryInstallationOpen: Effect.gen(function* () {
+            return (
+              (yield* isCurrentAttemptInStatus("starting")) &&
+              !(yield* runControls.hasUnpairedRunInterruptRequest())
+            );
+          }).pipe(Effect.orElseSucceed(() => false)),
+          ...(instructionStage?.text === undefined
+            ? {}
+            : { newSessionInstructions: instructionStage.text }),
           threadId: projection.thread.id,
           initialTurnAllowsPromptSuggestions: canSuggestPrompt({
             appThread: projection.thread,
@@ -2059,7 +2187,18 @@ export const layer: Layer.Layer<
           isProviderAdapterOpenSessionError(failure.cause) &&
           failure.cause.requiresSignIn === true;
         const workspaceMissing = failure._tag === "ProviderWorkspaceMissingError";
-        if (input.willRetry === true && !requiresSignIn && !workspaceMissing) return yield* failure;
+        const gateFailure =
+          "cause" in failure && isProviderUpdateWaitEnded(failure.cause)
+            ? failure.cause
+            : undefined;
+        if (
+          input.willRetry === true &&
+          !requiresSignIn &&
+          !workspaceMissing &&
+          !gateFailure &&
+          !waitedForUpdate
+        )
+          return yield* failure;
         yield* settleStartFailure({
           signal: "provider-session-open-failure",
           title: "Provider session failed to open",
@@ -2067,6 +2206,7 @@ export const layer: Layer.Layer<
           ...(workspaceMissing
             ? { code: WORKSPACE_MISSING_ERROR_CODE, message: failure.message }
             : {}),
+          ...(gateFailure ? { message: gateFailure.message } : {}),
         });
         return;
       }
@@ -2137,7 +2277,11 @@ export const layer: Layer.Layer<
         session.nativeTurnKept !== undefined &&
         !(yield* (
           session
-            .nativeTurnKept({ providerThread, nativeTurnId: candidate.nativeTurnId })
+            .nativeTurnKept({
+              providerThread,
+              nativeTurnId: candidate.nativeTurnId,
+              status: candidate.turn.status,
+            })
             // As when the turn ends: an unknown answer resends the request rather than losing it.
             .pipe(Effect.orElseSucceed(() => false))
         ));
@@ -2162,10 +2306,11 @@ export const layer: Layer.Layer<
           projection.attempts.find(
             (candidate) => candidate.id === earliestCutTurn.run.activeAttemptId,
           )?.startedAt ?? earliestCutTurn.run.startedAt;
+        const droppedRunIds = new Set(droppedCutTurns.map((dropped) => dropped.run.id));
         const { restored: restoredNotes, missing: missingWork } = restoreDroppedRestartNotes({
           run,
           runs: projection.runs,
-          droppedRunIds: new Set(droppedCutTurns.map((dropped) => dropped.run.id)),
+          droppedRunIds,
           providerTurns: projection.providerTurns,
           attempts: projection.attempts,
         });
@@ -2256,14 +2401,42 @@ export const layer: Layer.Layer<
                 (handoff) =>
                   handoff.delivery?.status === "inline" &&
                   handoff.delivery.nativeThreadId === providerThread.nativeThreadRef?.nativeId &&
-                  (droppedCutTurns.some((dropped) => handoff.targetRunId === dropped.run.id) ||
+                  (droppedRunIds.has(handoff.targetRunId) ||
+                    (handoff.delivery.runId !== undefined &&
+                      droppedRunIds.has(handoff.delivery.runId)) ||
                     (cutStartedAt !== null &&
                       DateTime.isGreaterThanOrEqualTo(handoff.updatedAt, cutStartedAt))),
               ),
-              ({ delivery: _delivery, ...handoff }) => {
+              (fullHandoff) => {
+                const { delivery, ...handoff } = fullHandoff;
                 const owner =
-                  droppedCutTurns.find((dropped) => handoff.targetRunId === dropped.run.id) ??
-                  earliestCutTurn;
+                  droppedCutTurns.find(
+                    (dropped) =>
+                      handoff.targetRunId === dropped.run.id || delivery?.runId === dropped.run.id,
+                  ) ?? earliestCutTurn;
+                const targetRun = projection.runs.find(
+                  (source) => source.id === handoff.targetRunId,
+                );
+                const targetSettledOnThread =
+                  targetRun === undefined
+                    ? projection.omittedCompletedRuns === true
+                    : targetRun.providerThreadId === providerThread.id &&
+                      targetRun.status !== "rolled_back" &&
+                      !deferringMessageIds.has(targetRun.userMessageId) &&
+                      (targetRun.status === "completed" || deliveredRunIds().has(targetRun.id));
+                const preservedDelivery =
+                  isSideChatHandoff(fullHandoff) &&
+                  delivery !== undefined &&
+                  !droppedRunIds.has(handoff.targetRunId) &&
+                  targetSettledOnThread
+                    ? {
+                        delivery: {
+                          nativeThreadId: delivery.nativeThreadId,
+                          status: "inline" as const,
+                          itemIds: [],
+                        },
+                      }
+                    : undefined;
                 return Effect.map(allocateEventId(), (id) => ({
                   id,
                   type: "context-handoff.updated" as const,
@@ -2271,7 +2444,7 @@ export const layer: Layer.Layer<
                   runId: owner.run.id,
                   providerInstanceId: owner.run.providerInstanceId,
                   occurredAt,
-                  payload: { ...handoff, updatedAt: occurredAt },
+                  payload: { ...handoff, ...preservedDelivery, updatedAt: occurredAt },
                 }));
               },
             )),
@@ -2339,6 +2512,25 @@ export const layer: Layer.Layer<
           return CUT_TURN_SETTLED;
         }
       }
+      const createdAtOpen = session.createdSessions?.() ?? [];
+      if (contextmd !== undefined && session.driver === "grok") {
+        const bound = yield* Effect.result(
+          contextmd.recordInstallations(createdAtOpen, {
+            threadId: projection.thread.id,
+          }),
+        );
+        if (bound._tag === "Failure") {
+          if (input.willRetry === true) return yield* bound.failure;
+          yield* settleStartFailure({
+            signal: "native-instructions-bind-failure",
+            title: "Native session instructions could not be recorded",
+            error: bound.failure,
+          });
+          return;
+        }
+      }
+      // Only the provider's own thread load fails the run on the last attempt;
+      // store, id and handoff failures around it keep their typed errors.
       const loadFromProvider = Effect.fn("ProviderTurnStartService.loadFromProvider")(function* (
         load: Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapter.ProviderAdapterError>,
       ) {
@@ -2354,6 +2546,38 @@ export const layer: Layer.Layer<
         });
         return undefined;
       });
+      let inheritedBareCarrier = false;
+      if (projection.thread.bare !== undefined) {
+        const fork = projection.contextTransfers.find(
+          (transfer) =>
+            transfer.type === "fork" && transfer.targetThreadId === projection.thread.id,
+        );
+        if (fork !== undefined) {
+          const source = yield* projectionStore.getThreadRecords(fork.sourceThreadId, [
+            "runs",
+            "attempts",
+            "providerTurns",
+          ]);
+          const point = source.runs.find((sourceRun) => sourceRun.id === fork.sourcePoint.runId);
+          inheritedBareCarrier =
+            point !== undefined &&
+            source.providerTurns.some((turn) =>
+              source.attempts.some(
+                (attempt) =>
+                  attempt.id === turn.runAttemptId &&
+                  source.runs.some(
+                    (sourceRun) =>
+                      sourceRun.id === attempt.runId &&
+                      sourceRun.ordinal <= point.ordinal &&
+                      (sourceRun.status !== "rolled_back" ||
+                        (sourceRun.completedAt !== null &&
+                          DateTime.toEpochMillis(sourceRun.completedAt) >
+                            DateTime.toEpochMillis(fork.createdAt))),
+                  ),
+              ),
+            );
+        }
+      }
       let effectiveHandoffs = handoffs;
       let resumeFellBack = false;
       const slashCommand = isSlashCommandMessage(providerMessage);
@@ -2370,6 +2594,17 @@ export const layer: Layer.Layer<
           (candidate) => candidate.runId === followUp.id && candidate.reason === "steering_restart",
         );
       const promptMessage = withMessageReferences(providerMessage, session, opensThread);
+      const composedText = projectComposerContextForProvider({
+        text: promptMessage.text,
+        records: promptMessage.context?.records ?? [],
+      });
+      // Fork: app notices name their source in their own header, so they get no sender note.
+      const messageText =
+        projection.thread.bare !== undefined
+          ? bareMessageText(promptMessage)
+          : promptMessage.notification !== undefined
+            ? composedText
+            : withMessageSenderNote(promptMessage, composedText);
       // Keep the item ID in the handoff so the next turn knows the retry delivered it.
       const historyWithPromptReference = (
         items: ReadonlyArray<ProjectionStore.ProviderSwitchHistoryItem>,
@@ -2389,6 +2624,7 @@ export const layer: Layer.Layer<
         providerMessage: promptMessage,
         manualResume,
         session,
+        providerMessageText: messageText,
       }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
       const request =
@@ -2397,7 +2633,7 @@ export const layer: Layer.Layer<
           : `${promptText}\n\n${outputInstructions(run.outputSchema)}`;
       // Added here, not to the stored wake: the snooze can start or end while the wake is queued.
       const wakeSource = providerMessage.notification?.source;
-      const userText =
+      const taskText =
         wakeSource?.kind === "monitor" &&
         wakeSource.pullRequest !== undefined &&
         projection.thread.snoozedUntil != null &&
@@ -2507,6 +2743,16 @@ export const layer: Layer.Layer<
         }
       }
       // The provider turn marks cancellation work delivered; restart continuations use their own text or resume natively.
+      const interruptionNote =
+        attempt.reason === "steering_restart"
+          ? steeringRestartNote({
+              requester: attempt.requestedBy ?? message,
+              author: message,
+              driver: session.driver,
+              bare: projection.thread.bare,
+            })
+          : "";
+      const userText = interruptionNote === "" ? taskText : `${interruptionNote}\n\n${taskText}`;
       const noteContinuation = isRestartNoteContinuation(
         run,
         projection.runs,
@@ -2557,14 +2803,17 @@ export const layer: Layer.Layer<
             compactionMessageIds: compactionMessageIds(),
           });
       const turnContext = [
+        projection.thread.bare === undefined &&
         !compactionMessageIds().has(run.userMessageId) &&
         previousTurnInterruptedOnFailure({ run, runs: projection.runs, providerTurns })
           ? SERVER_FAILURE_INTERRUPT_NOTE
           : "",
-        restartCancelledWork.length === 0
+        projection.thread.bare !== undefined || restartCancelledWork.length === 0
           ? ""
           : restartCancelledBackgroundWorkNote(restartCancelledWork),
-        stoppedTasks.length === 0 ? "" : stoppedDelegatedTasksNote(stoppedTasks),
+        projection.thread.bare !== undefined || stoppedTasks.length === 0
+          ? ""
+          : stoppedDelegatedTasksNote(stoppedTasks),
         stoppedPullRequestWatches.length === 0
           ? ""
           : stoppedPullRequestWatchesNote(stoppedPullRequestWatches),
@@ -2801,6 +3050,7 @@ export const layer: Layer.Layer<
       };
       const prepareRetryHandoff = Effect.fn("ProviderTurnStartService.prepareRetryHandoff")(
         function* (context: ReturnType<typeof handoffContextForThread>) {
+          if (projection.thread.bare !== undefined) return { handoffs: [], attachments: [] };
           const { missedRunIds, isCovered, missedRuns, acceptedAttempts } = context;
           const missedHistory =
             missedRunIds.size === 0
@@ -3126,20 +3376,41 @@ export const layer: Layer.Layer<
             (candidate) => candidate.ordinal > sourceRun.ordinal && isActiveRun(candidate),
           );
           let nativeForkFailure: string | undefined;
-          if (
+          const nativeForkable =
             nativeFork.isFor(session) ||
             ((sourceRun.status === "completed" || sourceRun.status === "waiting") &&
               (!sourceBusy ||
                 canForkBusySourceNatively(
                   session.providerSession.capabilities,
-                  sourceProviderTurn?.nativeTurnRef != null,
-                )))
-          ) {
+                  sourceProviderTurn?.nativeTurnRef?.strength === "strong",
+                )));
+          if (!nativeForkable && projection.thread.bare !== undefined) {
+            yield* settleStartFailure({
+              signal: "bare-native-fork-source-busy",
+              title: "Bare native fork unavailable",
+              error: new Error(
+                "Bare native fork source is busy or unfinished; will not substitute a summary or a fresh conversation.",
+              ),
+            });
+            return undefined;
+          }
+          if (nativeForkable) {
             const sourceMessage = (yield* projectionStore.getThreadRecords(
               nativeForkTransfer.sourceThreadId,
               ["messages"],
               { messageIds: [sourceRun.userMessageId] },
             )).messages.find((message) => message.id === sourceRun.userMessageId);
+            const knownStartedSourceRuns = new Set(
+              sourceProjection.runs
+                .filter(
+                  (candidate) =>
+                    candidate.ordinal > sourceRun.ordinal &&
+                    candidate.providerThreadId === sourceProviderThread.id &&
+                    candidate.status !== "rolled_back" &&
+                    (candidate.startedAt !== null || isActiveRun(candidate)),
+                )
+                .map((candidate) => candidate.id),
+            );
             const settledFork = yield* nativeFork.run(
               session,
               {
@@ -3147,46 +3418,95 @@ export const layer: Layer.Layer<
                 providerThreadId: providerThread.id,
                 runOrdinal: run.ordinal,
               },
-              session.forkThread({
-                sourceProviderThread,
-                sourceRunHasAssistantMessage: projectionStore
-                  .getThreadRecords(nativeForkTransfer.sourceThreadId, ["messages"], {
-                    messageRunIds: [sourceRun.id],
-                    messageRoles: ["assistant"],
-                    recentMessageLimit: 1,
+              // Recorded with the copy: a slow one outlives this start, which then runs again.
+              Effect.flatMap(DateTime.now, (forkStartedAt) =>
+                session
+                  .forkThread({
+                    sourceBusy,
+                    sourceAdvanced:
+                      sourceProjection.thread.projectId === projection.thread.projectId &&
+                      sourceProjection.thread.worktreePath === projection.thread.worktreePath
+                        ? Effect.succeed(false)
+                        : projectionStore
+                            .getThreadRecords(nativeForkTransfer.sourceThreadId, ["runs"])
+                            .pipe(
+                              Effect.map(({ runs }) =>
+                                runs.some(
+                                  (later) =>
+                                    later.ordinal > sourceRun.ordinal &&
+                                    later.providerThreadId === sourceProviderThread.id &&
+                                    later.status !== "rolled_back" &&
+                                    (later.startedAt !== null || isActiveRun(later)) &&
+                                    !knownStartedSourceRuns.has(later.id),
+                                ),
+                              ),
+                              Effect.orElseSucceed(() => true),
+                            ),
+                    sourceProviderThread,
+                    sourceRunHasAssistantMessage: projectionStore
+                      .getThreadRecords(nativeForkTransfer.sourceThreadId, ["messages"], {
+                        messageRunIds: [sourceRun.id],
+                        messageRoles: ["assistant"],
+                        recentMessageLimit: 1,
+                      })
+                      .pipe(
+                        Effect.map(({ messages }) => messages.length > 0),
+                        Effect.orElseSucceed(() => true),
+                      ),
+                    sourceProviderTurns: sourceProjection.providerTurns,
+                    targetThreadId: projection.thread.id,
+                    modelSelection: run.modelSelection,
+                    runtimePolicy: resolvedRuntimePolicy,
+                    ...(sourceProviderTurn === undefined
+                      ? {}
+                      : { providerTurnId: sourceProviderTurn.id }),
+                    ...(sourceMessage === undefined ? {} : { message: sourceMessage }),
                   })
                   .pipe(
-                    Effect.map(({ messages }) => messages.length > 0),
-                    Effect.orElseSucceed(() => true),
+                    Effect.tap((target) =>
+                      contextmd === undefined
+                        ? Effect.void
+                        : contextmd.recordNativeFork({
+                            driver: session.driver,
+                            threadId: projection.thread.id,
+                            runId: run.id,
+                            sourceThreadId: nativeForkTransfer.sourceThreadId,
+                            source: sourceProviderThread,
+                            target,
+                            boundaryAt: sourceProviderTurn?.completedAt ?? forkStartedAt,
+                          }),
+                    ),
                   ),
-                sourceProviderTurns: sourceProjection.providerTurns,
-                targetThreadId: projection.thread.id,
-                modelSelection: run.modelSelection,
-                runtimePolicy: resolvedRuntimePolicy,
-                ...(sourceProviderTurn === undefined
-                  ? {}
-                  : { providerTurnId: sourceProviderTurn.id }),
-                ...(sourceMessage === undefined ? {} : { message: sourceMessage }),
-              }),
+              ),
             );
             if (Option.isNone(settledFork)) return NATIVE_FORK_PENDING;
             const forked = settledFork.value;
             if (forked._tag === "Success") return forked.success;
-            if (input.willRetry === true) return yield* forked.failure;
+            const expectedForkFallback =
+              forked.failure._tag === "ProviderAdapterProtocolError" &&
+              forked.failure.reason === "fork_boundary_unavailable";
+            // A bare thread never substitutes a fresh conversation for its native fork.
+            if (
+              projection.thread.bare !== undefined ||
+              (!expectedForkFallback && input.willRetry === true)
+            )
+              return yield* forked.failure;
             if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
-            // Retries are spent (e.g. the source's native session is gone): start fresh with portable history.
-            yield* Effect.logWarning("Starting a native fork in a fresh native session", {
-              driver: session.driver,
-              providerThreadId: providerThread.id,
-              sourceProviderThreadId: sourceProviderThread.id,
-              runId,
-              errorTag: forked.failure._tag,
-            });
-            nativeForkFailure = makeProviderFailure({
-              cause: forked.failure,
-              message: startFailureMessage(forked.failure),
-              class: "provider_error",
-            }).message;
+            if (!expectedForkFallback) {
+              // Retries are spent (e.g. the source's native session is gone): start fresh with portable history.
+              yield* Effect.logWarning("Starting a native fork in a fresh native session", {
+                driver: session.driver,
+                providerThreadId: providerThread.id,
+                sourceProviderThreadId: sourceProviderThread.id,
+                runId,
+                errorTag: forked.failure._tag,
+              });
+              nativeForkFailure = makeProviderFailure({
+                cause: forked.failure,
+                message: startFailureMessage(forked.failure),
+                class: "provider_error",
+              }).message;
+            }
           }
           const nativeForkFailed = nativeForkFailure !== undefined;
           const history = yield* ContextHandoffService.readForkHistoryItems(
@@ -3299,6 +3619,29 @@ export const layer: Layer.Layer<
           });
           return loaded;
         }
+        const refuseBareSummary = loadFromProvider(
+          Effect.fail(
+            new ProviderAdapter.ProviderAdapterTurnStartError({
+              driver: session.driver,
+              threadId: projection.thread.id,
+              providerThreadId: providerThread.id,
+              runId,
+              cause: new BareLaunchError({
+                reason:
+                  "The bare thread's native session could not be resumed; Chromeria will not substitute a summary.",
+              }),
+            }),
+          ),
+        );
+        // Refuse before a load can store a fresh native session, so every later send refuses too.
+        if (
+          projection.thread.bare !== undefined &&
+          !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
+          nativeSessionMissesKeptTurns(projection, providerThread, run, {
+            allowPendingFreshSession: true,
+          })
+        )
+          return yield* refuseBareSummary;
         if (providerThread.nativeThreadRef === null) {
           // Pass the stored provider row for adoption; adapter-minted duplicates make activeProviderThreadId flap.
           const loaded = yield* loadFromProvider(
@@ -3535,7 +3878,23 @@ export const layer: Layer.Layer<
           return yield* loadFromProvider(Effect.fail(resumed.failure));
         }
 
-        yield* Effect.logWarning("Recovering provider context in a fresh native session", {
+        if (
+          projection.thread.bare !== undefined &&
+          (inheritedBareCarrier ||
+            projection.providerTurns.some(
+              (turn) =>
+                turn.providerThreadId === providerThread.id &&
+                projection.attempts.some(
+                  (attempt) =>
+                    attempt.id === turn.runAttemptId &&
+                    projection.runs.some(
+                      (run) => run.id === attempt.runId && run.status !== "rolled_back",
+                    ),
+                ),
+            ))
+        )
+          return yield* refuseBareSummary;
+        yield* Effect.logWarning("Provider resume failed; attempting a fresh native session", {
           driver: session.driver,
           providerThreadId: providerThread.id,
           runId,
@@ -3621,6 +3980,7 @@ export const layer: Layer.Layer<
           });
           return undefined;
         }
+        if (projection.thread.bare !== undefined) return replacement;
         const {
           handoff,
           turnItem: handoffTurnItem,
@@ -3648,6 +4008,40 @@ export const layer: Layer.Layer<
       }
       if (!(yield* isCurrentAttemptInStatus("starting"))) {
         return;
+      }
+      if (contextmd !== undefined && session.driver === "grok") {
+        const nativeSessionId = loadedProviderThread.nativeThreadRef?.nativeId;
+        if (nativeSessionId == null)
+          return yield* new ContextmdServing.SessionInstructionsError({
+            operation: "attach",
+            cause: new Error("Native session id unavailable"),
+          });
+        const attached = yield* Effect.result(
+          Effect.gen(function* () {
+            // The first load after a rewind can itself create the session, so its receipt is new.
+            const createdOnLoad = (session.createdSessions?.() ?? []).slice(createdAtOpen.length);
+            if (createdOnLoad.length > 0)
+              yield* contextmd.recordInstallations(createdOnLoad, {
+                threadId: projection.thread.id,
+              });
+            yield* contextmd.attachSessionInstructions({
+              driver: session.driver,
+              threadId: projection.thread.id,
+              runId: run.id,
+              nativeSessionId,
+              reservation: instructionStage?.reservation ?? null,
+            });
+          }),
+        );
+        if (attached._tag === "Failure") {
+          if (input.willRetry === true) return yield* attached.failure;
+          yield* settleStartFailure({
+            signal: "native-instructions-attach-failure",
+            title: "Native session instructions could not be accounted",
+            error: attached.failure,
+          });
+          return;
+        }
       }
       const now = yield* DateTime.now;
       const handoffContext = resumedHandoffContext ?? handoffContextForThread(loadedProviderThread);
@@ -3724,21 +4118,112 @@ export const layer: Layer.Layer<
           (attachment, index, all) =>
             all.findIndex((other) => other.id === attachment.id) === index,
         );
+      const providerContinuation =
+        message.createdBy === "agent" && message.creationSource === "provider";
+      const sideChatParentThreadId =
+        activeSideChatHandoffs.length > 0 &&
+        run.freshContext !== true &&
+        contextBoundary === 0 &&
+        projection.thread.lineage.parentThreadId !== null
+          ? projection.thread.lineage.parentThreadId
+          : undefined;
+      const sideChatCompactions =
+        activeSideChatHandoffs.length > 0 &&
+        sideChatHandoff === undefined &&
+        run.freshContext !== true &&
+        contextBoundary === 0 &&
+        !providerContinuation
+          ? (yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+              turnItemTypes: ["compaction"],
+              turnItemStatuses: ["completed"],
+            })).turnItems
+          : [];
+      let compactionRuns: ReadonlyMap<RunId, OrchestrationV2Run> | undefined;
+      if (sideChatCompactions.length > 0) {
+        const projectedRuns = new Map(projection.runs.map((source) => [source.id, source]));
+        const missingRunIds = projection.omittedCompletedRuns
+          ? [
+              ...new Set([
+                ...sideChatCompactions.flatMap((item) =>
+                  item.runId !== null && !projectedRuns.has(item.runId) ? [item.runId] : [],
+                ),
+                ...activeSideChatHandoffs.flatMap((handoff) =>
+                  handoff.delivery?.runId !== undefined &&
+                  !projectedRuns.has(handoff.delivery.runId)
+                    ? [handoff.delivery.runId]
+                    : [],
+                ),
+              ]),
+            ]
+          : [];
+        const extraRuns =
+          missingRunIds.length === 0
+            ? []
+            : (yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+                runIds: missingRunIds,
+              })).runs;
+        compactionRuns = new Map(
+          [...projection.runs, ...extraRuns].flatMap((source) =>
+            source.freshContext === true || source.ordinal > run.ordinal
+              ? []
+              : [[source.id, source] as const],
+          ),
+        );
+      }
+      // Native IDs are only unique within one provider thread.
+      const sideChatDeliveredToTarget = (
+        handoff: OrchestrationV2ContextHandoff,
+        targetThread: OrchestrationV2ProviderThread,
+      ) =>
+        handoff.toProviderThreadId === targetThread.id &&
+        handoff.delivery !== undefined &&
+        handoff.delivery.nativeThreadId === targetThread.nativeThreadRef?.nativeId;
+      const sideChatCompactedSinceDelivery = (
+        handoff: OrchestrationV2ContextHandoff,
+        targetThread: OrchestrationV2ProviderThread,
+      ) => {
+        if (compactionRuns === undefined) return false;
+        // Only the last delivery is recorded, so after a provider switch any compaction here counts.
+        const delivery = sideChatDeliveredToTarget(handoff, targetThread)
+          ? handoff.delivery
+          : undefined;
+        const deliveryRun =
+          delivery?.runId === undefined ? undefined : compactionRuns.get(delivery.runId);
+        const delivered = deliveryRun?.status === "rolled_back" ? undefined : deliveryRun?.ordinal;
+        const acknowledged = new Set(delivery?.itemIds);
+        return sideChatCompactions.some((item) => {
+          if (item.runId === null || acknowledged.has(item.id)) return false;
+          const compactionRun = compactionRuns.get(item.runId);
+          if (compactionRun === undefined) return false;
+          // Older OpenCode forks saved items under their own thread ID, and steering can move a run.
+          if (
+            compactionRun.providerThreadId !== targetThread.id &&
+            item.providerThreadId !== targetThread.id
+          )
+            return false;
+          // A rewind undoes an in-turn compaction but stays on a background one's compacted copy.
+          if (compactionRun.status === "rolled_back" && item.providerTurnId !== null) return false;
+          if (delivered === undefined) return true;
+          const compacted = compactionRun.ordinal;
+          // Background compaction runs before the prompt (providerTurnId === null), in-turn after.
+          return item.providerTurnId === null ? compacted > delivered : compacted >= delivered;
+        });
+      };
+      const resendsFullSideChat = (
+        handoff: OrchestrationV2ContextHandoff,
+        targetThread: OrchestrationV2ProviderThread,
+      ) =>
+        !sideChatDeliveredToTarget(handoff, targetThread) &&
+        (effectiveHandoffs.some((candidate) => candidate.strategy === "full_thread_summary") ||
+          isForkHistoryOfRewoundRun(handoff));
       const sideChatHandoffForThread = (targetThread: OrchestrationV2ProviderThread) => {
-        if (run.freshContext === true) return undefined;
+        if (run.freshContext === true || providerContinuation) return undefined;
         if (sideChatHandoff !== undefined) return sideChatHandoff;
         if (contextBoundary > 0) return undefined;
-        const hasFullSummary = effectiveHandoffs.some(
-          (handoff) => handoff.strategy === "full_thread_summary",
-        );
-        // Native IDs are only unique within one provider thread.
-        const deliveredToTarget = (handoff: OrchestrationV2ContextHandoff) =>
-          handoff.toProviderThreadId === targetThread.id &&
-          handoff.delivery !== undefined &&
-          handoff.delivery.nativeThreadId === targetThread.nativeThreadRef?.nativeId;
         return activeSideChatHandoffs.find(
           (handoff) =>
-            (hasFullSummary || isForkHistoryOfRewoundRun(handoff)) && !deliveredToTarget(handoff),
+            resendsFullSideChat(handoff, targetThread) ||
+            sideChatCompactedSinceDelivery(handoff, targetThread),
         );
       };
       const carriesPendingContext =
@@ -3790,6 +4275,7 @@ export const layer: Layer.Layer<
       const runningRun: OrchestrationV2Run = {
         ...run,
         ...(rewoundHandoff === undefined ? {} : { contextHandoffId: rewoundHandoff.id }),
+        waitingForProviderUpdate: undefined,
         status: "running",
         startedAt: run.startedAt ?? now,
       };
@@ -3967,6 +4453,11 @@ export const layer: Layer.Layer<
       const [pendingBackgroundTasks] = runningWrite.storedEvents.flatMap(({ event }) =>
         event.type === "provider-thread.updated" ? [event.payload.pendingBackgroundTasks] : [],
       );
+      if (contextmd !== undefined && runningAttempt.nativeThreadId !== undefined)
+        yield* contextmd.nativeSessionRegistered({
+          nativeSessionId: runningAttempt.nativeThreadId,
+          runId: run.id,
+        });
       // Delegated (app_owned) children run their own runs; getTurnStartContext selects only routable provider-native routes.
       const { routableSubagents } = projection;
       const persistHandoff = Effect.fn("ProviderTurnStartService.persist")(function* (
@@ -4045,24 +4536,38 @@ export const layer: Layer.Layer<
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
           const start = compact ? session.compactThread! : session.startTurn;
           const activeSideChatHandoff = sideChatHandoffForThread(targetThread);
+          const framingOnlySideChat =
+            activeSideChatHandoff !== undefined &&
+            activeSideChatHandoff !== sideChatHandoff &&
+            !resendsFullSideChat(activeSideChatHandoff, targetThread);
           const pendingSideChatHandoff =
             activeSideChatHandoff === undefined
               ? undefined
-              : {
-                  ...Struct.omit(activeSideChatHandoff, ["delivery"]),
-                  targetRunId: run.id,
-                  toProviderThreadId: targetThread.id,
-                };
+              : framingOnlySideChat
+                ? activeSideChatHandoff
+                : {
+                    ...Struct.omit(activeSideChatHandoff, ["delivery"]),
+                    targetRunId: run.id,
+                    toProviderThreadId: targetThread.id,
+                  };
           // A handoff an earlier session took goes back to pending until this session takes it.
           const redeliveredSideChatHandoff =
-            activeSideChatHandoff?.delivery === undefined ? undefined : pendingSideChatHandoff;
+            framingOnlySideChat || activeSideChatHandoff?.delivery === undefined
+              ? undefined
+              : pendingSideChatHandoff;
           const deferSideChatContext =
             activeSideChatHandoff !== undefined && (compact || deferInline);
           // Like history, the side chat context waits for a turn that sends a prompt.
           const sideChatContext =
             activeSideChatHandoff === undefined || deferSideChatContext
               ? ""
-              : activeSideChatHandoff.summaryText;
+              : framingOnlySideChat && projection.thread.lineage.parentThreadId !== null
+                ? ContextHandoffService.makeSideChatContext({
+                    parentThreadId: projection.thread.lineage.parentThreadId,
+                    digest: [],
+                    consultation: projection.thread.lineage.consultation,
+                  })
+                : activeSideChatHandoff.summaryText;
           // Record inline handoffs before startTurn so an immediate dropped terminal can restore them.
           inlineDeliveredHandoffs = [
             ...delivery.inlineHandoffs.map((handoff) =>
@@ -4209,12 +4714,15 @@ export const layer: Layer.Layer<
                       : [
                           persistHandoff({
                             ...activeSideChatHandoff,
+                            ...(framingOnlySideChat ? {} : { targetRunId: run.id }),
                             toProviderThreadId: targetThread.id,
                             delivery: {
                               nativeThreadId,
                               status: "inline" as const,
                               runId: run.id,
-                              itemIds: [],
+                              itemIds: sideChatCompactions
+                                .filter((item) => item.runId === run.id)
+                                .map((item) => item.id),
                             },
                           }),
                         ]),
@@ -4254,7 +4762,9 @@ export const layer: Layer.Layer<
           turnInput: ProviderAdapter.ProviderAdapterTurnInput,
           error: ProviderAdapter.ProviderAdapterError,
         ) {
+          // A bare thread carries no summary handoff into a fresh session.
           if (
+            projection.thread.bare !== undefined ||
             resumeFellBack ||
             requireExistingSession ||
             !nativeSessionLoadFailed(error) ||
@@ -4344,7 +4854,30 @@ export const layer: Layer.Layer<
             deliveredItemIds: freshContext.deliveredItemIds,
             retryHandoff: yield* prepareRetryHandoff(freshContext),
           };
-          yield* startWithHandoffs({ ...turnInput, providerThread: recoveredThread });
+          const isSlashCommand = turnInput.message.text.trim().startsWith("/");
+          const recoveredVoiceContext =
+            projection.thread.bare !== undefined || isSlashCommand
+              ? { callIds: [], entries: [] }
+              : yield* PromachosVoiceStore.forProvider(promachosVoiceStore, {
+                  threadId: projection.thread.id,
+                  providerThreadId: recoveredThread.id,
+                  nativeThreadId: recoveredThread.nativeThreadRef?.nativeId,
+                });
+          const { appContext: previousAppContext, ...turnInputWithoutAppContext } = turnInput;
+          const nonVoiceAppContext = (previousAppContext ?? []).filter(
+            (entry) => !entry.key.startsWith("promachos_voice_"),
+          );
+          const recoveredAppContext = [...nonVoiceAppContext, ...recoveredVoiceContext.entries];
+          yield* startWithHandoffs({
+            ...turnInputWithoutAppContext,
+            providerThread: recoveredThread,
+            ...(recoveredAppContext.length === 0 ? {} : { appContext: recoveredAppContext }),
+          });
+          yield* PromachosVoiceStore.markDeliveredForProvider(promachosVoiceStore, {
+            callIds: recoveredVoiceContext.callIds,
+            providerThreadId: recoveredThread.id,
+            nativeThreadId: recoveredThread.nativeThreadRef?.nativeId,
+          });
           return recoveredThread;
         },
         Effect.mapError((cause) =>
@@ -4359,13 +4892,130 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const deliverySession = carriesPendingContext
+      let deliverySession = carriesPendingContext
         ? makeDeliverySession(session, startWithHandoffs)
         : session;
+      if (projection.thread.bare !== undefined) {
+        const bare = projection.thread.bare;
+        const survivingAccepted =
+          inheritedBareCarrier ||
+          projection.providerTurns.some(
+            (turn) =>
+              turn.providerThreadId === providerThread.id &&
+              projection.attempts.some(
+                (attempt) =>
+                  attempt.id === turn.runAttemptId &&
+                  projection.runs.some(
+                    (run) => run.id === attempt.runId && run.status !== "rolled_back",
+                  ),
+              ) &&
+              projection.attempts.some(
+                (source) =>
+                  source.id === turn.runAttemptId &&
+                  projection.runs.some(
+                    (run) => run.id === source.runId && run.status !== "rolled_back",
+                  ) &&
+                  source.nativeThreadId === runningProviderThread.nativeThreadRef?.nativeId,
+              ),
+          );
+        // A later accepted bare turn already carried all preceding missed input.
+        const delivered = new Set(
+          projection.providerTurns.filter(isDeliveredProviderTurn).map((turn) => turn.runAttemptId),
+        );
+        const nativeInputRunIds = new Set(
+          projection.attempts
+            .filter(
+              (attempt) =>
+                attempt.providerThreadId === providerThread.id &&
+                delivered.has(attempt.id) &&
+                attempt.nativeThreadId !== undefined &&
+                attempt.nativeThreadId === runningProviderThread.nativeThreadRef?.nativeId,
+            )
+            .map((attempt) => attempt.runId),
+        );
+        const recoveredThroughOrdinal = projection.runs.reduce(
+          (ordinal, source) =>
+            nativeInputRunIds.has(source.id) ? Math.max(ordinal, source.ordinal) : ordinal,
+          0,
+        );
+        const { missedRuns, missedRunIds, isCovered } = handoffContext;
+        const missedItems =
+          missedRunIds.size === 0
+            ? []
+            : (yield* projectionStore.getTurnStartHistory(input.threadId, [
+                ...missedRunIds,
+              ])).filter(
+                (item) =>
+                  item.runId !== null &&
+                  missedRunIds.has(item.runId) &&
+                  !isCovered(item) &&
+                  historicalMessage(item) !== null,
+              );
+        const missedBareRuns = new Map(
+          missedRuns
+            .filter((source) => source.ordinal >= recoveredThroughOrdinal)
+            .map((source) => [source.id, source]),
+        );
+        const missedBareItems = missedItems.filter((item) => {
+          const source = item.runId === null ? undefined : missedBareRuns.get(item.runId);
+          // Restarts share a run, but each attempt owns a distinct root node.
+          return (
+            source !== undefined &&
+            (item.nodeId === null || item.nodeId === source.rootNodeId) &&
+            item.type !== "error" &&
+            item.type !== "run_interrupt_result"
+          );
+        });
+        const missedText = missedBareItems
+          .filter((item) => item.type === "user_message")
+          .map((item) => bareMessageText(item))
+          .join("\n\n");
+        // This is the final adapter-facing boundary, after recovery selected the native thread.
+        deliverySession = makeDeliverySession(session, (turnInput, compact) =>
+          Effect.gen(function* () {
+            if (missedBareItems.some((item) => item.type !== "user_message"))
+              return yield* new BareLaunchError({
+                reason: "bare history transfer unsupported: missed history is not user text",
+              });
+            const additions = survivingAccepted ? "" : yield* bareLaunch.deliveryText(bare);
+            const { message: resumeMessage, resume, ...resumeInput } = turnInput;
+            if (
+              resume === true &&
+              additions === "" &&
+              missedText === "" &&
+              session.resumeTurn !== undefined
+            ) {
+              return yield* session.resumeTurn({
+                ...resumeInput,
+                messageId: resumeMessage.messageId,
+              });
+            }
+            const text = [additions, missedText, userText]
+              .filter((part) => part !== "")
+              .join("\n\n");
+            const start = compact ? session.compactThread! : session.startTurn;
+            yield* start({ ...resumeInput, message: { ...turnInput.message, text } });
+          }).pipe(
+            Effect.mapError((cause) =>
+              isTurnStartError(cause)
+                ? cause
+                : new ProviderAdapter.ProviderAdapterTurnStartError({
+                    driver: session.driver,
+                    threadId: projection.thread.id,
+                    providerThreadId: providerThread.id,
+                    runId,
+                    cause,
+                  }),
+            ),
+          ),
+        );
+      }
       // Read last, so a steer edited or cancelled during startup is not sent as it was.
       const alone = { steers: [], promptText: userText, attachments: promptAttachments };
       const prompt =
         attempt.reason === "initial" &&
+        // Fork: a bare prompt is the user's own text only, so its steers follow as steers.
+        projection.thread.bare === undefined &&
         !manualResume &&
         run.outputSchema === undefined &&
         run.restartContinuationOfRunId === undefined
@@ -4384,6 +5034,7 @@ export const layer: Layer.Layer<
       const launch = runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
+        ...(sideChatParentThreadId === undefined ? {} : { sideChatParentThreadId }),
         providerSessionId,
         session: deliverySession,
         run: runningRun,
@@ -4408,6 +5059,8 @@ export const layer: Layer.Layer<
               loadPendingBackgroundTasks: () =>
                 runControls.loadPendingBackgroundTasks(pendingBackgroundTasks),
             }),
+        hasPersistedRunActionItem: runControls.hasPersistedRunActionItem,
+        hasPersistedRunUserMessage: runControls.hasPersistedRunUserMessage,
         relatedThreadIds: routableSubagents.flatMap((subagent) =>
           subagent.childThreadId === null ? [] : [subagent.childThreadId],
         ),
@@ -4428,6 +5081,7 @@ export const layer: Layer.Layer<
         readLatestProviderTurnOrdinal: runControls.readLatestProviderTurnOrdinal,
         shouldStartProviderTurn: runControls.shouldStartProviderTurn,
         shouldFinalizeRun: runControls.shouldFinalizeRun,
+        hasReplacementAttempt: runControls.hasReplacementAttempt,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
         loadRunInterruptReason: runControls.loadRunInterruptReason,
         hasUnacceptedRequest: runControls.hasUnacceptedRequest,
@@ -4458,6 +5112,7 @@ export const layer: Layer.Layer<
           ...(message.senderThreadId === undefined
             ? {}
             : { senderThreadId: message.senderThreadId }),
+          ...(message.notification === undefined ? {} : { notification: message.notification }),
         },
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
@@ -4507,11 +5162,16 @@ export const layer: Layer.Layer<
         const captureStartingRun = (run: OrchestrationV2Run) => {
           startingRun = run;
         };
+        // This reservation belongs to one start attempt, including every early return and failure.
+        let reservation: string | null | undefined;
+        const onInstructionsStaged = (staged: string | null) => {
+          reservation = staged;
+        };
         return yield* Effect.gen(function* () {
           // Storage cleanup removes worktrees under the same lease. Only startup
           // holds it; the provider turn runs after it is released.
           let { thread } = yield* projectionStore.getThreadRecords(input.threadId, []);
-          let admission;
+          let admission: Effect.Success<ReturnType<typeof launches.acquire>> | undefined;
           if (input.launchSlot && isDelegatedAppThread(thread)) {
             const { runs, messages } = yield* projectionStore.getThreadRecords(
               input.threadId,
@@ -4565,30 +5225,34 @@ export const layer: Layer.Layer<
                 : undefined;
             const cwd = thread.worktreePath ?? project?.workspaceRoot;
             const shared = project ? yield* sharedCheckoutRoots(project, policyPaths) : undefined;
-            const startAttempt = start(
-              input,
-              captureStartingRun,
-              admissionValid,
-              shared?.paths,
-              nativeFork,
-            );
-            // These outcomes change what a start reads, so it starts again. Each repeat settles a
-            // stopped turn, follows an earlier turn's reported end or uses up a prepared
-            // compaction, so the thread's turns bound it.
-            const startSettled = Effect.gen(function* () {
-              let started = yield* startAttempt;
-              while (started === EARLIER_TURN_ENDED || started === CUT_TURN_SETTLED) {
-                started = yield* startAttempt;
-              }
-              return started;
-            });
-            if (cwd === undefined) return yield* startSettled;
+            const startup = (prepare?: Semaphore.Semaphore) => {
+              const startAttempt = start(
+                input,
+                captureStartingRun,
+                admissionValid,
+                shared?.paths,
+                nativeFork,
+                onInstructionsStaged,
+                prepare,
+              );
+              // These outcomes change what a start reads, so it starts again. Each repeat settles a
+              // stopped turn, follows an earlier turn's reported end or uses up a prepared
+              // compaction, so the thread's turns bound it.
+              return Effect.gen(function* () {
+                let started = yield* startAttempt;
+                while (started === EARLIER_TURN_ENDED || started === CUT_TURN_SETTLED) {
+                  started = yield* startAttempt;
+                }
+                return started;
+              });
+            };
+            if (cwd === undefined) return yield* startup();
             const resolvedCwd = path.resolve(cwd);
             return yield* withTurnStartReservation(
               fileSystem,
               path,
               resolvedCwd,
-              withTurnStartLeases(shared?.roots ?? [resolvedCwd], startSettled),
+              withTurnStartLeases(shared?.roots ?? [resolvedCwd], startup),
             );
           });
           // Keep the checkout's queue position across setup, without holding the git lease.
@@ -4644,6 +5308,13 @@ export const layer: Layer.Layer<
               });
             },
           }),
+          Effect.ensuring(
+            Effect.suspend(() =>
+              reservation === undefined
+                ? Effect.void
+                : contextmdServing.releaseSessionInstructions(reservation),
+            ),
+          ),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>
@@ -4672,6 +5343,58 @@ export const layer: Layer.Layer<
         ),
     );
     const service: ProviderTurnStartServiceV2Shape = ProviderTurnStartServiceV2.of({
+      settleUnstartedRun: Effect.fn("ProviderTurnStartService.settleUnstartedRun")(
+        function* (input) {
+          const projection = yield* projectionStore.getTurnStartContext(
+            input.threadId,
+            input.runId,
+          );
+          const run = projection.runs.find((candidate) => candidate.id === input.runId);
+          if (run?.status !== "starting") return;
+          const attempt = projection.attempts.find(
+            (candidate) => candidate.id === run.activeAttemptId,
+          );
+          const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
+          if (attempt === undefined || rootNode === undefined || run.providerThreadId === null) {
+            return yield* new ProviderTurnStartError({
+              runId: input.runId,
+              cause: "The unstarted run's execution state is missing.",
+            });
+          }
+          yield* writeBeforeStart({
+            run,
+            rootNode,
+            attempt,
+            turnItems: projection.turnItems,
+            signal:
+              input.reason.type === "refused" ? "authority-refusal" : "cut-in-cancellation-failure",
+            status: "failed",
+            now: yield* DateTime.now,
+            providerInstanceId: run.providerInstanceId,
+            itemProviderThreadId: run.providerThreadId,
+            item: {
+              type: "error",
+              title: "Message not delivered",
+              failure: makeProviderFailure({
+                cause: input.cause,
+                message:
+                  input.reason.type === "refused"
+                    ? input.reason.message
+                    : "T3 Code could not stop the running work, so this message was not delivered. Stop ends what can still be stopped.",
+                class: input.reason.type === "refused" ? "permission_error" : "provider_error",
+              }),
+            },
+          });
+        },
+        (effect, input) =>
+          effect.pipe(
+            Effect.mapError((cause) =>
+              isProviderTurnStartError(cause)
+                ? cause
+                : new ProviderTurnStartError({ runId: input.runId, cause }),
+            ),
+          ),
+      ),
       start: startWithWorkspaceLease,
       failStartingRun: Effect.fn("ProviderTurnStartService.failStartingRun")(
         function* ({

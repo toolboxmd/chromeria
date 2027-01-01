@@ -17,6 +17,10 @@ login nor a socket handshake authorizes an RPC. Check each method in
   long-lived credentials in URLs. Only send upgrade headers on verified direct routes when
   pending connections can be cancelled on network change. Start ticket fallback concurrently.
   Plain pairings renew in place. CLI and Connect sessions cannot self-renew.
+- **ContextMD hooks.** Plain bearer requests without Origin, cookies or DPoP can reuse a scope
+  decision until session expiry or 30 seconds, whichever comes first. Local session removal evicts
+  it immediately. CLI revocations reach the cache on the next two-second poll plus the database
+  read. A failed poll clears the cache so the next request must authenticate again.
 - Saving or using a secret reference requires `providers:manage` in addition to the method grant.
   Hide the picker without it. Plain typed answers need only the method grant.
 - Saving project scripts requires both `settings:write` and
