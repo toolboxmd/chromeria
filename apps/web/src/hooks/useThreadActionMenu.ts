@@ -99,6 +99,7 @@ export async function newThreadOnBranch(
 }
 
 export function useThreadActionMenu(input: {
+  /** The thread `openMenu` acts on; a list passes null and names its row to `openMenu`. */
   readonly threadRef: ScopedThreadRef | null;
   /** Null where the caller has no project at hand; the thread's own is then looked up. */
   readonly projectCwd: string | null;
@@ -110,7 +111,7 @@ export function useThreadActionMenu(input: {
   readonly shortcutLabel?: ThreadActionMenuState["shortcutLabel"];
 }) {
   const m = useMessages();
-  const { threadRef, projectCwd, onStartRename, onFind, canShareWithGuest, shortcutLabel } = input;
+  const { projectCwd, onStartRename, onFind, canShareWithGuest, shortcutLabel } = input;
   const router = useRouter();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
@@ -152,7 +153,11 @@ export function useThreadActionMenu(input: {
   });
 
   /** The thread's menu as of now, and a runner for its actions. Null until the thread loads. */
-  const readMenu = (shortcutLabel?: ThreadActionMenuState["shortcutLabel"]) => {
+  const readMenu = (
+    target?: ScopedThreadRef,
+    shortcutLabel?: ThreadActionMenuState["shortcutLabel"],
+  ) => {
+    const threadRef = target ?? input.threadRef;
     if (threadRef === null) return null;
     const thread = readThreadShell(threadRef);
     if (!thread) return null;
@@ -468,11 +473,15 @@ export function useThreadActionMenu(input: {
     return { items, run, canToggleUnread };
   };
 
-  const openMenu = (position: { x: number; y: number }, source?: ContextMenuSource) => {
+  const openMenu = (
+    position: { x: number; y: number },
+    source?: ContextMenuSource,
+    target?: ScopedThreadRef,
+  ) => {
     void (async () => {
       const api = readLocalApi();
-      if (!api || threadRef === null) return;
-      const menu = readMenu(shortcutLabel);
+      if (!api || (target ?? input.threadRef) === null) return;
+      const menu = readMenu(target, shortcutLabel);
       if (!menu) {
         failureToast(
           m(msg("Thread actions unavailable")),

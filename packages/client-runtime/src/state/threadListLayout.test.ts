@@ -22,6 +22,7 @@ import {
   threadTitleActions,
   type ThreadListItem,
 } from "./threadList.ts";
+import { arrangementDropsToPromachos, threadArrangementPreviewTops } from "./threadOrder.ts";
 
 const NOW = "2026-06-02T00:00:00.000Z";
 const [pinned, active, working, settledOpen, settledOther] = previewThreads({
@@ -59,6 +60,68 @@ it("keeps flat project-folder rows in send order when threads share a hidden gro
     isWorking: () => false,
   });
   expect(activeThreads.map((row) => row.id)).toEqual(["latest", "middle-grouped", "older-grouped"]);
+});
+
+it("previews a drop into Active in the Working inbox order, past saved drag positions", () => {
+  const thread = (id: string, returnedAt: string) => ({
+    ...active!,
+    id: ThreadId.make(id),
+    createdAt: returnedAt,
+    updatedAt: returnedAt,
+    latestUserMessageAt: returnedAt,
+    latestRun: null,
+    group: null,
+  });
+  const source = { ...thread("source", "2026-06-01T00:02:00.000Z"), pinnedAt: NOW };
+  // Dragged to the top after its last return, before Working was turned on.
+  const dragged = {
+    ...thread("dragged", "2026-06-01T00:01:00.000Z"),
+    activeOrderKey: "!",
+    activeOrderAt: NOW,
+  };
+  const newest = thread("newest", "2026-06-01T00:03:00.000Z");
+  const threads = [source, dragged, newest];
+  const list = {
+    section: "active" as const,
+    pendingOrder: null,
+    workingShelfEnabled: true,
+    now: NOW,
+  };
+  const tops = threadArrangementPreviewTops({
+    sections: {
+      arrangeablePinned: [source],
+      followers: [],
+      active: getThreadListOrderedSection({ ...list, threads }),
+    },
+    threads,
+    source,
+    section: "active",
+    keys: new Map(),
+    now: NOW,
+    boringSidebarEnabled: false,
+    workingShelfEnabled: true,
+    returnedAt: () => undefined,
+    headerHeight: 10,
+    rowHeight: 1,
+  });
+  const order = ["newest", "source", "dragged"];
+  const top = (id: string) => tops!.get(`${source.environmentId}:${id}`)!;
+  expect(order.toSorted((a, b) => top(a) - top(b))).toEqual(order);
+  expect(
+    getThreadListOrderedSection({
+      ...list,
+      threads: [{ ...source, pinnedAt: null }, dragged, newest],
+    }).map((row) => row.id),
+  ).toEqual(order);
+});
+
+it("sends only a Promachos home thread dropped on Active to his shelf", () => {
+  const thread = active!;
+  const home = { environmentId: thread.environmentId, projectId: thread.projectId };
+  const elsewhere = { ...home, environmentId: EnvironmentId.make("environment-2") };
+  expect(arrangementDropsToPromachos(thread, "active", [home])).toBe(true);
+  expect(arrangementDropsToPromachos(thread, "active", [elsewhere])).toBe(false);
+  expect(arrangementDropsToPromachos(thread, "pinned", [home])).toBe(false);
 });
 
 it("swaps Snooze into full swipe without promoting the second button when snooze is gated", () => {
