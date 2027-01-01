@@ -127,6 +127,29 @@ it.effect.each([
     }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
+it.effect("a rewind's lock check waits out a new worktree's brief index swap", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-index-swap-" });
+    yield* runGit(cwd, ["init"]);
+    const lockedAfter = Effect.fnUntraced(function* (lockedChecks: number) {
+      let checks = 0;
+      const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fileSystem,
+          exists: (target) =>
+            target.endsWith("index.lock")
+              ? Effect.sync(() => ++checks <= lockedChecks)
+              : fileSystem.exists(target),
+        }),
+      );
+      return yield* TestClock.withLive(driver.checkpoints.isIndexLocked!(cwd));
+    });
+    assert.isFalse(yield* lockedAfter(1));
+    assert.isTrue(yield* lockedAfter(Infinity));
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
 it.effect("reclaims index refresh files a crashed server left behind", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -3313,7 +3336,8 @@ it.effect(
       yield* fileSystem.writeFileString(path.join(cwd, "swap"), "edited\n");
       const lockPath = path.join(cwd, ".git", "index.lock");
       yield* fileSystem.writeFileString(lockPath, "");
-      const lockedError = yield* prepareAndRestore.pipe(Effect.flip);
+      // Fork: a restore retries a held lock briefly, on the real clock.
+      const lockedError = yield* TestClock.withLive(prepareAndRestore.pipe(Effect.flip));
       assert.strictEqual(lockedError._tag, "VcsProcessExitError");
       yield* fileSystem.remove(lockPath, { force: true });
 
