@@ -69,6 +69,7 @@ export function useVoiceInputController(input: {
       !ownerKey ||
       ownerKey !== input.ownerKey ||
       captured.disabled ||
+      global.isBlockedByVoiceCall ||
       captured.hidden ||
       !session.getSnapshot().focusedOwners.has(ownerKey)
     )
@@ -146,6 +147,7 @@ export function useVoiceInputController(input: {
   }, [
     closeInspectorSheet,
     disconnectedDestination,
+    global.isBlockedByVoiceCall,
     gt,
     input.ownerKey,
     navigation,
@@ -179,6 +181,7 @@ export function useVoiceInputController(input: {
   return {
     dictationEdit: session.dictationEditFor(input.ownerKey),
     isAvailable,
+    isBlockedByVoiceCall: global.isBlockedByVoiceCall,
     state,
     audioLevels: global.audioLevels,
     elapsedSeconds: global.elapsedSeconds,
