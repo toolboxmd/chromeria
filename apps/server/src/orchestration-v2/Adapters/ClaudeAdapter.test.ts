@@ -97,6 +97,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { attachmentRelativePath } from "../../attachmentStore.ts";
 import { agentTools, resolveAgentTools } from "../../mcp/resolveAgentTools.ts";
+import { consultationFraming } from "../../consultation/consultationFraming.ts";
 import { StdioRoutes } from "../../mcp/StdioMcp.ts";
 import { prepareClaudeStdio } from "./ClaudeStdio.ts";
 import { EnvironmentToolkit } from "../../mcp/toolkits/environment/tools.ts";
@@ -120,6 +121,7 @@ import {
 import { ClaudeSettingsLaunchArgError } from "../../provider/Drivers/ClaudeSkills.ts";
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
+import { withClaudeRequestRecords } from "../../contextmd/Harnesses.ts";
 import { withInlineContext } from "../ContextHandoffDelivery.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
 import * as ClaudeAdapter from "./ClaudeAdapter.ts";
@@ -230,6 +232,7 @@ interface ClaudeTurnOptions {
   readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
   readonly providerThread?: OrchestrationV2ProviderThread;
   readonly appThread?: Partial<OrchestrationV2AppThread>;
+  readonly sideChatParentThreadId?: ThreadId;
   readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
   readonly inlineContextLength?: number;
   readonly createdBy?: ProviderAdapter.ProviderAdapterTurnMessage["createdBy"];
@@ -346,6 +349,9 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
       };
       return {
         appThread,
+        ...(opts.sideChatParentThreadId === undefined
+          ? {}
+          : { sideChatParentThreadId: opts.sideChatParentThreadId }),
         threadId: appThread.id,
         runId,
         runOrdinal: ordinal,
@@ -393,6 +399,7 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
       readonly creationSource?: ProviderAdapter.ProviderAdapterTurnMessage["creationSource"];
       readonly scheduledTaskId?: ScheduledTaskId;
       readonly requeuedIfUnread?: boolean;
+      readonly noticeText?: string;
     } = {},
   ) =>
     harness.session.steerTurn({
@@ -408,6 +415,7 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
         createdBy: "user",
         creationSource: opts.creationSource ?? "web",
         ...(opts.scheduledTaskId === undefined ? {} : { scheduledTaskId: opts.scheduledTaskId }),
+        ...(opts.noticeText === undefined ? {} : { noticeText: opts.noticeText }),
         messageId:
           opts.messageId ??
           MessageId.make(`steer-${turn.attemptId}-${fake.controller.offers().length}`),
@@ -724,6 +732,88 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     assert.isUndefined(options.extraArgs?.["permission-mode"]);
     assert.isUndefined(options.extraArgs?.["dangerously-skip-permissions"]);
   });
+
+  it("registers a SessionStart compact hook for active side chats without altering systemPrompt", async () => {
+    const parentThreadId = ThreadId.make("thread:parent-side-chat");
+    const ordinary = ClaudeAdapter.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-ordinary",
+      resume: false,
+      cwd: "/workspace",
+      settings: AUTO_COMPACT_CLAUDE_SETTINGS,
+    });
+    const sideChat = ClaudeAdapter.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-side-chat",
+      resume: false,
+      cwd: "/workspace",
+      settings: AUTO_COMPACT_CLAUDE_SETTINGS,
+      sideChatParentThreadId: parentThreadId,
+    });
+
+    assert.isUndefined(ordinary.hooks?.SessionStart);
+    assert.deepEqual(sideChat.systemPrompt, ordinary.systemPrompt);
+    const compactHooks = sideChat.hooks?.SessionStart ?? [];
+    assert.lengthOf(compactHooks, 1);
+    assert.equal(compactHooks[0]?.matcher, "compact");
+    const hookOutput = await compactHooks[0]!.hooks[0]!({} as never, undefined, {
+      signal: new AbortController().signal,
+    });
+    assert.deepEqual(hookOutput, {
+      hookSpecificOutput: {
+        hookEventName: "SessionStart",
+        additionalContext:
+          "You are in a side chat beside the main thread. The main thread may still be running in the same worktree. Answer the user's questions; do not continue or redo the main thread's task.\n\nUse t3_thread_read on thread thread:parent-side-chat to see the main thread's live state.",
+      },
+    });
+
+    const queryPolicy = {
+      permissionMode: "default" as const,
+      installPermissionCallback: false,
+    };
+    assert.notEqual(
+      ClaudeAdapter.claudeEffectiveQueryPolicyKey(queryPolicy, {
+        sideChatParentThreadId: parentThreadId,
+      }),
+      ClaudeAdapter.claudeEffectiveQueryPolicyKey(queryPolicy, {}),
+    );
+  });
+
+  it.effect.each([
+    { chat: "a consultation", consultation: { openerThreadId: ThreadId.make("thread:opener") } },
+    { chat: "an ordinary side chat", consultation: undefined },
+  ])("gives $chat its own framing back inside the turn that compacts", ({ consultation }) =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness();
+      const parentThreadId = ThreadId.make("thread:consulted");
+      yield* h.startTurn("Which token names are final?", {
+        sideChatParentThreadId: parentThreadId,
+        appThread: {
+          lineage: {
+            parentThreadId,
+            relationshipToParent: "fork",
+            rootThreadId: parentThreadId,
+            sideChat: true,
+            ...(consultation === undefined ? {} : { consultation }),
+          },
+        },
+      });
+      const hook = h.claude.latestOptions()?.hooks?.SessionStart?.[0]?.hooks[0];
+      const output = yield* Effect.promise(() =>
+        hook!({} as never, undefined, { signal: new AbortController().signal }),
+      );
+      assert.deepEqual(output, {
+        hookSpecificOutput: {
+          hookEventName: "SessionStart",
+          additionalContext: `${
+            consultation === undefined
+              ? "You are in a side chat beside the main thread. The main thread may still be running in the same worktree. Answer the user's questions; do not continue or redo the main thread's task."
+              : consultationFraming(consultation.openerThreadId)
+          }\n\nUse t3_thread_read on thread thread:consulted to see the main thread's live state.`,
+        },
+      });
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
 
   it("passes workspace folders and every --add-dir and --plugin-dir launch directory to Claude", () => {
     const options = ClaudeAdapter.makeClaudeQueryOptions({
@@ -2565,10 +2655,10 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
           ),
           { recursive: true },
         );
-        assert.deepStrictEqual((yield* opened()).env, {
-          PATH: "/usr/bin",
-          CLAUDE_CODE_ENABLE_CFC: "1",
-        });
+        assert.deepStrictEqual(
+          (yield* opened()).env,
+          withClaudeRequestRecords({ PATH: "/usr/bin", CLAUDE_CODE_ENABLE_CFC: "1" }),
+        );
         assert.deepStrictEqual(sharedEnv, { PATH: "/usr/bin" });
 
         const reading = yield* Deferred.make<void>();
@@ -5086,15 +5176,17 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
   it.effect("a stalled transcript open cannot block Stop or the next turn", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const entered = yield* Deferred.make<void>();
+      const entered = yield* Queue.unbounded<void>();
       const release = yield* Deferred.make<void>();
+      // Fork: opening a resumed session reads its usage from the same file, so stall it from Stop on.
+      let stalled = false;
       const h = yield* makeClaudeHarness({
         environment: yield* savedClaudeHome(NATIVE_SESSION),
         fileSystem: {
           ...fs,
           open: (path, options) =>
-            path.endsWith(`${NATIVE_SESSION}.jsonl`)
-              ? Deferred.succeed(entered, undefined).pipe(
+            stalled && path.endsWith(`${NATIVE_SESSION}.jsonl`)
+              ? Queue.offer(entered, undefined).pipe(
                   Effect.andThen(Deferred.await(release)),
                   Effect.uninterruptible,
                   Effect.andThen(fs.open(path, options)),
@@ -5106,18 +5198,22 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       const turn = yield* h.startTurn("Review the change");
       yield* h.steerTurn(turn, "Include the tests");
       yield* h.harness.awaitEventOf("steer.updated", (event) => event.status === "pending");
+      stalled = true;
       const stop = yield* h.runtime
         .interruptTurn({
           providerThread: h.providerThread,
           providerTurnId: h.lastProviderTurn().id,
         })
         .pipe(Effect.forkChild);
-      yield* Deferred.await(entered);
+      yield* Queue.take(entered);
       yield* TestClock.adjust("1 second");
       assert.equal(h.harness.terminals()[0]?.status, "interrupted");
       yield* Fiber.join(stop);
       assert.equal(h.harness.eventsOf("steer.updated").at(-1)?.status, "cancelled");
-      yield* h.startTurn("Continue");
+      const next = yield* h.startTurn("Continue").pipe(Effect.forkChild);
+      yield* Queue.take(entered);
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.join(next);
       assert.equal((yield* h.finishTurn()).status, "completed");
     }).pipe(Effect.provide(layerAdapterTest)),
   );
@@ -5166,6 +5262,8 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
         yield* Deferred.await(interruptSent);
         if (mode === "live") {
           yield* h.claude.emit(F.result({ result: "" }));
+          // Fork: a stopped turn settles once its process is gone, not at its last result.
+          yield* h.claude.endStream;
         }
         const terminal = yield* h.awaitTerminal(1);
         assert.equal(terminal.status, "failed");
@@ -5175,7 +5273,7 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
           h.harness.eventsOf("steer.updated").map((e) => [e.messageId, e.status]),
         );
         assert.equal(statuses.get(recorded), "completed");
-        assert.equal(statuses.get(queued), mode === "live" ? "cancelled" : "pending");
+        assert.equal(statuses.get(queued), "pending");
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
@@ -5190,6 +5288,11 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       readBy: "none",
       creationSource: "server",
       title: "warns about an unread answer the server sent for a person",
+    },
+    {
+      readBy: "none",
+      noticeText: "Outcome: PELICAN",
+      title: "quotes an unread agreement without its heading",
     },
     {
       readBy: "none",
@@ -5243,6 +5346,7 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       yield* h.steerTurn(turn, "Codeword: PELICAN. Remember it, I will ask for it later.", {
         ...("creationSource" in row ? { creationSource: row.creationSource } : {}),
         ...("scheduledTaskId" in row ? { scheduledTaskId: row.scheduledTaskId } : {}),
+        ...("noticeText" in row ? { noticeText: row.noticeText } : {}),
         ...(requeued ? { requeuedIfUnread: true, creationSource: "server" as const } : {}),
       });
       const steerUuid = h.claude.promptUuid(1);
@@ -5313,7 +5417,7 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       }
       assert.isDefined(undelivered);
       assert.match(undelivered ?? "", /resend|send it again|re-send/i);
-      assert.include(undelivered, "PELICAN");
+      assert.include(undelivered, "noticeText" in row ? `"${row.noticeText}"` : "PELICAN");
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
@@ -5816,6 +5920,26 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
         assert.equal(switched.cause.reason, "account");
       }
       assert.lengthOf(h.claude.offers(), 2);
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  // Fork: a thread's tool allowlist is fixed when its process starts.
+  it.effect("says that changed allowed tools would end background work", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness();
+      const allow = (...tools: ReadonlyArray<string>) => ({
+        runtimePolicy: { tools: { allow: tools } },
+      });
+      yield* h.startTurn("Request 1", allow("Read", "Bash"));
+      yield* h.claude.emitAndWait(wakeTaskStarted);
+      yield* h.finishTurn();
+      const refused = yield* h.startTurn("Request 2", allow("Read")).pipe(Effect.flip);
+      assert.instanceOf(
+        refused.cause,
+        ClaudeAdapter.ClaudeBackgroundWorkBlocksQueryReplacementError,
+      );
+      assert.equal(refused.cause.reason, "allowlist");
+      assert.equal(h.claude.processCount(), 1);
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
@@ -8080,7 +8204,8 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
       apiErrorStatus: undefined,
       terminalReason: "api_error" as const,
       expected: undefined,
-      expectedClass: "provider_error" as const,
+      // Fork: an API error without a status is a retryable transport failure.
+      expectedClass: "transport_error" as const,
       expectedCode: "api_error",
     },
     {
@@ -8311,7 +8436,8 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
       const terminal = yield* h.awaitTerminal(1);
       assert.equal(terminal.status, "failed");
       if (terminal.status !== "failed") return;
-      assert.equal(terminal.failure.class, expectedLimit ? "usage_limit" : "provider_error");
+      // Fork: an API error without a status is a retryable transport failure.
+      assert.equal(terminal.failure.class, expectedLimit ? "usage_limit" : "transport_error");
       assert.equal(
         terminal.failure.resetAt,
         expectedLimit ? "2026-09-25T01:10:00.000Z" : undefined,
@@ -8596,9 +8722,12 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
           inputTokens: ownIn,
           outputTokens: ownOut,
         });
+        // Fork: a resumed process's baseline comes only from the transcript's cost-state,
+        // which this harness has none of, so only a fresh process claims other usage (the
+        // fork's transcript-restored cases cover the proved baseline).
         assert.deepEqual(
           completed.providerTurn.turnTokenUsage?.otherUsage,
-          scenario === "no anchor" ? undefined : { inputTokens: 90_000, outputTokens: 3000 },
+          scenario === "fresh" ? { inputTokens: 90_000, outputTokens: 3000 } : undefined,
         );
       }).pipe(Effect.provide(layerAdapterTest)),
   );
@@ -10118,7 +10247,7 @@ describe("ClaudeAdapter rollback", () => {
         providerTurnId: h.lastProviderTurn().id,
       });
       assert.equal((yield* h.awaitTerminal(1)).status, "interrupted");
-      assert.equal(h.lastProviderTurn().nativeTurnRef?.nativeId, uuids[row.head]);
+      assert.equal(h.lastProviderTurn().nativeConversationHeadRef?.nativeId, uuids[row.head]);
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
@@ -10146,7 +10275,7 @@ describe("ClaudeAdapter rollback", () => {
           providerTurnId: h.lastProviderTurn().id,
         });
         assert.equal((yield* h.awaitTerminal(1)).status, "interrupted");
-        assert.equal(h.lastProviderTurn().nativeTurnRef?.nativeId, steers[1]);
+        assert.equal(h.lastProviderTurn().nativeConversationHeadRef?.nativeId, steers[1]);
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
@@ -10205,7 +10334,8 @@ describe("ClaudeAdapter rollback", () => {
             ]);
             yield* h.awaitTerminal(1);
             const turn = h.lastProviderTurn();
-            assert.equal(turn.nativeTurnRef?.nativeId, mainUuid);
+            // Fork: the turn ref names the prompt; the conversation head carries the message cursor.
+            assert.equal(turn.nativeConversationHeadRef?.nativeId, mainUuid);
             assert.equal(turn.model, "claude-opus-4-5");
             const rb = yield* h.runtime.rollbackThread({
               providerThread: h.providerThread,
@@ -10269,7 +10399,8 @@ describe("ClaudeAdapter rollback", () => {
             ...turn,
             id: ProviderTurnId.make("earlier"),
             ordinal: turn.ordinal - 1,
-            nativeTurnRef: {
+            // Fork: the conversation head, not the turn ref, carries the message cursor.
+            nativeConversationHeadRef: {
               driver: ClaudeAdapter.CLAUDE_PROVIDER,
               nativeId: earlierCursor,
               strength: "weak" as const,

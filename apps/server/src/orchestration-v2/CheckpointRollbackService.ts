@@ -7,6 +7,7 @@ import {
   type RunAttemptId,
 } from "@t3tools/contracts/baseSchemas";
 import {
+  isDeliveredProviderTurn,
   isIntermediateCheckpointBaseline,
   latestProviderTurnForAttempt,
   repositoryRewindCheckpoint,
@@ -39,6 +40,8 @@ import {
   SHARED_WORKSPACE_RESTORE_MESSAGE,
 } from "./CheckpointRestoreSafety.ts";
 import { CheckpointRestoreError, CheckpointServiceV2 } from "./CheckpointService.ts";
+import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
+import { isSideChatContextHandoff } from "./ContextHandoffService.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
@@ -48,6 +51,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { RuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as ContextmdServing from "../contextmd/ContextmdServing.ts";
 
 export const ROLLBACK_FAILED_MESSAGE =
   "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
@@ -138,6 +142,7 @@ export const layer: Layer.Layer<
   | ServerSettings.ServerSettingsService
   | TaskFolders.TaskFolders
   | ThreadCommandExecutor.ThreadCommandExecutor
+  | ContextmdServing.ContextmdServing
 > = Layer.effect(
   CheckpointRollbackServiceV2,
   Effect.gen(function* () {
@@ -154,6 +159,7 @@ export const layer: Layer.Layer<
     const taskFolders = yield* TaskFolders.TaskFolders;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
+    const contextmdServing = yield* ContextmdServing.ContextmdServing;
 
     const attemptsInLostSessions = Effect.fn(
       "orchestrationV2.checkpointRollback.attemptsInLostSessions",
@@ -587,17 +593,27 @@ export const layer: Layer.Layer<
       // Work an earlier rewind to this point left running could overwrite the restored files.
       const endsKeptWork =
         nothingToDiscard && restoreFiles && providerThread.rollbackKeptBackgroundWork === true;
+      const contextmd = context.thread.bare === undefined ? contextmdServing : undefined;
+      const newSessionInstructions =
+        contextmd !== undefined && session?.driver === "grok" && runsToRollback.length > 0
+          ? yield* contextmd.currentInstructions(session.driver)
+          : undefined;
       const snapshot =
         (nothingToDiscard && !endsKeptWork) || noNativeConversation
           ? { providerThread }
           : session === undefined
             ? clearedNonTruncatingThread()
             : yield* session.rollbackThread({
+                ...(newSessionInstructions === undefined ? {} : { newSessionInstructions }),
                 providerThread,
                 target: rollbackTarget,
                 providerThreadTurns,
                 restoreFiles,
               });
+      if (contextmd !== undefined && session?.driver === "grok")
+        yield* contextmd.recordInstallations(session.createdSessions?.() ?? [], {
+          threadId: input.threadId,
+        });
       if (restoreFiles) {
         yield* checkpoints.restore({
           targets: restoreTargets,
@@ -699,9 +715,54 @@ export const layer: Layer.Layer<
               (candidate) => candidate.id !== freshRewindHandoff?.id,
             ),
           ];
+          const rolledBackRunIds = new Set(freshContext.runsToRollback.map((run) => run.id));
+          const afterRollbackNativeThreadId = snapshot.providerThread.nativeThreadRef?.nativeId;
           for (const discarded of handoffsToClear) {
             // Inline history was part of the discarded prompt, even if the native session kept its id.
             const { delivery: _discarded, ...handoff } = discarded;
+            let preservedDelivery:
+              | { readonly delivery: NonNullable<typeof discarded.delivery> }
+              | undefined;
+            if (
+              discarded.id !== freshRewindHandoff?.id &&
+              freshContext.thread.lineage.sideChat === true &&
+              isSideChatContextHandoff(discarded) &&
+              discarded.delivery?.runId !== undefined &&
+              discarded.delivery.runId !== discarded.targetRunId &&
+              !rolledBackRunIds.has(discarded.targetRunId) &&
+              afterRollbackNativeThreadId != null &&
+              session?.providerSession.capabilities.checkpointing.providerCanRollbackConversation
+            ) {
+              const targetRun = yield* projections.getRun(input.threadId, discarded.targetRunId);
+              const targetMessage =
+                targetRun !== undefined &&
+                targetRun.providerThreadId === providerThread.id &&
+                targetRun.status !== "rolled_back"
+                  ? yield* projections.getRunMessage(input.threadId, discarded.targetRunId)
+                  : undefined;
+              const targetDelivered =
+                targetRun?.activeAttemptId != null &&
+                freshContext.providerTurns.some(
+                  (turn) =>
+                    turn.runAttemptId === targetRun.activeAttemptId &&
+                    isDeliveredProviderTurn(turn),
+                );
+              if (
+                targetRun !== undefined &&
+                targetRun.providerThreadId === providerThread.id &&
+                targetRun.status !== "rolled_back" &&
+                (targetMessage === undefined || !isSlashCommandMessage(targetMessage)) &&
+                (targetRun.status === "completed" || targetDelivered)
+              ) {
+                preservedDelivery = {
+                  delivery: {
+                    nativeThreadId: afterRollbackNativeThreadId,
+                    status: "inline",
+                    itemIds: [],
+                  },
+                };
+              }
+            }
             events.push(
               yield* makeEvent({
                 type: "context-handoff.updated",
@@ -711,6 +772,7 @@ export const layer: Layer.Layer<
                 payload: {
                   ...handoff,
                   toProviderThreadId: providerThread.id,
+                  ...preservedDelivery,
                   updatedAt: now,
                 },
               }),
