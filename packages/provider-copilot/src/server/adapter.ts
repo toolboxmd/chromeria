@@ -2326,6 +2326,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             mcp === undefined || captain ? undefined : BACKGROUND_WAIT_INSTRUCTIONS,
             buildRuntimeInstructions({
               pullRequestLinking: !captain,
+              toolUse: !captain,
               harness: "GitHub Copilot CLI",
               agentFeedback: mcp === undefined ? "off" : agentFeedback,
               runtimePolicy: policy,
