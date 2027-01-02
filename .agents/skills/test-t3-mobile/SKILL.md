@@ -5,6 +5,9 @@ description: Test T3 Code's native iOS and Android app through its Device panel 
 
 # Test T3 Mobile
 
+In Chromeria, verify fork features in `apps/mobile` on iOS only. Skip Android
+and the Nitro UI client (`apps/mobile-nitro`).
+
 ## Open the device
 
 Call `device_list`. On a cache miss, `mobile:install` can start a Blacksmith CI
@@ -73,6 +76,13 @@ Expo pairing helper. It creates a fresh credential and opens T3 Code Dev.
   <server-port> <base-dir> <device-reachable-backend-origin> \
   "$agent_device_command" "${agent_device_target_args[@]}"
 ```
+
+When the backend runs on another machine than this shell, such as the device
+host, add `--remote <ssh-host>:<checkout>` before the other arguments, with
+the checkout as an absolute path (`~` is not expanded). The
+helper then mints the credential over `ssh` in that checkout, so `<base-dir>`
+is the backend's path on that machine, and still opens the route through the
+local AgentDevice command.
 
 ### Nitro (`apps/mobile-nitro`)
 
