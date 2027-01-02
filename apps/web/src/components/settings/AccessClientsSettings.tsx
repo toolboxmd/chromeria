@@ -84,6 +84,7 @@ import {
   sessionRevokeRun,
 } from "./AccessRevokeDialog";
 import { formatAccessTimestamp } from "./ConnectionsSettings.logic";
+import { ClientPersonSelect } from "../people/ClientPersonSelect";
 import { openUseInAnotherApp } from "../mcp/useInAnotherAppDialogStore";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { AccessScopeSummary, PairingLinkListRow } from "./AuthorizedClientsSettings";
@@ -676,6 +677,7 @@ function ClientDetails(props: {
                 details={accessPlaceDetails(place, row.kind, formatDate, m)}
                 state={accessPlaceLabel(place, nowMs, m)}
                 scopes={[...new Set(sessions.flatMap((session) => session.scopes))]}
+                sessions={sessions}
                 onRevoke={broadcasting ? undefined : revoke}
               />
             );
@@ -710,6 +712,7 @@ function PlaceRow(props: {
   readonly details: string;
   readonly state: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  readonly sessions: AccessPlace["sessions"];
   readonly onRevoke: (() => void) | undefined;
 }) {
   const gt = useGT();
@@ -739,6 +742,9 @@ function PlaceRow(props: {
         </p>
       </div>
       <span className="shrink-0 text-xs text-muted-foreground">{props.state}</span>
+      {props.sessions.length === 0 || !environment.canWrite ? null : (
+        <ClientPersonSelect environmentId={environment.environmentId} sessions={props.sessions} />
+      )}
       {props.onRevoke === undefined ? null : (
         <Button
           size="xs"
