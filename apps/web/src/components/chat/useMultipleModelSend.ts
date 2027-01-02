@@ -16,14 +16,12 @@ import {
   type DraftId,
   useComposerDraftStore,
 } from "../../composerDraftStore";
-import { readEnvironmentCaptainsEnabled } from "../../state/entities";
+import { readProjectCaptainsEnabled } from "../../state/entities";
 import type { ComposerHandleRef } from "../../composerHandleContext";
 import { releaseDraftAttachments } from "../../lib/attachmentUploadQueue";
 import type { buildMessageContext } from "../../lib/composerContextRecords";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { threadEnvironment } from "../../state/threads";
 import { draftSendGroup } from "../../lib/draftThreadGroup";
-import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { DEFAULT_INTERACTION_MODE } from "../../types";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -43,6 +41,7 @@ import {
   startFanoutThread,
 } from "./chatViewSend";
 import type { useLocalDispatchState } from "./useLocalDispatchState";
+import { useStartTurnWithPurpose } from "./useStartTurnWithPurpose";
 
 interface MultipleModelSendInput {
   readonly environmentId: EnvironmentId;
@@ -81,9 +80,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     setThreadError,
   } = input;
   const navigate = useNavigate();
-  const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
-    reportFailure: false,
-  });
+  const startThreadTurn = useStartTurnWithPurpose();
   const clearComposerDraftContent = useComposerDraftStore((store) => store.clearComposerContent);
   const fanoutSelectionsAtom = draftFanoutSelectionsAtom(routeThreadKey);
   const { sendInFlight: sendInFlightRef, uncertainSubmissions: uncertainSubmissionsRef } =
@@ -162,7 +159,8 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
       const draft = draftId ? useComposerDraftStore.getState().getDraftSession(draftId) : null;
       const group = draftSendGroup(draft?.group, environmentId);
       const startsAsCaptain =
-        draft?.captain === true && readEnvironmentCaptainsEnabled(environmentId);
+        draft?.captain === true &&
+        readProjectCaptainsEnabled({ environmentId, projectId: project.id });
       const starts = Promise.all(
         targets.map(async (target) => {
           const started = await startFanoutThread({
