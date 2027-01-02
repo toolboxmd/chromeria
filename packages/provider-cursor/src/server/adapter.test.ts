@@ -2887,9 +2887,11 @@ describe("CursorAdapter", () => {
               })),
             ),
       });
-      yield* thread.startTurn("What is 17 + 25?");
+      const turn = yield* thread.startTurn("What is 17 + 25?");
 
       const context = yield* Deferred.await(backend.requestContext);
+      backend.finishRun();
+      assert.equal((yield* turn.awaitTerminal()).status, "completed");
       assert.isTrue(context.includes("## T3 Code orchestration"));
       assert.isTrue(context.includes("## T3 Code browser"));
       assert.isFalse(context.includes("## T3 Code devices"));
@@ -2951,9 +2953,11 @@ describe("CursorAdapter", () => {
               })),
             ),
       });
-      yield* thread.startTurn("$review $deploy Ship it.");
+      const turn = yield* thread.startTurn("$review $deploy Ship it.");
 
       const context = (yield* Deferred.await(backend.requestContext)).toString();
+      backend.finishRun();
+      assert.equal((yield* turn.awaitTerminal()).status, "completed");
       // The SDK sends a skill twice: as a rule and as an agent skill.
       assert.equal(context.split("Body of review.").length - 1, 2);
       assert.notInclude(context, "Body of deploy.");
@@ -4521,10 +4525,22 @@ const fakeCursorBackend = Effect.gen(function* () {
     message.copy(framed, 5);
     return framed;
   };
+  const endStream = (stream: NodeHttp.ServerResponse) => {
+    const end = frame(Buffer.from("{}"));
+    end.writeUInt8(2, 0);
+    stream.end(end);
+  };
+  let runStream: NodeHttp.ServerResponse | undefined;
   const backend = {
     requestContext,
     models,
     updates,
+    // Complete context-only turns before teardown so the SDK cannot retry into the next test.
+    finishRun: () => {
+      if (runStream === undefined) throw new Error("No Cursor run to finish");
+      runStream.write(frame(protoField(1, protoField(14))));
+      endStream(runStream);
+    },
     // Respond to a RunRequest after both halves of the transport have arrived.
     reply: undefined as
       | ((request: Buffer, requestId: string) => ReadonlyArray<Buffer> | undefined)
@@ -4554,11 +4570,8 @@ const fakeCursorBackend = Effect.gen(function* () {
       return;
     }
     for (const message of messages) pending.stream.write(frame(message));
-    const end = frame(Buffer.from("{}"));
-    end.writeUInt8(2, 0);
-    pending.stream.end(end);
+    endStream(pending.stream);
   };
-  let runStream: NodeHttp.ServerResponse | undefined;
   const handleRequest = (request: NodeHttp.IncomingMessage, response: NodeHttp.ServerResponse) => {
     const chunks: Array<Buffer> = [];
     request.on("data", (chunk: Buffer) => chunks.push(chunk));

@@ -1241,5 +1241,5 @@ packages/provider-muse/src/server/adapter.ts
 packages/provider-cursor/src/testing.ts
 apps/server/src/peer/handoff/ThreadHandoff.ts
 
-# Cursor goal fixture counts actions across transport retries (#1654), owned by bare-launch.
+# Cursor goal fixture counts actions across retries and drains context-only turns (#1654), owned by bare-launch.
 packages/provider-cursor/src/server/adapter.test.ts
