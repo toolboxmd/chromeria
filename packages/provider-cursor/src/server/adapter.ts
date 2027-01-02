@@ -54,7 +54,6 @@ import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { backgroundWorkNotification } from "@t3tools/provider-core/server/notification";
@@ -121,7 +120,8 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
 import { CursorRunUsage } from "./runUsage.ts";
-import { isCursorSdkError } from "./sdk.ts";
+import { isCursorSdkError, loadCursorSdk } from "./sdk.ts";
+import { bareReceipt, namesT3Mcp } from "@t3tools/provider-core/server/bareLaunch";
 export { cursorSdkModelSelection } from "./sdkModel.ts";
 
 import { CursorProviderCapabilities } from "./capabilities.ts";
@@ -307,6 +307,20 @@ export function makeCursorAgentOptions(input: {
 }): CursorAgentSdk.CursorAgentSdkOpenInput["options"] {
   const policy = cursorRuntimeAgentPolicy(input.runtimePolicy, input.platform);
   return {
+    ...(input.runtimePolicy.bare === undefined
+      ? {}
+      : {
+          tools: [
+            "shell",
+            "read",
+            "edit",
+            "grep",
+            "glob",
+            "ls",
+            "delete",
+            ...(namesT3Mcp(input.runtimePolicy.bare) ? ["mcp" as const] : []),
+          ],
+        }),
     model: cursorSdkModelSelection(input.modelSelection, input.models, input.sdkModels),
     name: `T3 Code ${input.threadId}`,
     mode: input.runtimePolicy.interactionMode === "plan" ? "plan" : "agent",
@@ -324,12 +338,16 @@ export function makeCursorAgentOptions(input: {
       autoReview: policy.autoReview,
       // A captain loads only enterprise hooks. Other sources add MCP servers, hooks and skills.
       // The user's own rules come through the request context.
-      settingSources:
-        input.captain === true
-          ? ["mdm"]
-          : cursorLoadsProjectConfig(input.runtimePolicy, input.platform)
-            ? [...CURSOR_AGENT_SETTING_SOURCES]
-            : CURSOR_AGENT_SETTING_SOURCES.filter((source) => source !== "project"),
+      ...(input.runtimePolicy.bare === undefined
+        ? {
+            settingSources:
+              input.captain === true
+                ? ["mdm"]
+                : cursorLoadsProjectConfig(input.runtimePolicy, input.platform)
+                  ? [...CURSOR_AGENT_SETTING_SOURCES]
+                  : CURSOR_AGENT_SETTING_SOURCES.filter((source) => source !== "project"),
+          }
+        : {}),
       sandboxOptions: {
         enabled: policy.sandboxEnabled,
       },
@@ -1223,6 +1241,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
   return ProviderAdapter.ProviderAdapter.of({
     instanceId: adapterOptions.instanceId,
     driver: CursorAgentSdk.CURSOR_PROVIDER,
+    bareSupport: Effect.succeed({ supported: true }),
     getCapabilities: Effect.fn("CursorAdapter.getCapabilities")(function () {
       return Effect.succeed(CursorProviderCapabilities);
     }),
@@ -3527,8 +3546,11 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
         const resolveCursorSkillText = Effect.fn("CursorAdapter.resolveCursorSkillText")(function* (
           rawText: string,
           cwd: string | undefined,
+          bare: boolean,
           inlineContextLength = 0,
         ) {
+          // A bare session carries no local skills.
+          if (bare) return rawText;
           // Mentions in inline handoff history are history, not this turn's skill.
           const ownText = rawText.slice(inlineContextLength);
           if (!hasCursorSkillMention(ownText) && cursorSlashSkillNames(ownText).size === 0)
@@ -3603,6 +3625,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             text: yield* resolveCursorSkillText(
               rawText,
               turnInput.runtimePolicy.cwd ?? undefined,
+              turnInput.runtimePolicy.bare !== undefined,
               turnInput.inlineContextLength,
             ),
             attachments: turnInput.message.attachments,
@@ -3630,11 +3653,13 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             ),
             runtimePolicy: turnInput.runtimePolicy,
             pullRequestLinking: !captain,
+            toolUse: !captain,
           });
           // Resend only on a new/compacted/rewound conversation or when the instructions change.
           // They name the turn's model, so they stay on the prompt: changing the durable rule
           // rebuilds the cached prompt.
-          const sendRuntimeInstructions = told.runtime !== runtimeInstructions;
+          const sendRuntimeInstructions =
+            turnInput.runtimePolicy.bare === undefined && told.runtime !== runtimeInstructions;
           const text = sendRuntimeInstructions
             ? userText.length === 0
               ? runtimeInstructions
@@ -3674,7 +3699,10 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             const environment = withWorkspaceEnvironment(adapterOptions.environment, agent);
             const previousGoal = turnInput.providerThread.goal ?? null;
             const { readGoal, clearGoal } = agent.session;
-            const goalCommand = readGoal === undefined ? null : parseCursorGoalCommand(turnInput);
+            const goalCommand =
+              readGoal === undefined || turnInput.runtimePolicy.bare !== undefined
+                ? null
+                : parseCursorGoalCommand(turnInput);
             const cleared =
               goalCommand?.type === "clear" && clearGoal !== undefined ? yield* clearGoal : null;
             const goalControl =
@@ -3700,7 +3728,10 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                 environment,
               },
             );
-            disabledSkills = mcpSession?.tools?.disabledSkills ?? [];
+            disabledSkills =
+              turnInput.runtimePolicy.bare === undefined
+                ? (mcpSession?.tools?.disabledSkills ?? [])
+                : [];
             told.restore(agent.nativeThreadId, turnInput.providerThread);
             const interrupted = yield* Ref.get(interruptedPrompt);
             const runCheckpointed = (runId?: string) =>
@@ -3805,13 +3836,17 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                   compacted: false,
                 };
               }
-              const mcpServers = blocked.has(T3_MCP_SERVER)
-                ? undefined
-                : cursorMcpServers(mcpSession);
+              // Fork: a bare thread gets T3 MCP only when its tool list names it, and no T3 text.
+              const { bare } = turnInput.runtimePolicy;
+              const mcpServers =
+                blocked.has(T3_MCP_SERVER) || (bare !== undefined && !namesT3Mcp(bare))
+                  ? undefined
+                  : cursorMcpServers(mcpSession);
               // A captain gets its own instructions and only T3's tools.
               const { captain } = agent;
+              const untold = captain || bare !== undefined;
               const access =
-                mcpServers === undefined || captain
+                mcpServers === undefined || untold
                   ? undefined
                   : {
                       device: mcpSession?.capabilities?.has("device") === true,
@@ -3820,11 +3855,12 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
               // Cursor's request context keeps T3's instructions through compaction. Without
               // that hook they ride on the prompt.
               const durable = agent.session.editsRequestContext === true;
-              const durableInstructions = durable ? told.durable(access, captain) : undefined;
+              const durableInstructions = durable ? told.durable(access, untold) : undefined;
               // Restricted agents open without project settings, so their rules come separately.
               const projectRules = captain
                 ? ("user" as const)
-                : !cursorLoadsProjectConfig(turnInput.runtimePolicy, platform);
+                : bare === undefined &&
+                  !cursorLoadsProjectConfig(turnInput.runtimePolicy, platform);
               // A replay resends the stopped request as written, with any instructions it carried.
               const { message, prompt, instructions, runtimeInstructions } =
                 resume === "native"
@@ -3858,7 +3894,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
               // Every inline server goes only here, read again each turn: Cursor checks an agent's own
               // servers against team MCP policy on every run, even when a send replaces them.
               const turnMcpServers: Record<string, McpServerConfig> = {
-                ...(captain
+                ...(untold
                   ? {}
                   : yield* resolveWorkspaceMcpServers(turnInput.runtimePolicy, environment)),
                 ...mcpServers,
@@ -3904,7 +3940,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                   },
                   ...(agent.policy.asksApproval ? { onToolApproval: turnApprovals.decide } : {}),
                   // A captain asks through `message_user` and never holds its turn open.
-                  ...(captain ? {} : { onQuestion: turnApprovals.askQuestions }),
+                  ...(untold ? {} : { onQuestion: turnApprovals.askQuestions }),
                   onBackgroundShell: (shell) => onBackgroundShell(turnInput, shell),
                   onGoal,
                   onStartupPhase: (phase) => (starting ? emitStartupPhase(phase) : Effect.void),
@@ -4220,6 +4256,33 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
         yield* Effect.addFinalizer(() => closeSession());
 
         const runtime: ProviderAdapter.ProviderAdapterSessionRuntime = {
+          ...(input.runtimePolicy.bare === undefined
+            ? {}
+            : {
+                getBareReceipt: (thread: OrchestrationV2ProviderThread) =>
+                  Effect.succeed(
+                    bareReceipt({
+                      driver: CursorAgentSdk.CURSOR_PROVIDER,
+                      bare: input.runtimePolicy.bare!,
+                      mode: input.runtimePolicy.runtimeMode,
+                      effective: `Cursor sandbox ${cursorRuntimeAgentPolicy(input.runtimePolicy, platform).sandboxEnabled ? "enabled" : "disabled"}, auto-review ${cursorRuntimeAgentPolicy(input.runtimePolicy, platform).autoReview}`,
+                      controls: [
+                        "positive tools on create/resume",
+                        "settingSources omitted",
+                        "no Chromeria suffix",
+                      ],
+                      retained: [
+                        "native harness prompt; replacement access is account-gated and unknown",
+                        "native user_info",
+                        "sandbox policy files",
+                      ],
+                      root: loadCursorSdk().getDefaultSdkStateRoot(
+                        input.runtimePolicy.cwd ?? host.paths.cwd,
+                      ),
+                      sessionId: thread.nativeThreadRef?.nativeId ?? null,
+                    }),
+                  ),
+              }),
           instanceId: adapterOptions.instanceId,
           driver: CursorAgentSdk.CURSOR_PROVIDER,
           providerSessionId: input.providerSessionId,
@@ -4388,6 +4451,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                 text: yield* resolveCursorSkillText(
                   turnInput.message.text,
                   context.input.runtimePolicy.cwd ?? undefined,
+                  context.input.runtimePolicy.bare !== undefined,
                 ),
                 attachments: turnInput.message.attachments,
                 resolveAttachmentPath: host.resolveAttachmentPath,

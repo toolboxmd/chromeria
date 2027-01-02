@@ -874,6 +874,7 @@ describe("CursorAdapter", () => {
         readonly servers: ReadonlyArray<string>;
         readonly asks: boolean;
         readonly instructions: string | undefined;
+        readonly guided: boolean;
       }> = [];
       let opens = 0;
       const fake = makeCursorRunner();
@@ -893,6 +894,7 @@ describe("CursorAdapter", () => {
                   servers: Object.keys(input.options?.mcpServers ?? {}),
                   asks: input.onQuestion !== undefined,
                   instructions: input.requestContext?.instructions,
+                  guided: JSON.stringify(input.message).includes("<t3_code_tool_use>"),
                 });
                 return session.send(input);
               },
@@ -905,6 +907,7 @@ describe("CursorAdapter", () => {
         servers: ["t3-code"],
         asks: false,
         instructions: undefined,
+        guided: false,
       };
 
       yield* seedMcpSession(threadId, { capabilities: ["captain"] });
@@ -922,6 +925,50 @@ describe("CursorAdapter", () => {
       assert.includeMembers([...normal.sources], ["project", "user", "plugins"]);
       assert.isTrue(normal.asks);
       assert.include(normal.instructions ?? "", "ask_user_question");
+      assert.isTrue(normal.guided);
+    }).pipe(Effect.scoped, Effect.provide(CURSOR_TEST_LAYER)),
+  );
+
+  // Fork: below Full access an ordinary turn gets project rules through the request context.
+  it.effect("gives a bare turn no rules, instructions, questions or other servers", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("cursor-bare-thread");
+      const fileSystem = yield* FileSystem.FileSystem;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-cursor-bare-" });
+      const sent: Array<CursorAgentSdk.CursorAgentSdkSendInput<unknown>> = [];
+      const fake = makeCursorRunner();
+      let { harness, thread } = yield* openCursorHarness({
+        threadId,
+        open: (openInput) =>
+          Effect.map(fake.open(openInput), (session) => ({
+            ...session,
+            editsRequestContext: true,
+            readGoal: Effect.succeed(null),
+            send: (input) => {
+              sent.push(input);
+              return session.send(input);
+            },
+          })),
+      });
+      yield* seedMcpSession(threadId, { disabledSkills: ["deploy"] });
+      const policy = { runtimeMode: "approval-required" as const, cwd };
+      yield* thread.turn("Normal.", { runtimePolicy: policy });
+      assert.isTrue(sent.at(-1)?.requestContext?.projectRules);
+      assert.isDefined(sent.at(-1)?.onQuestion);
+
+      const bare = { runtimePolicy: { ...policy, bare: { additions: [] } } };
+      yield* thread.turn("Only this.", bare);
+      ({ harness, thread } = yield* reopenCursorHarness(harness, thread.currentProviderThread()));
+      yield* thread.turn("Only this.", bare);
+      for (const input of sent.slice(-2)) {
+        assert.equal(input.message, "Only this.");
+        assert.isUndefined(input.requestContext);
+        assert.isUndefined(input.onQuestion);
+        assert.isUndefined(input.options?.mcpServers);
+      }
+      // A goal would put T3's own instructions around the text.
+      yield* thread.turn("/goal Ship it", bare);
+      assert.equal(sent.at(-1)?.message, "/goal Ship it");
     }).pipe(Effect.scoped, Effect.provide(CURSOR_TEST_LAYER)),
   );
 
@@ -1080,7 +1127,7 @@ describe("CursorAdapter", () => {
 
       yield* setDeviceAccess(true);
       assert.deepEqual(yield* send(false, true), told(true, true, true));
-      assert.include(sentMessages.at(-1)!, "Use `delegate_task` for subagents");
+      assert.include(sentMessages.at(-1)!, "Use `delegate_task` so Prism selects");
       assert.deepEqual(yield* send(), told(false, false, false));
       yield* reopen();
       assert.deepEqual(
@@ -1238,7 +1285,7 @@ describe("CursorAdapter", () => {
       yield* reopen();
       assert.deepEqual(yield* send(), told(false, false, true));
       assert.deepEqual(yield* send(), told(false, false, false));
-      assert.include(durableInstructions, "Use `delegate_task` for subagents");
+      assert.include(durableInstructions, "Use `delegate_task` so Prism selects");
       assert.include(durableInstructions, "## T3 Code devices");
       teamBlocksT3 = true;
       yield* send();
