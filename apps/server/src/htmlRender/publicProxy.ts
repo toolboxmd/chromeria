@@ -1,6 +1,6 @@
 import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeNet from "node:net";
-import type * as NodeOS from "node:os";
+import * as NodeOS from "node:os";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -74,20 +74,18 @@ const ownAddresses = (networkInterfaces: () => ReturnType<typeof NodeOS.networkI
   return own;
 };
 
-const isLocal = (
-  address: string,
-  family: number,
-  networkInterfaces: () => ReturnType<typeof NodeOS.networkInterfaces>,
-): boolean => {
-  const type = family === 6 ? "ipv6" : "ipv4";
-  if (
-    LOCAL_ADDRESSES.check(address, type) ||
-    ownAddresses(networkInterfaces).check(address, type)
-  ) {
-    return true;
-  }
-  const embedded = family === 6 ? embeddedIPv4(address) : undefined;
-  return embedded !== undefined && isLocal(embedded, 4, networkInterfaces);
+// Shared with research fetches so proxy and direct requests use the same address policy.
+export const localAddressCheck = (
+  networkInterfaces: () => ReturnType<typeof NodeOS.networkInterfaces> = NodeOS.networkInterfaces,
+) => {
+  const own = ownAddresses(networkInterfaces);
+  const check = (address: string, family: number): boolean => {
+    const type = family === 6 ? "ipv6" : "ipv4";
+    if (LOCAL_ADDRESSES.check(address, type) || own.check(address, type)) return true;
+    const embedded = family === 6 ? embeddedIPv4(address) : undefined;
+    return embedded !== undefined && check(embedded, 4);
+  };
+  return check;
 };
 
 // Connect only to checked addresses to prevent DNS rebinding.
@@ -100,9 +98,8 @@ const publicAddresses = async (
     ? [{ address: host, family: NodeNet.isIP(host) }]
     : await NodeDnsPromises.lookup(host, { all: true, verbatim: true }).catch(() => []);
   if (addresses.length === 0) return undefined;
-  const local = addresses.some(({ address, family }) =>
-    isLocal(address, family, networkInterfaces),
-  );
+  const isLocalAddress = localAddressCheck(networkInterfaces);
+  const local = addresses.some(({ address, family }) => isLocalAddress(address, family));
   if (!local) return addresses;
   const fake =
     !NodeNet.isIP(host) &&
