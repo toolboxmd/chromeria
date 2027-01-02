@@ -979,6 +979,7 @@ describe("EventSinkV2 batching and isolation", () => {
       const failedIndex = failure === "after-write" ? 0 : streams - 1;
       const jobError = { _tag: "InvalidUpdate" } as const;
       const writes: number[] = [];
+      const undone: number[] = [];
       const tracer = Tracer.make({
         span(options) {
           const span = new Tracer.NativeSpan(options);
@@ -1033,6 +1034,7 @@ describe("EventSinkV2 batching and isolation", () => {
               (raw) =>
                 raw.type === "message.updated"
                   ? Effect.gen(function* () {
+                      yield* EventSink.onProviderBatchRollback(() => void undone.push(index));
                       if (failure === "after-write" && index !== failedIndex) {
                         assert.isTrue(yield* projections.isNodeStored(node.payload));
                       }
@@ -1086,6 +1088,7 @@ describe("EventSinkV2 batching and isolation", () => {
         yield* Effect.forEach(inputs, Queue.end, { discard: true });
         const exits = yield* Effect.forEach(consumers, Fiber.join);
 
+        assert.deepEqual(undone, rollback ? [failedIndex] : []);
         if (rollback) {
           const exit = exits[failedIndex]!;
           assert.isTrue(Exit.isFailure(exit));
@@ -1466,7 +1469,8 @@ it.layer(layerTest)("EventSinkV2 streaming, guards, and atomicity", (it) => {
       );
 
       const pull = yield* Stream.toPull(
-        sink.stream({ threadId: thread.id, eventType: "run.updated" }),
+        // Fork: stored-event replay names its cursor.
+        sink.stream({ threadId: thread.id, eventType: "run.updated", afterSequence: 0 }),
       );
       assert.deepEqual(
         (yield* pull).map((stored) => stored.sequence),
@@ -2553,6 +2557,12 @@ describe("EventSinkV2 commit ordering and interruption consistency", () => {
           tags: ["important"],
         });
         const providerThread = makeProviderThread(threadId, ptId, later);
+        const batchMessage = (id: string, at: DateTime.Utc) =>
+          messageUpdatedEvent(
+            id,
+            makeMessage(threadId, MessageId.make("message:batch-commit"), at, { text: id }),
+            at,
+          );
 
         yield* sink.write({
           events: [threadCreatedEvent("event:batch-commit:init", thread)],
@@ -2565,7 +2575,8 @@ describe("EventSinkV2 commit ordering and interruption consistency", () => {
           threadId,
           commandType: "thread.turn.start",
           acceptedAt: now,
-          events: [providerThreadUpdatedEvent("event:batch-commit:pt", providerThread)],
+          // Fork: writes that read a stored row first, such as a provider thread's, use a transaction.
+          events: [batchMessage("event:batch-commit:message", now)],
           effects: [
             {
               id: "effect:batch-commit:1",
@@ -2624,10 +2635,38 @@ describe("EventSinkV2 commit ordering and interruption consistency", () => {
           ],
         });
         assert.equal(writeRes.length, 2);
-        assert.deepEqual(
+        assert.notInclude(
           posted.map((request) => request.atomic),
-          [true],
+          true,
         );
+
+        // Fork: a repeated turn item stores no event, beside one that does.
+        const repeatAt = DateTime.add(later, { seconds: 1 });
+        const item = makeTurnItem(threadId, TurnItemId.make("item:batch-commit"), repeatAt, {
+          type: "user_message",
+          runId: null,
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make("message:batch-commit"),
+          inputIntent: "turn_start",
+          text: "hello",
+          attachments: [],
+        });
+        for (const [attempt, stored] of [
+          ["first", ["item", "message"]],
+          ["repeat", ["message"]],
+        ] as const) {
+          const written = yield* sink.write({
+            events: [
+              turnItemUpdatedEvent(`event:batch-commit:${attempt}:item`, item),
+              batchMessage(`event:batch-commit:${attempt}:message`, repeatAt),
+            ],
+          });
+          assert.deepEqual(
+            written.map(({ event }) => event.id),
+            stored.map((kind) => EventId.make(`event:batch-commit:${attempt}:${kind}`)),
+          );
+        }
 
         const storedThread = yield* projections.getThread(threadId);
         assert.equal(storedThread.activeProviderThreadId, ptId);
@@ -2949,7 +2988,15 @@ describe("EventSinkV2 commit ordering and interruption consistency", () => {
           const sink = yield* EventSink.EventSinkV2;
           const now = yield* DateTime.now;
           const threadId = ThreadId.make("thread:post-dispatch");
-          const ptId = ProviderThreadId.make("pt:post-dispatch");
+          // Fork: a message update needs no stored row, so it takes the atomic batch.
+          const message = (id: string, seconds: number) => {
+            const at = DateTime.add(now, { seconds });
+            return messageUpdatedEvent(
+              id,
+              makeMessage(threadId, MessageId.make("message:post-dispatch"), at, { text: id }),
+              at,
+            );
+          };
 
           yield* sink.write({
             events: [threadCreatedEvent("ev:pd:init", makeThread(threadId, now))],
@@ -2984,12 +3031,7 @@ describe("EventSinkV2 commit ordering and interruption consistency", () => {
               threadId,
               commandType: "thread.turn.start",
               acceptedAt: now,
-              events: [
-                providerThreadUpdatedEvent(
-                  "ev:pd:cmd",
-                  makeProviderThread(threadId, ptId, DateTime.add(now, { seconds: 1 })),
-                ),
-              ],
+              events: [message("ev:pd:cmd", 1)],
               effects: [
                 {
                   id: "eff:pd:cmd",
@@ -3002,12 +3044,7 @@ describe("EventSinkV2 commit ordering and interruption consistency", () => {
           );
           yield* runInterruptedAfterDispatch(
             sink.writeWithEffects({
-              events: [
-                providerThreadUpdatedEvent(
-                  "ev:pd:wwe",
-                  makeProviderThread(threadId, ptId, DateTime.add(now, { seconds: 2 })),
-                ),
-              ],
+              events: [message("ev:pd:wwe", 2)],
               effects: [
                 {
                   id: "eff:pd:wwe",
@@ -3019,12 +3056,7 @@ describe("EventSinkV2 commit ordering and interruption consistency", () => {
             }),
           );
           yield* sink.write({
-            events: [
-              providerThreadUpdatedEvent(
-                "ev:pd:marker",
-                makeProviderThread(threadId, ptId, DateTime.add(now, { seconds: 3 })),
-              ),
-            ],
+            events: [message("ev:pd:marker", 3)],
           });
 
           const receivedIds = Array.from(yield* Fiber.join(published), (stored) => stored.event.id);
