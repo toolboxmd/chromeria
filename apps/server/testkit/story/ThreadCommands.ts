@@ -411,6 +411,7 @@ export const Thread = {
         type: "queue.resume",
         commandId: ctx.nextCommandId("resume-queue"),
         threadId: tid,
+        personRequested: true,
       }),
   }),
 

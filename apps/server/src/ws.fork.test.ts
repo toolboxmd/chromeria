@@ -425,6 +425,85 @@ const launchFixture = (deviceType: AuthClientMetadataDeviceType) =>
     return { rpc, projectId, modelSelection };
   });
 
+it.effect.each(["desktop", "mobile", "bot"] as const)(
+  "resumes a stopped thread's held queue only for a person (%s session)",
+  (deviceType) =>
+    Effect.gen(function* () {
+      const { rpc, projectId, modelSelection } = yield* launchFixture(deviceType);
+      yield* Effect.gen(function* () {
+        const client = yield* RpcTest.makeClient(WsRpcGroup);
+        const dispatch = client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand];
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make("thread:held-queue");
+        yield* client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
+          commandId: CommandId.make("launch:held-queue"),
+          threadId,
+          projectId,
+          title: "Held queue",
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+        });
+        yield* dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("start:held-queue"),
+          threadId,
+          messageId: MessageId.make("message:first-prompt"),
+          text: "First prompt",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+          dispatchMode: { type: "start_immediately" },
+        });
+        const queuedMessageId = MessageId.make("message:queued-follow-up");
+        yield* dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("queue:follow-up"),
+          threadId,
+          messageId: queuedMessageId,
+          text: "Queued follow-up",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const read = () => projections.getThreadProjection(threadId);
+        const activeRun = (yield* read()).runs.find((run) => run.status === "starting");
+        assert.isDefined(activeRun);
+        yield* dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stop:held-queue"),
+          threadId,
+          runId: activeRun.id,
+          holdQueue: true,
+        });
+        const readFollowUp = () =>
+          read().pipe(
+            Effect.map(({ runs }) => runs.find((run) => run.userMessageId === queuedMessageId)),
+          );
+        assert.include(yield* readFollowUp(), { status: "queued", queueHeld: true });
+
+        const resumed = yield* dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("resume:held-queue"),
+          threadId,
+        }).pipe(Effect.result);
+        const after = yield* readFollowUp();
+        if (deviceType === "bot") {
+          assert(resumed._tag === "Failure");
+          assert.include(resumed.failure.message, "retired");
+          assert.include(after, { status: "queued", queueHeld: true });
+        } else {
+          assert(resumed._tag === "Success", JSON.stringify(resumed));
+          assert.include(after, { status: "starting", queueHeld: false });
+        }
+      }).pipe(Effect.provide(rpc));
+    }).pipe(
+      Effect.provide(Layer.mergeAll(Layer.fresh(layerConfigSources), layerDefaultServerBrowser)),
+    ),
+);
+
 it.effect("launch RPC persists explicit purpose and keeps legacy launches unscoped", () =>
   Effect.gen(function* () {
     const { rpc, projectId, modelSelection } = yield* launchFixture("desktop");
