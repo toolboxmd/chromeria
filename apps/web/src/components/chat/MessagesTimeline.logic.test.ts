@@ -3,6 +3,7 @@ import {
   CheckpointRef,
   NodeId,
   ProviderTurnId,
+  ProviderThreadId,
   RunAttemptId,
   TurnItemId,
   RuntimeRequestId,
@@ -41,6 +42,48 @@ import {
 } from "./MessagesTimeline.logic";
 
 describe("deriveMessagesTimelineRows", () => {
+  it("folds consecutive keep-warm pings and their replies into one growing line", () => {
+    const message = (id: string, role: "user" | "assistant", runId: string, at: string) =>
+      ({
+        kind: "message",
+        id,
+        createdAt: at,
+        message: {
+          id: MessageId.make(id),
+          role,
+          runId: RunId.make(runId),
+          text: role === "user" ? "Prompt" : "Ok",
+          streaming: false,
+          createdAt: at,
+          updatedAt: at,
+        },
+      }) satisfies TimelineEntry;
+    const ping = (n: number, at: string) => [
+      message(`keep-warm:thread:0:${n}`, "user", `ping-${n}`, at),
+      message(`ping-reply-${n}`, "assistant", `ping-${n}`, at),
+    ];
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        message("ask", "user", "real", "2026-11-23T10:00:00Z"),
+        message("answer", "assistant", "real", "2026-11-23T10:00:01Z"),
+        ...ping(1, "2026-11-23T10:56:00Z"),
+        ...ping(2, "2026-11-23T11:51:00Z"),
+        message("back", "user", "return", "2026-11-23T12:30:00Z"),
+        ...ping(3, "2026-11-23T13:30:00Z"),
+      ],
+      latestRun: null,
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(
+      rows.flatMap((row) =>
+        row.kind === "keep-warm" ? [row.label] : row.kind === "message" ? [row.id] : [],
+      ),
+    ).toEqual(["ask", "answer", "Kept warm, 2 pings", "back", "Kept warm, 1 ping"]);
+  });
+
   it.each(["waiting"] as const)(
     "groups approval and user-input requests with commands without expanding them when %s",
     (status) => {
@@ -1405,6 +1448,102 @@ describe("deriveMessagesTimelineRows", () => {
 });
 
 describe("v2 run and attempt history", () => {
+  it("keeps a pruned command grouped with the command that owns an approval", () => {
+    const {
+      threadId,
+      historyRunId: runId,
+      visibleTurnItems,
+      base,
+      time,
+    } = makeStreamingTimelineFixture();
+    const rootNodeId = NodeId.make("root");
+    const providerThreadId = ProviderThreadId.make("provider");
+    const node = (id: string, parentNodeId = rootNodeId) => ({
+      id: NodeId.make(id),
+      threadId,
+      runId,
+      rootNodeId,
+      parentNodeId,
+      kind: "tool_call" as const,
+      status: "completed" as const,
+      countsForRun: false,
+      providerThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      runtimeRequestId: null,
+      checkpointScopeId: null,
+      startedAt: DateTime.makeUnsafe(time(1)),
+      completedAt: DateTime.makeUnsafe(time(3)),
+    });
+    const first = node("first");
+    const approval = { ...node("approval", first.id), kind: "approval_request" as const };
+    const second = node("second");
+    const items: OrchestrationV2TurnItem[] = [
+      visibleTurnItems[0]!.item,
+      {
+        ...base("pwd", runId, 1),
+        nodeId: first.id,
+        type: "command_execution",
+        input: "pwd",
+        output: "/repo",
+      },
+      {
+        ...base("approval", runId, 2),
+        nodeId: approval.id,
+        type: "approval_request",
+        requestId: RuntimeRequestId.make("request"),
+        requestKind: "command",
+        prompt: "Allow pwd?",
+      },
+      {
+        ...base("ls", runId, 3),
+        nodeId: second.id,
+        type: "command_execution",
+        input: "ls",
+        output: "file",
+      },
+      { ...visibleTurnItems[2]!.item, ordinal: 4 },
+    ];
+    const expanded = (nodes: ReadonlyArray<typeof first | typeof approval>) =>
+      deriveMessagesTimelineRows({
+        timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
+          visibleTurnItems: items.map((item, position) => ({
+            ...visibleTurnItems[0]!,
+            item,
+            position,
+            sourceItemId: item.id,
+          })),
+          optimisticMessages: [],
+          nodes,
+          attempts: [
+            {
+              id: RunAttemptId.make("attempt"),
+              runId,
+              attemptOrdinal: 1,
+              rootNodeId,
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              providerThreadId,
+              providerTurnId: null,
+              reason: "initial",
+              status: "completed",
+              startedAt: first.startedAt,
+              completedAt: second.completedAt,
+            },
+          ],
+        }),
+        expandedRunIds: new Set([runId]),
+        expandedWorkGroupIds: new Set(["work-group:pwd"]),
+        isWorking: false,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+      })
+        .filter((row) => row.kind === "work")
+        .map((row) => row.groupedEntries.map((entry) => entry.id));
+    const before = expanded([first, approval, second]);
+    expect(before).toEqual([["pwd", "approval", "ls"]]);
+    expect(expanded([first, approval])).toEqual(before);
+  });
+
   it("folds settled-turn commentary and work behind a Worked-for row", () => {
     const timelineEntries = [
       {
@@ -1721,6 +1860,7 @@ describe("v2 run and attempt history", () => {
       "live-activity-row",
     ]);
     expect(liveAnswerPreview([user, step, passed])).toBe("step");
+    expect(liveAnswerPreview([user, message("[[no-reply]]", "assistant", 15)])).toBeNull();
     expect(rows(turn, "zen", ended)).toEqual(["user", "final"]);
     const followUp = message("follow-up", "user", 30);
     expect(rows([...turn, followUp], "zen", ended)).toEqual([
@@ -2603,6 +2743,151 @@ describe("streaming v2 row projection", () => {
     });
   });
 
+  it.each(["an answered turn", "a turn without an answer"])(
+    "matches a full derivation as tools run after %s, a keep-warm ping and a consultation",
+    (before) => {
+      const source = makeStreamingTimelineFixture("Checking");
+      const [historyPrompt, historyWork, historyReply, prompt, liveWork, liveReply] =
+        source.visibleTurnItems.map((row) => row.item);
+      const ping = (n: number, second: number): OrchestrationV2TurnItem[] => {
+        const pingRunId = RunId.make(`ping-${n}`);
+        return [
+          {
+            ...historyPrompt!,
+            ...source.base(`ping-item-${n}`, pingRunId, second),
+            messageId: MessageId.make(`keep-warm:thread:0:${n}`),
+          } as OrchestrationV2TurnItem,
+          {
+            ...historyReply!,
+            ...source.base(`ping-reply-item-${n}`, pingRunId, second),
+            messageId: MessageId.make(`ping-reply-${n}`),
+          } as OrchestrationV2TurnItem,
+        ];
+      };
+      const consultation = (id: string, runId: RunId, second: number): OrchestrationV2TurnItem => ({
+        ...source.base(id, runId, second),
+        type: "thread_created",
+        targetThreadId: ThreadId.make(`${id}-chat`),
+        targetRunId: null,
+        title: "Build machine",
+        targetProviderInstanceId: ProviderInstanceId.make("codex"),
+        targetModel: "gpt-5.4",
+        consultation: { threadId: ThreadId.make(`${id}-target`) },
+      });
+      const workflow: OrchestrationV2TurnItem = {
+        ...source.base("workflow", source.runId, 8),
+        status: "running",
+        completedAt: null,
+        type: "subagent",
+        subagentId: NodeId.make("workflow"),
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        childThreadId: ThreadId.make("workflow-child"),
+        prompt: "Check every package",
+        result: null,
+      };
+      const tool = (id: string, second: number, status: "running" | "completed") =>
+        ({
+          ...liveWork!,
+          ...source.base(id, source.runId, second),
+          status,
+          ...(status === "running" ? { completedAt: null } : {}),
+        }) as OrchestrationV2TurnItem;
+      const start: OrchestrationV2TurnItem[] = [
+        historyPrompt!,
+        ...(before === "an answered turn"
+          ? [historyWork!, consultation("earlier", source.historyRunId, 2), historyReply!]
+          : []),
+        ...ping(1, 4),
+        prompt!,
+        liveWork!,
+        liveReply!,
+      ];
+      const steps: ReadonlyArray<{
+        readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
+        readonly live: number;
+      }> = [
+        { items: start, live: 1 },
+        { items: [...start, tool("tool-1", 9, "running")], live: 1 },
+        { items: [...start, tool("tool-1", 9, "completed"), workflow], live: 2 },
+        { items: [...start, tool("tool-1", 9, "completed"), workflow], live: 3 },
+        {
+          items: [
+            ...start,
+            tool("tool-1", 9, "completed"),
+            workflow,
+            consultation("now", source.runId, 10),
+            tool("tool-2", 11, "running"),
+          ],
+          live: 3,
+        },
+        // A ping that raced the prompt, with the next tool update right behind it.
+        {
+          items: [
+            ...start,
+            tool("tool-1", 9, "completed"),
+            workflow,
+            consultation("now", source.runId, 10),
+            tool("tool-2", 11, "completed"),
+            ...ping(2, 12),
+            tool("tool-3", 13, "running"),
+          ],
+          live: 1,
+        },
+      ];
+      const projected = new Map<OrchestrationV2TurnItem, OrchestrationV2ProjectedTurnItem>();
+      const project = (item: OrchestrationV2TurnItem, position: number) => {
+        const row = projected.get(item) ?? {
+          position,
+          visibility: "local" as const,
+          sourceThreadId: source.threadId,
+          sourceItemId: item.id,
+          item,
+        };
+        projected.set(item, row);
+        return row;
+      };
+      let timeline:
+        | ReturnType<typeof deriveTimelineEntriesFromVisibleTurnItemsWithState>
+        | undefined;
+      let projection: ReturnType<typeof deriveMessagesTimelineRowsWithState> | null = null;
+      for (const { items, live } of steps) {
+        const timelineInput = {
+          visibleTurnItems: items.map(project),
+          optimisticMessages: [],
+        };
+        const input = (timelineEntries: ReadonlyArray<TimelineEntry>) => ({
+          timelineEntries,
+          latestRun: {
+            runId: source.runId,
+            status: "running" as const,
+            startedAt: source.time(5),
+            completedAt: null,
+          },
+          runningRunId: source.runId,
+          isWorking: true,
+          activeTurnStartedAt: source.time(5),
+          turnDiffSummaries: [],
+          supportsConversationRollback: true,
+          workflowAgents: new Map([[NodeId.make("workflow"), { live, total: 3 }]]),
+        });
+        timeline = deriveTimelineEntriesFromVisibleTurnItemsWithState(timelineInput, timeline);
+        const previous: typeof projection = projection;
+        projection = deriveMessagesTimelineRowsWithState(input(timeline.entries), previous);
+        expect(projection.rows).toEqual(
+          deriveMessagesTimelineRows(
+            input(deriveTimelineEntriesFromVisibleTurnItems(timelineInput)),
+          ),
+        );
+        expect(projection.rows.some((row) => row.kind === "keep-warm")).toBe(true);
+        // Without a reused history row, both sides would be the same full derivation.
+        if (previous !== null && before === "an answered turn" && items !== steps.at(-1)!.items)
+          expect(projection.rows[0]).toBe(previous.rows[0]);
+      }
+    },
+  );
+
   it.each(["reasoning"] as const)(
     "keeps every row not holding streaming %s text when it changes",
     (kind) => {
@@ -3083,6 +3368,32 @@ describe("linked timeline resources", () => {
       "final",
       "summary:created",
       "assistant-meta:final",
+    ]);
+
+    // Consultations stay where they happened, folded or not, and get no card after the answer.
+    const consultation = (id: string) => {
+      const entry = event(id, "thread_created");
+      return {
+        ...entry,
+        projectedItem: {
+          item: { ...entry.projectedItem.item, consultation: { threadId: "consulted" } },
+        } as OrchestrationV2ProjectedTurnItem,
+      };
+    };
+    const consulted = deriveMessagesTimelineRows({
+      ...common,
+      timelineEntries: [
+        timelineEntries[0]!,
+        consultation("first"),
+        consultation("second"),
+        timelineEntries[2]!,
+      ],
+    });
+    expect(consulted.map((row) => row.id)).toEqual([
+      "turn-fold:resource-run",
+      "first",
+      "second",
+      "final",
     ]);
   });
 });
