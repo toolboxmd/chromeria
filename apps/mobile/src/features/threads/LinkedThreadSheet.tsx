@@ -10,6 +10,7 @@ import {
   type LinkedThreadFailure,
   type LinkedThreadTarget,
 } from "@t3tools/client-runtime/linked-thread";
+import { agreementLine } from "@t3tools/client-runtime/state/consultation";
 import {
   toolCallLines,
   turnItemDetailRevision,
@@ -46,6 +47,7 @@ import { peerLinkEnvironment } from "../../state/peerLinks";
 import { useEnvironmentQuery } from "../../state/query";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
 import type { LinkedThreadRouteParams } from "./linkedThreadRoute";
+import { SideChatLine } from "./ThreadConsultationRow";
 import { ReadOnlyComposerBar } from "./ReadOnlyComposerBar";
 import { ThreadInspectorHeader, type ThreadInspectorPresentation } from "./thread-inspector-header";
 import { CommandOutputNotice } from "./thread-command-output";
@@ -185,6 +187,22 @@ function LinkedThreadEntry(props: {
     );
   }
   if (entry.type !== "message" || entry.message.text.trim() === "") return null;
+  const agreement = agreementLine(entry.message, null);
+  if (agreement !== null) {
+    return (
+      <View className="gap-1">
+        <SideChatLine
+          environmentId={props.target.environmentId}
+          state="agreed"
+          title={agreement.askingTitle}
+          openId={null}
+        />
+        <Text selectable className="text-sm text-foreground">
+          {agreement.outcome}
+        </Text>
+      </View>
+    );
+  }
   return entry.message.role === "user" ? (
     <View className="max-w-[88%] self-end rounded-2xl bg-user-bubble px-3.5 py-2.5">
       <Text selectable className="text-sm text-user-bubble-foreground">

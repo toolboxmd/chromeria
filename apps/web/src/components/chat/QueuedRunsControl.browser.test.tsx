@@ -233,6 +233,34 @@ it("keeps the send shortcut without sending while editing the first queued messa
   await expect.element(moveDown).not.toBeInTheDocument();
 });
 
+it("lets a waiting agreement be sent or removed but not edited", async () => {
+  setup();
+  const runId = RunId.make("run:agreement");
+  state.workflow = {
+    activeRun: { id: "run:active" },
+    canPromoteToSteer: true,
+    queuedRuns: [
+      {
+        run: { id: runId, userMessageId: "message:agreement" },
+        text: "Use the success token.",
+        attachments: [],
+        stopBlocksPromotion: false,
+        context: { agreement: { consultationThreadId: "thread:side", askingTitle: "Rebuild" } },
+      },
+    ],
+  };
+  const ref = createRef<QueuedRunsControlHandle>();
+  await using _screen = await renderQueue({ ref });
+
+  await expect.element(page.getByText("Use the success token.", { exact: true })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Send now" })).toBeEnabled();
+  await expect.element(page.getByRole("button", { name: "Remove queued message" })).toBeEnabled();
+  await expect
+    .element(page.getByRole("button", { name: "Edit queued message" }))
+    .not.toBeInTheDocument();
+  expect(ref.current?.editLatest(false)).toBe(false);
+});
+
 it("keeps a blocked skill confirmation available and blocks edits during the send", async () => {
   setup();
   state.workflow = {

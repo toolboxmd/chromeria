@@ -130,6 +130,33 @@ it("ranks thread mentions like the palette and leaves out subagent, remote-deleg
   ]);
 });
 
+it("offers the thread's own side chats, but not a consultation another thread opened in it", () => {
+  const thread = ThreadId.make("thread");
+  const sideChat = {
+    rootThreadId: thread,
+    parentThreadId: thread,
+    relationshipToParent: "fork" as const,
+    sideChat: true as const,
+  };
+  const latestUserMessageAt = "2026-10-20T00:00:00.000Z";
+  const items = matchComposerThreadItems({
+    threadOpens: makeThreadOpenLedger(),
+    shells: [
+      shell("own", "Model question", { latestUserMessageAt, lineage: sideChat }),
+      shell("consultation", "Model consultation", {
+        latestUserMessageAt,
+        lineage: { ...sideChat, consultation: { openerThreadId: ThreadId.make("opener") } },
+      }),
+    ],
+    environmentId,
+    linkedEnvironments: new Map(),
+    excludeThreadId: thread,
+    query: "model",
+    now: Date.parse("2026-10-23T00:00:00.000Z"),
+  });
+  expect(items.map((item) => item.thread.threadId)).toEqual(["own"]);
+});
+
 it("also offers threads on linked machines, naming the machine, but no other machine's", () => {
   const vps = EnvironmentId.make("env-vps");
   const items = matchComposerThreadItems({

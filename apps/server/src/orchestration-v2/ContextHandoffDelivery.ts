@@ -27,7 +27,12 @@ export const quoteStoredText = (text: string) =>
 export const isSlashCommandMessage = (message: {
   readonly role: string;
   readonly text: string;
-}): boolean => message.role === "user" && SLASH_COMMAND.test(message.text);
+  readonly context?: { readonly consultation?: true | undefined } | undefined;
+}): boolean =>
+  message.role === "user" &&
+  // Fork: a consultation's question is always text and needs its context at once.
+  message.context?.consultation !== true &&
+  SLASH_COMMAND.test(message.text);
 
 /** Turns that send no ordinary prompt. A provider's wake-up only drains its buffered output. */
 export const defersInlineContext = (message: {
@@ -35,6 +40,7 @@ export const defersInlineContext = (message: {
   readonly text: string;
   readonly createdBy: string;
   readonly creationSource: string;
+  readonly context?: { readonly consultation?: true | undefined } | undefined;
 }): boolean =>
   isSlashCommandMessage(message) ||
   (message.createdBy === "agent" && message.creationSource === "provider");

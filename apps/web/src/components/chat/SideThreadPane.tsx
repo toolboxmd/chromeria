@@ -18,7 +18,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { isOrchestrationV2WorkActive } from "@t3tools/contracts/orchestrationV2";
 import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
-import { T, useGT, useMessages } from "gt-react";
+import { T, useGT, useMessages, Var } from "gt-react";
 import { ArrowLeftIcon, ArrowUpRightIcon, SquareIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
@@ -40,6 +40,7 @@ import { providersIgnoringCheckedAtAtom } from "../../state/server";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentScope } from "../../state/session";
 import { useEnvironmentShellStatus } from "../../state/shell";
+import { useThreadTitle } from "../../state/threadTitles";
 import { threadEnvironment, useEnvironmentThread } from "../../state/threads";
 import {
   isThreadRouteSnapshotAuthoritative,
@@ -211,6 +212,17 @@ export default function SideThreadPane(props: {
   if (liveKind !== null && liveKind !== shownKind) setShownKind(liveKind);
   const kind = liveKind ?? shownKind ?? "subagent";
   const isSideChat = kind === "side-chat";
+  // A side chat is archived and unarchived with its thread, so only that thread brings it back.
+  const archived =
+    renderState === "missing" &&
+    isSideChat &&
+    thread !== null &&
+    thread.deletedAt === null &&
+    thread.archivedAt !== null;
+  const archivedWithTitle = useThreadTitle(
+    archived ? ownerParentRef : null,
+    parentRef.environmentId,
+  );
   // A focused pane stays focusable when its chat comes back, or focus would drop to the page then.
   const [paneFocused, setPaneFocused] = useState(false);
   const canOperate = useEnvironmentScope(parentRef.environmentId, AuthOrchestrationOperateScope);
@@ -491,7 +503,26 @@ export default function SideThreadPane(props: {
       )}
       {renderState === "missing" ? (
         <p className="p-3 text-xs text-muted-foreground">
-          {isSideChat ? (
+          {archived ? (
+            archivedWithTitle === null ? (
+              <T>
+                This side chat is archived with its thread. Unarchive that thread to bring it back.
+              </T>
+            ) : (
+              <T>
+                This side chat is archived with{" "}
+                <Var>
+                  <strong
+                    className="font-medium text-foreground"
+                    dir={textDirection(archivedWithTitle)}
+                  >
+                    {archivedWithTitle}
+                  </strong>
+                </Var>
+                . Unarchive that thread to bring it back.
+              </T>
+            )
+          ) : isSideChat ? (
             <T>This side chat was deleted.</T>
           ) : (
             <T>This thread is no longer available.</T>

@@ -61,6 +61,8 @@ export interface ThreadForkServiceV2Shape {
     readonly targetThreadId: ThreadId;
     readonly title?: string;
     readonly sideChat?: boolean;
+    /** Fork: the thread whose agent opens this side chat to consult the source. */
+    readonly consultation?: { readonly openerThreadId: ThreadId };
     /** The group the fork joins: its source's, or one made for both. Not for a side chat. */
     readonly group?: ThreadGroup;
     readonly createdBy: OrchestrationV2Actor;
@@ -116,6 +118,8 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         rollbackRequestId: _rollbackRequestId,
         // A side chat or a hidden fork joins no group, and no fork does while Thread groups is off.
         group: _group,
+        forkRetirement,
+        forkResumedRetirements,
         // The threads a captain runs stay with it, and a fork starts by talking normally.
         captain,
         takenOver: _takenOver,
@@ -124,6 +128,13 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
       const contextThreadId = input.sideChat ? null : sideChatContextThreadId(sourceLineage);
       const targetThread: OrchestrationV2AppThread = {
         ...inherited,
+        // Fork: a consultation starts its first run at once, so a stopped source must not stop it.
+        ...(input.consultation !== undefined || forkRetirement === undefined
+          ? {}
+          : { forkRetirement }),
+        ...(input.consultation !== undefined || forkResumedRetirements === undefined
+          ? {}
+          : { forkResumedRetirements }),
         ...(input.group === undefined ? {} : { group: input.group }),
         ...(captain ? { captainEndedAt: DateTime.formatIso(input.createdAt) } : {}),
         // PR context follows the conversation; watches and review ownership stay with the source.
@@ -147,6 +158,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
           rootThreadId: sourceLineage.rootThreadId,
           ...(contextThreadId === null ? {} : { sideChatContextThreadId: contextThreadId }),
           ...(input.sideChat ? { sideChat: true } : {}),
+          ...(input.consultation === undefined ? {} : { consultation: input.consultation }),
         },
         forkedFrom:
           sourceRun === null
