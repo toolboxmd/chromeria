@@ -13,6 +13,11 @@ import {
   EVENT_LOG_PRUNE_MARK,
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
+import {
+  compactSettledToolOutputs,
+  pruneSettledLeafNodes,
+  runBoundedIncrementalVacuum,
+} from "./forkProjectionCompaction.ts";
 import { isMissingIndexEntry } from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { expiredOutputMark, makeStepRetention, shownThreads } from "./StepRetention.ts";
@@ -38,6 +43,7 @@ export interface ProjectionMaintenanceV2Shape {
       readonly deletedEventCount: number;
       readonly deletedReceiptCount: number;
       readonly purgedRowCount: number;
+      readonly prunedNodeCount: number;
       readonly reclaimableBytes: number;
     },
     ProjectionMaintenanceError
@@ -638,11 +644,19 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         }
     `.pipe(NodeSqliteClient.readOnly);
 
+    // ContextMD creates these packed copies of thread history when serving starts. Purge them after
+    // the content, because its delete triggers write an empty block for each bucket they clear.
+    const contextmdHistoryTables = sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_master
+      WHERE type = 'table' AND name IN ('contextmd_history_blocks', 'contextmd_history_rev')
+    `.pipe(Effect.map((rows) => rows.map((row) => row.name)));
+
     const purgeThreads = Effect.fnUntraced(function* (
       deletedThreadId: ThreadId | undefined,
       betweenPages: Effect.Effect<void>,
     ) {
       const threads = yield* purgeableThreads(deletedThreadId);
+      const historyTables = threads.length > 0 ? yield* contextmdHistoryTables : [];
       const now = DateTime.formatIso(yield* DateTime.now);
       let purged = 0;
       // Each statement commits on its own, so a huge thread never holds the writer for long.
@@ -707,6 +721,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               AND ${stillDeleted}
             RETURNING 1 AS purged
           `);
+        }
+        for (const table of historyTables) {
+          yield* sql`DELETE FROM ${sql(table)} WHERE thread_id = ${threadId} AND ${stillDeleted}`;
         }
         // Keep only what the pruner keeps for any stream: replay still delivers the deletion.
         const referenced = new Set<number>();
@@ -789,6 +806,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
     const purgeThreadsOffline = Effect.fnUntraced(function* () {
       const threads = yield* purgeableThreads(undefined);
       if (threads.length === 0) return 0;
+      const historyTables = yield* contextmdHistoryTables;
       const now = DateTime.formatIso(yield* DateTime.now);
       return yield* sql.withTransaction(
         Effect.gen(function* () {
@@ -827,6 +845,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             for (const table of DELETED_THREAD_CONTENT_TABLES) {
               yield* sql`DELETE FROM ${sql(table)} WHERE thread_id = ${threadId}`;
               purged += yield* readChanges();
+            }
+            for (const table of historyTables) {
+              yield* sql`DELETE FROM ${sql(table)} WHERE thread_id = ${threadId}`;
             }
             yield* sql`
               DELETE FROM orchestration_events
@@ -955,6 +976,21 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           yield* writeMetadata(LEGACY_RECEIPTS_THROUGH, legacy.legacyReceiptsThrough, now);
         }
 
+        const compactedItemCount = yield* compactSettledToolOutputs(sql, now, betweenPages, {
+          offline,
+          drain: true,
+        });
+        const prunedNodeCount = yield* pruneSettledLeafNodes(sql, now, betweenPages, offline);
+        if (
+          deletedEventCount > 0 ||
+          legacy.deletedReceiptCount > 0 ||
+          purgedRowCount > 0 ||
+          compactedItemCount > 0 ||
+          prunedNodeCount > 0
+        ) {
+          yield* runBoundedIncrementalVacuum(sql);
+        }
+
         const freelistRows = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
         const pageSizeRows = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
         const reclaimableBytes =
@@ -964,6 +1000,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           deletedEventCount,
           deletedReceiptCount: legacy.deletedReceiptCount,
           purgedRowCount,
+          prunedNodeCount,
           reclaimableBytes,
         };
       },
