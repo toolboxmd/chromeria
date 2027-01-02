@@ -5985,7 +5985,11 @@ it.live.each(["a thread of its own", "a task's thread"] as const)(
           isTask ? undefined : (yield* b.threads.getThreadRecords(childId, ["runs"])).runs[0]!.id,
         );
         // An unread result holds the task's later ones back.
-        if (task !== undefined) yield* readTaskResult(a, parentId, task.taskId);
+        if (task !== undefined) {
+          // The parent can acknowledge the result only after its follower records it here.
+          yield* nestedCompleted(a, parentId, task.taskId);
+          yield* readTaskResult(a, parentId, task.taskId);
+        }
         const sent = yield* nativeCall(a, parentId, "t3_thread_send", {
           environmentId: b.environmentId,
           threadId: childId,
