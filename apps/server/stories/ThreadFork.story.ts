@@ -78,6 +78,61 @@ describe("Spec: Thread Fork, Side Chats & Merge Back", () => {
     },
   );
 
+  it.effect("a side chat quotes the result a wake carried, not a later quiet one", () => {
+    const portableStory = Story.make({
+      name: "side-wake-result",
+      providers: {
+        codex: {
+          driver: "codex",
+          capabilities: {
+            threads: { canForkThread: false, canForkFromTurn: false },
+            turns: { supportsActiveSteering: false },
+          },
+        },
+      },
+    });
+    const parent = Thread.ref("side-wake-parent");
+    const child = Thread.ref("side-wake-child");
+    const other = Thread.ref("side-wake-other");
+    const peer = Thread.ref("side-wake-peer");
+    const side = Thread.ref("side-wake-side");
+    return portableStory(
+      Story.runningTurn(parent, "delegate a build"),
+      Story.when(Thread.delegate(parent, "build it", { as: child, completionWake: "always" })),
+      Story.turnStarts(child, /build it/),
+      Story.when(Thread.delegate(parent, "test it", { as: other, completionWake: "always" })),
+      Story.turnStarts(other, /test it/),
+      Story.emit(Provider.assistantMessage(child, "RESULT_A")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.emit(Provider.assistantMessage(other, "RESULT_OTHER")),
+      Story.emit(Provider.turnCompleted(other)),
+      Story.emit(Provider.turnCompleted(parent)),
+      // One wake carries both results, and only the first child works on after it.
+      Story.turnStarts(parent, /RESULT_A[\s\S]*RESULT_OTHER/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.when(
+        Thread.send(child, "clear the old copies", {
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: peer,
+        }),
+      ),
+      Story.turnStarts(child, /clear the old copies/),
+      Story.emit(Provider.assistantMessage(child, "RESULT_B")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.projection(parent, (p) => {
+        assert.equal(p.subagents[0]?.followUpResult, "RESULT_B");
+        assert.lengthOf(p.runs, 2);
+      }),
+      Story.when(Thread.fork(parent, side, { sideChat: true })),
+      Story.when(Thread.send(side, "side question")),
+      Story.turnStarts(
+        side,
+        /^(?![\s\S]*RESULT_B)[\s\S]*- Background work reported to the main thread from child threads [^\n]*RESULT_A[^\n]*RESULT_OTHER\n[\s\S]*side question/,
+      ),
+    );
+  });
+
   it.effect("a side chat in a new fork lists every short command that fits its digest", () => {
     const parent = Thread.ref("side-digest-parent");
     const child = Thread.ref("side-digest-child");

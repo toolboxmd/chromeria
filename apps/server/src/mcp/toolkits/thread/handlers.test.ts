@@ -160,7 +160,7 @@ it.effect("t3_queue edit keeps the context a person attached to the waiting mess
     const queuedRunId = runs.find((run) => run.userMessageId === "waiting")!.id;
     const edit = Effect.fnUntraced(function* (text: string) {
       yield* toolkit
-        .handle("t3_queue", { action: "edit", threadId, queuedRunId, text })
+        .handle("t3_queue_edit", { threadId, queuedRunId, text })
         .pipe(Stream.unwrap, Stream.runDrain);
       const { messages } = yield* orchestrator.getThreadProjection(threadId);
       return messages.find((message) => message.id === "waiting")!.text;
