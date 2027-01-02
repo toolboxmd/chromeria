@@ -908,10 +908,17 @@ it.effect.each(["archived", "disabled"] as const)(
     }).pipe(Effect.scoped),
 );
 
-it.effect.each(["before-stop", "after-stop", "after-resume"] as const)(
+it.effect.each([
+  "before-stop",
+  "after-stop",
+  "after-resume",
+  "after-stop with queue resume",
+] as const)(
   "parks child results offered %s until explicit resume and delivers each identity once",
   (timing) =>
     Effect.gen(function* () {
+      const resumeQueue = timing === "after-stop with queue resume";
+      const stopBeforeResult = timing === "after-stop" || resumeQueue;
       const incoming =
         yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
       const idle = yield* Queue.unbounded<void>();
@@ -943,7 +950,7 @@ it.effect.each(["before-stop", "after-stop", "after-resume"] as const)(
           threadId: parentId,
           commandId: CommandId.make("park-parent"),
         });
-        if (timing === "after-stop") yield* stop;
+        if (stopBeforeResult) yield* stop;
         const now = yield* DateTime.now;
         // A provider finishes while the durable descendant Stop effect is still pending.
         yield* sink.write({
@@ -960,8 +967,8 @@ it.effect.each(["before-stop", "after-stop", "after-resume"] as const)(
           ],
         });
         yield* orchestrator.recoverDelegatedTask(childId, { sourceRunId: childRun.id });
-        if (timing !== "after-stop") yield* stop;
-        assert.equal(yield* Ref.get(offers), timing === "after-stop" ? 0 : 1);
+        if (!stopBeforeResult) yield* stop;
+        assert.equal(yield* Ref.get(offers), stopBeforeResult ? 0 : 1);
         yield* sink.write({
           commandId: CommandId.make("command:runtime-reconcile:readable-child"),
           events: [
@@ -1057,7 +1064,17 @@ it.effect.each(["before-stop", "after-stop", "after-resume"] as const)(
           // A stale offer is discarded before dispatch, including the recovery reads it triggers.
           assert.equal(reads, 0);
           assert.equal(dispatches, 0);
-          yield* send(parentId, "explicit resume", "start_immediately");
+          if (resumeQueue) {
+            yield* threads.dispatch({
+              type: "queue.resume",
+              threadId: parentId,
+              commandId: CommandId.make("resume-parked-parent-queue"),
+              personRequested: true,
+            });
+            assert.equal(yield* Ref.get(offers), 1, "Resume must reoffer the parked result");
+          } else {
+            yield* send(parentId, "explicit resume", "start_immediately");
+          }
           yield* Queue.take(idle);
         }
         yield* Deferred.await(delivered);
@@ -1070,9 +1087,11 @@ it.effect.each(["before-stop", "after-stop", "after-resume"] as const)(
           resumed.runs.filter((run) => run.userMessageId === delivery.messageId).length,
           1,
         );
+        const resumeText = resumeQueue ? "unrelated queued work" : "explicit resume";
         const resumeRun = resumed.runs.find(
-          (run) => run.userMessageId === MessageId.make(`message:${parentId}:explicit resume`),
+          (run) => run.userMessageId === MessageId.make(`message:${parentId}:${resumeText}`),
         )!;
+        assert.equal(resumeRun.status, "starting");
         yield* sink.write({
           commandId: CommandId.make("command:runtime-reconcile:resume-finished"),
           events: [
@@ -1101,7 +1120,7 @@ it.effect.each(["before-stop", "after-stop", "after-resume"] as const)(
         // Reconciliation and a second explicit resume cannot create a second delivery.
         yield* orchestrator.recoverDelegatedTask(childId, { sourceRunId: childRun.id });
         yield* send(parentId, "resume again", "queue_after_active");
-        assert.equal(yield* Ref.get(offers), timing === "after-stop" ? 1 : 2);
+        assert.equal(yield* Ref.get(offers), stopBeforeResult ? 1 : 2);
         assert.equal(dispatches, 1);
       }).pipe(
         Effect.provide(layerTest),

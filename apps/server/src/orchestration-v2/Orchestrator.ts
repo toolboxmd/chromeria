@@ -27382,7 +27382,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
     if (
-      (command.type === "message.dispatch" || command.type === "queued-run.start") &&
+      (command.type === "message.dispatch" ||
+        command.type === "queued-run.start" ||
+        (command.type === "queue.resume" && command.personRequested === true)) &&
       resume &&
       state?.retired
     ) {
