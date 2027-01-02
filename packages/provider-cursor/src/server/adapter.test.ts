@@ -39,6 +39,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
@@ -2835,11 +2836,9 @@ describe("CursorAdapter", () => {
             );
           },
         });
-        const turn = yield* thread.startTurn("What is 17 + 25?");
+        yield* thread.startTurn("What is 17 + 25?");
 
         const context = yield* Deferred.await(backend.requestContext);
-        backend.finishRun();
-        assert.equal((yield* turn.awaitTerminal()).status, "completed");
         assert.equal(context.includes("Project fixture."), !captain);
         assert.isTrue(context.includes("Ancestor markdown fixture."));
         assert.isTrue(context.includes("Ancestor Cursor fixture."));
@@ -2889,11 +2888,9 @@ describe("CursorAdapter", () => {
               })),
             ),
       });
-      const turn = yield* thread.startTurn("What is 17 + 25?");
+      yield* thread.startTurn("What is 17 + 25?");
 
       const context = yield* Deferred.await(backend.requestContext);
-      backend.finishRun();
-      assert.equal((yield* turn.awaitTerminal()).status, "completed");
       assert.isTrue(context.includes("## T3 Code orchestration"));
       assert.isTrue(context.includes("## T3 Code browser"));
       assert.isFalse(context.includes("## T3 Code devices"));
@@ -2955,11 +2952,9 @@ describe("CursorAdapter", () => {
               })),
             ),
       });
-      const turn = yield* thread.startTurn("$review $deploy Ship it.");
+      yield* thread.startTurn("$review $deploy Ship it.");
 
       const context = (yield* Deferred.await(backend.requestContext)).toString();
-      backend.finishRun();
-      assert.equal((yield* turn.awaitTerminal()).status, "completed");
       // The SDK sends a skill twice: as a rule and as an agent skill.
       assert.equal(context.split("Body of review.").length - 1, 2);
       assert.notInclude(context, "Body of deploy.");
@@ -3200,6 +3195,44 @@ describe("CursorAdapter", () => {
           result: { status: "success", value: { results: [{ url, snippet: "Example Domain" }] } },
         },
       ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("ends an abandoned Cursor stream before the next fixture", () =>
+    Effect.gen(function* () {
+      const firstScope = yield* Scope.fork(yield* Scope.Scope);
+      const { home, backend } = yield* Scope.provide(
+        liveCursorEnv("cursor-abandoned-"),
+        firstScope,
+      );
+      const runner = yield* CursorAgentSdk.makeCursorAgentSdkRunner(() => undefined).pipe(
+        Effect.provide(CursorSdk.layer),
+      );
+      const session = yield* Effect.acquireRelease(
+        runner.open({
+          operation: "create",
+          options: liveAgentOptions("composer-2", home, "cursor-abandoned", "auto-accept-edits"),
+          threadId: ThreadId.make("cursor-abandoned"),
+          providerSessionId: ProviderSessionId.make("cursor-abandoned"),
+        }),
+        (session) => Effect.ignore(session.close),
+      );
+      const run = yield* session.send({ message: "Leave this stream open." });
+      yield* Deferred.await(backend.requestContext);
+      yield* Scope.close(firstScope, Exit.void);
+      const next = yield* fakeCursorBackend;
+      const trace: Array<string> = [];
+      next.runTrace = trace;
+      const replay = yield* Deferred.make<void>();
+      next.reply = () => {
+        Deferred.doneUnsafe(replay, Effect.void);
+        return [];
+      };
+      const settled = yield* Effect.exit(run.wait).pipe(
+        Effect.raceFirst(Deferred.await(replay).pipe(Effect.as(undefined))),
+      );
+      assert.isDefined(settled, trace.join("\n"));
+      assert.deepEqual(trace, []);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -4527,22 +4560,16 @@ const fakeCursorBackend = Effect.gen(function* () {
     message.copy(framed, 5);
     return framed;
   };
-  const endStream = (stream: NodeHttp.ServerResponse) => {
-    const end = frame(Buffer.from("{}"));
+  const endFrame = (body = "{}") => {
+    const end = frame(Buffer.from(body));
     end.writeUInt8(2, 0);
-    stream.end(end);
+    return end;
   };
   let runStream: NodeHttp.ServerResponse | undefined;
   const backend = {
     requestContext,
     models,
     updates,
-    // Complete context-only turns before teardown so the SDK cannot retry into the next test.
-    finishRun: () => {
-      if (runStream === undefined) throw new Error("No Cursor run to finish");
-      runStream.write(frame(protoField(1, protoField(14))));
-      endStream(runStream);
-    },
     // Respond to a RunRequest after both halves of the transport have arrived.
     reply: undefined as
       | ((request: Buffer, requestId: string) => ReadonlyArray<Buffer> | undefined)
@@ -4572,12 +4599,23 @@ const fakeCursorBackend = Effect.gen(function* () {
       return;
     }
     for (const message of messages) pending.stream.write(frame(message));
-    endStream(pending.stream);
+    pending.stream.end(endFrame());
   };
+  const streams = new Set<NodeHttp.ServerResponse>();
+  let closing = false;
   const handleRequest = (request: NodeHttp.IncomingMessage, response: NodeHttp.ServerResponse) => {
+    if (request.url === "/agent.v1.AgentService/RunSSE") {
+      streams.add(response);
+      response.once("close", () => streams.delete(response));
+    }
     const chunks: Array<Buffer> = [];
     request.on("data", (chunk: Buffer) => chunks.push(chunk));
     request.on("end", () => {
+      if (response.writableEnded) return;
+      if (closing) {
+        response.writeHead(410).end();
+        return;
+      }
       switch (request.url) {
         case "/auth/exchange_user_api_key":
           response.setHeader("content-type", "application/json");
@@ -4671,9 +4709,30 @@ const fakeCursorBackend = Effect.gen(function* () {
   yield* Effect.acquireRelease(
     Effect.sync(() => cursorBackendServer.on("request", handleRequest)),
     () =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        // An abrupt socket close makes the SDK retry against the next fixture on this port.
+        closing = true;
         cursorBackendServer.off("request", handleRequest);
-        cursorBackendServer.closeAllConnections();
+        const end = endFrame(
+          '{"error":{"code":"permission_denied","message":"Cursor test fixture closed"}}',
+        );
+        yield* Effect.forEach(
+          streams,
+          (stream) =>
+            Effect.promise(() => {
+              if (stream.writableFinished || stream.destroyed) return Promise.resolve();
+              return new Promise<void>((resolve) => {
+                stream.once("close", resolve);
+                if (!stream.writableEnded) {
+                  if (!stream.headersSent)
+                    stream.setHeader("content-type", "application/connect+proto");
+                  stream.end(end);
+                }
+              });
+            }),
+          { concurrency: "unbounded", discard: true },
+        );
+        cursorBackendServer.closeIdleConnections();
       }),
   );
   return backend;
