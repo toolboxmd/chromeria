@@ -787,26 +787,42 @@ describe("limitRecoveryCommand arming", () => {
           yield* Fiber.join(childFailed);
           yield* worker.drain();
           if (cancel === "never") {
-            // The child's own wake waits for the reset; the task and a linked parent's wait do not.
+            // The child's own wake waits for the reset; the task's status does not.
             const status = yield* service.taskStatus(scope, task.id);
             assert.deepInclude(status, {
               status: "failed",
               workState: "result_available",
               hasPendingChildRuns: false,
             });
+            // Fork: Prism resumes this child at the reset, so a wait stays open for that result.
             for (const runId of [child.turn.runId, undefined]) {
-              const waited = yield* service.waitForThread(scope, {
-                threadId: childThreadId,
-                ...(runId ? { runId } : {}),
-                untilDelegatedWorkSettled: true,
-                timeoutMs: 1_000,
-              });
-              assert.deepInclude(waited, { status: "failed", timedOut: false });
+              const waiter = yield* service
+                .waitForThread(scope, {
+                  threadId: childThreadId,
+                  ...(runId ? { runId } : {}),
+                  untilDelegatedWorkSettled: true,
+                  timeoutMs: 1,
+                })
+                .pipe(Effect.forkScoped);
+              // The wait reads before it sets its timer, so one step of the clock could miss it.
+              while (waiter.pollUnsafe() === undefined) yield* TestClock.adjust(1);
+              assert.deepInclude(yield* Fiber.join(waiter), { status: "failed", timedOut: true });
             }
           }
           yield* sweep;
           yield* worker.drain();
           if (cancel === "after its limit") {
+            // Fork: Prism holds a child's result while it will resume; turning that off reports it.
+            const limit = (yield* orchestrator.getThreadProjection(childThreadId)).thread
+              .limitRecovery!;
+            yield* orchestrator.dispatch({
+              type: "thread.metadata.update",
+              threadId: childThreadId,
+              commandId: CommandId.make("cancel-child-auto-resume"),
+              limitRecovery: { runId: limit.runId, resetAt: limit.resetAt, autoResume: false },
+            });
+            // The recovery reactor's own call for that change; this harness runs no reactor.
+            yield* orchestrator.recoverDelegatedTask(childThreadId);
             const parent = yield* orchestrator.getThreadProjection(parentThreadId);
             const delivery = parent.runs[0]!.delegatedCompletion!.delivery!;
             yield* orchestrator.dispatch({
@@ -873,6 +889,25 @@ describe("limitRecoveryCommand arming", () => {
                 event.payload.id === foreground.turn.runId &&
                 event.payload.status === "completed",
             );
+            // Fork: a completed turn without a response fails, and only a completed one reopens it.
+            yield* Queue.offer(foreground.events, {
+              type: "message.updated",
+              driver,
+              message: {
+                id: MessageId.make("foreground-reply"),
+                threadId,
+                runId: foreground.turn.runId,
+                nodeId: foreground.turn.rootNodeId,
+                role: "assistant",
+                text: "Done.",
+                attachments: [],
+                streaming: false,
+                createdBy: "agent",
+                creationSource: "provider",
+                createdAt: now,
+                updatedAt: now,
+              },
+            });
             yield* Queue.offer(foreground.events, {
               type: "provider_turn.updated",
               driver,
@@ -946,7 +981,7 @@ describe("limitRecoveryCommand arming", () => {
               })
               .pipe(Effect.forkScoped);
             yield* Deferred.await(parked);
-            yield* TestClock.adjust("59 seconds");
+            yield* TestClock.adjust("50 seconds");
             yield* orchestrator.dispatch(sibling);
             assert.deepEqual(
               (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.map(
@@ -960,7 +995,7 @@ describe("limitRecoveryCommand arming", () => {
               clientRequestId: "cancel-waiting",
             });
             yield* Fiber.join(start);
-            yield* TestClock.adjust("1 second");
+            yield* TestClock.adjust("10 seconds");
             assert.lengthOf(turns, 2);
           }
           assert.equal(cancelled, cancelStatus);
@@ -1000,7 +1035,9 @@ describe("limitRecoveryCommand arming", () => {
             yield* orchestrator.recoverDelegatedTasks;
             const parent = yield* orchestrator.getThreadProjection(parentThreadId);
             const retired = parent.subagents.find((item) => item.id === unsent.delegatedTaskId);
-            assert.equal(retired?.completionDelivery?.state, "disposed");
+            // Fork: the resume shares the child's task, which stays held for the retried resume.
+            assert.equal(retired?.id, task.id);
+            assert.isUndefined(retired?.completionDelivery);
             yield* sweep;
           }
           yield* worker.drain();
