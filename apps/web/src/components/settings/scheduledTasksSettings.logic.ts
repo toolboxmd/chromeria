@@ -1,3 +1,4 @@
+import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { EnvironmentId, ScheduledTaskId, type ProjectId } from "@t3tools/contracts/baseSchemas";
@@ -15,6 +16,15 @@ import {
   type ScheduledTaskUpsertSchedule,
 } from "@t3tools/contracts/scheduledTask";
 import {
+  isForkScheduledTaskSchedule,
+  type ScheduledTaskPrismRole,
+} from "@t3tools/contracts/scheduledTaskChecks";
+import { forkScheduleLabel } from "@t3tools/client-runtime/scheduled-task-fork";
+import {
+  purposeScopeOfSavedIntent,
+  type ExecutionPurposeScope,
+} from "@t3tools/contracts/executionPurpose";
+import {
   parseMaxDeliveryAge,
   parseWebhookFilterDrafts,
   webhookDedupeDraft,
@@ -25,6 +35,7 @@ import {
   type WebhookFilterDraft,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
 import {
+  rebaseFields,
   rebaseScheduledTaskFields,
   rebaseScheduledTaskSchedule,
   type RebasedDraft,
@@ -37,11 +48,10 @@ import {
 import { weekdayShortLabel as sharedWeekdayShortLabel } from "@t3tools/client-runtime/weekday-label";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { type M, mSource, getLocale, msg, type Msg } from "gt-react";
-
+import * as ScheduledTaskForkLogic from "./scheduledTaskFork.logic";
 import type { MessageResolver } from "../../i18n/messages";
 import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
 import { formatDateTimeTimestamp, formatTimeOfDay } from "../../timestampFormat";
-
 import type { ResolvedSettingsScope } from "./settingsScope";
 
 /** Abbreviated weekday name, 0 = Sunday. */
@@ -60,9 +70,19 @@ export function scheduleLabel(
   if (schedule.type === "webhook") return resolve(msg("On webhook"));
   if (schedule.type === "once") {
     return resolve(
-      msg`Once, ${{ time: formatDateTimeTimestamp(schedule.runAt, timestampFormat) }}`,
+      msg`Once, ${{
+        time: formatDateTimeTimestamp(
+          "runAt" in schedule ? schedule.runAt : schedule.at,
+          timestampFormat,
+        ),
+      }}`,
     );
   }
+  // Chromeria (toolboxmd fork): fork schedule kinds label themselves.
+  if (isForkScheduledTaskSchedule(schedule))
+    return forkScheduleLabel(schedule, {
+      formatTime: (time) => formatTimeOfDay(time, timestampFormat),
+    });
   if (schedule.type === "interval") {
     const everyMs = scheduledTaskEffectiveIntervalMs(schedule.everyMs);
     const minutes = everyMs / 60_000;
@@ -124,10 +144,11 @@ export function validateScheduledTasksSearch(raw: Record<string, unknown>): {
   };
 }
 
-export type ScheduleMode = "fixed" | "once" | "interval" | "webhook";
+export type ScheduleMode = "fixed" | "once" | "interval" | "webhook" | "preserved";
 export type WorkspaceMode = "root" | "worktree" | "existing_worktree";
 
 export interface DraftState extends WebhookDedupeDraft {
+  readonly purposeScope?: ExecutionPurposeScope;
   readonly editingId: string | null;
   readonly title: string;
   readonly prompt: string;
@@ -151,6 +172,8 @@ export interface DraftState extends WebhookDedupeDraft {
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
   readonly gateScript: string;
+  /** Chromeria (toolboxmd fork): a command task's shell command; null for an agent task. */
+  readonly command: string | null;
   readonly signatureEnabled: boolean;
   readonly signatureHeader: string;
   readonly signatureEncoding: "hex" | "base64";
@@ -161,6 +184,12 @@ export interface DraftState extends WebhookDedupeDraft {
   readonly filters: ReadonlyArray<WebhookFilterDraft>;
   /** The filter rows the form opened with. */
   readonly savedFilters: ReadonlyArray<WebhookFilterDraft>;
+  /** A fork trigger saved back exactly as loaded. */
+  readonly preservedSchedule: ScheduledTaskUpsertSchedule | null;
+  /** Chromeria (toolboxmd fork): fixed_time's zone, extra times, month days and spreading. */
+  readonly fixedTimeFork: ScheduledTaskForkLogic.FixedTimeForkDraft;
+  /** Chromeria (toolboxmd fork): the Prism role a fresh thread runs with; null pins the model. */
+  readonly prismRole: ScheduledTaskPrismRole | null;
 }
 
 export const WEBHOOK_SIGNATURE_DEFAULTS = {
@@ -184,6 +213,8 @@ export function scheduleDraftErrors(draft: DraftState, resolve: MessageResolver 
   }
   if (draft.scheduleMode === "fixed" && !draft.timeOfDay)
     return invalidRunTime(resolve(msg("Pick a time.")));
+  if (draft.scheduleMode === "fixed")
+    return ScheduledTaskForkLogic.fixedTimeForkErrors(draft.fixedTimeFork, resolve);
   if (draft.scheduleMode !== "webhook") return [];
   if (parseMaxDeliveryAge(draft.maxDeliveryAgeMinutes) === undefined)
     return [
@@ -246,6 +277,7 @@ export function scheduleFromDraft(
   m: M = mSource,
   sendWebhookSettings = false,
 ): ScheduledTaskUpsertSchedule | null {
+  if (draft.scheduleMode === "preserved") return draft.preservedSchedule;
   if (scheduleDraftErrors(draft, m).length > 0) return null;
   if (draft.scheduleMode === "once") {
     const saved = draft.savedRunAt;
@@ -312,6 +344,7 @@ export function scheduleFromDraft(
     type: "fixed_time",
     timeOfDay: draft.timeOfDay,
     ...(selectedEveryDay ? {} : { weekdays: [...draft.weekdays].toSorted() }),
+    ...ScheduledTaskForkLogic.fixedTimeForkFields(draft.fixedTimeFork),
   };
 }
 
@@ -332,18 +365,30 @@ export function taskToDraft(task: ScheduledTask): DraftState {
       ? new Set(schedule.weekdays)
       : new Set([0, 1, 2, 3, 4, 5, 6]);
   return {
+    purposeScope: purposeScopeOfSavedIntent(task.purposeIntent),
     editingId: task.id,
     title: task.title,
     prompt: task.prompt,
     enabled: task.enabled,
-    scheduleMode: schedule.type === "fixed_time" ? "fixed" : schedule.type,
+    // Chromeria (toolboxmd fork): the form edits fixed_time's fork fields and keeps a fork one-shot.
+    scheduleMode:
+      schedule.type === "fixed_time"
+        ? "fixed"
+        : isForkScheduledTaskSchedule(schedule)
+          ? "preserved"
+          : schedule.type,
+    preservedSchedule:
+      schedule.type !== "fixed_time" && isForkScheduledTaskSchedule(schedule) ? schedule : null,
+    fixedTimeFork: ScheduledTaskForkLogic.fixedTimeForkDraft(schedule),
     intervalMinutes:
       schedule.type === "interval"
         ? String(scheduledTaskEffectiveIntervalMs(schedule.everyMs) / 60_000)
         : "15",
     // A time input shows nothing for an unpadded hour such as 9:05, which agents may save.
     timeOfDay: schedule.type === "fixed_time" ? schedule.timeOfDay.padStart(5, "0") : "09:00",
-    ...scheduledRunAtDraft(schedule.type === "once" ? schedule.runAt : undefined),
+    ...scheduledRunAtDraft(
+      schedule.type === "once" ? ("runAt" in schedule ? schedule.runAt : schedule.at) : undefined,
+    ),
     weekdays,
     projectId: task.projectId,
     threadId: task.threadId ?? "",
@@ -351,9 +396,11 @@ export function taskToDraft(task: ScheduledTask): DraftState {
     sendMode: task.sendMode,
     ...workspaceDraft(task.workspaceStrategy),
     modelSelection: task.modelSelection,
+    prismRole: task.prismRole ?? null,
     runtimeMode: task.runtimeMode,
     interactionMode: task.interactionMode,
     gateScript: task.gateScript ?? "",
+    command: task.command?.command ?? null,
     ...(schedule.type === "webhook" && schedule.signature !== null
       ? {
           signatureEnabled: true,
@@ -379,7 +426,7 @@ export function rebaseTaskDraft(
   task: ScheduledTask,
 ): RebasedDraft<DraftState> {
   const remote = taskToDraft(task);
-  return rebaseScheduledTaskSchedule(
+  const rebased = rebaseScheduledTaskSchedule(
     "scheduleMode",
     [
       ["timeOfDay"],
@@ -398,6 +445,8 @@ export function rebaseTaskDraft(
       ["coalesceKey", "savedCoalesceKey"],
       ["coalesceWindowSeconds", "savedCoalesceWindowSeconds"],
       ["filters", "savedFilters"],
+      ["preservedSchedule"],
+      ["fixedTimeFork"],
     ],
     rebaseScheduledTaskFields(
       {
@@ -410,6 +459,9 @@ export function rebaseTaskDraft(
           ["sendMode"],
           ["gateScript"],
           ["modelSelection"],
+          ["purposeScope"],
+          ["prismRole"],
+          ["command"],
         ],
         destination: ["projectId", "threadId", "threadMode"],
         workspace: ["workspaceMode", "baseRef", "startFromOrigin", "existingWorktreePath"],
@@ -419,6 +471,44 @@ export function rebaseTaskDraft(
     ),
     remote,
   );
+  // A draft switched to another type still follows the saved one's fields, for a switch back.
+  if (session.base.scheduleMode !== remote.scheduleMode) return rebased;
+  // Fork: each fixed-time field follows on its own; weekdays and month days are one choice.
+  const opened = fixedTimeFields(session.base);
+  const saved = fixedTimeFields(remote);
+  const fixedTime = rebaseFields(
+    [
+      ["extended"],
+      ["timeZone"],
+      ["extraTimes"],
+      ["weekdays", "dayMode", "monthDays"],
+      ["windowMinutes"],
+    ],
+    { base: opened, draft: fixedTimeFields(session.draft), kept: session.kept },
+    saved,
+    (key) => !Equal.equals(opened[key], saved[key]),
+  );
+  const kept = new Set([...(rebased.kept ?? []), ...(fixedTime.kept ?? [])]);
+  // Compared whole above, so edits of two different fields looked like one contested field.
+  const ownFields = Object.keys(opened).filter((key) => key !== "weekdays");
+  if (!ownFields.some((key) => kept.has(key))) kept.delete("fixedTimeFork");
+  return {
+    base: withFixedTimeFields(rebased.base, fixedTime.base),
+    draft: withFixedTimeFields(rebased.draft, fixedTime.draft),
+    kept,
+  };
+}
+
+const fixedTimeFields = ({ weekdays, fixedTimeFork }: DraftState) => ({
+  ...fixedTimeFork,
+  weekdays,
+});
+
+function withFixedTimeFields(
+  draft: DraftState,
+  { weekdays, ...fixedTimeFork }: ReturnType<typeof fixedTimeFields>,
+): DraftState {
+  return { ...draft, weekdays, fixedTimeFork };
 }
 
 /** Leaves the thread but keeps the mode. Matches MCP: new threads stay out of the shared checkout. */
@@ -449,7 +539,15 @@ export function changeDraftProject(
     };
     return draft.threadMode === "new_thread" ? unbindDraftFromThread(restored) : restored;
   }
-  return { ...unbindDraftFromThread(draft), projectId, baseRef: "", existingWorktreePath: "" };
+  const unbound = unbindDraftFromThread(draft);
+  return {
+    ...unbound,
+    projectId,
+    workspaceMode:
+      unbound.workspaceMode === "existing_worktree" ? "worktree" : unbound.workspaceMode,
+    baseRef: "",
+    existingWorktreePath: "",
+  };
 }
 
 /**

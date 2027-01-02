@@ -167,6 +167,21 @@ describe("fixed-time scheduled tasks", () => {
   });
 });
 
+describe("scheduled task destination", () => {
+  it("replaces a checkout from the old project with a new worktree in the destination", () => {
+    const draft = taskToDraft({
+      ...legacyTask,
+      workspaceStrategy: { type: "existing_worktree", worktreePath: "/repos/old-checkout" },
+    });
+    expect(changeDraftProject(draft, second.id)).toMatchObject({
+      projectId: second.id,
+      workspaceMode: "worktree",
+      baseRef: "",
+      existingWorktreePath: "",
+    });
+  });
+});
+
 it("merges days changed elsewhere into an open form unless its days were edited", () => {
   const at = (weekdays: number[]): ScheduledTask => ({
     ...legacyTask,
@@ -177,6 +192,85 @@ it("merges days changed elsewhere into an open form unless its days were edited"
     rebaseTaskDraft({ base: opened, draft }, at([5])).draft.weekdays;
   expect(days({ ...opened, title: "Renamed" })).toEqual(new Set([5]));
   expect(days({ ...opened, weekdays: new Set([1, 3]) })).toEqual(new Set([1, 3]));
+  // Fork: the fork's own fields follow too, or saving would undo the other edit.
+  const rebased = rebaseTaskDraft(
+    { base: opened, draft: { ...opened, title: "Renamed" } },
+    { ...at([1, 2]), prismRole: { role: "planner" } },
+  );
+  expect(rebased.draft).toMatchObject({ title: "Renamed", prismRole: { role: "planner" } });
+  const spread = {
+    ...legacyTask,
+    schedule: {
+      type: "fixed_time",
+      timeOfDay: "09:00",
+      timeZone: "Europe/Warsaw",
+      extraTimes: ["12:00"],
+      windowMinutes: 30,
+    },
+  } satisfies ScheduledTask;
+  const before = taskToDraft({ ...spread, schedule: { ...spread.schedule, windowMinutes: 0 } });
+  const edited = {
+    ...before,
+    fixedTimeFork: { ...before.fixedTimeFork, extraTimes: "15:00" },
+  };
+  expect(
+    scheduleFromDraft(rebaseTaskDraft({ base: before, draft: edited }, spread).draft),
+  ).toMatchObject({ extraTimes: ["15:00"], windowMinutes: 30 });
+  // The days are one choice, so weekdays picked here are not swallowed by month days saved there.
+  const monthly = { ...spread, schedule: { ...spread.schedule, monthDays: [1] } };
+  const weekly = { ...before, weekdays: new Set([2]) };
+  expect(
+    scheduleFromDraft(rebaseTaskDraft({ base: before, draft: weekly }, monthly).draft),
+  ).toMatchObject({ weekdays: [2], monthDays: [], windowMinutes: 30 });
+  // A spread put back to what the form opened with stays once it was changed elsewhere.
+  const widened = rebaseTaskDraft(
+    {
+      base: before,
+      draft: { ...before, fixedTimeFork: { ...before.fixedTimeFork, windowMinutes: "45" } },
+    },
+    spread,
+  );
+  const putBack = { ...widened, draft: before };
+  expect(scheduleFromDraft(rebaseTaskDraft(putBack, { ...spread }).draft)).toEqual(
+    scheduleFromDraft(before),
+  );
+});
+
+// Fork: two windows on different fixed-time fields contest nothing, so the schedule still follows.
+it("follows a type changed elsewhere after an edited fixed-time field was put back", () => {
+  const at = (windowMinutes: number): ScheduledTask => ({
+    ...legacyTask,
+    schedule: {
+      type: "fixed_time",
+      timeOfDay: "09:00",
+      timeZone: "Europe/Warsaw",
+      extraTimes: ["12:00"],
+      windowMinutes,
+    },
+  });
+  const interval: ScheduledTask = {
+    ...legacyTask,
+    schedule: { type: "interval", everyMs: 900_000 },
+  };
+  const opened = taskToDraft(at(0));
+  const withExtraTimes = (draft: typeof opened, extraTimes: string) => ({
+    ...draft,
+    fixedTimeFork: { ...draft.fixedTimeFork, extraTimes },
+  });
+  const spread = rebaseTaskDraft({ base: opened, draft: withExtraTimes(opened, "15:00") }, at(30));
+  const restored = { ...spread, draft: withExtraTimes(spread.draft, "12:00") };
+  expect(scheduleFromDraft(rebaseTaskDraft(restored, interval).draft)).toEqual(interval.schedule);
+  // The same field changed on both sides is contested, so the schedule here stays.
+  const contested = rebaseTaskDraft(
+    {
+      base: opened,
+      draft: { ...opened, fixedTimeFork: { ...opened.fixedTimeFork, windowMinutes: "45" } },
+    },
+    at(30),
+  );
+  expect(rebaseTaskDraft({ ...contested, draft: opened }, interval).draft.scheduleMode).toBe(
+    "fixed",
+  );
 });
 
 it("keeps a value put back to what the form opened with once it was changed elsewhere", () => {
