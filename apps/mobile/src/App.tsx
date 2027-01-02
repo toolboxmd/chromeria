@@ -113,6 +113,7 @@ import { SubscriptionUsageCoordinator } from "./widgets/SubscriptionUsageCoordin
 import { ConnectDeviceApprovalCoordinator } from "./features/connection/ConnectDeviceApprovalCoordinator";
 import { installSubscriptionUsageRefresh } from "./widgets/useSubscriptionUsage";
 import { GlobalVoiceInputControl } from "./features/voice-input/GlobalVoiceInputControl";
+import { PromachosVoiceCallOverlay } from "./features/promachos/voice/PromachosVoiceCallOverlay";
 import {
   launchSplashHomeRowsPending,
   coverLaunchSplashHome,
@@ -126,7 +127,6 @@ import {
 } from "./features/settings/settings-navigation";
 import {
   hydrateWorkspaceSelections,
-  launchOpensOnList,
   launchWorkspaceURL,
   markWorkspaceThreadReopened,
   recordWorkspaceSelections,
@@ -180,8 +180,9 @@ function getAppStateFromPath(path: string, options: Parameters<typeof getStateFr
   );
 }
 
+// Fork: a launch without a link opens the tab used last, which only `launchWorkspaceURL` knows.
 const launchOpensHome = (url: string | null) =>
-  url === null ? launchOpensOnList() : !shouldHandleAppLink(url, hasCloudPublicConfig());
+  url !== null && !shouldHandleAppLink(url, hasCloudPublicConfig());
 
 async function readInitialURL(): Promise<string | null> {
   const url = await consumeInitialAppURL({
@@ -523,6 +524,7 @@ function AppContent() {
                   onStateChange={handleNavigationStateChange}
                 />
                 <Dialog.Host />
+                <PromachosVoiceCallOverlay />
                 <ThreadArrangementHost />
                 <AccountSheetHost />
                 <ProjectChipIconRasterizer />
