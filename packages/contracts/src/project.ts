@@ -265,6 +265,14 @@ export const ProjectMutation = Schema.Union([
     // The shell sequence those threads were read at: a thread changed after it was not confirmed.
     snapshotSequence: Schema.optional(NonNegativeInt),
   }),
+  Schema.Struct({
+    type: Schema.Literal("project.restore"),
+    commandId: CommandId,
+    projectId: ProjectId,
+    threadIds: Schema.Array(ThreadId).annotate({
+      description: "Deleted threads of this project to restore with it.",
+    }),
+  }),
 ]);
 export type ProjectMutation = typeof ProjectMutation.Type;
 
