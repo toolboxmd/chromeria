@@ -1,10 +1,12 @@
 import { msg } from "gt-i18n";
 import { detailFromError, translatableDetail } from "../errors/translatable.ts";
+import * as SessionRenewal from "../authorization/renewal.ts";
+import { renewalCommitment } from "@t3tools/shared/sessionRenewal";
+import * as Clock from "effect/Clock";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
 import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -148,7 +150,7 @@ function differentMachineError(label: string) {
 
 const preparePairingRegistration = Effect.fn(
   "clientRuntime.connection.onboarding.preparePairingRegistration",
-)(function* (input: PairingConnectionInput) {
+)(function* (input: PairingConnectionInput, options?: { readonly keyBound?: boolean }) {
   const target = yield* resolvePairingTarget(input);
   const presentation = yield* ClientCapabilities.ClientPresentation;
   const descriptor = yield* fetchRemoteEnvironmentDescriptor({
@@ -186,9 +188,16 @@ const preparePairingRegistration = Effect.fn(
   if (compatibilityError !== null && compatibilityError.serverUpdateRequired !== true) {
     return yield* compatibilityError;
   }
-  // A key-bound session renews itself, but only on a host that can renew it. The proof is made
-  // before the one-time code is sent, so a device that cannot sign keeps the code for bearer.
-  const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
+  const renewal = yield* Effect.serviceOption(SessionRenewal.SessionRenewal);
+  // Fork: with the renewal store, ordinary pairing to a Chromeria host (`githubIssues`) keeps
+  // bearer renewal for older Chromeria clients. Key-bound codes (`pairDirectly`) and non-Chromeria
+  // hosts that renew still use the DPoP signer; signing happens before the code is sent.
+  const signer =
+    options?.keyBound === true ||
+    Option.isNone(renewal) ||
+    descriptor.capabilities.githubIssues !== true
+      ? yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner)
+      : Option.none<ManagedRelay.ManagedRelayDpopSigner["Service"]>();
   const dpopProof =
     descriptor.capabilities.accessTokenRenewal === true && Option.isSome(signer)
       ? yield* signer.value
@@ -220,11 +229,33 @@ const preparePairingRegistration = Effect.fn(
       }),
     });
   }
+  const slot =
+    options?.keyBound !== true && Option.isSome(renewal)
+      ? yield* renewal.value
+          .stage({
+            key: connectionId,
+            environmentId: descriptor.environmentId,
+            origin: target.httpBaseUrl,
+            kind: "bearer",
+          })
+          .pipe(Effect.asSome)
+      : Option.none();
+  const issuedAt = yield* Clock.currentTimeMillis;
   const access = yield* bootstrapRemoteBearerSession({
     httpBaseUrl: target.httpBaseUrl,
     credential: target.credential,
+    ...(Option.isSome(slot) ? { renewalCommitment: renewalCommitment(slot.value.current) } : {}),
     clientMetadata: presentation.metadata,
   }).pipe(Effect.mapError(mapRemoteEnvironmentError));
+  if (Option.isSome(renewal) && Option.isSome(slot) && access.renewAfter !== undefined) {
+    yield* renewal.value
+      .complete(connectionId, slot.value.epoch, {
+        accessToken: access.access_token,
+        expiresAt: issuedAt + access.expires_in * 1000,
+        renewAfter: access.renewAfter,
+      })
+      .pipe(Effect.ignore);
+  }
 
   return new BearerConnectionRegistration({
     ...route,
@@ -345,11 +376,14 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
       )
       .pipe(Effect.ignore);
     // The code is redeemed only after the address answers as this environment.
-    const paired = yield* preparePairingRegistration({
-      host: learned.httpBaseUrl,
-      pairingCode: issued.credential,
-      expectedEnvironmentId: input.environmentId,
-    }).pipe(Effect.tapError(() => revokeUnusedCode));
+    const paired = yield* preparePairingRegistration(
+      {
+        host: learned.httpBaseUrl,
+        pairingCode: issued.credential,
+        expectedEnvironmentId: input.environmentId,
+      },
+      { keyBound: true },
+    ).pipe(Effect.tapError(() => revokeUnusedCode));
     if (paired.credential._tag !== "DpopConnectionCredential") {
       return yield* directPairingError(msg("This device could not sign the pairing request."));
     }

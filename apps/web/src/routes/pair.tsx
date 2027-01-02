@@ -32,7 +32,7 @@ function PairRouteView() {
   const router = useRouter();
   const { authGateState } = Route.useRouteContext();
 
-  if (!authGateState || authGateState.status === "guest") {
+  if (!authGateState || authGateState.status === "retryable" || authGateState.status === "guest") {
     return null;
   }
 
