@@ -13,7 +13,11 @@ import { msg, useMessages } from "gt-react";
 
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { readEnvironmentCaptainsEnabled, readThreadShell } from "../state/entities";
+import {
+  readEnvironmentCaptainsEnabled,
+  readProjectCaptainsEnabled,
+  readThreadShell,
+} from "../state/entities";
 import { environmentThreadShells, threadEnvironment } from "../state/threads";
 import { useAtomCommand } from "../state/use-atom-command";
 import { showThreadUndoNotice } from "./showThreadUndoNotice";
@@ -28,7 +32,7 @@ export const readCaptains = () =>
 
 /** The captains these threads can move to now, the newest first. */
 export const readCaptainsFor = (threads: ReadonlyArray<EnvironmentThreadShell>) =>
-  captainsFor(threads, readCaptains());
+  threads.every(readProjectCaptainsEnabled) ? captainsFor(threads, readCaptains()) : [];
 
 /** Moves threads to a captain, or takes them back from the one that runs them. Both can be undone. */
 export function useMoveToCaptain() {

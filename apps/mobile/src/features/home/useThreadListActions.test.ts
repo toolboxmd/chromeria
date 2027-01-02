@@ -2,6 +2,7 @@ import { makeThreadShellFixture } from "../../test-fixtures";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ThreadTitleRegenerationOutcome } from "@t3tools/contracts/threadTitle";
 import * as Cause from "effect/Cause";
@@ -24,6 +25,7 @@ const state = vi.hoisted(() => ({
   /** Environments of which a launch has only what the last one stored. */
   configUnread: new Set<string>(),
   shells: [] as EnvironmentThreadShell[],
+  promachosHomeRefs: [] as ScopedProjectRef[],
   requests: [] as {
     action: string;
     environmentId: string;
@@ -71,6 +73,10 @@ vi.mock("../archive/useArchivedThreadSnapshots", () => ({
     state.onArchivedRefresh?.();
   },
 }));
+vi.mock("../../state/preferences", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { mobileThreadSortOrderAtom: Atom.make("updated_at") };
+});
 vi.mock("../../state/session", () => ({
   // A session is read later still than the config.
   readEnvironmentScope: (environmentId: string, scope: string) =>
@@ -80,6 +86,9 @@ vi.mock("../../state/session", () => ({
 }));
 vi.mock("../../state/presentation", () => ({
   connectedEnvironmentIdsAtom: "connected-environments",
+}));
+vi.mock("../../state/promachos-home", () => ({
+  promachosHomeRefsAtom: "promachos-home-refs",
 }));
 vi.mock("../../state/server", () => ({
   environmentServerConfigsAtom: "server-configs",
@@ -102,27 +111,30 @@ vi.mock("../../state/atom-registry", async () => {
             ? state.holdingRows
             : atom === "thread-shells"
               ? state.shells
-              : atom === "queued-thread-keys" || atom === "pending-sync"
-                ? new Set<string>()
-                : new Map(
-                    (atom === "startup-list-settings"
-                      ? [...state.configUnread]
-                      : [...state.scopes.keys()].filter((id) => !state.configUnread.has(id))
-                    ).map((environmentId) => [
-                      environmentId,
-                      {
-                        environment: {
-                          capabilities: {
-                            threadSettlement: true,
-                            threadSnooze: true,
-                            threadPinning: true,
-                            threadPinReorder: true,
-                            threadTitleRegeneration: true,
+              : atom === "promachos-home-refs"
+                ? state.promachosHomeRefs
+                : atom === "queued-thread-keys" || atom === "pending-sync"
+                  ? new Set<string>()
+                  : new Map(
+                      (atom === "startup-list-settings"
+                        ? [...state.configUnread]
+                        : [...state.scopes.keys()].filter((id) => !state.configUnread.has(id))
+                      ).map((environmentId) => [
+                        environmentId,
+                        {
+                          environment: {
+                            capabilities: {
+                              threadSettlement: true,
+                              threadSnooze: true,
+                              threadPinning: true,
+                              threadPinReorder: true,
+                              threadActiveReorder: true,
+                              threadTitleRegeneration: true,
+                            },
                           },
                         },
-                      },
-                    ]),
-                  ),
+                      ]),
+                    ),
   };
   // Real atoms such as composerDraftsAtom go to a real registry; strings are stubbed state.
   return {
@@ -259,6 +271,7 @@ beforeEach(() => {
   state.configUnread = new Set();
   state.requests = [];
   state.shells = [];
+  state.promachosHomeRefs = [];
   state.dialogs = [];
   state.alerts = [];
   state.afterRequest = undefined;
@@ -541,6 +554,71 @@ describe("thread archive guard", () => {
     state.shells = [thread];
     expect(await useThreadListActions().archiveThread(makeThread())).toBe(false);
     expect(state.requests).toEqual([]);
+  });
+});
+
+describe("Promachos shelf arrangement actions", () => {
+  const home = { environmentId: primaryEnvironmentId, projectId: ProjectId.make("project") };
+  it.each([
+    { state: { pinnedAt: "2026-09-02T00:00:00.000Z" }, action: "unpin" },
+    { state: { settledOverride: "settled" as const }, action: "unsettle" },
+    { state: { snoozedUntil: "2099-01-01T00:00:00.000Z" }, action: "unsnooze" },
+  ])(
+    "returns a Promachos thread with $action without writing positional keys",
+    async ({ state: parked, action }) => {
+      const moved = makeThread(parked);
+      state.promachosHomeRefs = [home];
+      state.shells = [
+        moved,
+        makeThread({ id: ThreadId.make("active"), projectId: ProjectId.make("regular") }),
+      ];
+
+      expect(
+        await useThreadListActions().moveThread(moved, {
+          section: "active",
+          targetId: null,
+          placement: "before",
+        }),
+      ).toBe(true);
+      expect(state.requests).toEqual([
+        {
+          action,
+          environmentId: primaryEnvironmentId,
+          input: {
+            threadId: moved.id,
+            ...(action === "unpin" ? {} : { reason: "user" }),
+          },
+        },
+      ]);
+      expect(state.dropBusy).toBe(false);
+      expect(state.pendingOrder).toBeNull();
+    },
+  );
+
+  it("preserves Active ordering when only another environment has the same project ID as its Promachos home", async () => {
+    const moved = makeThread({ pinnedAt: "2026-09-02T00:00:00.000Z" });
+    state.promachosHomeRefs = [{ ...home, environmentId: otherEnvironmentId }];
+    state.shells = [moved, makeThread({ id: ThreadId.make("active"), activeOrderKey: "m" })];
+
+    expect(
+      await useThreadListActions().moveThread(moved, {
+        section: "active",
+        targetId: null,
+        placement: "before",
+      }),
+    ).toBe(true);
+    expect(state.requests).toEqual([
+      { action: "unpin", environmentId: primaryEnvironmentId, input: { threadId: moved.id } },
+      {
+        action: "reorderActive",
+        environmentId: primaryEnvironmentId,
+        input: {
+          threadId: moved.id,
+          orderKey: expect.any(String),
+        },
+      },
+    ]);
+    expect(state.dropBusy).toBe(false);
   });
 });
 
