@@ -1009,7 +1009,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  const makeClaudeResetRegistry = (usageAccess: "allowed" | undefined) =>
+  const makeClaudeResetRegistry = (usageAccess: "allowed" | "denied" | undefined) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -1065,46 +1065,100 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       return { registry, mutator, instanceId, entry, usageReads: () => usageReads };
     });
 
+  for (const usageAccess of [undefined, "denied"] as const)
+    it.live.skipIf(windowsHost)(
+      `reads Claude's sign-in for its organization and reset credits only once usage access is allowed (was ${usageAccess ?? "not set"})`,
+      () =>
+        Effect.gen(function* () {
+          const { registry, mutator, instanceId, entry, usageReads } =
+            yield* makeClaudeResetRegistry(usageAccess);
+          const instance = yield* registry.getInstance(instanceId);
+          const before = yield* instance!.snapshot.refresh;
+          expect(before.usageLimits?.windows[0]?.usedPercent).toBe(100);
+          expect(before.usageLimits?.resetCredits).toBeUndefined();
+          expect(before.auth.workspaceId).toBeUndefined();
+          expect(usageReads()).toBe(0);
+
+          // The limits-only refresh waits for usage access too.
+          yield* instance!.snapshot.refreshUsage!();
+          const limitsOnly = yield* instance!.snapshot.getSnapshot;
+          expect(limitsOnly.usageLimits?.resetCredits).toBeUndefined();
+          expect(limitsOnly.auth.workspaceId).toBeUndefined();
+          expect(usageReads()).toBe(0);
+
+          yield* mutator.reconcile({ [instanceId]: { ...entry, usageAccess: "allowed" } });
+          // Granting access keeps the running instance, so its sessions survive.
+          expect(yield* registry.getInstance(instanceId)).toBe(instance);
+          const after = yield* instance!.snapshot.refresh;
+          expect(after.usageLimits?.resetCredits?.nextCreditId).toBe("grant_a");
+          expect(after.auth.workspaceId).toBe("fake-org");
+
+          // A token is another account, so the saved login's resets are not its own.
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { homePath } = entry.config as ClaudeSettings;
+          yield* fs.writeFileString(
+            path.join(homePath, "settings.json"),
+            JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: "fake-token" } }),
+          );
+          yield* instance!.invalidateCaches ?? Effect.void;
+          const withToken = yield* instance!.snapshot.refresh;
+          expect(withToken.usageLimits?.windows).not.toHaveLength(0);
+          expect(withToken.usageLimits?.resetCredits).toBeUndefined();
+        }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.provide(layerTest)),
+    );
+
   it.live.skipIf(windowsHost)(
-    "reads Claude's sign-in for its organization and reset credits only once usage access is allowed",
+    "keeps streamed Claude setup-token limits across limits refreshes",
     () =>
       Effect.gen(function* () {
-        const { registry, mutator, instanceId, entry, usageReads } =
-          yield* makeClaudeResetRegistry(undefined);
+        const fixtures = yield* makeTildeProviderFixtures();
+        const instanceId = ProviderInstanceId.make("claude_setup_token");
+        const { registry } = yield* makeProviderInstanceRegistry({
+          drivers: [ClaudeDriver],
+          configMap: {
+            [instanceId]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+              environment: [
+                { name: "CLAUDE_CODE_OAUTH_TOKEN", value: "setup-token", sensitive: true },
+              ],
+              config: makeClaudeConfig({
+                enabled: true,
+                binaryPath: fixtures.claudeBinaryPath,
+                homePath: fixtures.claudeHomePath,
+              }),
+            },
+          },
+        });
         const instance = yield* registry.getInstance(instanceId);
-        const before = yield* instance!.snapshot.refresh;
-        expect(before.usageLimits?.windows[0]?.usedPercent).toBe(100);
-        expect(before.usageLimits?.resetCredits).toBeUndefined();
-        expect(before.auth.workspaceId).toBeUndefined();
-        expect(usageReads()).toBe(0);
+        expect(instance).toBeDefined();
 
-        // The limits-only refresh waits for usage access too.
+        const initial = yield* instance!.snapshot.refresh;
+        expect(initial.usageLimits?.unavailable?.reason).toBe("probeFailed");
+
+        yield* instance!.snapshot.applyUsageLimits({
+          checkedAt: "2026-12-04T18:00:00.000Z",
+          clearsProbeFailure: true,
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session",
+              label: "Session",
+              usedPercent: 32,
+              windowDurationMins: 300,
+            },
+          ],
+        });
+        const streamed = yield* instance!.snapshot.getSnapshot;
+        expect(streamed.usageLimits?.unavailable).toBeUndefined();
+        expect(streamed.usageLimits?.windows.map((window) => window.usedPercent)).toEqual([32]);
+
         yield* instance!.snapshot.refreshUsage!();
-        const limitsOnly = yield* instance!.snapshot.getSnapshot;
-        expect(limitsOnly.usageLimits?.resetCredits).toBeUndefined();
-        expect(limitsOnly.auth.workspaceId).toBeUndefined();
-        expect(usageReads()).toBe(0);
-
-        yield* mutator.reconcile({ [instanceId]: { ...entry, usageAccess: "allowed" } });
-        // Granting access keeps the running instance, so its sessions survive.
-        expect(yield* registry.getInstance(instanceId)).toBe(instance);
-        const after = yield* instance!.snapshot.refresh;
-        expect(after.usageLimits?.resetCredits?.nextCreditId).toBe("grant_a");
-        expect(after.auth.workspaceId).toBe("fake-org");
-
-        // A token is another account, so the saved login's resets are not its own.
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const { homePath } = entry.config as ClaudeSettings;
-        yield* fs.writeFileString(
-          path.join(homePath, "settings.json"),
-          JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: "fake-token" } }),
-        );
-        yield* instance!.invalidateCaches ?? Effect.void;
-        const withToken = yield* instance!.snapshot.refresh;
-        expect(withToken.usageLimits?.windows).not.toHaveLength(0);
-        expect(withToken.usageLimits?.resetCredits).toBeUndefined();
-      }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.provide(layerTest)),
+        const afterRefresh = yield* instance!.snapshot.getSnapshot;
+        expect(afterRefresh.usageLimits?.unavailable).toBeUndefined();
+        expect(afterRefresh.usageLimits?.windows.map((window) => window.usedPercent)).toEqual([32]);
+      }).pipe(Effect.provide(layerTest)),
   );
 
   it.live.skipIf(windowsHost)("refreshes Claude usage after redeeming a reset", () =>

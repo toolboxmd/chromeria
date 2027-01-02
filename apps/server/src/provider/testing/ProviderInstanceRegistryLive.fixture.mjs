@@ -12,6 +12,7 @@ if (process.argv.includes("--version")) {
 }
 const loginMarker = process.env.T3_CLAUDE_LOGIN_MARKER;
 const signedOut = loginMarker !== undefined && !NodeFS.existsSync(loginMarker);
+const setupToken = Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN);
 if (process.env.T3_CLAUDE_PROBE_LOG)
   NodeFS.appendFileSync(process.env.T3_CLAUDE_PROBE_LOG, "probe\n");
 // Claude Code applies its settings `env` over the process environment.
@@ -22,7 +23,7 @@ const lines = NodeReadline.createInterface({ input: process.stdin });
 lines.on("line", (line) => {
   const message = JSON.parse(line);
   if (message.type !== "control_request") return;
-  if (message.request?.subtype === "get_usage" && signedOut) {
+  if (message.request?.subtype === "get_usage" && (signedOut || setupToken)) {
     process.stdout.write(
       JSON.stringify({
         type: "control_response",
