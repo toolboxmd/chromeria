@@ -17,6 +17,7 @@ import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import type { AccountSignIn } from "../platform/capabilities.ts";
 import { findErrorTraceId } from "../errors/errorTrace.ts";
 import * as ManagedRelay from "./managedRelay.ts";
+import * as RelayEnvironmentDiscovery from "./discovery.ts";
 import { relayProtectedErrorText } from "./errorPresentation.ts";
 
 const DEFAULT_STALE_TIME_MS = 15_000;
@@ -294,6 +295,8 @@ export const deregisterManagedRelayEnvironment = Effect.fn(
   const clerkToken = yield* requireSessionClerkToken(registry, accountId, "deregister");
   const relay = yield* ManagedRelay.ManagedRelayClient;
   const { ok } = yield* relay.unlinkEnvironment({ clerkToken, ...link });
+  const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+  yield* discovery.refresh;
   if (!ok) {
     return yield* new ManagedRelaySessionError(
       translatableMessage(

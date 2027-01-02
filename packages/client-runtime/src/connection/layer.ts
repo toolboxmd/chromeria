@@ -1,3 +1,4 @@
+import * as Ref from "effect/Ref";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
 import * as Deferred from "effect/Deferred";
@@ -143,7 +144,7 @@ const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnviron
             return;
           }
           const generation = current.relayGeneration;
-          if (!current.listed || generation === undefined) return;
+          if (Option.isNone(current.listedSession) || generation === undefined) return;
           yield* registry.dropUnlisted(current.environments, { adopt: generation });
           const saved = yield* SubscriptionRef.get(registry.entries);
           for (const { environment, availability, status } of current.environments.values()) {
@@ -181,6 +182,26 @@ const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnviron
   },
 );
 
+export const watchAccountRelayRoutes = Effect.fn("connection.watchAccountRelayRoutes")(
+  function* () {
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+    const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+    // No refresh of its own: adoptDiscoveredEnvironments lists once platform routes are applied.
+    yield* Stream.merge(
+      SubscriptionRef.changes(discovery.state),
+      SubscriptionRef.changes(registry.entries),
+    ).pipe(
+      Stream.runForEach(() =>
+        registry.reconcileRelayRoutes.pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("Could not reconcile account relay routes.", { error }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
 export type ConnectionLayerOptions = RpcSession.RpcSessionOptions &
   RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorizationOptions & {
     readonly routeOrder?: ConnectionDriver.RouteOrder;
@@ -205,38 +226,48 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
       ),
     ),
   );
-  const layerRegistry = EnvironmentRegistry.layer.pipe(Layer.provide(layerDriver));
-  const layerOnboarding = ConnectionOnboarding.layer.pipe(Layer.provide(layerRegistry));
-  const layerDiscovery = Layer.effect(
-    RelayEnvironmentDiscovery.RelayEnvironmentDiscovery,
+  const layerRegistry = Layer.unwrap(
     Effect.gen(function* () {
-      const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-      return yield* RelayEnvironmentDiscovery.make({
-        readRelayGeneration: registry.relayGeneration,
-        ...(options.skipConnectedStatusChecks === true
-          ? {
-              isConnected: Effect.fnUntraced(function* (environmentId: EnvironmentId) {
-                const saved = (yield* SubscriptionRef.get(registry.entries)).get(environmentId);
-                // The account's list still offers one that is only paired directly.
-                if (saved?.enabled !== true || !hasRelayRoute(saved)) return false;
-                return yield* registry.stateChanges(environmentId).pipe(
-                  Stream.filter((state) => state.phase !== "connecting"),
-                  Stream.runHead,
-                  Effect.timeoutOption(CONNECT_SETTLE_TIMEOUT),
-                  Effect.map((state) =>
-                    Option.exists(Option.flatten(state), ({ phase }) => phase === "connected"),
-                  ),
-                  Effect.orElseSucceed(() => false),
-                );
-              }),
-            }
-          : {}),
-      });
+      const generation = yield* Ref.make(0);
+      // Discovery is built before the registry that reads it, so its checks wait for that registry.
+      const registryReady =
+        yield* Deferred.make<EnvironmentRegistry.EnvironmentRegistry["Service"]>();
+      const discovery = Layer.effect(
+        RelayEnvironmentDiscovery.RelayEnvironmentDiscovery,
+        RelayEnvironmentDiscovery.make({
+          readRelayGeneration: Ref.get(generation),
+          ...(options.skipConnectedStatusChecks === true
+            ? {
+                isConnected: Effect.fnUntraced(function* (environmentId: EnvironmentId) {
+                  const registry = yield* Deferred.await(registryReady);
+                  const saved = (yield* SubscriptionRef.get(registry.entries)).get(environmentId);
+                  // The account's list still offers one that is only paired directly.
+                  if (saved?.enabled !== true || !hasRelayRoute(saved)) return false;
+                  return yield* registry.stateChanges(environmentId).pipe(
+                    Stream.filter((state) => state.phase !== "connecting"),
+                    Stream.runHead,
+                    Effect.timeoutOption(CONNECT_SETTLE_TIMEOUT),
+                    Effect.map((state) =>
+                      Option.exists(Option.flatten(state), ({ phase }) => phase === "connected"),
+                    ),
+                    Effect.orElseSucceed(() => false),
+                  );
+                }),
+              }
+            : {}),
+        }),
+      );
+      return Layer.effect(
+        EnvironmentRegistry.EnvironmentRegistry,
+        EnvironmentRegistry.makeWithGeneration(generation).pipe(
+          Effect.tap((registry) => Deferred.succeed(registryReady, registry)),
+        ),
+      ).pipe(Layer.provide(layerDriver), Layer.provideMerge(discovery));
     }),
-  ).pipe(Layer.provide(layerRegistry));
+  );
+  const layerOnboarding = ConnectionOnboarding.layer.pipe(Layer.provide(layerRegistry));
   const layerConnectionServices = Layer.mergeAll(
     layerRegistry,
-    layerDiscovery,
     layerOnboarding,
     ConnectionResolver.layer,
   );
@@ -245,6 +276,7 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
       const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
       const platformSource = yield* PlatformConnectionSource.PlatformConnectionSource;
       yield* watchDiscoveredCompatibility().pipe(Effect.forkScoped);
+      yield* watchAccountRelayRoutes().pipe(Effect.forkScoped);
       yield* registry.start;
       yield* wakeBackedOffDiscoveredEnvironments().pipe(Effect.forkScoped);
       // Platform environments are applied first, or this machine's own environment, which the
