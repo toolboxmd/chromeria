@@ -125,6 +125,10 @@ it("does not drop LAN onto the route that replaces its target under a stationary
   expect(command).not.toHaveBeenCalled();
   await expect.element(handle).toBeVisible();
 
+  // The cancelled drag can leave both rows transitioning. Sample their positions once they settle.
+  await Promise.all(
+    screen.container.getAnimations({ subtree: true }).map((animation) => animation.finished),
+  );
   const retry = await startDrag();
   await expect.element(page.getByText(/moved over droppable area other/)).toBeInTheDocument();
   retry();
