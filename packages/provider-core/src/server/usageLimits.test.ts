@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 
-import { applyUsageLimitsUpdate, resolveUsageLimitsAfterProbe } from "./usageLimits.ts";
+import {
+  applyUsageLimitsUpdate,
+  deniedUsageAccessLimits,
+  resolveUsageLimitsAfterProbe,
+  withUsageAccess,
+} from "./usageLimits.ts";
 
 const checkedAt = "2026-09-03T12:00:00.000Z";
 const session = {
@@ -79,6 +85,15 @@ describe("applyUsageLimitsUpdate", () => {
       windows: [{ ...session, usedPercent: 55 }, weekly],
     });
   });
+
+  it("lets a complete update clear a failed probe but not an unsupported account", () => {
+    const failed = { ...published, unavailable: { reason: "probeFailed" as const } };
+    const unsupported = { checkedAt, windows: [], unavailable: { reason: "unsupported" as const } };
+    const update = { clearsProbeFailure: true, windows: [session, weekly] };
+    expect(applyUsageLimitsUpdate({ previous: failed, checkedAt, update })).toEqual(published);
+    expect(applyUsageLimitsUpdate({ previous: undefined, checkedAt, update })).toEqual(published);
+    expect(applyUsageLimitsUpdate({ previous: unsupported, checkedAt, update })).toBe(unsupported);
+  });
 });
 
 describe("resolveUsageLimitsAfterProbe", () => {
@@ -120,10 +135,45 @@ describe("resolveUsageLimitsAfterProbe", () => {
     expect(resolveUsageLimitsAfterProbe({ published: unsupported, probed: failed })).toBe(
       unsupported,
     );
+    // Fork: a denial the user has since lifted says nothing about the account.
+    expect(
+      resolveUsageLimitsAfterProbe({
+        published: deniedUsageAccessLimits(checkedAt),
+        probed: failed,
+      }),
+    ).toBe(failed);
     const signIn = {
       ...unsupported,
       unavailable: { ...unsupported.unavailable, message: "Sign in" },
     };
     expect(resolveUsageLimitsAfterProbe({ published: signIn, probed: failed })).toBe(failed);
   });
+});
+
+describe("withUsageAccess", () => {
+  it.effect(
+    "runs read when allowed, prompts when unset, and reports bare unsupported when denied",
+    () =>
+      Effect.gen(function* () {
+        let reads = 0;
+        const read = Effect.sync(() => {
+          reads += 1;
+          return published;
+        });
+
+        const unset = yield* withUsageAccess(Effect.undefined, read);
+        expect(unset.needsUsageAccess).toBe(true);
+        expect(unset.unavailable).toBeUndefined();
+        expect(reads).toBe(0);
+
+        const denied = yield* withUsageAccess(Effect.succeed("denied"), read);
+        expect(denied.needsUsageAccess).toBeUndefined();
+        expect(denied.unavailable).toEqual({ reason: "unsupported" });
+        expect(reads).toBe(0);
+
+        const allowed = yield* withUsageAccess(Effect.succeed("allowed"), read);
+        expect(allowed).toBe(published);
+        expect(reads).toBe(1);
+      }),
+  );
 });
