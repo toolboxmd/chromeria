@@ -40,6 +40,18 @@ The rest of this document is meant to help you navigate the codebase and make ch
 
 Of note: Most T3 Code contributions will come from T3 Code itself, often controlled remotely. This means you should be careful about accessing data, killing dev servers, and other things that may damage the T3 Code instance that the contributor is using.
 
+## Connected projects
+
+Chromeria is one system with AgentsMD, Agent Observer and ContextMD. Root [`GLOSSARY.md`](GLOSSARY.md) is the system glossary: it defines every term two or more of them use, and its names win over the T3 terms above in fork prose and new names; T3 code identifiers keep their names. Before naming a concept, check it there and in the connected project's glossary; reuse the existing term or add the new one to `GLOSSARY.md`, never a conflicting synonym.
+
+| Project        | Repository                 | Glossary                                                                           |
+| -------------- | -------------------------- | ---------------------------------------------------------------------------------- |
+| AgentsMD       | `toolboxmd/agentsmd`       | [`GLOSSARY.md`](https://github.com/toolboxmd/agentsmd/blob/main/GLOSSARY.md)       |
+| Agent Observer | `toolboxmd/agent-observer` | [`GLOSSARY.md`](https://github.com/toolboxmd/agent-observer/blob/main/GLOSSARY.md) |
+| ContextMD      | `toolboxmd/contextmd`      | [`GLOSSARY.md`](https://github.com/toolboxmd/contextmd/blob/main/GLOSSARY.md)      |
+
+Model Router (`toolboxmd/model-router`) is retired; Prism absorbed it.
+
 ## Before you propose or ship
 
 - **Fix the cause before adding UI.** Try a better default, automatic detection, or removing the confusing state. Don't propose new steps, settings, warnings or badges unless asked. Honest errors and a warning before deleting data are fine. Never make the everyday view worse for a rare case.
@@ -54,15 +66,17 @@ Of note: Most T3 Code contributions will come from T3 Code itself, often control
 
 ## Protect the running app
 
-Use your judgment on defaults. If the developer's request conflicts with a rule here, follow the request and say which rule you broke. Still ask before losing data, opening a security hole, touching the live install, publishing a release, or changing other people's PRs.
+Use your judgment on defaults. If the developer's request conflicts with a rule here, follow the request and say which rule you broke. Still ask before losing data, opening a security hole, touching the live install, publishing a release, or changing other people's PRs. The standing install authority under [Pull requests](#pull-requests) already covers installing builds of merged `main`.
 
 - Keep `~/.t3/userdata` read-only. Never serve from it, clean it up or symlink it into dev. Copy settings or secrets only when needed. Linked worktrees seed automatically from small databases.
 - For fresh history, stop the target dev server and check disk space first. Migration replaces the destination database with a filtered snapshot of `statev2.sqlite`. In a linked worktree, run `vp run migrate-dev-db`. In a plain clone or main checkout, run `vp run migrate-dev-db --base-dir .t3` then `vp run dev --home-dir .t3` from the repo root.
-- Keep servers, Metro and builds attached to your shell unless asked otherwise. Use the harness stop command (`vp` may leave children running). Never kill by name, path or pattern. Only kill a PID captured at launch or, on Linux, the owner of your port from `ss -H -ltnp` after verifying `/proc/<pid>/cwd` is your worktree.
+- Chromeria uses `chromeria-v2.sqlite`, seeded from a read-only sibling `state.sqlite` when missing. The upstream dev migration command above writes `statev2.sqlite`; for the fork import proof, use the read-only snapshot harness documented in `docs/fork.md`, never a server against live state.
+- Keep servers, Metro and builds attached to your shell unless asked otherwise. Use the harness stop command (`vp` may leave children running). Never kill by name, path or pattern. Only kill a PID captured at launch or, on Linux, the owner of your port from `ss -H -ltnp` after verifying `/proc/<pid>/cwd` is your worktree. Exception: at once and without asking, end stuck or runaway processes that your task or its child agents started. Signal only PIDs whose command, working directory and start time all match that work.
 - Bound ad hoc build, bundle and replay loops. On Linux use `systemd-run --user --scope --quiet --collect --slice-inherit -p MemoryMax=4G -p MemorySwapMax=0 -- timeout -k 10 300 <command>`. Where unavailable, cap item count and runtime. After exit 137, shrink the job before retrying.
 
 ## Working locally
 
+- In a worktree or agent shell where `vp` is not on PATH, run it as `pnpm exec vp`.
 - Wait while `.t3/setup-running` names a live PID. Never race installs. Check `.t3/setup-failed` for errors. If no `.t3/setup-*` marker exists, run `vp i`. Put extra worktrees next to this one and remove them when done.
 - [Dev setup, ports and auth](docs/operations/00_development.md). Keep browser dev single-origin for remote users. Leave `VITE_HTTP_URL` and `VITE_WS_URL` unset.
 - To share, run `vp run dev --share --home-dir .t3` from the repo root and give the user the full `pairingUrl:` unopened. Never consume their link or configure `tailscale serve` manually. Mint a replacement with `node apps/server/src/bin.ts pair --base-dir .t3` from the same root.
@@ -71,7 +85,7 @@ Use your judgment on defaults. If the developer's request conflicts with a rule 
 
 The most common defect here is fixing only the path you tested.
 
-- Ship user-visible changes together on web, desktop (Electron wraps web), `apps/mobile` and `apps/mobile-nitro`. Follow [client parity](docs/internals/18_client-parity.md). Only platform-specific work or a missing existing feature excuses an omission. Never defer a client on a new feature. Core shortcuts include iPad hardware keyboards on both mobile clients.
+- Ship user-visible changes together on web, desktop (Electron wraps web), and the `apps/mobile` React Native client on iOS. Follow [client parity](docs/internals/18_client-parity.md). Fork features skip `apps/mobile-nitro` and Android: do not build, port or verify them there. Keep upstream's Nitro and Android code as absorbed and compiling.
 - Check chat, Settings, command palette and keybindings. Every way in needs a way out and a way to see it (snooze, find snoozed threads, unsnooze). Check local, remote, relay and tunnel use across devices and environments.
 - Decide support for each [provider adapter](docs/internals/03_providers.md). Gate behavior on capabilities and keep accounts separate by provider instance.
 - Put non-rendering client logic in `packages/client-runtime` even for one client. Search the runtime and every app for copies and fix them together.
@@ -93,15 +107,24 @@ Consult the [internal docs](docs/README.md#internals) for unfamiliar constraints
 
 - Run `vp test run <files>` and `vp run check <paths>`. Omitting paths checks the entire workspace (~12 GB RAM). Plain `vp lint` and `vp check` fail on the `effecttsgo` plugin. Run Effect snippets from the owning package. Before pushing run `vp run check:changed`. Leave repo-wide checks to CI unless asked.
 - Prove every fix. Keep tests only for [realistic, consequential regressions](docs/internals/15_testing.md#what-to-test) missed by existing checks. Extend existing coverage at one layer. Avoid standalone test files for single fixes. Cosmetic polish needs captures only. Keep focused coverage for orchestration, persistence, auth, git safety and provider protocols. Drain async work without sleeps or polling. Use [browser tests](docs/internals/15_testing.md#web-browser-tests) only for behavior that needs a browser. For real-app proof see [Scenarios](docs/internals/15_testing.md#scenarios).
-- For visible changes the primary agent walks the integrated flow in a real client, inspects layout and interactions, and fixes rough edges. Use `test-t3-app` or `test-t3-mobile`. Subagents never launch dev servers. Run `vp run mobile:install <ios|android> [device-id]` before Metro. Use free Replay (dev) unless the behavior requires a real provider, then choose its cheapest suitable model.
-- Before changing model-facing instructions, MCP descriptions or schemas, or generated titles, read [evals/README.md](evals/README.md) and run the relevant evals. For behavior bugs add a case that fails before the fix and passes afterward.
+- For visible changes the primary agent walks the integrated flow in a real client, inspects layout and interactions, and fixes rough edges: `test-t3-app` for web, `test-t3-mobile` for `apps/mobile` on iOS. The primary agent starts and owns the dev server, then hands the web browser pass to a `computer-use` child (`delegate_task` with `prismRole: "computer-use"`) with the URL and what to check. Subagents never launch dev servers. Run `vp run mobile:install ios [device-id]` on the device host before Metro (omitting the id targets the only booted simulator). Use free Replay (dev) unless the behavior requires a real provider, then choose its cheapest suitable model.
+- Before changing model-facing instructions, MCP descriptions or schemas, or generated titles, read [evals/README.md](evals/README.md) and run the relevant evals. Upstream absorptions and fork feature PRs instead follow the [eval scope in the fork guide](docs/fork.md#proof-and-upstream-overlap): only the affected fork-owned cases, never a full run. For behavior bugs add a case that fails before the fix and passes afterward.
+
+## Upstream first
+
+Before fixing a bug or building a feature, search `pingdotgg/t3code` main, open PRs, and Issues, and record what you found in the Issue. Prefer a merged commit over an open PR, read its complete diff, and verify it against the fork's reproduction. A ported fix needs the same proof and independent review as fork code; link its upstream source in the PR.
 
 ## Pull requests
 
-- Only open a PR when asked. "Revert it", "ship it" and "get this in" count as asking. One request, one PR unless asked to split. Check `git remote get-url origin` before forge commands and use the matching tools. See [contribution policy](CONTRIBUTING.md#one-problem).
-- Use a plain conventional title and the [PR template](.github/pull_request_template.md), including **Surfaces**, verification and model/harness credit. Capture before/after images for UI changes, except reverts, and a short video for motion or timing. Upload PR evidence to GitHub. Never commit PR-only assets.
+- Open a ready PR to `main` for automatic squash merge. Keep it draft or mark it **DO NOT MERGE** until any required approval for feature deletion, destructive migration or Project Direction changes is granted. Absorption proof PRs stay marked and use the absorption procedure. The workflow requires green checks on the current head and the newest `review/independent` status there to be `success` from `lukemaj`. No agent wake is needed just to merge. If the workflow is unavailable or lacks permission, verify the same gate and squash with `--match-head-commit <head>`. Retire the worktree and branches after merge. A guarded replacement of main outside the daily absorption still needs approval.
+- Standing install authority (developer, 2026-10-14, confirmed 2026-11-14): after a merge to `main`, stage that build on bestia, rocky and cavallo and restart Chromeria to swap it in, the same rollout the daily absorption job runs. It covers merged `main` only, never a branch. A restart cuts every running turn, so before staging read `~/dev/runbook/cavallo/CHROMERIA.md` in full, plus `~/dev/runbook/rocky/CHROMERIA.md` for rocky or `~/dev/runbook/bestia/README.md` for bestia, and follow them: they own the restart tool, the pre-check that must pass first, the post-check, deployment retention and the `CHANGES.md` record.
+- Do not bump versions. Package versions belong to upstream releases; a Chromeria build is identified by its embedded `t3codeCommitHash`.
+- One request, one PR unless asked to split. `origin` is not always GitHub. Check `git remote get-url origin` before your first forge command; push and open PRs on GitHub, where CI runs. Without `gh repo set-default toolboxmd/chromeria`, `gh` resolves to `upstream` and files publicly there, so confirm with `gh repo set-default --view`. See [Forge mirror](docs/operations/00_development.md#forge-mirror-optional) and [contribution policy](CONTRIBUTING.md#one-problem).
+- Bring a branch up to date with main by rebasing, never merging, and run `bash scripts/fork-check.sh --upstream upstream` before pushing: CI's Fork Stack Model check rejects merge commits and upstream edits not registered per [`docs/fork.md`](docs/fork.md).
+- Use a plain conventional title and the [PR template](.github/pull_request_template.md), including **Surfaces**, verification and model/harness credit. Capture before/after images for UI changes, except reverts, and a short video for motion or timing. Upload PR evidence to GitHub. Never commit PR-only assets such as `.github/pr-assets/`.
 - End commit messages with all `Co-authored-by` lines together: no blank line between them, nothing after them. GitHub drops the credit of any line outside the last paragraph.
-- When babysitting, call `watch_pull_request` and end the turn. Never poll. Verify findings against source, fix real ones and explain dismissals. Stay quiet until something changes. Stop when bots are green on the latest commit.
+- A PR that adds, splits, merges or removes a part of [`docs/map.md`](docs/map.md), or that ships work for a part, updates the map in the same PR. Add a secondary `PR #N` ref only for an open PR that does not close the primary Issue, so failing checks can mark the part broken. The Map tab colours parts from GitHub, so closing an Issue needs no map edit.
+- When babysitting, call `watch_pull_request` and end the turn. T3 Code wakes you on checks, comments, or conflicts. Never poll. Verify findings against source, fix real ones and explain dismissals. Stay quiet until something changes. Stop when bots are green on the latest commit.
 
 ## Documentation
 
