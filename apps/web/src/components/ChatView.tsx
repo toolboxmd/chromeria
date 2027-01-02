@@ -17,6 +17,7 @@ import { sourceControlClients } from "@t3tools/client-runtime/source-control-cli
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
 import { ScrollToEndButton, WorkspaceFileDropOverlay } from "./chat/TimelineOverlays";
+import { WifiOffIcon } from "lucide-react";
 import { usePasteToFocusComposer } from "./chat/usePasteToFocusComposer";
 import { useFocusComposerOnThreadOpen } from "./chat/useFocusComposerOnThreadOpen";
 import {
@@ -28,6 +29,9 @@ import {
   presentThreadShellFromProjection,
 } from "./ChatView.logic";
 import { usePullRequestDraftThread } from "./chat/usePullRequestDraftThread";
+import { bareLaunchRequest } from "@t3tools/client-runtime/bare-launch";
+import { offersCaptain } from "../captainOffer";
+import { useComposerBareToggle } from "./chat/ComposerBareControl";
 import { usePullRequestLinking } from "../hooks/usePullRequestLinking";
 import { environmentFileUploadLimit } from "./chat/composerAttachmentFiles";
 import { useComposerSelection } from "./chat/useComposerSelection";
@@ -46,6 +50,13 @@ import { useRightPanelActions } from "./chat/useRightPanelActions";
 import { type TerminalLaunchContext, useChatTerminalActions } from "./chat/useChatTerminalActions";
 import { useComposerSend } from "./chat/useComposerSend";
 import { useComposerResume } from "./chat/useComposerResume";
+import { useStartTurnWithPurpose } from "./chat/useStartTurnWithPurpose";
+import {
+  PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
+  usePromachosInlineCardHost,
+} from "./promachos/PromachosChat";
+import { usePromachosPresentation } from "./promachos/promachosMode";
+import { promachosPicksModel } from "@t3tools/client-runtime/promachos/start";
 import { ThreadFind, ThreadFindCanvas } from "./chat/ThreadFindProvider";
 import { closeThreadFindIn, openThreadFind, useThreadFindOpen } from "./chat/threadFindStore";
 import { THREAD_FIND_BAR_RESERVED_HEIGHT } from "./chat/ThreadFindBar";
@@ -222,11 +233,11 @@ import {
   deriveTimelineEntriesFromVisibleTurnItems,
   derivePhase,
   deriveActiveWorkStartedAt,
-  deriveCanInterruptRunningThread,
   findLatestTaskList,
   isLatestRunSettled,
   type TimelineEntry,
 } from "../session-logic";
+import { deriveCanStopThread, isForkSpectrumRunning } from "../spectrumStop";
 import { type LegendListRef } from "@legendapp/list/react";
 import { useThreadChatGitStatus, useWorkspaceVisit } from "../hooks/useWorkspaceRevision";
 import { DEFAULT_INTERACTION_MODE, type ChatMessage } from "../types";
@@ -237,6 +248,7 @@ import { registerSnapShotComposer } from "../lib/desktopSnapShot";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { FileMetadataThreadProvider } from "../hooks/FileMetadataThreadProvider";
 import { useRightPanelSheetLayout } from "../hooks/useRightPanelSheetLayout";
+import { Button } from "./ui/button";
 import { PopoverCreateHandle } from "./ui/popover";
 import {
   selectThreadPanelOpen,
@@ -252,6 +264,7 @@ import {
   resolveChatCanvasModel,
   selectCanvasMeasurements,
 } from "./chat/canvasStore";
+import { SiteHoldChatCards } from "./preview/SiteHoldChatCards";
 import { usePreviewSession } from "./preview/usePreviewSession";
 
 import {
@@ -292,11 +305,8 @@ import {
   resolveProjectDefaultProviderModelSelection,
   shouldShowInstanceBadge,
 } from "../providerInstances";
-import {
-  useClientSettings,
-  useClientSettingsHydrated,
-  useEnvironmentSettings,
-} from "../hooks/useSettings";
+import { useClientSettingsHydrated, useEnvironmentSettings } from "../hooks/useSettings";
+import { useAutoBalance } from "../hooks/useAutoBalance";
 import { useDeadlinePassed, useNowAfter, useNowAfterDeadlines } from "../hooks/useDeadline";
 import { usePanelAnimationSettings, usePanelPresence } from "../panelAnimations";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
@@ -375,9 +385,9 @@ import {
   useWorkflowAgentCounts,
   useExcludedSubagentIds,
   useQuietThreadShell,
-  useQuietThreadShellSelector,
   useReopenedRemoteTasks,
   useThreadCheckpointSummaries,
+  useThreadWorkspace,
 } from "../state/entities";
 import { useEnvironmentShellHasSnapshot } from "../state/shell";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
@@ -401,6 +411,7 @@ import type {
   MessagesTimelineHistoryControls,
   TimelineTurnNavigation,
 } from "./chat/MessagesTimeline";
+import { resolveTimelineIsAtEnd } from "./chat/MessagesTimeline.logic";
 import { ThreadTimeline } from "./chat/ThreadTimeline";
 import { NativeChildWorkDialog } from "./chat/NativeChildWorkDialog";
 import { CaptainRequests } from "./chat/CaptainRequests";
@@ -644,9 +655,6 @@ function createPromptHistoryReader(input: {
   };
 }
 
-const selectShellWorktreePath = (shell: EnvironmentThreadShell | null) =>
-  shell?.worktreePath ?? null;
-
 export default function ChatView(props: ChatViewProps) {
   const gt = useGT();
   const messages = useMessages();
@@ -664,10 +672,7 @@ export default function ChatView(props: ChatViewProps) {
   // A thread pop-out draws the whole workspace in its own window. It is pinned to its thread:
   // only the main window's chat follows the app's route and takes app-wide actions.
   const poppedOut = !embedded && view !== window;
-  const panelHostWorktreePath = useQuietThreadShellSelector(
-    parentPanel?.hostRef ?? null,
-    selectShellWorktreePath,
-  );
+  const panelHostWorkspace = useThreadWorkspace(parentPanel?.hostRef ?? null);
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const draftId = routeKind === "draft" ? props.draftId : null;
@@ -690,9 +695,6 @@ export default function ChatView(props: ChatViewProps) {
     reportFailure: false,
   });
   const setThreadInteractionMode = useOrchestrationCommand(threadEnvironment.setInteractionMode, {
-    reportFailure: false,
-  });
-  const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
     reportFailure: false,
   });
   const createAttachmentAssetUrl = useAtomQueryRunner(assetEnvironment.createUrl, {
@@ -1120,6 +1122,7 @@ export default function ChatView(props: ChatViewProps) {
         providers: draftProviders,
         settings,
         projectId: draftThread.projectId,
+        workspaceRoot: draftThread.worktreePath ?? fallbackDraftProject?.workspaceRoot ?? null,
         now: draftModelNowMs,
       })
     : null;
@@ -1468,6 +1471,15 @@ export default function ChatView(props: ChatViewProps) {
     activeProject ?? undefined,
   );
   const activeProjectScripts = activeProject ? resolveProjectScripts(settings, activeProject) : [];
+  const {
+    enabled: promachosChat,
+    models: promachosModels,
+    multipleModels: viewMultipleModelSelections,
+  } = usePromachosPresentation(
+    activeProjectRef,
+    activeProjectSettings.settings.prismRoles.promachos.models,
+    multipleModelSelections,
+  );
   const { projectCloneBannerItem, projectCloneSendBlockReason } =
     useProjectCloneBanner(activeProjectRef);
   const activeProjectDefaultModelSelection =
@@ -1602,6 +1614,7 @@ export default function ChatView(props: ChatViewProps) {
       : providersByEnvironment.get(providerEnvironmentId)) ?? EMPTY_PROVIDERS,
     gitCwd,
   );
+  const startThreadTurn = useStartTurnWithPurpose();
   const composerModelSelectionApplies = draftModelSelectionApplies(
     { modelSelectionExplicit: composerModelSelectionExplicit },
     threadHasStarted(activeThread),
@@ -1655,10 +1668,11 @@ export default function ChatView(props: ChatViewProps) {
   const canChangeEnvironment =
     hasMultipleEnvironments && !machineLocked && draftId !== null && !draftThread?.promotedTo;
 
-  const loadBalancingSettings = useClientSettings((settings) => ({
-    loadBalancingEnabled: settings.loadBalancingEnabled,
-    loadBalancingWeights: settings.loadBalancingWeights,
-  }));
+  const { autoBalance } = useAutoBalance();
+  const loadBalancingSettings = {
+    loadBalancingEnabled: autoBalance.enabled,
+    loadBalancingWeights: autoBalance.weights,
+  };
   const canAutoBalanceDraft = Boolean(
     draftId &&
     !machineLocked &&
@@ -2026,6 +2040,11 @@ export default function ChatView(props: ChatViewProps) {
   );
   const displayedTimelineKey = activeThreadKey ?? routeThreadKey;
   const displayedThreadRef = parseScopedThreadKey(displayedTimelineKey);
+  const promachosCardHost = usePromachosInlineCardHost({
+    enabled: promachosChat,
+    activeThreadKey,
+    displayedThreadKey: displayedTimelineKey,
+  });
   const {
     worktreeSetup,
     isPreparingWorktree,
@@ -2292,8 +2311,11 @@ export default function ChatView(props: ChatViewProps) {
     restoreComposerFocus,
     scheduleComposerFocus: scheduleComposerFocusStable,
   } = useComposerFocus(composerRef);
+  const forkSpectrumRunning = isForkSpectrumRunning(activeThreadShell);
   const canInterruptRunningThread =
-    canOperateThread && deriveCanInterruptRunningThread(activeThread !== undefined, activeRuntime);
+    canOperateThread &&
+    (activeThreadShell?.transportRecovery != null ||
+      deriveCanStopThread(activeThread !== undefined, activeRuntime, forkSpectrumRunning));
   const onInterrupt = async () => {
     if (
       !activeThread ||
@@ -2302,7 +2324,7 @@ export default function ChatView(props: ChatViewProps) {
       return;
     const result = await interruptThreadTurn({
       environmentId,
-      input: { threadId: activeThread.id },
+      input: { threadId: activeThread.id, forkSpectrumRunning },
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
@@ -2460,9 +2482,13 @@ export default function ChatView(props: ChatViewProps) {
   const visiblePullRequestCount = visiblePullRequests.length;
   const pullRequestsSurfaceAvailable =
     isServerThread && supportsThreadPullRequests && visiblePullRequestCount > 0;
+  // Fork: the links tab also opens on servers that serve Issue links (toolboxmd/t3code#28),
+  // where Issues are linked by hand, even before anything is linked.
   const linkedItemsSurfaceAvailable =
     pullRequestsSurfaceAvailable ||
-    (isServerThread && (activeThreadShell?.issues?.length ?? 0) > 0);
+    (isServerThread &&
+      ((activeThreadShell?.issues?.length ?? 0) > 0 ||
+        serverConfig?.environment.capabilities.issueLinks === true));
   const { eligible: projectedSubagents, rolledBackOnlyChildThreadIds } =
     partitionProjectionSubagents(serverProjection);
   const pendingSubagentTasks = (activeThreadShell?.pendingBackgroundTasks ?? []).flatMap((task) =>
@@ -2526,6 +2552,14 @@ export default function ChatView(props: ChatViewProps) {
           reopenedRemoteTaskIds: reopenedRemoteTasks,
         })
       : { key: null, activeKey: null };
+  // Fork: the project's feature map (toolboxmd/chromeria#235).
+  const featureMapSupported = serverConfig?.environment.capabilities.featureMap === true;
+  const mapSurfaceAvailable = isServerThread && activeProject != null && featureMapSupported;
+  const addMapSurface = () => {
+    if (!activeThreadRef || !mapSurfaceAvailable) return;
+    useRightPanelStore.getState().open(activeThreadRef, "map");
+  };
+  const addMapSurfaceStable = useStableCallback(addMapSurface);
   // The thread's own change request, placed against the project it belongs to. Without a
   // project there is nothing to resolve it against, so the caller falls back to the browser.
   const activeProjectRepository = sourceControlClients.repositorySelector(
@@ -2817,8 +2851,10 @@ export default function ChatView(props: ChatViewProps) {
     isGitRepo,
     tracksGitRepositories: worktreeRepositoryChoices.tracksGitRepositories,
   });
+  // Fork: a Promachos chat shows no branch, worktree or permission controls.
   const showComposerContextStrip =
     !embedded &&
+    !promachosChat &&
     shouldShowComposerContextStrip({
       isDraftHeroState,
       persistInActiveThreads: settings.persistComposerContextStrip,
@@ -3035,6 +3071,7 @@ export default function ChatView(props: ChatViewProps) {
     shortcuts: threadLifecycleShortcuts,
   } = useThreadLifecycle({
     environmentId,
+    serverSubagents: serverProjection?.subagents,
     routeThreadKey,
     currentRouteThreadKeyRef,
     canOperateThread,
@@ -3233,7 +3270,7 @@ export default function ChatView(props: ChatViewProps) {
     !nativeResumeCompactionDismissed &&
     !compactDisabled &&
     !hasHeldQueuedRuns &&
-    multipleModelSelections === null
+    viewMultipleModelSelections === null
       ? resumeCompactionAvailableAtMs({
           provider: selectedProvider,
           usedTokens: activeContextWindow.usedTokens,
@@ -3273,7 +3310,15 @@ export default function ChatView(props: ChatViewProps) {
   };
   const toggleKeepFullHistoryStable = useStableCallback(toggleKeepFullHistory);
   const armFreshSessionStable = useStableCallback(() => armFreshSession(routeThreadKey));
-  const captainsEnabled = serverConfig?.settings.captainsEnabled === true;
+  const { state: bareToggle } = useComposerBareToggle({
+    draftId: viewMultipleModelSelections ? null : draftId,
+    provider: activeProviderStatus,
+  });
+  const captainsEnabled = offersCaptain(
+    serverConfig?.settings,
+    activeProject?.id,
+    bareLaunchRequest(bareToggle) !== undefined,
+  );
   const startsAsCaptain = isLocalDraftThread && captainsEnabled && draftThread?.captain === true;
   const captainCommandAvailable =
     canRunThreadCommand &&
@@ -3408,6 +3453,33 @@ export default function ChatView(props: ChatViewProps) {
       deriveProviderExtensionStatuses(serverProjection),
     );
     const extensionStatusItems = extensionStatusBanner === null ? [] : [extensionStatusBanner];
+    const transportWait = activeThreadShell?.transportRecovery;
+    if (
+      transportWait &&
+      transportWait.runId === activeThreadShell.latestRun?.runId &&
+      serverRuntime?.status === "failed" &&
+      !activeThreadShell.archivedAt &&
+      !activeThreadShell.deletedAt &&
+      activeThreadShell.settledOverride !== "settled"
+    ) {
+      limitRecoveryItems.push({
+        id: `transport-recovery:${transportWait.runId}`,
+        variant: "warning",
+        icon: <WifiOffIcon />,
+        title: gt`Waiting to retry the connection`,
+        description: gt`Next retry ${{ time: new Date(transportWait.retryAt).toLocaleString() }}. Send a message or press Stop to cancel.`,
+        actions: (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!canOperateThread}
+            onClick={() => void onInterruptStable()}
+          >
+            {gt`Stop retrying`}
+          </Button>
+        ),
+      });
+    }
     const usageLimitsItems = usageLimitsBanner === null ? [] : [usageLimitsBanner];
     const projectCloneItems = projectCloneBannerItem === null ? [] : [projectCloneBannerItem];
     // An approval's feedback goes to that approval; the armed session waits for the next message.
@@ -3683,8 +3755,13 @@ export default function ChatView(props: ChatViewProps) {
     },
   });
   // An embedded thread's commands run in its host's terminal, which is the host's checkout.
+  // A consultation's thread can belong to another project, where both worktree paths are null.
   const runsOutsideHostCheckout =
-    embedded && (activeThread?.worktreePath ?? null) !== panelHostWorktreePath;
+    embedded &&
+    ((activeThread?.worktreePath ?? null) !== (panelHostWorkspace?.worktreePath ?? null) ||
+      (panelHostWorkspace !== null &&
+        activeThread !== undefined &&
+        activeThread.projectId !== panelHostWorkspace.projectId));
   // Main-thread surfaces show this reason; `/side` sent anyway gets it as a toast.
   const sideChatDisabledReason =
     activeThread?.lineage.sideChat === true
@@ -3784,7 +3861,7 @@ export default function ChatView(props: ChatViewProps) {
     lockedProvider,
     supportsProviderSwitchingViaHandoff,
     providerSwitchAwaitsWorktree: threadProviderSwitchAwaitsWorktree(serverProjection),
-    multipleModelSelections,
+    multipleModelSelections: viewMultipleModelSelections,
     runtimeMode,
     isLocalDraftThread,
     canOverrideServerThreadEnvMode,
@@ -3886,13 +3963,19 @@ export default function ChatView(props: ChatViewProps) {
     setFeedbackSubmissionsByThreadKey,
     setThreadError,
     setKeepFullHistory,
-    anchorNewTurn,
+    anchorNewTurn: (threadKey, messageId) => {
+      // Fork: a Promachos send from older messages leaves the reader there.
+      if (promachosChat && resolveTimelineIsAtEnd(legendListRef.current?.getState()) === false)
+        return;
+      anchorNewTurn(threadKey, messageId);
+    },
     acknowledgeActiveThreadWoke,
     onSideChat: sideChat.available ? sendSideChatStable : undefined,
     sideChatDisabledReason,
     handleNewThreadInActiveProject,
     persistThreadSettingsForNextTurn,
     linkCheckoutPullRequest,
+    promachosModels,
   });
 
   const onWorktreeSetupWorkLocally = () => {
@@ -4122,7 +4205,7 @@ export default function ChatView(props: ChatViewProps) {
   );
   const scrollToEndSummary =
     [
-      childInputNow?.waitingLabel ?? null,
+      childInputNow && "waitingLabel" in childInputNow ? childInputNow.waitingLabel : null,
       queuedRunCount === 0
         ? null
         : gt`${plural(
@@ -4280,6 +4363,7 @@ export default function ChatView(props: ChatViewProps) {
         closeShortcutLabel: closeTerminalShortcutLabel ?? undefined,
       }}
       pullRequest={{
+        issueLinks: serverConfig?.environment.capabilities.issueLinks === true,
         capabilityKnown: pullRequestsCapabilityKnown,
         supported: supportsPullRequests,
         projectId: activeThread.projectId,
@@ -4292,6 +4376,7 @@ export default function ChatView(props: ChatViewProps) {
             : undefined,
       }}
       issuesSupported={serverConfig?.environment.capabilities.issues === true}
+      map={{ supported: featureMapSupported }}
       files={{
         projectId: activeProject?.id,
         projectName: activeProject?.title ?? null,
@@ -4304,6 +4389,7 @@ export default function ChatView(props: ChatViewProps) {
       }}
     />
   ) : null;
+
   const panelToggleControlProps = {
     terminalAvailable: activeProject !== null,
     terminalOpen: terminalUiState.terminalOpen,
@@ -4417,9 +4503,14 @@ export default function ChatView(props: ChatViewProps) {
                   ? null
                   : (originEnvironmentLabel ?? activeThreadShell.linkOrigin.label)
               }
+              activeThreadBare={serverProjection?.thread.bare !== undefined}
               activeProject={activeProject ?? null}
               originTitle={originLink?.title ?? null}
-              originDescription={originLink?.description ?? null}
+              originDescription={
+                origin?.kind === "subagent" && activeThread?.lineage.parentThreadId != null
+                  ? null
+                  : (originLink?.description ?? null)
+              }
               onOpenOrigin={openOriginStable}
               originThreadEnvironmentId={originRef?.environmentId}
               originThreadId={originRef?.threadId}
@@ -4430,6 +4521,7 @@ export default function ChatView(props: ChatViewProps) {
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+              promachos={promachosChat}
             />
           </header>
         )}
@@ -4458,7 +4550,16 @@ export default function ChatView(props: ChatViewProps) {
             onDrop={workspaceFileDropHandlers.onDrop}
           >
             <ThreadFind stepRef={findStepRef} onClose={focusComposerStable} />
-            {isWorkspaceFileDragActive ? <WorkspaceFileDropOverlay /> : null}
+            {isWorkspaceFileDragActive ? (
+              promachosChat ? (
+                // Fork: a Promachos chat keeps the accent for links only.
+                <div className="contents [--primary:var(--muted-foreground)]">
+                  <WorkspaceFileDropOverlay />
+                </div>
+              ) : (
+                <WorkspaceFileDropOverlay />
+              )
+            ) : null}
             <ChatBannerLane
               environmentId={activeThread.environmentId}
               providerStatus={visibleProviderStatus}
@@ -4494,6 +4595,12 @@ export default function ChatView(props: ChatViewProps) {
                   respondingRequestIds={respondingRequestIds}
                   onRespondToApproval={onRespondToApprovalStable}
                   canOperateThread={canOperateThread}
+                  {...(promachosChat
+                    ? {
+                        presentation: "promachos" as const,
+                        onInlineCardHost: promachosCardHost.timelineHostRef,
+                      }
+                    : {})}
                   threadDetailRef={routeThreadDetailRef}
                   entriesInput={timelineEntriesInput}
                   draftEntries={isServerThread ? null : draftTimelineEntries}
@@ -4672,22 +4779,34 @@ export default function ChatView(props: ChatViewProps) {
                         "in-data-[mobile-composer-route-transition=true]:[view-transition-name:t3-mobile-composer]",
                     )}
                   >
-                    {activeCaptain !== null && activeThreadRef !== null ? (
-                      <CaptainRequests
-                        threadRef={activeThreadRef}
-                        onOpenThread={openCaptainThreadStable}
-                        onAskCaptain={askAboutThreadStable}
-                        quietKeys={activePendingUserInput !== null}
+                    <div
+                      className={cn(
+                        "contents",
+                        promachosChat && PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
+                      )}
+                    >
+                      {activeCaptain !== null && activeThreadRef !== null ? (
+                        <CaptainRequests
+                          threadRef={activeThreadRef}
+                          onOpenThread={openCaptainThreadStable}
+                          onAskCaptain={askAboutThreadStable}
+                          quietKeys={activePendingUserInput !== null}
+                        />
+                      ) : (
+                        <ChildThreadApprovals
+                          threadRef={activeThreadRef}
+                          onOpenThread={onOpenRelatedThreadStable}
+                        />
+                      )}
+                      {/* A side pane keeps no live tab state and has no browser panel of its own. */}
+                      <SiteHoldChatCards
+                        threadRef={canOperatePreview && !embedded ? activeThreadRef : null}
                       />
-                    ) : (
-                      <ChildThreadApprovals
-                        threadRef={activeThreadRef}
-                        onOpenThread={onOpenRelatedThreadStable}
-                      />
-                    )}
+                    </div>
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host
+                          className={promachosChat ? "rounded-4xl" : undefined}
                           inert={queuedRunEdit.isSaving}
                           aria-busy={queuedRunEdit.isSaving}
                         >
@@ -4737,14 +4856,18 @@ export default function ChatView(props: ChatViewProps) {
                             ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
+                                inlineCardHost={promachosCardHost.composerHost}
+                                promachos={promachosChat}
+                                onOpenThread={onOpenRelatedThreadStable}
                                 embedded={embedded}
                                 onPromptEdit={prepareWorktreeOnEdit}
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}
-                                multipleModelSelections={multipleModelSelections}
+                                multipleModelSelections={viewMultipleModelSelections}
                                 supportsMultipleModels={
                                   serverConfig?.environment.capabilities
-                                    .requiredWorktreeBootstrap === true
+                                    .requiredWorktreeBootstrap === true &&
+                                  !promachosPicksModel(promachosModels)
                                 }
                                 onMultipleModelSelectionsChange={setMultipleModelSelectionsStable}
                                 composerRef={composerRef}
@@ -4930,7 +5053,7 @@ export default function ChatView(props: ChatViewProps) {
                             {showComposerContextStrip && (
                               <div className="pointer-events-auto">
                                 <BranchToolbar
-                                  forceNewWorktree={multipleModelSelections !== null}
+                                  forceNewWorktree={viewMultipleModelSelections !== null}
                                   ref={branchToolbarRef}
                                   environmentId={activeThread.environmentId}
                                   threadId={activeThread.id}
@@ -5048,7 +5171,7 @@ export default function ChatView(props: ChatViewProps) {
                   <ThreadDetailsPanelHost
                     anchor={threadPanelPopoverAnchorRef}
                     handle={threadPanelPopoverHandle}
-                    forceNewWorktree={multipleModelSelections !== null}
+                    forceNewWorktree={viewMultipleModelSelections !== null}
                     environmentId={detailsEnvironmentId}
                     threadId={detailsThreadId}
                     projectId={detailsProjectId}
@@ -5220,6 +5343,7 @@ export default function ChatView(props: ChatViewProps) {
           onAddDevice={addDeviceSurfaceStable}
           onAddSubagents={isServerThread ? addSubagentsSurfaceStable : undefined}
           onAddSideChat={sideChatsOffered ? openSideChatStable : undefined}
+          onAddMap={addMapSurfaceStable}
           browserAvailable={canOperatePreview && browserAvailable}
           terminalAvailable={activeProject !== null && canOperateTerminal}
           diffAvailable={diffAvailable}
@@ -5231,6 +5355,7 @@ export default function ChatView(props: ChatViewProps) {
           subagentsStatus={subagentsTabStatus}
           sideChatAvailable={sideChat.available}
           sideChatDisabledReason={sideChatDisabledReason}
+          mapAvailable={mapSurfaceAvailable}
         >
           {rightPanelContent}
         </ChatRightPanel>
