@@ -1,6 +1,7 @@
 import {
   EventId,
   type NodeId,
+  type ProjectId,
   type ProviderThreadId,
   type ThreadId,
   TurnItemId,
@@ -10,7 +11,6 @@ import {
   type OrchestrationV2Command,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ProjectedTurnItem,
-  type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
   awaitsCaptainReply,
   isListedThreadLineage,
@@ -27,6 +27,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 
 import * as ServerConfig from "../config.ts";
+import { isPromachosThread } from "../promachos/promachosThread.ts";
 import { isSlashCommandMessage, quoteStoredText } from "./ContextHandoffDelivery.ts";
 import type { ProjectionStoreV2 } from "./ProjectionStore.ts";
 
@@ -367,13 +368,22 @@ export const isRunBy = (
 ): boolean =>
   lineage.relationshipToParent === "subagent" && lineage.parentThreadId === parentThreadId;
 
-/** False for a thread that already lives inside another thread's view. */
+/**
+ * False for a thread that already lives inside another thread's view. Fork: also for Promachos,
+ * who would lose his mode under a captain, and for a bare thread, which gets no captain tools.
+ */
 export const canBeCaptain = (
-  thread: Pick<OrchestrationV2ThreadShell, "lineage" | "delegatedFrom" | "workflowRun">,
+  thread: Pick<
+    OrchestrationV2AppThread,
+    "lineage" | "delegatedFrom" | "workflowRun" | "prismRole" | "projectId" | "bare"
+  >,
+  promachosHome: ProjectId | null,
 ) =>
   isListedThreadLineage(thread.lineage) &&
   thread.delegatedFrom == null &&
-  thread.workflowRun == null;
+  thread.workflowRun == null &&
+  !isPromachosThread(thread, promachosHome) &&
+  thread.bare === undefined;
 
 /** The user messages of one run that no later `message_user` call answered. */
 export function hasUnansweredUserMessage(

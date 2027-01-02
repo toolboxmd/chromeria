@@ -7,7 +7,8 @@ import {
   readAloudHighlightRoot,
 } from "../../speech/readAloudHighlight";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
-import { MessageId, type TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
+import { MessageId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import {
   agentDelegateWorktrees,
@@ -30,11 +31,16 @@ import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { HtmlRenderFrame } from "./HtmlRenderFrame";
 import { McpAppFrame } from "./McpAppFrame";
 import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
-import { MessageCopyButton } from "./MessageCopyButton";
+import { MessageCopyMenuButton } from "./MessageCopyMenuButton";
 import { AssistantCitationSource } from "./AssistantCitationSource";
 import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
 import { cn } from "~/lib/utils";
-import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
+import { PROMACHOS_BUBBLE_MARKDOWN } from "../promachos/promachosBubbles";
+import {
+  formatChatTimestampTooltip,
+  formatDayAwareTimestamp,
+  formatShortTimestamp,
+} from "../../timestampFormat";
 import { readEnvironmentThreadsWithFamily, readThreadTurnItems } from "../../state/entities";
 import { useV2ItemSupport } from "../../state/v2ItemSupport";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
@@ -44,6 +50,7 @@ import {
   CaptainTimelineContext,
 } from "./TimelineRowParts";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { APP_BASE_NAME } from "../../branding";
 
 export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
@@ -54,76 +61,101 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     row.projectedItem?.item.id,
   );
   const text = liveText ?? row.message.text;
+  const hasAttachments =
+    (row.message.attachments?.length ?? 0) > 0 ||
+    (row.projectedItem?.item.type === "assistant_message" &&
+      (row.projectedItem.item.attachments?.length ?? 0) > 0);
+  const textOmitted =
+    row.projectedItem?.item.type === "assistant_message" &&
+    row.projectedItem.item.textOmitted === true;
+  const presented = presentAssistantReply(text, {
+    streaming: Boolean(row.message.streaming),
+    noReply:
+      row.projectedItem?.item.type === "assistant_message" &&
+      row.projectedItem.item.noReply === true,
+    hasAttachments,
+    textOmitted,
+  });
+  if (presented.kind === "hidden") return null;
+  const isNoReplyNote = presented.kind === "noReplyNote";
+  const displayText = presented.kind === "text" ? presented.text : "";
+  const effectiveMessage =
+    displayText === row.message.text ? row.message : { ...row.message, text: displayText };
   const readAloudId = `${ctx.routeThreadKey}:${row.message.id}`;
-  const emptyResponse = !row.message.streaming && text.trim().length === 0;
-  const messageText = emptyResponse && !row.suppressEmptyResponse ? gt`(empty response)` : text;
+  const hasText = displayText.trim().length > 0;
 
   return (
     <>
-      <div className="relative min-w-0 px-1 py-0.5">
-        <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
-        <div
-          data-thread-find-text="true"
-          ref={readAloudHighlightRoot(readAloudId)}
-          onMouseMove={(event) => hoverReadAloudWord(readAloudId, event.nativeEvent)}
-          onMouseLeave={() => clearReadAloudHover(readAloudId)}
-          onClick={(event) => {
-            const reading = jumpReadAloudOnClick(readAloudId, text, event.nativeEvent);
-            if (reading)
-              void reading.then(() => toastReadAloudError(readAloudId, gt`Could not read aloud`));
-          }}
-        >
-          <AssistantCitationSource
-            messageId={row.message.id}
-            {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
-            itemKey={row.id}
-            request={ctx.citationRequest}
-            listRef={ctx.listRef}
+      <div className={cn("relative min-w-0 px-1 py-0.5", ctx.promachos && "@container")}>
+        <MessageAuthorHeading>{APP_BASE_NAME}</MessageAuthorHeading>
+        {isNoReplyNote ? (
+          <p data-no-reply-note="true" className="text-muted-foreground text-xs italic">
+            {gt`No reply`}
+          </p>
+        ) : (
+          <div
+            data-thread-find-text="true"
+            ref={readAloudHighlightRoot(readAloudId)}
+            onMouseMove={(event) => hoverReadAloudWord(readAloudId, event.nativeEvent)}
+            onMouseLeave={() => clearReadAloudHover(readAloudId)}
+            onClick={(event) => {
+              const reading = jumpReadAloudOnClick(readAloudId, displayText, event.nativeEvent);
+              if (reading)
+                void reading.then(() => toastReadAloudError(readAloudId, gt`Could not read aloud`));
+            }}
           >
-            <ChatMarkdown
-              text={messageText}
-              // Adding offsets only at completion replaces static list HTML and clears selections.
-              speechOffsets={ctx.readAloudEnabled && !emptyResponse}
-              renderInsights
-              previewMarkdownFences
-              cwd={ctx.markdownCwd}
-              agentDirectories={() => {
-                const { threadRef, markdownCwd } = ctx;
-                const reply = row.projectedItem;
-                if (!threadRef || !reply || !markdownCwd) return { worked: [] };
-                const items = readThreadTurnItems(threadRef);
-                const visited = agentWorkingDirectories(items, reply, markdownCwd);
-                return {
-                  git: () =>
-                    agentGitDirectories(items, reply, markdownCwd, [markdownCwd, ...visited]),
-                  worked: [
-                    () => visited,
-                    async () =>
-                      agentDelegateWorktrees(
-                        items,
-                        reply,
-                        [markdownCwd, ...visited],
-                        await readEnvironmentThreadsWithFamily(
-                          threadRef.environmentId,
-                          reply.sourceThreadId,
+            <AssistantCitationSource
+              messageId={row.message.id}
+              {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
+              itemKey={row.id}
+              request={ctx.citationRequest}
+              listRef={ctx.listRef}
+            >
+              <ChatMarkdown
+                {...(ctx.promachos ? PROMACHOS_BUBBLE_MARKDOWN : {})}
+                text={displayText}
+                speechOffsets={ctx.readAloudEnabled && hasText}
+                renderInsights
+                previewMarkdownFences
+                cwd={ctx.markdownCwd}
+                agentDirectories={() => {
+                  const { threadRef, markdownCwd } = ctx;
+                  const reply = row.projectedItem;
+                  if (!threadRef || !reply || !markdownCwd) return { worked: [] };
+                  const items = readThreadTurnItems(threadRef);
+                  const visited = agentWorkingDirectories(items, reply, markdownCwd);
+                  return {
+                    git: () =>
+                      agentGitDirectories(items, reply, markdownCwd, [markdownCwd, ...visited]),
+                    worked: [
+                      () => visited,
+                      async () =>
+                        agentDelegateWorktrees(
+                          items,
+                          reply,
+                          [markdownCwd, ...visited],
+                          await readEnvironmentThreadsWithFamily(
+                            threadRef.environmentId,
+                            reply.sourceThreadId,
+                          ),
                         ),
-                      ),
-                  ],
-                };
-              }}
-              threadRef={ctx.threadRef ?? undefined}
-              isStreaming={Boolean(row.message.streaming)}
-              streamingId={row.message.id}
-              lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
-              skills={ctx.skills}
-              headingLevelOffset={MESSAGE_HEADING_LEVEL}
-              onUseArtifactTemplate={ctx.onUseArtifactTemplate}
-              onRunShellCommand={ctx.onRunShellCommand}
-              onImageExpand={ctx.onImageExpand}
-              mediaSizes={row.message.mediaSizes}
-            />
-          </AssistantCitationSource>
-        </div>
+                    ],
+                  };
+                }}
+                threadRef={ctx.threadRef ?? undefined}
+                isStreaming={Boolean(row.message.streaming)}
+                streamingId={row.message.id}
+                lineBreaks={shouldPreserveAssistantLineBreaks(displayText)}
+                skills={ctx.skills}
+                headingLevelOffset={MESSAGE_HEADING_LEVEL}
+                onUseArtifactTemplate={ctx.onUseArtifactTemplate}
+                onRunShellCommand={ctx.onRunShellCommand}
+                onImageExpand={ctx.onImageExpand}
+                mediaSizes={row.message.mediaSizes}
+              />
+            </AssistantCitationSource>
+          </div>
+        )}
         {!row.showAssistantMeta &&
         !row.assistantMetaBelow &&
         row.projectedItem?.item.status === "interrupted" ? (
@@ -131,11 +163,22 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             <AssistantStatusBadge status="interrupted" />
           </div>
         ) : null}
-        {row.showAssistantMeta ? (
+        {ctx.promachos ? (
+          row.message.streaming ? null : (
+            <PromachosAssistantMeta
+              at={row.message.updatedAt}
+              reply={
+                !isNoReplyNote && row.projectedItem
+                  ? { message: effectiveMessage, itemId: row.projectedItem.sourceItemId }
+                  : undefined
+              }
+            />
+          )
+        ) : row.showAssistantMeta ? (
           <AssistantMessageMeta
             className="mt-1.5"
             projectedItem={row.projectedItem}
-            message={row.message}
+            message={effectiveMessage}
             showCopyButton={row.showAssistantCopyButton}
             copyStreaming={row.assistantCopyStreaming}
           />
@@ -175,7 +218,13 @@ export function SentMessageTimelineRow({
   const isReply = use(CaptainTimelineContext);
 
   return (
-    <div className={cn("min-w-0 px-1 py-0.5", isReply && "group/assistant pb-2.5")}>
+    <div
+      className={cn(
+        "relative min-w-0 px-1 py-0.5",
+        ctx.promachos && "@container",
+        isReply && "group/assistant pb-2.5",
+      )}
+    >
       <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
       <div data-thread-find-text="true">
         {/* Sent messages have no message id; citations name their turn item instead. */}
@@ -187,6 +236,7 @@ export function SentMessageTimelineRow({
           listRef={ctx.listRef}
         >
           <ChatMarkdown
+            {...(ctx.promachos ? PROMACHOS_BUBBLE_MARKDOWN : {})}
             text={row.text}
             previewMarkdownFences
             cwd={ctx.markdownCwd}
@@ -214,6 +264,15 @@ export function SentMessageTimelineRow({
           }}
           showCopyButton
           copyStreaming={false}
+        />
+      ) : null}
+      {ctx.promachos ? (
+        <PromachosAssistantMeta
+          at={row.createdAt}
+          reply={{
+            message: { id: MessageId.make(row.id), text: row.text },
+            itemId: TurnItemId.make(row.id),
+          }}
         />
       ) : null}
     </div>
@@ -275,12 +334,30 @@ export function AssistantMetaTimelineRow({
 }: {
   row: Extract<TimelineRow, { kind: "assistant-meta" }>;
 }) {
+  const hasAttachments =
+    (row.message.attachments?.length ?? 0) > 0 ||
+    (row.projectedItem?.item.type === "assistant_message" &&
+      (row.projectedItem.item.attachments?.length ?? 0) > 0);
+  const textOmitted =
+    row.projectedItem?.item.type === "assistant_message" &&
+    row.projectedItem.item.textOmitted === true;
+  const presented = presentAssistantReply(row.message.text, {
+    streaming: Boolean(row.message.streaming),
+    noReply:
+      row.projectedItem?.item.type === "assistant_message" &&
+      row.projectedItem.item.noReply === true,
+    hasAttachments,
+    textOmitted,
+  });
+  const displayText = presented.kind === "text" ? presented.text : "";
+  const effectiveMessage =
+    displayText === row.message.text ? row.message : { ...row.message, text: displayText };
   return (
     <div className="px-1">
       <AssistantMessageMeta
         className="mt-0.5"
         projectedItem={row.projectedItem}
-        message={row.message}
+        message={effectiveMessage}
         showCopyButton={row.showAssistantCopyButton}
         copyStreaming={row.assistantCopyStreaming}
         alwaysVisible
@@ -351,7 +428,43 @@ function AssistantMessageMeta({
   );
 }
 
-function AssistantReplyButton({ message, itemId }: { message: ChatMessage; itemId: TurnItemId }) {
+/** Promachos mode: only Copy, Reply and time-of-day in the right gutter on hover or focus. */
+function PromachosAssistantMeta({
+  at,
+  reply,
+}: {
+  at: string;
+  reply: { message: Pick<ChatMessage, "id" | "text">; itemId: TurnItemId } | undefined;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const m = useMessages();
+
+  return (
+    <div
+      className="pointer-events-none absolute end-1 bottom-0.5 z-20 flex flex-col items-end gap-0.5 text-xs tabular-nums opacity-0 transition-opacity duration-200 @min-[36rem]:flex-row @min-[36rem]:items-center @min-[36rem]:gap-1 pointer-coarse:pointer-events-auto pointer-coarse:static pointer-coarse:mt-0.5 pointer-coarse:flex-row pointer-coarse:items-center pointer-coarse:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 group-hover/assistant:pointer-events-auto group-hover/assistant:opacity-100"
+      data-promachos-assistant-meta=""
+    >
+      {reply?.message.text.trim() ? <MessageCopyMenuButton text={reply.message.text} /> : null}
+      {reply ? <AssistantReplyButton message={reply.message} itemId={reply.itemId} /> : null}
+      <SharedTooltipTrigger
+        render={
+          <p className="whitespace-nowrap text-muted-foreground text-2xs leading-none tabular-nums @min-[36rem]:text-xs" />
+        }
+        label={formatChatTimestampTooltip(at, ctx.timestampFormat, m)}
+      >
+        {formatShortTimestamp(at, ctx.timestampFormat)}
+      </SharedTooltipTrigger>
+    </div>
+  );
+}
+
+function AssistantReplyButton({
+  message,
+  itemId,
+}: {
+  message: Pick<ChatMessage, "id" | "text">;
+  itemId: TurnItemId;
+}) {
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
   const { threadRef, onReplyToResponse } = ctx;
@@ -427,7 +540,7 @@ function AssistantCopyButton({
     return null;
   }
 
-  return <MessageCopyButton text={assistantCopyState.text ?? ""} variant="ghost" />;
+  return <MessageCopyMenuButton text={assistantCopyState.text ?? ""} />;
 }
 
 export function ProposedPlanTimelineRow({

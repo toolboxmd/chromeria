@@ -10,6 +10,8 @@ import {
 } from "@t3tools/shared/composerTrigger";
 import { readWorktreeBaseBranch } from "../../worktreeRepositoryChoiceStore";
 import { armFreshSession, disarmFreshSession, readFreshSessionArm } from "./freshSessionArms";
+import { withPromachosStart } from "@t3tools/client-runtime/promachos/start";
+import { draftBareLaunchRequest } from "@t3tools/client-runtime/bare-launch";
 import {
   mergeDirectPreviewAnnotation,
   resolveBackgroundDraftWorkspaceOptions,
@@ -113,10 +115,11 @@ import {
 } from "../../lib/composerContextRecords";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { readEnvironmentCaptainsEnabled } from "../../state/entities";
+import { readProjectCaptainsEnabled } from "../../state/entities";
 import { startComposerTurn, threadEnvironment } from "../../state/threads";
 import { vcsEnvironment } from "../../state/vcs";
 import { runMobileComposerTransition } from "./draftHeroTransition";
+import { useStartTurnWithPurpose } from "./useStartTurnWithPurpose";
 import { useClientSettingsHydrated } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { environmentPresentations } from "../../state/presentation";
@@ -336,6 +339,8 @@ interface ComposerSendInput {
   }) => Promise<AtomCommandResult<void, unknown>>;
   /** Links a checked-out pull request to its thread; best effort, failures only logged. */
   readonly linkCheckoutPullRequest: (threadRef: ScopedThreadRef, url: string) => void;
+  /** Fork: the Promachos role's models when this is a Promachos chat (toolboxmd/chromeria#115). */
+  readonly promachosModels?: ReadonlyArray<unknown> | null;
 }
 
 /**
@@ -423,14 +428,13 @@ export function useComposerSend(input: ComposerSendInput) {
     handleNewThreadInActiveProject,
     persistThreadSettingsForNextTurn,
     linkCheckoutPullRequest,
+    promachosModels,
   } = input;
   const linkedEnvironments = useLinkedEnvironments(environmentId);
   const handleNewThread = useNewThreadHandler();
   const navigate = useNavigate();
   const clientSettingsHydrated = useClientSettingsHydrated();
-  const startThreadTurn = useOrchestrationCommand(startComposerTurn, {
-    reportFailure: false,
-  });
+  const startThreadTurn = useStartTurnWithPurpose(startComposerTurn);
   const uploadThreadFeedback = useOrchestrationCommand(threadEnvironment.uploadFeedback, {
     reportFailure: false,
   });
@@ -1715,11 +1719,24 @@ export function useComposerSend(input: ComposerSendInput) {
     let turnStartSucceeded = false;
     if (failure === null && turnAttachmentsResult._tag === "Success") {
       const sendGroup = draftSendGroup(draftThread?.group, environmentId);
+      const bare =
+        isLocalDraftThread && draftId !== null
+          ? draftBareLaunchRequest({
+              draftKey: draftId,
+              provider: providerInstanceEntries.find(
+                (entry) => entry.instanceId === ctxSelectedModelSelection.instanceId,
+              )?.snapshot,
+            })
+          : undefined;
       // Read live: a `/captain` in this same send set it after the last render.
       const startsAsCaptain =
         draftId !== null &&
         useComposerDraftStore.getState().getDraftSession(draftId)?.captain === true &&
-        readEnvironmentCaptainsEnabled(environmentId);
+        readProjectCaptainsEnabled({
+          environmentId,
+          projectId: activeProject.id,
+          startsBare: bare !== undefined,
+        });
       const bootstrap =
         isLocalDraftThread || prepareWorktree
           ? {
@@ -1775,7 +1792,10 @@ export function useComposerSend(input: ComposerSendInput) {
         baseBranchForWorktree === undefined && !sendQueuesBehindSetup && isCurrentRouteThread()
           ? beginWorktreeSetup({ environmentId, threadId: threadIdForSend }, true)
           : undefined;
-      const launch = startThreadTurn({
+      const launch = withPromachosStart(
+        startThreadTurn,
+        promachosModels ?? null,
+      )({
         environmentId,
         input: {
           threadId: threadIdForSend,
@@ -1797,6 +1817,7 @@ export function useComposerSend(input: ComposerSendInput) {
           dispatchMode: turnDispatchMode,
           ...(freshArm === undefined ? {} : { freshContext: true }),
           ...(bootstrap ? { bootstrap } : {}),
+          ...(bare === undefined ? {} : { bare }),
           createdAt: messageCreatedAt,
           waitForSession: true,
           onSent: markMessageSent,

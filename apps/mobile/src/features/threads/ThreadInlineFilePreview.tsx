@@ -4,7 +4,7 @@ import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments"
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { useAudioPlayerStatus } from "expo-audio";
 import { useGT, useMessages } from "gt-react-native";
-import { useContext, useEffect, useRef, useState } from "react";
+import { use, useContext, useEffect, useRef, useState } from "react";
 import { AppState, Pressable, View } from "react-native";
 import type { FilePreviewSource } from "../../components/ui/FilePreviewModal";
 import * as Effect from "effect/Effect";
@@ -25,6 +25,7 @@ import {
   releaseAudioSession,
 } from "../../lib/audioSession";
 import { usePlaybackAudioPlayer } from "../voice-input/usePlaybackAudioPlayer";
+import { PromachosChatContext } from "../promachos/PromachosChatContext";
 
 type PreviewProps = {
   readonly source: FilePreviewSource;
@@ -87,6 +88,11 @@ function VoiceMessage(props: {
   const gt = useGT();
   const progress = props.progress ?? 0;
   const name = gt`Audio`;
+  // Fork: a Promachos chat paints the pill as its outbound bubble, with an inverted play button.
+  const promachos = use(PromachosChatContext);
+  const waveTint = promachos
+    ? { tintColorClassName: "accent-promachos-outbound-foreground" }
+    : { tintColor: "#ffffff" };
   const toggleLabel = props.playing
     ? gt`Pause audio`
     : props.failed
@@ -94,15 +100,19 @@ function VoiceMessage(props: {
       : gt`Play audio`;
   const wave = (
     <View className="flex-row" style={{ width: 66 }}>
-      <SymbolView name="waveform" size={22} tintColor="#ffffff" />
-      <SymbolView name="waveform" size={22} tintColor="#ffffff" />
-      <SymbolView name="waveform" size={22} tintColor="#ffffff" />
+      <SymbolView name="waveform" size={22} {...waveTint} />
+      <SymbolView name="waveform" size={22} {...waveTint} />
+      <SymbolView name="waveform" size={22} {...waveTint} />
     </View>
   );
   return (
     <View
-      className="h-12 flex-row items-center self-start rounded-full"
-      style={{ backgroundColor: VOICE_BLUE }}
+      className={
+        promachos
+          ? "h-12 flex-row items-center self-start rounded-full bg-promachos-outbound"
+          : "h-12 flex-row items-center self-start rounded-full"
+      }
+      style={promachos ? undefined : { backgroundColor: VOICE_BLUE }}
     >
       <Pressable
         accessibilityRole="button"
@@ -113,11 +123,19 @@ function VoiceMessage(props: {
         onLongPress={props.onLongPress}
         className="h-full flex-row items-center gap-2 pl-2 active:opacity-70"
       >
-        <View className="size-8 items-center justify-center rounded-full bg-white">
+        <View
+          className={
+            promachos
+              ? "size-8 items-center justify-center rounded-full bg-promachos-outbound-foreground"
+              : "size-8 items-center justify-center rounded-full bg-white"
+          }
+        >
           <SymbolView
             name={props.playing ? "pause.fill" : props.failed ? "arrow.clockwise" : "play.fill"}
             size={16}
-            tintColor={VOICE_BLUE}
+            {...(promachos
+              ? { tintColorClassName: "accent-promachos-outbound" }
+              : { tintColor: VOICE_BLUE })}
           />
         </View>
         <View>
@@ -140,7 +158,14 @@ function VoiceMessage(props: {
         onLongPress={props.onLongPress}
         className="h-full justify-center pl-2 pr-4 active:opacity-70"
       >
-        <Text className="font-t3-medium text-sm tabular-nums text-white" numberOfLines={1}>
+        <Text
+          className={
+            promachos
+              ? "font-t3-medium text-sm tabular-nums text-promachos-outbound-foreground"
+              : "font-t3-medium text-sm tabular-nums text-white"
+          }
+          numberOfLines={1}
+        >
           {timestamp(progress > 0 && progress < 1 ? (props.currentTime ?? 0) : props.duration)}
         </Text>
       </Pressable>

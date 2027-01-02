@@ -1,6 +1,5 @@
 import { decodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import { nativeMarkdown } from "../lib/nativeMarkdownStream";
-import * as Haptics from "expo-haptics";
 import {
   markdownReferenceDefinitions,
   markdownTaskItemCount,
@@ -11,6 +10,7 @@ import { MarkdownImageAlignContext } from "../features/threads/ThreadMarkdownIma
 import { useGT } from "gt-react-native";
 import {
   isValidElement,
+  use,
   useEffect,
   useMemo,
   useRef,
@@ -49,6 +49,7 @@ import { useRetryingImageSource } from "./useRetryingImageSource";
 import * as Dialog from "../components/ui/Dialog";
 import { attachComposerContextClipboard } from "../lib/composerContextClipboard";
 import { notifyClipboardWriteStart } from "../lib/clipboardWriteObserver";
+import { CopyConfirmationContext, confirmNativeCodeBlockCopy } from "../lib/copyConfirmation";
 import { writeCopiedSelectionComposerContext } from "./selectionCopyComposerContext";
 import { canWriteClipboard } from "../lib/clipboardWriteAccess";
 import { copyTextWithHaptic } from "../lib/copyTextWithHaptic";
@@ -567,6 +568,7 @@ function SegmentedEnrichedMarkdownText(
 function EnrichedMarkdownBlock(props: SelectableMarkdownTextProps) {
   const { renderImage, resolveImageSource, fileEmbedLabel } = props;
   const gt = useGT();
+  const notifyCopied = use(CopyConfirmationContext);
   const { themeAppearance, mathRenderingEnabled } = useAppearancePreferences();
   const mathEnabled = mathRenderingEnabled && !props.userMessage;
   // The library fills in {n}, {content} and {speech} itself when VoiceOver or TalkBack speaks.
@@ -700,9 +702,9 @@ function EnrichedMarkdownBlock(props: SelectableMarkdownTextProps) {
   );
   // The native code block has already tried to write the clipboard when this fires.
   const onCodeBlockCopy = () => {
-    notifyClipboardWriteStart();
-    if (!canWriteClipboard()) return;
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    if (!canWriteClipboard()) return notifyClipboardWriteStart();
+    // Fork: also shows the thread toast (toolboxmd/chromeria#1495).
+    confirmNativeCodeBlockCopy(notifyCopied);
   };
   const onSelectionCopy = (event: SelectionCopyEvent) => {
     notifyClipboardWriteStart();
@@ -715,9 +717,10 @@ function EnrichedMarkdownBlock(props: SelectableMarkdownTextProps) {
     }
   };
   const { fontScale } = useWindowDimensions();
+  const codeScheme = props.textStyle.bubble?.codeScheme ?? themeAppearance;
   const baseMarkdownStyle = useMemo(
-    () => enrichedStyle(props.textStyle, themeAppearance === "dark", fontScale, props.textAlign),
-    [props.textStyle, props.textAlign, themeAppearance, fontScale],
+    () => enrichedStyle(props.textStyle, codeScheme === "dark", fontScale, props.textAlign),
+    [props.textStyle, props.textAlign, codeScheme, fontScale],
   );
   // Link variants change as a message streams. The code renderer reads only the base style, so
   // it stays the same function and the library keeps its rendered blocks.
@@ -742,7 +745,7 @@ function EnrichedMarkdownBlock(props: SelectableMarkdownTextProps) {
         props.textStyle,
         baseMarkdownStyle,
         mathEnabled,
-        themeAppearance,
+        props.textStyle.bubble?.codeScheme ?? themeAppearance,
         accessibilityLabels,
         selectionMenuConfig,
       ),
