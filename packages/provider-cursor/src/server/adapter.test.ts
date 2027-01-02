@@ -39,6 +39,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
@@ -3197,6 +3198,44 @@ describe("CursorAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.live("ends an abandoned Cursor stream before the next fixture", () =>
+    Effect.gen(function* () {
+      const firstScope = yield* Scope.fork(yield* Scope.Scope);
+      const { home, backend } = yield* Scope.provide(
+        liveCursorEnv("cursor-abandoned-"),
+        firstScope,
+      );
+      const runner = yield* CursorAgentSdk.makeCursorAgentSdkRunner(() => undefined).pipe(
+        Effect.provide(CursorSdk.layer),
+      );
+      const session = yield* Effect.acquireRelease(
+        runner.open({
+          operation: "create",
+          options: liveAgentOptions("composer-2", home, "cursor-abandoned", "auto-accept-edits"),
+          threadId: ThreadId.make("cursor-abandoned"),
+          providerSessionId: ProviderSessionId.make("cursor-abandoned"),
+        }),
+        (session) => Effect.ignore(session.close),
+      );
+      const run = yield* session.send({ message: "Leave this stream open." });
+      yield* Deferred.await(backend.requestContext);
+      yield* Scope.close(firstScope, Exit.void);
+      const next = yield* fakeCursorBackend;
+      const trace: Array<string> = [];
+      next.runTrace = trace;
+      const replay = yield* Deferred.make<void>();
+      next.reply = () => {
+        Deferred.doneUnsafe(replay, Effect.void);
+        return [];
+      };
+      const settled = yield* Effect.exit(run.wait).pipe(
+        Effect.raceFirst(Deferred.await(replay).pipe(Effect.as(undefined))),
+      );
+      assert.isDefined(settled, trace.join("\n"));
+      assert.deepEqual(trace, []);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live.each([
     { scenario: "without a disconnect", disconnectAt: 0 },
     { scenario: "after losing the continuation response", disconnectAt: 2 },
@@ -4521,6 +4560,12 @@ const fakeCursorBackend = Effect.gen(function* () {
     message.copy(framed, 5);
     return framed;
   };
+  const endFrame = (body = "{}") => {
+    const end = frame(Buffer.from(body));
+    end.writeUInt8(2, 0);
+    return end;
+  };
+  let runStream: NodeHttp.ServerResponse | undefined;
   const backend = {
     requestContext,
     models,
@@ -4554,15 +4599,23 @@ const fakeCursorBackend = Effect.gen(function* () {
       return;
     }
     for (const message of messages) pending.stream.write(frame(message));
-    const end = frame(Buffer.from("{}"));
-    end.writeUInt8(2, 0);
-    pending.stream.end(end);
+    pending.stream.end(endFrame());
   };
-  let runStream: NodeHttp.ServerResponse | undefined;
+  const streams = new Set<NodeHttp.ServerResponse>();
+  let closing = false;
   const handleRequest = (request: NodeHttp.IncomingMessage, response: NodeHttp.ServerResponse) => {
+    if (request.url === "/agent.v1.AgentService/RunSSE") {
+      streams.add(response);
+      response.once("close", () => streams.delete(response));
+    }
     const chunks: Array<Buffer> = [];
     request.on("data", (chunk: Buffer) => chunks.push(chunk));
     request.on("end", () => {
+      if (response.writableEnded) return;
+      if (closing) {
+        response.writeHead(410).end();
+        return;
+      }
       switch (request.url) {
         case "/auth/exchange_user_api_key":
           response.setHeader("content-type", "application/json");
@@ -4656,9 +4709,30 @@ const fakeCursorBackend = Effect.gen(function* () {
   yield* Effect.acquireRelease(
     Effect.sync(() => cursorBackendServer.on("request", handleRequest)),
     () =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        // An abrupt socket close makes the SDK retry against the next fixture on this port.
+        closing = true;
         cursorBackendServer.off("request", handleRequest);
-        cursorBackendServer.closeAllConnections();
+        const end = endFrame(
+          '{"error":{"code":"permission_denied","message":"Cursor test fixture closed"}}',
+        );
+        yield* Effect.forEach(
+          streams,
+          (stream) =>
+            Effect.promise(() => {
+              if (stream.writableFinished || stream.destroyed) return Promise.resolve();
+              return new Promise<void>((resolve) => {
+                stream.once("close", resolve);
+                if (!stream.writableEnded) {
+                  if (!stream.headersSent)
+                    stream.setHeader("content-type", "application/connect+proto");
+                  stream.end(end);
+                }
+              });
+            }),
+          { concurrency: "unbounded", discard: true },
+        );
+        cursorBackendServer.closeIdleConnections();
       }),
   );
   return backend;
