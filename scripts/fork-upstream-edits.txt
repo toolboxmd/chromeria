@@ -1238,6 +1238,8 @@ apps/web/src/hooks/useMoveToCaptain.ts
 apps/web/src/hooks/useThreadActionMenu.test.ts
 packages/provider-copilot/src/server/adapter.ts
 packages/provider-muse/src/server/adapter.ts
-packages/provider-cursor/src/server/adapter.test.ts
 packages/provider-cursor/src/testing.ts
 apps/server/src/peer/handoff/ThreadHandoff.ts
+
+# Cursor goal fixture counts actions across transport retries (#1654), owned by bare-launch.
+packages/provider-cursor/src/server/adapter.test.ts

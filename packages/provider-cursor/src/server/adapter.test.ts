@@ -3197,97 +3197,185 @@ describe("CursorAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("reports the goal the SDK saves and continues it only when allowed", () =>
-    Effect.gen(function* () {
-      const { home, backend } = yield* liveCursorEnv("cursor-goal-hook-");
-      const runner = yield* CursorAgentSdk.makeCursorAgentSdkRunner(() => undefined).pipe(
-        Effect.provide(CursorSdk.layer),
-      );
-      const session = yield* Effect.acquireRelease(
-        runner.open({
-          operation: "create",
-          options: liveAgentOptions("composer-2", home, "cursor-goal-hook", "auto-accept-edits"),
-          threadId: ThreadId.make("cursor-goal-hook"),
-          providerSessionId: ProviderSessionId.make("cursor-goal-hook"),
-        }),
-        (session) => Effect.ignore(session.close),
-      );
-      const goal: CursorNativeGoal = {
-        id: "11111111-2222-4333-8444-555555555555",
-        objective: "Ship it",
-        status: "active",
-      };
-      let requests = 0;
-      // Answers with ConversationStateStructure.goal_state, then InteractionUpdate.turn_ended.
-      const answer = (continuations: number) => [
-        protoField(
-          3,
-          protoField(
-            32,
-            Buffer.concat([
-              protoField(1, Buffer.from(session.agentId)),
-              protoField(2, Buffer.from(goal.id)),
-              protoField(3, Buffer.from(goal.objective)),
-              Buffer.from([4 << 3, 1, 8 << 3, continuations]),
-            ]),
-          ),
-        ),
-        protoField(1, protoField(14)),
-      ];
-      backend.reply = () => answer(++requests);
-
-      const reports: Array<string> = [];
-      const run = yield* session.send({
-        message: "Start.",
-        onGoal: (reported, continuing) =>
-          Effect.sync(() => {
-            reports.push(`${continuing ? "continue?" : "saved"} ${reported?.objective ?? "none"}`);
-            return requests < 2;
+  it.live.each([
+    { scenario: "without a disconnect", disconnectAt: 0 },
+    { scenario: "after losing the continuation response", disconnectAt: 2 },
+    { scenario: "after losing the initial response before a steer", disconnectAt: 3 },
+  ])(
+    "reports the goal the SDK saves and continues it only when allowed $scenario",
+    ({ disconnectAt }) => {
+      const trace: Array<string> = [];
+      const diagnostics = () => trace.join("\n");
+      return Effect.gen(function* () {
+        const { home, backend } = yield* liveCursorEnv("cursor-goal-hook-");
+        backend.runTrace = trace;
+        const runner = yield* CursorAgentSdk.makeCursorAgentSdkRunner(() => undefined).pipe(
+          Effect.provide(CursorSdk.layer),
+        );
+        const session = yield* Effect.acquireRelease(
+          runner.open({
+            operation: "create",
+            options: liveAgentOptions("composer-2", home, "cursor-goal-hook", "auto-accept-edits"),
+            threadId: ThreadId.make("cursor-goal-hook"),
+            providerSessionId: ProviderSessionId.make("cursor-goal-hook"),
           }),
-      });
-      assert.equal((yield* run.wait).status, "finished");
-      assert.equal(requests, 2);
-      assert.deepEqual(reports, [
-        "saved none",
-        "saved Ship it",
-        "continue? Ship it",
-        "continue? Ship it",
-      ]);
+          (session) => Effect.ignore(session.close),
+        );
+        const goal: CursorNativeGoal = {
+          id: "11111111-2222-4333-8444-555555555555",
+          objective: "Ship it",
+          status: "active",
+        };
+        const actions: Array<string> = [];
+        let actionCount = 0;
+        let droppedRequest: string | undefined;
+        let recoveredDroppedRequest = false;
+        let phase: "start" | "steer" | "cleared" = "start";
+        // Answers with ConversationStateStructure.goal_state, then InteractionUpdate.turn_ended.
+        const answer = (continuations: number) => [
+          protoField(
+            3,
+            protoField(
+              32,
+              Buffer.concat([
+                protoField(1, Buffer.from(session.agentId)),
+                protoField(2, Buffer.from(goal.id)),
+                protoField(3, Buffer.from(goal.objective)),
+                Buffer.from([4 << 3, 1, 8 << 3, continuations]),
+              ]),
+            ),
+          ),
+          protoField(1, protoField(14)),
+        ];
+        let previous: { key: string; requestId: string; frames: ReadonlyArray<Buffer> } | undefined;
+        backend.reply = (request, requestId) => {
+          // A retry sends the same user message or goal checkpoint with a fresh request ID.
+          // Ordinary follow-ups in the SDK run reuse its original request ID.
+          const action = protoGet(request, 2) ?? Buffer.alloc(0);
+          const kind =
+            protoGet(action, 18) !== undefined
+              ? "goalContinuation"
+              : protoGet(action, 1) !== undefined
+                ? "userMessage"
+                : "unknown";
+          const identity =
+            kind === "goalContinuation" ? protoPath(request, [1, 32]) : protoPath(action, [1, 1]);
+          const key = `${kind}:${identity?.toString("hex")}`;
+          if (identity !== undefined && previous?.key === key && previous.requestId !== requestId) {
+            recoveredDroppedRequest ||= droppedRequest === previous.requestId;
+            trace.push(
+              `action ${kind} ${requestId} retry of ${previous.requestId} count=${actions.length}`,
+            );
+            return previous.frames;
+          }
+          actions.push(kind);
+          actionCount++;
+          const frames =
+            phase === "cleared"
+              ? [protoField(1, protoField(14))]
+              : answer(phase === "start" ? actions.length : actions.length < 3 ? 10 : 11);
+          previous = { key, requestId, frames };
+          trace.push(`action ${kind} ${requestId} count=${actions.length}`);
+          if (actionCount === disconnectAt) {
+            droppedRequest = requestId;
+            trace.push(`disconnect ${requestId} before sending the response`);
+            return undefined;
+          }
+          return frames;
+        };
 
-      assert.deepEqual(yield* session.readGoal!, goal);
+        const traceConnection = (update: CursorAgentSdk.CursorAgentSdkUpdate) =>
+          Effect.sync(() => {
+            if (update.type === "connection-state" && update.state === "reconnecting") {
+              trace.push(
+                `SDK reconnect attempt=${update.attempt} trigger=${JSON.stringify(update.trigger)} count=${actions.length}`,
+              );
+            }
+          });
+        const reports: Array<string> = [];
+        const run = yield* session.send({
+          message: "Start.",
+          onDelta: traceConnection,
+          onGoal: (reported, continuing) =>
+            Effect.sync(() => {
+              reports.push(
+                `${continuing ? "continue?" : "saved"} ${reported?.objective ?? "none"}`,
+              );
+              const allow = actions.length < 2;
+              trace.push(
+                `start goal callback continuing=${continuing} allow=${allow} count=${actions.length}`,
+              );
+              return allow;
+            }),
+        });
+        assert.equal((yield* run.wait).status, "finished", diagnostics());
+        assert.deepEqual(actions, ["userMessage", "goalContinuation"], diagnostics());
+        assert.deepEqual(
+          reports,
+          ["saved none", "saved Ship it", "continue? Ship it", "continue? Ship it"],
+          diagnostics(),
+        );
 
-      // A steer sent while T3 decides runs first. The goal continues after it.
-      requests = 0;
-      backend.reply = () => answer(++requests < 3 ? 10 : 11);
-      const asked = yield* Deferred.make<void>();
-      const answered = yield* Deferred.make<boolean>();
-      const steered = yield* session.send({
-        message: "Go on.",
-        onGoal: (_, continuing) =>
-          !continuing || requests > 2
-            ? Effect.succeed(false)
-            : requests === 2
-              ? Effect.succeed(true)
-              : Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(answered))),
-      });
-      yield* Deferred.await(asked);
-      assert.equal(yield* steered.steer!("Also this."), "complete_delivered");
-      yield* Deferred.succeed(answered, true);
-      assert.equal((yield* steered.wait).status, "finished");
-      assert.equal(requests, 3);
+        assert.deepEqual(yield* session.readGoal!, goal);
 
-      const cleared = (yield* session.clearGoal!)!;
-      assert.deepEqual(cleared.goal, goal);
-      assert.isNull(yield* session.readGoal!);
-      assert.isNull(yield* session.clearGoal!);
-      // The removal is a run of its own: a rewind can keep it or undo it.
-      backend.reply = () => [protoField(1, protoField(14))];
-      yield* (yield* session.send({ message: "Next." })).wait;
-      yield* session.rewindAfterRun!(cleared.runId);
-      assert.isNull(yield* session.readGoal!);
-      yield* session.rewindAfterRun!(run.runId);
-      assert.deepEqual(yield* session.readGoal!, goal);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        // A steer sent while T3 decides runs first. The goal continues after it.
+        actions.length = 0;
+        phase = "steer";
+        const asked = yield* Deferred.make<void>();
+        const answered = yield* Deferred.make<boolean>();
+        const steered = yield* session.send({
+          message: "Go on.",
+          onDelta: traceConnection,
+          onGoal: (_, continuing) =>
+            Effect.suspend(() => {
+              const decision =
+                !continuing || actions.length > 2
+                  ? "deny"
+                  : actions.length === 2
+                    ? "allow"
+                    : "wait for steer";
+              trace.push(
+                `steer goal callback continuing=${continuing} decision=${decision} count=${actions.length}`,
+              );
+              return decision === "wait for steer"
+                ? Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(answered)))
+                : Effect.succeed(decision === "allow");
+            }),
+        });
+        const steerFinished = yield* Effect.forkScoped(steered.wait);
+        const askedBeforeFinish = yield* Deferred.await(asked).pipe(
+          Effect.as(true),
+          Effect.raceFirst(Fiber.join(steerFinished).pipe(Effect.as(false))),
+        );
+        assert.isTrue(askedBeforeFinish, diagnostics());
+        assert.equal(yield* steered.steer!("Also this."), "complete_delivered", diagnostics());
+        trace.push(`steer goal callback answer=true count=${actions.length}`);
+        yield* Deferred.succeed(answered, true);
+        assert.equal((yield* Fiber.join(steerFinished)).status, "finished", diagnostics());
+        assert.deepEqual(
+          actions,
+          ["userMessage", "userMessage", "goalContinuation"],
+          diagnostics(),
+        );
+        if (disconnectAt !== 0) assert.isTrue(recoveredDroppedRequest, diagnostics());
+
+        const cleared = (yield* session.clearGoal!)!;
+        assert.deepEqual(cleared.goal, goal);
+        assert.isNull(yield* session.readGoal!);
+        assert.isNull(yield* session.clearGoal!);
+        // The removal is a run of its own: a rewind can keep it or undo it.
+        phase = "cleared";
+        yield* (yield* session.send({ message: "Next." })).wait;
+        yield* session.rewindAfterRun!(cleared.runId);
+        assert.isNull(yield* session.readGoal!);
+        yield* session.rewindAfterRun!(run.runId);
+        assert.deepEqual(yield* session.readGoal!, goal);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(NodeServices.layer),
+        Effect.onError(() => Effect.logError(diagnostics())),
+      );
+    },
   );
 
   it.live("steers a run with images the backend fetches from the agent's blob store", () =>
@@ -4437,8 +4525,11 @@ const fakeCursorBackend = Effect.gen(function* () {
     requestContext,
     models,
     updates,
-    // When set, each agent request is answered with these server messages and ends.
-    reply: undefined as (() => ReadonlyArray<Buffer>) | undefined,
+    // Respond to a RunRequest after both halves of the transport have arrived.
+    reply: undefined as
+      | ((request: Buffer, requestId: string) => ReadonlyArray<Buffer> | undefined)
+      | undefined,
+    runTrace: undefined as Array<string> | undefined,
     // Sees each AgentClientMessage and can answer on the run's stream.
     onClientMessage: undefined as
       | ((message: Buffer, reply: (message: Buffer) => void) => void)
@@ -4446,6 +4537,26 @@ const fakeCursorBackend = Effect.gen(function* () {
     teamPolicy: undefined as
       | { readonly blockAllMcp?: boolean; readonly allowOnly?: string }
       | undefined,
+  };
+  const pendingRuns = new Map<string, { stream?: NodeHttp.ServerResponse; request?: Buffer }>();
+  const pendingRun = (id: string) => {
+    const pending = pendingRuns.get(id) ?? {};
+    pendingRuns.set(id, pending);
+    return pending;
+  };
+  const replyToRun = (id: string) => {
+    const pending = pendingRuns.get(id);
+    if (pending?.stream === undefined || pending.request === undefined) return;
+    pendingRuns.delete(id);
+    const messages = backend.reply?.(pending.request, id);
+    if (messages === undefined) {
+      pending.stream.destroy();
+      return;
+    }
+    for (const message of messages) pending.stream.write(frame(message));
+    const end = frame(Buffer.from("{}"));
+    end.writeUInt8(2, 0);
+    pending.stream.end(end);
   };
   let runStream: NodeHttp.ServerResponse | undefined;
   const handleRequest = (request: NodeHttp.IncomingMessage, response: NodeHttp.ServerResponse) => {
@@ -4492,22 +4603,35 @@ const fakeCursorBackend = Effect.gen(function* () {
             ),
           );
           return;
-        case "/agent.v1.AgentService/RunSSE":
+        case "/agent.v1.AgentService/RunSSE": {
           response.writeHead(200, { "content-type": "application/connect+proto" });
           if (backend.reply !== undefined) {
-            for (const message of backend.reply()) response.write(frame(message));
-            const end = frame(Buffer.from("{}"));
-            end.writeUInt8(2, 0);
-            response.end(end);
+            const id = protoGet(Buffer.concat(chunks).subarray(5), 1)?.toString() ?? "";
+            backend.runTrace?.push(`RunSSE ${id}`);
+            pendingRun(id).stream = response;
+            response.on("close", () => {
+              if (!response.writableFinished) backend.runTrace?.push(`RunSSE closed early ${id}`);
+              if (pendingRuns.get(id)?.stream === response) pendingRuns.delete(id);
+            });
+            replyToRun(id);
             return;
           }
           runStream = response;
           response.write(frame(requestContextExec));
           for (const update of updates) response.write(frame(protoField(1, update)));
           return;
+        }
         case "/aiserver.v1.BidiService/BidiAppend": {
-          const appended = protoGet(Buffer.concat(chunks), 1);
-          const message = Buffer.from(appended?.toString() ?? "", "hex");
+          const append = Buffer.concat(chunks);
+          const message =
+            protoGet(append, 4) ?? Buffer.from(protoGet(append, 1)?.toString() ?? "", "hex");
+          const runRequest = protoGet(message, 1);
+          if (backend.reply !== undefined && runRequest !== undefined) {
+            const id = protoPath(append, [2, 1])?.toString() ?? "";
+            backend.runTrace?.push(`BidiAppend ${id}`);
+            pendingRun(id).request = runRequest;
+            replyToRun(id);
+          }
           backend.onClientMessage?.(message, (reply) => runStream?.write(frame(reply)));
           const success = protoPath(message, [2, 10, 1]);
           if (success !== undefined) {
