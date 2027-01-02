@@ -39,6 +39,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
@@ -3432,6 +3433,62 @@ describe("CursorAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.live("settles the Cursor run without replay when the adapter scope closes", () =>
+    Effect.gen(function* () {
+      const { home, backend } = yield* liveCursorEnv("cursor-shutdown-probe-");
+      const runner = yield* CursorAgentSdk.makeCursorAgentSdkRunner(() => undefined).pipe(
+        Effect.provide(CursorSdk.layer),
+      );
+      const captured = yield* Deferred.make<CursorAgentSdk.CursorAgentSdkRun>();
+      const sessionScope = yield* Scope.fork(yield* Scope.Scope);
+      const { thread } = yield* Scope.provide(
+        openCursorHarness({
+          threadId: ThreadId.make("cursor-shutdown-probe"),
+          model: "composer-2",
+          cwd: home,
+          environment: { CURSOR_API_KEY: "synthetic-cursor-api-key" },
+          open: (input) =>
+            runner
+              .open({
+                ...input,
+                options: { ...input.options, local: { cwd: home, settingSources: [] } },
+              })
+              .pipe(
+                Effect.map((session) => ({
+                  ...session,
+                  send: ({ options: _options, ...sendInput }) =>
+                    session
+                      .send(sendInput)
+                      .pipe(Effect.tap((run) => Deferred.succeed(captured, run))),
+                })),
+              ),
+        }),
+        sessionScope,
+      );
+      yield* thread.startTurn("One synthetic turn.");
+      const run = yield* Deferred.await(captured);
+      yield* Deferred.await(backend.requestContext);
+      yield* Scope.close(sessionScope, Exit.void);
+      const trace: Array<string> = [];
+      const replay = yield* Deferred.make<void>();
+      backend.runTrace = trace;
+      backend.reply = (req) => {
+        if (protoPath(req, [2, 1, 1, 1])?.toString().startsWith("One synthetic turn.")) {
+          queueMicrotask(() => Deferred.doneUnsafe(replay, Effect.void));
+        }
+        return [protoField(1, protoField(14))];
+      };
+      backend.dropRun();
+      const outcome = yield* Effect.exit(run.wait).pipe(
+        Effect.map((exit) => ({ settled: Exit.isSuccess(exit) ? exit.value.status : exit._tag })),
+        Effect.raceFirst(Deferred.await(replay).pipe(Effect.as({ settled: "REPLAY" }))),
+        Effect.timeoutOption("5 seconds"),
+      );
+      assert.isTrue(Option.isSome(outcome), "run did not settle");
+      assert.deepEqual(trace, [], JSON.stringify(outcome));
+    }).pipe(Effect.scoped, Effect.provide(CURSOR_TEST_LAYER)),
+  );
+
   it("maps runtime modes to the SDK sandbox, auto-review and approval controls", () => {
     const base = { interactionMode: "default" as const, cwd: "/tmp/cursor-adapter" };
     type Policy = Parameters<typeof cursorRuntimeAgentPolicy>[0];
@@ -4523,6 +4580,7 @@ const fakeCursorBackend = Effect.gen(function* () {
   };
   const backend = {
     requestContext,
+    dropRun: () => runStream?.destroy(),
     models,
     updates,
     // Respond to a RunRequest after both halves of the transport have arrived.

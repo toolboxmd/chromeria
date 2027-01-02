@@ -4238,7 +4238,29 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
 
         const closeSession = Effect.fnUntraced(function* () {
           yield* stopBackgroundShells();
-          yield* (yield* Ref.get(activeTurn))?.approvals.close ?? Effect.void;
+          const active = yield* Ref.get(activeTurn);
+          if (active !== null) {
+            yield* active.approvals.close;
+            // The session's wait fiber is interrupted before this finalizer runs.
+            yield* active.run.cancel.pipe(
+              Effect.andThen(active.run.wait),
+              Effect.interruptible,
+              Effect.timeoutOption("10 seconds"),
+              Effect.matchEffect({
+                onFailure: (cause) =>
+                  Effect.logWarning("orchestration-v2.cursor-shutdown-cancel-failed", {
+                    providerSessionId: input.providerSessionId,
+                    cause,
+                  }),
+                onSuccess: (settled) =>
+                  Option.isSome(settled)
+                    ? Effect.void
+                    : Effect.logWarning("orchestration-v2.cursor-shutdown-cancel-timeout", {
+                        providerSessionId: input.providerSessionId,
+                      }),
+              }),
+            );
+          }
           const existing = yield* Ref.get(liveAgent);
           if (existing !== null) {
             yield* existing.session.close.pipe(Effect.ignore);
