@@ -317,7 +317,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "https://github.com/toolboxmd/chromeria/issues/1041",
     "https://github.com/toolboxmd/chromeria/issues/1099",
     "https://github.com/toolboxmd/chromeria/issues/1103",
-    "https://github.com/toolboxmd/chromeria/issues/1508"
+    "https://github.com/toolboxmd/chromeria/issues/1508",
+    "https://github.com/toolboxmd/chromeria/issues/1655"
   ],
   "prs": [
     "https://github.com/toolboxmd/t3code/pull/9",
@@ -337,7 +338,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "https://github.com/toolboxmd/chromeria/pull/988",
     "https://github.com/toolboxmd/chromeria/compare/main...fix/1099-knip-test-duration",
     "https://github.com/toolboxmd/chromeria/compare/main...fix/1103-ci-test-duration",
-    "https://github.com/toolboxmd/chromeria/compare/main...sweep/pass2-web-eager-bundle"
+    "https://github.com/toolboxmd/chromeria/compare/main...sweep/pass2-web-eager-bundle",
+    "https://github.com/toolboxmd/chromeria/compare/main...fix/1655-route-reorder-test"
   ],
   "newFiles": [
     ".github/workflows/fork.yml",
@@ -368,6 +370,7 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "docs/user/browser.md",
     "apps/web/package.json",
     "apps/web/src/components/files/AttachmentFilePreview.browser.test.tsx",
+    "apps/web/src/components/settings/EnvironmentRoutesList.browser.test.tsx",
     "apps/mobile/package.json",
     "apps/web/src/i18n/translations/de.json",
     "apps/web/src/i18n/translations/en.json",
