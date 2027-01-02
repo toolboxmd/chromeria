@@ -2835,9 +2835,11 @@ describe("CursorAdapter", () => {
             );
           },
         });
-        yield* thread.startTurn("What is 17 + 25?");
+        const turn = yield* thread.startTurn("What is 17 + 25?");
 
         const context = yield* Deferred.await(backend.requestContext);
+        backend.finishRun();
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
         assert.equal(context.includes("Project fixture."), !captain);
         assert.isTrue(context.includes("Ancestor markdown fixture."));
         assert.isTrue(context.includes("Ancestor Cursor fixture."));
