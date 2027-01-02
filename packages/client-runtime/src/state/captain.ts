@@ -770,7 +770,7 @@ export function captainRowThreadKey(
     return threadKey({ environmentId, threadId: row.childThreadId });
   }
   const remote = (row.rawSubagent ?? row.subagent)?.remoteChild;
-  return remote === undefined
+  return remote?.threadId === undefined
     ? null
     : threadKey({ environmentId: remote.environmentId, threadId: remote.threadId });
 }

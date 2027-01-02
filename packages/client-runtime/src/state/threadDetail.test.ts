@@ -9,6 +9,7 @@ import {
   RunId,
   RuntimeRequestId,
   TurnItemId,
+  ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Checkpoint,
@@ -17,13 +18,13 @@ import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
-
 import { v2Now, v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
 import {
   applyOrchestrationV2ProjectionEvent,
@@ -1191,5 +1192,83 @@ it("holds the outline and selected values through tool calls and follows the run
   expect(counts).toMatchObject({ outline: 1, runtime: 1, userRows: 0 });
   expect(registry.get(atoms.outline)?.projection.runs[0]?.status).toBe("completed");
   expect(registry.get(atoms.runtime)).toBe("completed");
+  registry.dispose();
+});
+
+it("pendingRemoteTasksAtomFamily orders reachable remote requests before stale siblings", () => {
+  const registry = AtomRegistry.make();
+  const envId = EnvironmentId.make("env-1");
+  const makeRemoteSubagent = (id: string, availability: "current" | "stale") => ({
+    id: NodeId.make(id),
+    threadId: v2ThreadId,
+    runId: RunId.make("run-1"),
+    parentNodeId: NodeId.make("node-parent"),
+    origin: "app_owned" as const,
+    createdBy: "agent" as const,
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    providerThreadId: null,
+    childThreadId: null,
+    nativeTaskRef: null,
+    prompt: "Run task",
+    title: id,
+    model: null,
+    completionWake: "always" as const,
+    status: "running" as const,
+    result: null,
+    startedAt: v2Now,
+    completedAt: null,
+    updatedAt: v2Now,
+    remoteChild: {
+      environmentId: EnvironmentId.make("env-remote"),
+      threadId: ThreadId.make(`remote-${id}`),
+      label: "Build machine",
+      availability,
+      snapshot: {
+        sequence: 1,
+        observedAt: "2026-06-20T00:00:00.000Z",
+        title: id,
+        workState: "working" as const,
+        pendingChildren: 0,
+        queuedRuns: 0,
+        recoveryWaiting: false,
+        incomplete: false,
+        executionSettled: false,
+        pendingQuestions: 0,
+        requestCount: 1,
+        requests: [
+          {
+            environmentId: EnvironmentId.make("env-remote"),
+            threadId: ThreadId.make(`remote-${id}`),
+            requestId: RuntimeRequestId.make(`req-${id}`),
+            revision: 1,
+            kind: "command",
+            responseType: "live" as const,
+          },
+        ],
+      },
+    },
+  });
+  const projection: OrchestrationV2ThreadProjection = {
+    ...v2Projection,
+    subagents: [
+      makeRemoteSubagent("stale-first", "stale"),
+      makeRemoteSubagent("reachable-second", "current"),
+    ],
+  };
+  const stateAtom = Atom.make(
+    AsyncResult.success({
+      ...EMPTY_ENVIRONMENT_THREAD_STATE,
+      data: Option.some(projection),
+    }),
+  );
+  const detailAtoms = createEnvironmentThreadDetailAtoms(() => stateAtom);
+  const pending = registry.get(
+    detailAtoms.pendingRemoteTasksAtom({ environmentId: envId, threadId: v2ThreadId }),
+  );
+  expect(pending.map((task) => task.id)).toEqual([
+    NodeId.make("reachable-second"),
+    NodeId.make("stale-first"),
+  ]);
   registry.dispose();
 });

@@ -1,4 +1,5 @@
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { isConsultation } from "@t3tools/contracts/consultation";
 import {
   isListedThreadLineage,
   isProviderNativeSubagentThread,
@@ -6,6 +7,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 
 import {
   backgroundWorkHoldsCompletion,
@@ -54,10 +56,33 @@ export function requestOutlivesRun(
   );
 }
 
+type RequestingThread = Pick<
+  OrchestrationV2ThreadShell,
+  "activityRunStatus" | "creationSource" | "lineage"
+>;
+
+/**
+ * Fork: whether a child's request alerts through its parent. A subagent's coordinator answers its
+ * questions; nobody but the user answers a consultation's (toolboxmd/chromeria#1601).
+ */
+export function requestAlertsParent(
+  thread: RequestingThread,
+  request: { readonly kind: string; readonly userOnly?: boolean | undefined },
+): boolean {
+  if (request.kind === "auth_refresh") return false;
+  if (isConsultation(thread)) return true;
+  return (
+    thread.lineage.relationshipToParent === "subagent" &&
+    !isProviderNativeSubagentThread(thread) &&
+    (request.kind !== "user_input" || request.userOnly === true)
+  );
+}
+
 /**
  * What a T3 subagent or side chat waits on the user for, keyed so each wait alerts once. The
  * coordinator answers child questions, but not user-only cards. A wait only the user can end
- * has no card and outlives the run, so it skips the live-run gate; it is all a side chat sends.
+ * has no card and outlives the run, so it skips the live-run gate; it is all a side chat sends,
+ * unless it is a consultation.
  */
 export function subagentUserWait(
   thread: Pick<
@@ -75,10 +100,8 @@ export function subagentUserWait(
   if (!subagent && thread.lineage.sideChat !== true) return null;
   const request = thread.pendingRuntimeRequest;
   if (
-    subagent &&
     request !== null &&
-    request.kind !== "auth_refresh" &&
-    (request.kind !== "user_input" || request.userOnly === true) &&
+    requestAlertsParent(thread, request) &&
     // The activity run stays set when a follow-up is queued behind a blocked run.
     (thread.activityRunStatus != null || requestOutlivesRun(thread))
   ) {
@@ -146,6 +169,39 @@ export interface AgentAwarenessState {
   readonly deepLink: string;
 }
 
+// Dead environments never publish terminal states; expire their rows so activeCount cannot remain inflated.
+const RUNNING_AGENT_ACTIVITY_ROW_TTL_MS = 2 * 60 * 60 * 1_000;
+const WAITING_AGENT_ACTIVITY_ROW_TTL_MS = 24 * 60 * 60 * 1_000;
+export const MAX_AGENT_ACTIVITY_ROW_TTL_MS = Math.max(
+  RUNNING_AGENT_ACTIVITY_ROW_TTL_MS,
+  WAITING_AGENT_ACTIVITY_ROW_TTL_MS,
+);
+
+export function agentActivityExpiresAt(
+  state: Pick<AgentAwarenessState, "phase" | "updatedAt">,
+): number {
+  const updatedAtMs = Option.match(DateTime.make(state.updatedAt), {
+    onNone: () => Number.NaN,
+    onSome: (dt) => dt.epochMilliseconds,
+  });
+  if (Number.isNaN(updatedAtMs)) {
+    return Number.NaN;
+  }
+  const ttlMs =
+    state.phase === "running" || state.phase === "starting"
+      ? RUNNING_AGENT_ACTIVITY_ROW_TTL_MS
+      : WAITING_AGENT_ACTIVITY_ROW_TTL_MS;
+  return updatedAtMs + ttlMs;
+}
+
+export function isExpiredAgentActivityState(
+  state: Pick<AgentAwarenessState, "phase" | "updatedAt">,
+  nowMs: number,
+): boolean {
+  const expiresAt = agentActivityExpiresAt(state);
+  return !Number.isFinite(expiresAt) || nowMs > expiresAt;
+}
+
 function buildAgentAwarenessDeepLink(input: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -169,6 +225,7 @@ export interface ProjectThreadAwarenessV2Input {
     | "pendingBackgroundTasks"
     | "pendingRuntimeRequest"
     | "settledOverride"
+    | "remotePendingRequest"
     | "status"
     | "title"
     | "updatedAt"
@@ -181,6 +238,8 @@ export function projectThreadAwarenessV2(
   input: ProjectThreadAwarenessV2Input,
 ): AgentAwarenessState | null {
   const { environmentId, project, thread } = input;
+  // A consultation's results alert nobody; its waits reach the user through the consulted thread.
+  if (isConsultation(thread)) return null;
   const sideChat = thread.lineage.sideChat === true;
   if (!sideChat && !isListedThreadLineage(thread.lineage)) return null;
   const subagentRequest = input.pendingSubagentRequest ?? null;
@@ -257,6 +316,8 @@ function resolveThreadAwarenessPhaseV2(
   if (subagentRequest !== null) {
     return subagentRequest.waitsForInput === true ? "waiting_for_input" : "waiting_for_approval";
   }
+  if (thread.remotePendingRequest === "approval") return "waiting_for_approval";
+  if (thread.remotePendingRequest === "user_input") return "waiting_for_input";
   switch (thread.activityRunStatus ?? thread.status) {
     case "preparing":
     case "starting":

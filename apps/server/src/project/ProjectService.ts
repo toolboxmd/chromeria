@@ -79,6 +79,14 @@ export interface ProjectDeleteInput {
   readonly force?: boolean;
   readonly expectedThreadIds?: ReadonlyArray<ThreadId>;
   readonly snapshotSequence?: number;
+  /** An agent may delete only the threads it is or started; a person may delete any. */
+  readonly requester?: { readonly kind: "agent"; readonly threadId: ThreadId | undefined };
+}
+
+export interface ProjectRestoreInput {
+  readonly commandId: CommandId;
+  readonly projectId: ProjectId;
+  readonly threadIds: ReadonlyArray<ThreadId>;
 }
 
 export class ProjectNotFoundError extends Schema.TaggedError<ProjectNotFoundError>()(
@@ -112,6 +120,15 @@ export class ProjectNotEmptyError extends Schema.TaggedError<ProjectNotEmptyErro
   }
 }
 
+export class ProjectHasOtherThreadsError extends Schema.TaggedError<ProjectHasOtherThreadsError>()(
+  "ProjectHasOtherThreadsError",
+  { projectId: ProjectId, threadCount: Schema.Number },
+) {
+  override get message(): string {
+    return `Project ${this.projectId} holds ${this.threadCount} thread(s) the requester did not create.`;
+  }
+}
+
 /** A change the project's rules refuse, such as an invalid script ID: the caller's input is wrong, nothing failed. */
 export class ProjectInvalidError extends Schema.TaggedError<ProjectInvalidError>()(
   "ProjectInvalidError",
@@ -135,6 +152,7 @@ export class ProjectOperationError extends Schema.TaggedError<ProjectOperationEr
       "list-projects",
       "list-threads",
       "delete-thread",
+      "restore-thread",
       "dispatch-project-command",
     ]),
     projectId: Schema.optional(ProjectId),
@@ -151,6 +169,7 @@ export type ProjectServiceError =
   | ProjectNotFoundError
   | ProjectConflictError
   | ProjectNotEmptyError
+  | ProjectHasOtherThreadsError
   | ProjectInvalidError
   | ProjectOperationError;
 
@@ -175,6 +194,8 @@ export class ProjectService extends Context.Service<
       readonly subdirectory: string | null;
     }) => Effect.Effect<Project, ProjectServiceError>;
     readonly delete: (input: ProjectDeleteInput) => Effect.Effect<Project, ProjectServiceError>;
+    /** Undeletes a project and the listed threads of it; a retry or an active project only restores what is still deleted. */
+    readonly restore: (input: ProjectRestoreInput) => Effect.Effect<Project, ProjectServiceError>;
     readonly getById: (
       projectId: ProjectId,
       options?: { readonly includeDeleted?: boolean },
@@ -200,6 +221,10 @@ export class ProjectService extends Context.Service<
       { readonly projects: ReadonlyArray<Project>; readonly nextCursor: number | null },
       ProjectOperationError
     >;
+    /**
+     * An active project's shell with its immediately available repository
+     * identity; missing identity resolves in the background.
+     */
     readonly getShell: (
       projectId: ProjectId,
     ) => Effect.Effect<Option.Option<OrchestrationProjectShell>, ProjectOperationError>;
@@ -479,6 +504,8 @@ export const make = Effect.gen(function* () {
               committedCommand.committed &&
               (planned.success.type === "project.created" ||
                 planned.success.type === "project.deleted" ||
+                // Fork: a restored project rejoins the topology as a created one does.
+                planned.success.type === "project.restored" ||
                 planned.success.payload.workspaceRoot !== undefined ||
                 planned.success.payload.trackedFolders !== undefined)
             ) {
@@ -886,7 +913,6 @@ export const make = Effect.gen(function* () {
   const deleteChildThread = Effect.fn("ProjectService.deleteChildThread")(function* (
     input: ProjectDeleteInput,
     threadId: ThreadId,
-    projectId = input.projectId,
   ) {
     yield* legacyImporter.ensureTranscript(threadId);
     const projection = yield* threadProjections.getThreadRecords(
@@ -904,7 +930,7 @@ export const make = Effect.gen(function* () {
       // The plan cancels only active runs' work, so finished runs' history stays unread.
       { recentCommandRuns: { keepRunIds: [] }, runtimeRequestStatuses: ["pending"] },
     );
-    if (projection.thread.deletedAt !== null || projection.thread.projectId !== projectId) {
+    if (projection.thread.deletedAt !== null || projection.thread.projectId !== input.projectId) {
       return;
     }
     const command = {
@@ -941,25 +967,26 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  // Subagents in other projects, or started after removal listed this project's threads, go with
-  // their parent as when it is deleted alone. They go first, so a retry finds the rest through
-  // the parent. `claimed` starts as the listed threads, which have turns of their own. The caller
-  // holds the parent's lock.
-  const deleteNestedElsewhere = Effect.fn("ProjectService.deleteNestedElsewhere")(function* (
+  // Subagents started after removal listed this project's threads go with their parent. They go
+  // first, so a retry finds the rest through the parent. `claimed` starts as the listed threads,
+  // which have turns of their own. The caller holds the parent's lock.
+  // Fork: one in another project stays. Restoring this project could not bring it back.
+  const deleteLateNested = Effect.fn("ProjectService.deleteLateNested")(function* (
     input: ProjectDeleteInput,
     parentId: ThreadId,
     claimed: Set<ThreadId>,
   ): Effect.fn.Return<void, Effect.Error<ReturnType<typeof deleteChildThread>>> {
     for (const child of yield* threadProjections.listLiveNestedThreads(parentId)) {
       if (child.parentThreadId !== parentId || claimed.has(child.threadId)) continue;
+      if (child.projectId !== input.projectId) continue;
       // A side chat the user moved out of a lost folder stays, with its own subagents.
       if (child.sideChat) continue;
       claimed.add(child.threadId);
       yield* threadCommands.withLock(
         child.threadId,
         Effect.andThen(
-          deleteNestedElsewhere(input, child.threadId, claimed),
-          deleteChildThread(input, child.threadId, child.projectId),
+          deleteLateNested(input, child.threadId, claimed),
+          deleteChildThread(input, child.threadId),
         ),
       );
     }
@@ -1005,6 +1032,19 @@ export const make = Effect.gen(function* () {
         }
       }
     }
+    // Check the same snapshot the cascade deletes, so a thread added meanwhile is never taken.
+    const { requester } = input;
+    if (requester !== undefined) {
+      const others = projectThreads.filter(
+        (thread) =>
+          requester.threadId === undefined ||
+          (thread.id !== requester.threadId &&
+            thread.lineage.parentThreadId !== requester.threadId),
+      );
+      if (others.length > 0) {
+        return yield* new ProjectHasOtherThreadsError({ projectId, threadCount: others.length });
+      }
+    }
     const claimed = new Set(projectThreads.map((thread) => thread.id));
     // Delete children durably before the project so a failed cascade can be retried.
     yield* Effect.forEach(
@@ -1017,7 +1057,7 @@ export const make = Effect.gen(function* () {
               Effect.gen(function* () {
                 const current = yield* threadProjections.findThread(thread.id);
                 if (current?.deletedAt === null && current.projectId === projectId)
-                  yield* deleteNestedElsewhere(input, thread.id, claimed);
+                  yield* deleteLateNested(input, thread.id, claimed);
                 yield* deleteChildThread(input, thread.id);
               }),
             ),
@@ -1072,6 +1112,93 @@ export const make = Effect.gen(function* () {
       return yield* readCommitted(projectId);
     },
     (effect, input) => threadCommands.withProjectLock(input.projectId, effect),
+  );
+
+  const restoreThread = Effect.fn("ProjectService.restoreThread")(function* (
+    input: ProjectRestoreInput,
+    threadId: ThreadId,
+  ) {
+    const { thread } = yield* threadProjections.getThreadRecords(threadId, []);
+    if (thread.deletedAt === null) return;
+    const commandId = CommandId.make(`${input.commandId}:restore-thread:${threadId}`);
+    const now = yield* DateTime.now;
+    const id = yield* idAllocator.allocate.event({ threadId, commandId });
+    // Lifecycle events carry the whole thread record, so every projector replays the undelete.
+    const committed = yield* eventSink.commitCommand({
+      commandId,
+      commandType: "thread.restore",
+      threadId,
+      acceptedAt: now,
+      events: [
+        {
+          id,
+          type: "thread.metadata-updated",
+          threadId,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: { ...thread, deletedAt: null, updatedAt: now },
+        },
+      ],
+      effects: [],
+    });
+    if (committed.receipt.status === "rejected") {
+      return yield* Effect.fail(committed.receipt.error ?? "Thread restore was rejected.");
+    }
+  });
+
+  const restoreProject: ProjectService["Service"]["restore"] = Effect.fn("ProjectService.restore")(
+    function* (input) {
+      const { projectId } = input;
+      const existing = yield* readRow(projectId, { includeDeleted: true });
+      if (Option.isNone(existing)) {
+        return yield* new ProjectNotFoundError({ projectId });
+      }
+      // Check every thread first so a wrong id restores nothing.
+      yield* Effect.forEach(
+        input.threadIds,
+        (threadId) =>
+          threadProjections.getThreadRecords(threadId, []).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProjectOperationError({ operation: "restore-thread", projectId, cause }),
+            ),
+            Effect.flatMap(({ thread }) =>
+              thread.projectId === projectId
+                ? Effect.void
+                : Effect.fail(
+                    new ProjectInvalidError({
+                      projectId,
+                      detail: `Thread ${threadId} belongs to project ${thread.projectId}.`,
+                    }),
+                  ),
+            ),
+          ),
+        { discard: true },
+      );
+      if (existing.value.deletedAt !== null) {
+        yield* commit({
+          type: "project.restore",
+          commandId: input.commandId,
+          projectId,
+          workspaceRoot: existing.value.workspaceRoot,
+        });
+      }
+      yield* Effect.forEach(
+        input.threadIds,
+        (threadId) =>
+          threadCommands
+            .withLock(threadId, restoreThread(input, threadId))
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProjectOperationError({ operation: "restore-thread", projectId, cause }),
+              ),
+            ),
+        { concurrency: 1, discard: true },
+      );
+      yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
+      return yield* readCommitted(projectId);
+    },
   );
 
   const enrichShell = (shell: OrchestrationProjectShell) =>
@@ -1156,6 +1283,7 @@ export const make = Effect.gen(function* () {
     update,
     finishClone,
     delete: deleteProject,
+    restore: restoreProject,
     getById,
     getByWorkspaceRoot,
     workspaceScanDirectory,

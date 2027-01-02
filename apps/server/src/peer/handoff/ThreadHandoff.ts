@@ -13,6 +13,7 @@ import {
   linkOriginIsFenced,
   ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
   type OrchestrationV2AppThread,
+  type OrchestrationV2DelegatedCompletionDelivery,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadHandoff,
   type OrchestrationV2TurnItem,
@@ -90,9 +91,26 @@ const resendBackoff = Schedule.min([
   Schedule.spaced("5 minutes"),
 ]);
 
-/** No turn here took its result, so it is sent on its own: the import must not bring it too. */
-const isOwed = ({ completionDelivery }: OrchestrationV2Subagent) =>
-  completionDelivery?.state === "claimed";
+/**
+ * No turn here took its result, so it is sent on its own: the import must not bring it too.
+ * Fork: a follow-up's result waits as pending while the wake still holds the task's earlier one.
+ */
+const isOwed = ({ completionDelivery, followUpResult }: OrchestrationV2Subagent) =>
+  completionDelivery?.state === "claimed" ||
+  (completionDelivery?.state === "pending" && followUpResult !== undefined);
+
+/** Fork: the result a wake still owes for a task that can report more than once. */
+const owedResult = (
+  task: OrchestrationV2Subagent,
+  delivery: OrchestrationV2DelegatedCompletionDelivery | null | undefined,
+) => {
+  const reserved = delivery?.purposeCauses?.find((cause) => cause.taskId === task.id);
+  if (reserved?.reservedResult !== undefined)
+    return { runId: reserved.runId, text: reserved.reservedResult };
+  return task.completionDelivery?.state === "claimed"
+    ? { runId: task.completionSource?.runId, text: task.followUpResult ?? task.result }
+    : undefined;
+};
 
 /** What the thread there starts with, unless the move names its own. */
 const DEFAULT_CONTINUATION =
@@ -111,9 +129,9 @@ const ThreadSendTool = Tool.make("t3_thread_send", {
   failureMode: "return",
 });
 
-const resultMessage = (task: OrchestrationV2Subagent) => {
+const resultMessage = (task: OrchestrationV2Subagent, reported: string | null) => {
   // The other side expands quotes, which could push a long result over its 120,000 limit.
-  const result = assistantCitationsToPlainText(task.result ?? "").trim() || "It reported nothing.";
+  const result = assistantCitationsToPlainText(reported ?? "").trim() || "It reported nothing.";
   const text = `Delegated task "${task.title ?? "Untitled"}" [${task.status}] ended on the machine this thread moved from. Files it changed after the move are still there.\n\n${result}`;
   const end = splitsSurrogatePair(text, 119_900) ? 119_899 : 119_900;
   return text.length > end ? `${text.slice(0, end)}\n\n[Cut here.]` : text;
@@ -1301,9 +1319,11 @@ const make = Effect.gen(function* () {
     );
     if (subagentIds.length === 0) return;
     const { subagents } = yield* threads.getThreadRecords(id, ["subagents"], { subagentIds });
+    const deliveries = new Map(runs.map((run) => [run.id, run.delegatedCompletion?.delivery]));
     const sendResult = Effect.fnUntraced(function* (task: OrchestrationV2Subagent) {
       if (task.completedAt === null) return yield* Effect.fail("The task runs again.");
-      const key = `${task.id}:${task.completedAt.epochMilliseconds}`;
+      const owed = owedResult(task, task.runId === null ? undefined : deliveries.get(task.runId));
+      const key = `${task.id}:${owed?.runId ?? task.completedAt.epochMilliseconds}`;
       const close = Effect.fnUntraced(function* (outcome: "acknowledge" | "dispose") {
         yield* threads.dispatch({
           type: `delegated_task.completion-delivery.${outcome}`,
@@ -1311,17 +1331,21 @@ const make = Effect.gen(function* () {
           parentThreadId: id,
           taskId: task.id,
           observedByRunId: task.runId,
+          ...(outcome === "acknowledge" && owed?.runId !== undefined
+            ? { resultRunId: owed.runId }
+            : {}),
         });
       });
-      if (!isOwed(task)) return yield* close("acknowledge");
+      if (owed === undefined) return yield* close("acknowledge");
       if (giveUp) return yield* close("dispose");
       const scope = { ...scopeFor(thread), requestNamespace: `handoff-result:${key}` };
       const sent = yield* Effect.suspend(() =>
         forwarding.call(scope, ThreadSendTool, handoff.environmentId, {
           threadId: handoff.threadId,
           mode: "queue",
-          message: resultMessage(task),
-          clientRequestId: String(refusals.get(key) ?? 0),
+          message: resultMessage(task, owed.text),
+          // Fork: requests are named per thread, so the id itself tells results apart.
+          clientRequestId: `handoff-result:${key}:${refusals.get(key) ?? 0}`,
         }),
       ).pipe(
         Effect.retry({

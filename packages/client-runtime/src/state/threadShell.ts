@@ -16,6 +16,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import { isListedSideChat } from "./consultation.ts";
 import { sameData, sameDataIgnoring } from "./sameData.ts";
 import { getShellArrayReplacementIndex } from "./shellReducer.ts";
 
@@ -175,7 +176,7 @@ export function resolveListedAncestorThreadRef(
     if (!isListedThreadLineage(thread.lineage)) {
       if (thread.lineage.parentThreadId === null) return ref;
       parent = { environmentId: thread.environmentId, threadId: thread.lineage.parentThreadId };
-    } else if (thread.delegatedFrom != null) {
+    } else if (thread.delegatedFrom != null && thread.lineage.relationshipToParent !== "fork") {
       parent = {
         environmentId: thread.delegatedFrom.environmentId,
         threadId: thread.delegatedFrom.threadId,
@@ -206,6 +207,7 @@ const waitsOnUser = (thread: OrchestrationV2ThreadShell) =>
 /** Provider-native
     subagents ask on their parent, so they are skipped. */
 export function subagentRequest(thread: OrchestrationV2ThreadShell): PendingSubagentRequest | null {
+  if (thread.remotePendingRequest != null) return thread.remotePendingRequest;
   if (
     (thread.lineage.relationshipToParent !== "subagent" && thread.delegatedFrom === undefined) ||
     isProviderNativeSubagentThread(thread)
@@ -303,6 +305,7 @@ export function pendingSubagentRequestsByThread(
     }
   };
   for (const child of threads) {
+    if (child.remotePendingRequest != null) flag(child.id, child.remotePendingRequest, new Set());
     const parentId = child.lineage.parentThreadId;
     if (child.lineage.sideChat === true) {
       const request = sideChatRequest(child);
@@ -1216,15 +1219,17 @@ export function createEnvironmentThreadShellAtoms(input: {
         return previous;
       }
       const subagentRequests = get(pendingSubagentRequestsAtom(ref.environmentId));
-      const next = sideChats.map((thread) =>
-        scopedThread(
-          get,
-          ref.environmentId,
-          thread,
-          subagentRequests,
-          get(input.connectionPhaseAtom(ref.environmentId)),
-        ),
-      );
+      const next = sideChats
+        .map((thread) =>
+          scopedThread(
+            get,
+            ref.environmentId,
+            thread,
+            subagentRequests,
+            get(input.connectionPhaseAtom(ref.environmentId)),
+          ),
+        )
+        .filter(isListedSideChat);
       if (
         previous.length === next.length &&
         previous.every(
@@ -1494,17 +1499,20 @@ export function createEnvironmentThreadShellAtoms(input: {
 
   let previousDelegatedUnderParent: ReadonlySet<string> = new Set();
   const delegatedUnderParentAtom = Atom.make((get) => {
-    const environmentIds = new Set(enabledEnvironmentIds(get(input.catalogValueAtom)));
+    const catalog = get(input.catalogValueAtom);
+    const environmentIds = new Set(enabledEnvironmentIds(catalog));
     const next = new Set<string>();
     for (const environmentId of environmentIds) {
       for (const thread of get(environmentThreadsAtom(environmentId))) {
         const parent = delegatingParent(get, thread);
         if (
-          parent !== undefined &&
-          environmentIds.has(parent.environmentId) &&
-          // An archived parent leaves navigation; its task there stays listed on its own.
-          get(environmentThreadIndexAtom(parent.environmentId)).get(parent.threadId)?.archivedAt ===
-            null
+          parent != null &&
+          thread.lineage.relationshipToParent !== "fork" &&
+          // Unknown source environments retain default hiding; known orphaned tasks stay reachable.
+          (!catalog.entries.has(parent.environmentId) ||
+            (environmentIds.has(parent.environmentId) &&
+              get(environmentThreadIndexAtom(parent.environmentId)).get(parent.threadId)
+                ?.archivedAt === null))
         ) {
           next.add(threadKey({ environmentId, threadId: thread.id }));
         }

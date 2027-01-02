@@ -12,6 +12,7 @@ import {
   PlanId,
   ProjectId,
   ScheduledTaskId,
+  RunId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -64,6 +65,7 @@ import {
   makeCapturingCodexAdapter,
 } from "../../../testkit/CapturingCodexAdapter.ts";
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
+import * as BareLaunchTestkit from "../../orchestration-v2/BareLaunch.testkit.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
@@ -300,7 +302,8 @@ const serveBox = (
     const layerBoxSupport = McpToolkitSupport.layerMcpToolkitSupport.pipe(
       Layer.provideMerge(seedProjects(projects)),
       Layer.provide(ServerConfig.layerTest(process.cwd(), stateDir)),
-      Layer.provide(layerBoxPeerLinks),
+      // Fork: the box's own tools read its links too.
+      Layer.provideMerge(layerBoxPeerLinks),
       Layer.provide(layerBoxEnv),
       Layer.provide(FetchHttpClient.layer),
     );
@@ -313,6 +316,8 @@ const serveBox = (
       Layer.provide(layerBoxSupport),
       Layer.provide(layerCore),
       Layer.provide(layerUploads),
+      // Fork: the orchestrator tools can launch bare threads; no case here does.
+      Layer.provide(BareLaunchTestkit.layerUnused),
       Layer.provide(NodeCrypto.layer),
     );
     const served = yield* servePeer(descriptor, tools, ServerHttp.layerAttachmentUploadRoute).pipe(
@@ -474,6 +479,7 @@ const makeLaptop = (
       Layer.provide(NodeCrypto.layer),
       // Uploads go to the box's own address, not the test server's.
       Layer.provide(FetchHttpClient.layer),
+      Layer.provide(BareLaunchTestkit.layerUnused),
       Layer.provideMerge(NodeServices.layer),
       Layer.fresh,
     );
@@ -534,7 +540,8 @@ const until = (
   id: ThreadId,
   done: (projection: OrchestrationV2ThreadProjection) => boolean,
 ) =>
-  orchestrator.streamStoredEvents.pipe(
+  // Fork: the orchestrator streams stored events only from a given sequence.
+  orchestrator.streamStoredEventsFrom({ afterSequence: 0 }).pipe(
     Stream.filter((stored) => stored.event.threadId === id),
     Stream.mapEffect(() => orchestrator.getThreadProjection(id)),
     Stream.filter(done),
@@ -1191,10 +1198,16 @@ it.live("a thread whose subagents were stopped moves with their task and their w
         parentThreadId: threadId,
         taskId: task!.id,
       });
-      yield* a.threads.stopDelegatedTasks({
+      // Fork: a propagated stop reaches a subagent only after its parent's own Stop with the
+      // same command retired the parent, as the thread-stop tool does.
+      const stopCommandId = CommandId.make("command:delegate:laptop-login:stop");
+      yield* a.threads.dispatch({
+        type: "thread.stop",
+        commandId: stopCommandId,
         threadId,
-        commandId: CommandId.make("command:delegate:laptop-login:stop"),
+        stopDelegatedTasks: false,
       });
+      yield* a.threads.stopDelegatedTasks({ threadId, commandId: stopCommandId });
       // The subagent worked in a checkout of its own, and left a file there.
       const child = task!.childThreadId!;
       const own = path.join(root, "laptop-subagent");
@@ -1367,9 +1380,58 @@ it.live("a thread whose subagents were stopped moves with their task and their w
       const closed = yield* until(a.orchestrator, threadId, (projection) =>
         projection.runs.every((run) => run.delegatedCompletion?.delivery == null),
       );
+      const reported = closed.subagents.find((subagent) => subagent.id === owed.id)!;
+      expect(reported.completionDelivery?.state).toBe("acknowledged");
+
+      // Fork: a follow-up's answer is a result of the same task. It follows too, without the first.
+      const purpose = {
+        version: 1,
+        scope: { type: "unscoped", reason: "deliberate" },
+        provenance: { type: "declared" },
+      } as const;
+      yield* a.sink.write({
+        events: [
+          {
+            type: "subagent.updated",
+            threadId,
+            id: EventId.make("event:later:task"),
+            occurredAt: reported.updatedAt,
+            payload: {
+              ...reported,
+              followUpResult: "LATER_ANSWER",
+              completionSource: { runId: RunId.make("run:later"), purpose },
+              completionDelivery: { state: "claimed", observedByRunId: null },
+            },
+          },
+          {
+            type: "run.updated",
+            threadId,
+            runId: asked.id,
+            id: EventId.make("event:later:delivery"),
+            occurredAt: reported.updatedAt,
+            payload: {
+              ...closed.runs.find((run) => run.id === asked.id)!,
+              delegatedCompletion: {
+                disposition: "open",
+                nextGeneration: 3,
+                delivery: {
+                  generation: 2,
+                  messageId: MessageId.make("message:later:delivery"),
+                  taskIds: [owed.id],
+                  purposeCauses: [{ taskId: owed.id, runId: RunId.make("run:later"), purpose }],
+                },
+              },
+            },
+          },
+        ],
+      });
+      yield* a.handoff.settle(threadId);
+      const answered = yield* until(b.orchestrator, moved.threadId, (projection) =>
+        projection.messages.some((message) => message.text.includes("LATER_ANSWER")),
+      );
       expect(
-        closed.subagents.find((subagent) => subagent.id === owed.id)?.completionDelivery?.state,
-      ).toBe("acknowledged");
+        answered.messages.filter((message) => message.text.includes("LATE_RESULT")),
+      ).toHaveLength(1);
     }),
   ).pipe(Effect.provide(layerTestHost)),
 );

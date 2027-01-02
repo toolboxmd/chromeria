@@ -8,11 +8,15 @@ import * as ToolFailures from "../../ToolFailures.ts";
 import { loadCaller } from "../../threadAccess.ts";
 import { HtmlPreviewToolkit, HtmlRenderToolkit, type HtmlToolkit } from "./tools.ts";
 
-type HtmlError = Effect.Error<ReturnType<HtmlRender.HtmlRender["Service"]["preview" | "publish"]>>;
+type HtmlError = Effect.Error<
+  ReturnType<HtmlRender.HtmlRender["Service"]["prepare" | "preview" | "publish"]>
+>;
 
-const toFailure = (error: HtmlError) => {
+const toFailure = (error: HtmlError | OrchestratorMcpFailure) => {
   const { message } = error;
   switch (error._tag) {
+    case "OrchestratorMcpFailure":
+      return error;
     case "HtmlRenderLocalImagesDeniedError":
       return new OrchestratorMcpFailure({ code: "capability_denied", message });
     case "HtmlRenderFileError":
@@ -49,8 +53,10 @@ const pageSource = Effect.fn("HtmlToolkit.pageSource")(function* (input: {
   readonly html?: string | undefined;
   readonly path?: string | undefined;
 }) {
-  const { limits } = yield* loadCaller();
-  const localImages = limits.runtimeMode === "full-access";
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  // A linked caller's local paths name files on its own environment, never this host.
+  const localImages =
+    scope.client?.linked !== true && (yield* loadCaller()).limits.runtimeMode === "full-access";
   // Some models fill the unused html with a space and repeat the call when it is refused.
   const html = input.path !== undefined && input.html?.trim() === "" ? undefined : input.html;
   if (html !== undefined && input.path === undefined) {
@@ -60,6 +66,12 @@ const pageSource = Effect.fn("HtmlToolkit.pageSource")(function* (input: {
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
       message: "Pass exactly one of html or path.",
+    });
+  }
+  if (scope.client?.linked === true) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "Pass html: a path is read only on the caller's own environment.",
     });
   }
   if (!localImages) {
@@ -97,21 +109,46 @@ const handlers = {
       };
     }),
   ),
-  html_render: McpToolAccess.actsAsCaller((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const { thread } = yield* McpInvocationContext.requireThreadScope(scope, "html_render");
-      const htmlRender = yield* HtmlRender.HtmlRender;
-      const source = yield* pageSource(input);
-      const reference = yield* htmlRender
-        .publish({ ...source, threadId: thread.threadId, title: input.title, height: input.height })
-        .pipe(Effect.mapError(toFailure));
-      return {
-        htmlRender: reference,
-        message:
-          "Shown to the reader above your reply. Don't mention or describe the page; reply with only what it doesn't already say.",
-      };
-    }),
+  // Linked HTML prepares destination resources; the originating live thread owns publication.
+  html_render: McpToolAccess.actsOnResource(
+    "thread-resource",
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const { thread } = yield* McpInvocationContext.requireThreadScope(scope, "html_render");
+        const htmlRender = yield* HtmlRender.HtmlRender;
+        if (scope.client?.linked === true) {
+          if (input.html === undefined || input.path !== undefined)
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "Pass html: a path is read only on the caller's own environment.",
+            });
+          const preparedHtml = yield* htmlRender
+            .prepare(input.html, true)
+            .pipe(Effect.mapError(toFailure));
+          yield* McpToolAccess.recheckResource("thread-resource");
+          return {
+            preparedHtml,
+            title: input.title,
+            height: input.height,
+          };
+        }
+        const source = yield* pageSource(input);
+        const reference = yield* htmlRender
+          .publish({
+            ...source,
+            threadId: thread.threadId,
+            title: input.title,
+            height: input.height,
+          })
+          .pipe(Effect.mapError(toFailure));
+        return {
+          htmlRender: reference,
+          message:
+            "Shown to the reader above your reply. Don't mention or describe the page; reply with only what it doesn't already say.",
+        };
+      }),
+    "external-unknown",
   ),
 } satisfies McpToolAccess.Handlers<typeof HtmlToolkit.tools>;
 

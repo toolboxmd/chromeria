@@ -22,9 +22,11 @@ const settle = (work: Promise<unknown>) =>
     () => undefined,
   );
 
+const DISCONNECTED_HUMAN = Symbol("disconnected human");
+
 /** Reserves control immediately, but drains running work before the new owner can act. */
 export class SessionControl {
-  readonly agentId: string | null;
+  private actingAgent: string | null;
   private readonly onGenerationChange: () => void;
   private readonly around: <A>(
     run: () => Promise<A>,
@@ -38,9 +40,14 @@ export class SessionControl {
   } | null = null;
   private pending: Promise<void> = Promise.resolve();
   private readonly handoff = new Set<Promise<void>>();
-  private owner: string | null = null;
+  private owner: string | typeof DISCONNECTED_HUMAN | null = null;
   private epoch = 0;
   private closed = false;
+  private readonly inputs = {
+    action: { count: 0, bytes: 0, maxCount: 64, maxBytes: 256 * 1024 },
+    control: { count: 0, bytes: 0, maxCount: 8, maxBytes: 64 * 1024 },
+    dialog: { count: 0, bytes: 0, maxCount: 8, maxBytes: 64 * 1024 },
+  };
 
   constructor(
     agentId: string | null,
@@ -49,9 +56,20 @@ export class SessionControl {
     around: <A>(run: () => Promise<A>, agent: boolean, leavesPage: boolean) => Promise<A> = (run) =>
       run(),
   ) {
-    this.agentId = agentId;
+    this.actingAgent = agentId;
     this.onGenerationChange = onGenerationChange;
     this.around = around;
+  }
+
+  get agentId() {
+    return this.actingAgent;
+  }
+
+  transferAgent(agentId: string) {
+    if (this.closed || this.owner !== null || this.actingAgent === null) return false;
+    this.actingAgent = agentId;
+    this.changeOwner(null);
+    return true;
   }
 
   get controller() {
@@ -62,8 +80,34 @@ export class SessionControl {
     return !this.closed;
   }
 
+  get humanDisconnected() {
+    return this.owner === DISCONNECTED_HUMAN;
+  }
+
   get generation() {
     return this.epoch;
+  }
+
+  // Tab-wide, including old connections still draining native promises. Keep
+  // separate room for dialog replies: ownership changes also wait on the tail.
+  reserveInput(bytes: number, lane: "action" | "control" | "dialog"): (() => void) | null {
+    const budget = this.inputs[lane];
+    if (
+      !Number.isSafeInteger(bytes) ||
+      bytes < 0 ||
+      budget.count >= budget.maxCount ||
+      budget.bytes + bytes > budget.maxBytes
+    )
+      return null;
+    budget.count++;
+    budget.bytes += bytes;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      budget.count--;
+      budget.bytes -= bytes;
+    };
   }
 
   private enqueue<A>(run: () => Promise<A>, agent = false, leavesPage = false): Promise<A> {
@@ -97,7 +141,7 @@ export class SessionControl {
       });
   }
 
-  private changeOwner(owner: string | null) {
+  private changeOwner(owner: string | typeof DISCONNECTED_HUMAN | null) {
     this.latestHuman = null;
     this.owner = owner;
     this.epoch++;
@@ -108,6 +152,7 @@ export class SessionControl {
     allowed: () => boolean,
     run: () => Promise<A>,
     deadlineMs?: number,
+    authorize?: () => Promise<void>,
     leavesPage = false,
   ) {
     this.assertOpen();
@@ -118,6 +163,7 @@ export class SessionControl {
     const agent = this.owner === null;
     return this.enqueue(
       async () => {
+        if (authorize) await authorize();
         this.assertOpen();
         if (epoch !== this.epoch || !allowed()) throw new BrowserControlInterrupted();
         if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
@@ -137,8 +183,15 @@ export class SessionControl {
     return this.agentId === null || this.agentId === agentId;
   }
 
-  /** `leavesPage` says the work navigates away, so it needs nothing from the page shown now. */
-  agent<A>(agentId: string, run: () => Promise<A>, deadlineMs?: number, leavesPage = false) {
+  /** May act on its own tab or one a human opened, never while a human controls it.
+   * `leavesPage` says the work navigates away, so it needs nothing from the page shown now. */
+  agent<A>(
+    agentId: string,
+    run: () => Promise<A>,
+    deadlineMs?: number,
+    authorize?: () => Promise<void>,
+    leavesPage = false,
+  ) {
     if (!this.agentMayAct(agentId))
       return Promise.reject(
         new BrowserControlInterrupted({
@@ -157,6 +210,7 @@ export class SessionControl {
       () => this.agentMayAct(agentId) && this.owner === null,
       run,
       deadlineMs,
+      authorize,
       leavesPage,
     );
   }
@@ -179,8 +233,8 @@ export class SessionControl {
     });
   }
 
-  human<A>(viewerId: string, run: () => Promise<A>) {
-    return this.action(() => this.owner === viewerId, run);
+  human<A>(viewerId: string, run: () => Promise<A>, authorize?: () => Promise<void>) {
+    return this.action(() => this.owner === viewerId, run, undefined, authorize);
   }
 
   /**
@@ -210,13 +264,27 @@ export class SessionControl {
     return result;
   }
 
-  async take(viewerId: string) {
+  async take(viewerId: string, authorize?: () => Promise<void>, onReserved: () => void = () => {}) {
+    const admittedGeneration = this.epoch;
+    if (authorize) await authorize();
     this.assertOpen();
-    if (this.owner !== null && this.owner !== viewerId) {
+    if (this.epoch !== admittedGeneration) throw new BrowserControlInterrupted();
+    if (this.owner !== null && this.owner !== DISCONNECTED_HUMAN && this.owner !== viewerId) {
       throw new BrowserControlInterrupted({ message: "Another viewer controls this browser tab." });
     }
-    if (this.owner !== viewerId) this.changeOwner(viewerId);
-    return this.human(viewerId, async () => {});
+    const previousOwner = this.owner;
+    const changed = this.owner !== viewerId;
+    if (changed) this.changeOwner(viewerId);
+    const generation = this.epoch;
+    try {
+      onReserved();
+      await this.human(viewerId, async () => {}, authorize);
+    } catch (cause) {
+      // Retire only this failed reservation, never a later takeover or reopening.
+      if (changed && this.owner === viewerId && this.epoch === generation)
+        this.changeOwner(previousOwner);
+      throw cause;
+    }
   }
 
   async release(viewerId: string, afterDrain: () => Promise<void> = async () => {}) {
@@ -234,7 +302,25 @@ export class SessionControl {
   }
 
   async disconnect(viewerId: string, afterDrain?: () => Promise<void>) {
-    if (!this.closed && this.owner === viewerId) await this.release(viewerId, afterDrain);
+    if (!this.closed && this.owner === viewerId) {
+      // A lost stream retires its input, but only an explicit human release resumes agents.
+      this.changeOwner(DISCONNECTED_HUMAN);
+      await this.enqueue(async () => {
+        await Promise.all(this.handoff);
+        await afterDrain?.();
+      });
+    }
+  }
+
+  /**
+   * Hands a lost viewer's claim to another of the human's viewers so they can see and release it.
+   * The human never stopped controlling the tab, so the generation stays.
+   */
+  resume(viewerId: string) {
+    if (this.closed || this.owner !== DISCONNECTED_HUMAN) return false;
+    this.latestHuman = null;
+    this.owner = viewerId;
+    return true;
   }
 
   async close() {

@@ -201,9 +201,14 @@ function CaptainThreadButton(props: {
   const sideThreadTrigger = useSideThreadTrigger();
   const { row, onRemove, onShowRequest } = props;
   const { childThreadId } = row;
+  const remoteChild =
+    childThreadId === null ? (row.rawSubagent ?? row.subagent)?.remoteChild : undefined;
   const remote = useLinkedThreadOpener(
     props.captainRef,
-    childThreadId === null ? (row.rawSubagent ?? row.subagent)?.remoteChild : undefined,
+    // Fork: a launch still pending on the linked environment has no thread to open yet.
+    remoteChild?.threadId === undefined
+      ? undefined
+      : { ...remoteChild, threadId: remoteChild.threadId },
     props.title,
   );
   const openThread =
