@@ -3367,7 +3367,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
       // (toolboxmd/chromeria#170).
       const dispatchAsSessionPerson = (
         command: OrchestrationV2Command,
-        sender: { readonly managesProviders: boolean },
+        sender: { readonly managesProviders: boolean; readonly isPerson: boolean },
       ) =>
         stampSessionPerson(
           sessions,
@@ -3423,6 +3423,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                         {
                           managesProviders:
                             currentSession.scopes.includes(AuthProvidersManageScope),
+                          isPerson: currentSession.deviceType !== "bot",
                         },
                       )
                   ).pipe(

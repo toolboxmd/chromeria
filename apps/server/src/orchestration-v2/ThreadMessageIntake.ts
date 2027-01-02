@@ -145,7 +145,7 @@ export const withQueuedAttachmentsOnSignOutText = Effect.fn(
  */
 export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(function* (
   incoming: OrchestrationV2Command,
-  sender: { readonly managesProviders: boolean },
+  sender: { readonly managesProviders: boolean; readonly isPerson?: boolean },
 ) {
   const command =
     incoming.type === "message.dispatch"
@@ -154,6 +154,14 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
         ? yield* withQueuedAttachmentsOnSignOutText(incoming)
         : incoming;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  if (command.type === "queue.resume") {
+    return yield* threads.dispatch({
+      type: command.type,
+      threadId: command.threadId,
+      commandId: command.commandId,
+      ...(sender.isPerson ? { personRequested: true } : {}),
+    });
+  }
   if (command.type === "thread.metadata.update" && command.mcpConfigUpdate !== undefined)
     return yield* new AttachmentClaims.AttachmentClaimError({
       message: "Only the server resolves MCP configuration; use t3_thread_mcp_configure.",

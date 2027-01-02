@@ -5330,7 +5330,11 @@ export type OrchestrationV2InternalCommand = typeof OrchestrationV2InternalComma
 
 /** Everything the server's orchestrator accepts: client commands plus internal ones. */
 export type OrchestrationV2ServerCommand =
-  | Exclude<OrchestrationV2Command, { readonly type: "message.dispatch" }>
+  | Exclude<OrchestrationV2Command, { readonly type: "message.dispatch" | "queue.resume" }>
+  | (Extract<OrchestrationV2Command, { readonly type: "queue.resume" }> & {
+      /** Stamped by authenticated client intake, absent from the wire schema. */
+      readonly personRequested?: true;
+    })
   | (Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> & {
       /** Resolved only by an authenticated launch or causal producer, never by client RPC. */
       readonly purposeSource?: ExecutionPurpose;

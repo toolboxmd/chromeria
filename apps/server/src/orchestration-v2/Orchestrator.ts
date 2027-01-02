@@ -26770,29 +26770,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
         limitRecoveryRequestId,
       );
-    // Stop blocks a general queue resume. A queue of held launch results contains no other work to restart.
-    let resumeLaunchNotices = false;
+    // Stop blocks agent queue resumes, except a queue containing only held launch results.
+    let resumeHeldQueue = false;
     if (state?.retired && command.type === "queue.resume") {
       const { runs } = yield* loadProjectionForCommand(command, ["runs"], {
         runStatuses: ["queued"],
       });
-      if (runs.length > 0 && runs.every((run) => run.queueHeld === true)) {
+      if (command.personRequested && runs.some((run) => run.queueHeld === true)) {
+        resumeHeldQueue = true;
+      } else if (runs.length > 0 && runs.every((run) => run.queueHeld === true)) {
         const messages = yield* projectionStore
           .getMessagesById(
             command.threadId,
             runs.map((run) => run.userMessageId),
           )
           .pipe(mapDispatchError(command));
-        resumeLaunchNotices = runs.every((run) => {
+        resumeHeldQueue = runs.every((run) => {
           const message = messages.get(run.userMessageId);
           return message !== undefined && isLaunchCompletion(message);
         });
       }
     }
-    // A person retrying a stopped workspace setup, or sending one held message now, resumes
-    // the thread as their message would. Only clients issue queued-run.start; agents cannot.
+    // Retrying setup or resuming held work reopens the target thread as an explicit message would.
     const explicitResume =
-      resumeLaunchNotices ||
+      resumeHeldQueue ||
       (command.type === "message.dispatch" && explicitMessage(command)) ||
       (command.type === "prepared-run.retry" && !("automatic" in command)) ||
       command.type === "queued-run.start";
@@ -27381,7 +27382,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
     if (
-      (command.type === "message.dispatch" || command.type === "queued-run.start") &&
+      (command.type === "message.dispatch" ||
+        command.type === "queued-run.start" ||
+        (command.type === "queue.resume" && command.personRequested === true)) &&
       resume &&
       state?.retired
     ) {
