@@ -4,3 +4,4 @@ export {
   makeCursorAgentOptions,
   makeCursorAdapter,
 } from "./server/adapter.ts";
+export { CursorProviderCapabilities } from "./server/capabilities.ts";

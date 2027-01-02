@@ -63,7 +63,6 @@ import * as Latch from "effect/Latch";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
-
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { makeProviderEventRoutingState, routeProviderEvent } from "../RunExecutionService.ts";
 import { openCode2ReplayAdapter } from "./OpenCode2Adapter.testkit.ts";
@@ -153,6 +152,38 @@ const automationRules = [
 const browserRule = rule("browser", "*", "deny");
 const mcpRules = [...externalMcpRules, browserRule, ...automationRules];
 const externalT3Rules = [rule("*", "*", "allow"), ...externalMcpRules];
+// Fork: T3 sessions deny native tools Chromeria replaces. Glob, grep and edit stay.
+// Names match OpenCode 2.3.2 effective permission actions. No wildcard.
+const hiddenNativeActions = [
+  "browser",
+  "websearch",
+  "subagent",
+  "todowrite",
+  "webfetch",
+  "experimental_image_generate",
+  "opencode_session_rename",
+  "opencode_session_move",
+  "opencode_worktree_create",
+  "opencode_worktree_list",
+  "opencode_models",
+  "opencode_automation_create",
+  "opencode_automation_list",
+  "opencode_automation_pause",
+  "opencode_automation_resume",
+  "opencode_automation_delete",
+  "opencode_artifact_create",
+  "opencode_artifact_read",
+  "opencode_artifact_update",
+  "opencode_artifact_delete",
+  "console_watch_watch",
+  "console_watch_unwatch",
+  "console_watch_watches",
+  "console_watch_events",
+] as const;
+const desktopBrowserRules = [
+  ...hiddenNativeActions.map((action) => rule(action, "*", "deny")),
+  rule("skill", "browser", "deny"),
+];
 const t3Rules = [rule("*", "*", "allow"), ...mcpRules];
 const buildPaths = [
   rule("external_directory", "/home/.local/share/opencode/tool-output/*", "allow"),
@@ -420,19 +451,9 @@ const withInstructions = (
         "rpc.call",
       ].includes(String(e.frame.type)),
   );
-  const after = entries.findLastIndex(
-    (e, i) =>
-      i < first &&
-      e.type === "emit_inbound" &&
-      typeof e.frame === "object" &&
-      e.frame !== null &&
-      "operation" in e.frame &&
-      String(e.frame.operation).startsWith("mcp."),
-  );
-  const at = after < 0 ? first : after + 1;
   return first < 0
     ? entries
-    : [...entries.slice(0, at), ...instructionsPut(SESSION), ...entries.slice(at)];
+    : [...entries.slice(0, first), ...instructionsPut(SESSION), ...entries.slice(first)];
 };
 
 const baseProviderThread = (
@@ -2017,6 +2038,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         threadId,
         runId: sleep.runId,
         attemptId: root.providerTurn.runAttemptId,
+        rootNodeId: root.providerTurn.nodeId!,
         providerThreadId: thread.currentProviderThread().id,
       };
       const created = (childThreadId: ThreadId | null) =>
@@ -2206,6 +2228,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         ...row.afterStop,
         ...interruptSeq(),
         execInt(),
+        ...(row.afterStop.length > 0 ? req("message.list", "<any>", { data: [], cursor: {} }) : []),
         ...promptSeq(),
         execStart(),
         delivered(turnNativeId(2, yield* DateTime.now)),
@@ -2225,7 +2248,18 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         thread.currentProviderThread(),
       );
       assert.isFalse(isTaskRunning(subagent.nativeTaskRef!.nativeId!));
-      if (row.afterStop.length > 0) assert.isFalse(yield* session.hasPendingBackgroundWork!);
+      if (row.afterStop.length > 0) {
+        assert.isFalse(yield* session.hasPendingBackgroundWork!);
+        yield* session.rollbackThread({
+          providerThread: thread.currentProviderThread(),
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("cp:after-stopped-child"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [],
+        });
+      }
       yield* thread.turn("go ahead");
       const detail = yield* Deferred.await(offered);
       if (row.again.includes("completed")) assert.include(detail, "AGAIN_OK");
@@ -2848,6 +2882,32 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         const term = yield* turn.awaitTerminal();
         assert.equal(term.status, "failed");
         assert.include(term.failure?.message ?? "", "asked for a link to open");
+        // session.get sends t3Rules; this turn's session.update sends supervisedRules.
+        // OpenCode hides a tool when the last rule for its action denies resource "*".
+        const matches = (action: string, pattern: string) => {
+          let escaped = pattern
+            .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+            .replaceAll("*", ".*")
+            .replaceAll("?", ".");
+          if (escaped.endsWith(" .*")) escaped = `${escaped.slice(0, -3)}( .*)?`;
+          return new RegExp(`^${escaped}$`, "s").test(action);
+        };
+        const visible = (
+          rules: ReadonlyArray<{ action: string; resource: string; effect: string }>,
+          action: string,
+        ) => {
+          const last = rules.findLast((rule) => matches(action, rule.action));
+          return !(last?.resource === "*" && last.effect === "deny");
+        };
+        for (const rules of [t3Rules, supervisedRules]) {
+          assert.equal(visible(rules, "opencode_docs_search"), true);
+          assert.equal(visible(rules, "opencode_session_move"), true);
+          assert.equal(visible(rules, "websearch"), true);
+          assert.equal(visible(rules, "opencode_list_mcp_resources"), true);
+          assert.equal(visible(rules, "opencode_read_mcp_resource"), true);
+          assert.equal(visible(rules, "opencode_watch_mcp_event"), true);
+          assert.equal(visible(rules, "edit"), true);
+        }
       }),
   );
 
@@ -6150,7 +6210,10 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
           config: {
             type: "remote",
             url: "http://127.0.0.1:3773/mcp",
-            headers: { Authorization: "Bearer thread-credential" },
+            headers: {
+              Authorization: "Bearer thread-credential",
+              "t3-tool-exposure": "deferred",
+            },
             oauth: false,
           },
         });
@@ -6160,10 +6223,15 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
             addT3,
             reply("mcp.add", null),
             ...listMcp(server, "connected"),
+            ...req("session.update", {
+              sessionID: SESSION,
+              permissions: [...t3Rules, ...desktopBrowserRules],
+            }),
             ...promptSeq(),
             execOk(),
             addT3,
             reply("mcp.add", { status: 500, body: { message: "MCP unavailable" } }),
+            ...req("session.update", { sessionID: SESSION, permissions: t3Rules }),
             ...req("session.instructions.entry.put", {
               sessionID: SESSION,
               key: "t3-code",
@@ -6213,6 +6281,10 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
           ...listMcp(target.server, "failed"),
           ...req("mcp.connect", target),
           ...listMcp(target.server, "connected"),
+          ...req("session.update", {
+            sessionID: SESSION,
+            permissions: [...t3Rules, ...desktopBrowserRules],
+          }),
           ...promptSeq(),
           ev("mcp.status.changed", { server: target.server }),
           execOk(),
@@ -6221,6 +6293,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
           ...listMcp(target.server, "failed"),
           ...req("mcp.connect", target),
           ...listMcp(target.server, "failed"),
+          ...req("session.update", { sessionID: SESSION, permissions: t3Rules }),
           ...req("session.instructions.entry.put", {
             sessionID: SESSION,
             key: "t3-code",
@@ -6260,6 +6333,8 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         ...req("session.update", "<any>"),
         ...req("mcp.add", { ...t3, config: "<any>" }),
         ...listMcp(t3.server, "connected"),
+        // Fork: once T3's server is there, the rules also hide OpenCode's native twins.
+        ...req("session.update", "<any>"),
         ...req("mcp.add", { ...docs, config: "<any>" }),
         ...docsList,
         ...req("session.instructions.entry.put", {
@@ -6350,6 +6425,10 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       const { thread } = yield* openResumed(
         [
           ...addT3(WORK),
+          ...req("session.update", {
+            sessionID: SESSION,
+            permissions: [...t3Rules, ...desktopBrowserRules],
+          }),
           ...promptSeq(),
           ev("session.moved", {
             sessionID: SESSION,
@@ -6390,6 +6469,10 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       const { thread } = yield* openResumed(
         [
           ...addT3(WORK),
+          ...req("session.update", {
+            sessionID: SESSION,
+            permissions: [...t3Rules, ...desktopBrowserRules],
+          }),
           ...promptSeq("<any>", PROMPT_ID),
           ...reconnected({}, "succeeded", {}, [], inventory),
           // A second gap hides the move while the first directory read is in flight.
@@ -6426,7 +6509,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     }),
   );
 
-  it.effect("keeps a thread's own MCP servers and skill switches in step with settings", () =>
+  it.effect("keeps native tools and applies user MCP settings on an external server", () =>
     Effect.gen(function* () {
       const mcp = yield* McpProviderSessions.McpProviderSessions;
       yield* Effect.addFinalizer(() => mcp.clear(threadId));
@@ -8509,6 +8592,125 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
             "Final goal output",
           );
         }
+      }),
+  );
+
+  it.effect("[#1599] forks a busy session before the running turn and lets it finish", () =>
+    Effect.gen(function* () {
+      const FORK = "ses_f1484db83ffeLGtrRCFimo1H0e";
+      const now = yield* DateTime.now;
+      const turn2Id = turnNativeId(2, now);
+      const { harness, thread } = yield* openResumed([
+        ...promptSeq("first"),
+        execStart(),
+        textEnded("msg_reply_1", "FIRST_DONE"),
+        execOk(),
+        ...promptSeq("second", turn2Id),
+        execStart(),
+        delivered(turn2Id),
+        textEnded("msg_reply_2_mid", "WORKING"),
+        ...messageGet(turn2Id, { text: "second", type: "user" }),
+        ...reqData(
+          "session.fork",
+          { sessionID: SESSION, before: turn2Id },
+          sessionInfo({ id: FORK }),
+        ),
+        ...req("session.update", "<any>"),
+        textEnded("msg_reply_2", "SECOND_DONE"),
+        execOk(),
+      ]);
+      const first = yield* thread.turn("first");
+      assert.equal(first.terminal.status, "completed");
+
+      const second = yield* thread.startTurn("second");
+      const secondTurn = yield* harness.awaitEventOf(
+        "provider_turn.updated",
+        (e) => e.providerTurn.ordinal === 2,
+      );
+      yield* harness.awaitEventOf("message.updated", (e) => e.message.text === "WORKING");
+
+      const forked = yield* harness.session.forkThread({
+        sourceBusy: true,
+        sourceProviderThread: thread.currentProviderThread(),
+        sourceProviderTurns: [
+          harness.eventsOf("provider_turn.updated").findLast((e) => e.providerTurn.ordinal === 1)!
+            .providerTurn,
+          secondTurn.providerTurn,
+        ],
+        providerTurnId: first.terminal.providerTurnId,
+        targetThreadId: ThreadId.make("thread:opencode2-adapter:busy-fork"),
+      });
+      assert.equal(forked.nativeThreadRef?.nativeId, FORK);
+
+      const secondTerminal = yield* second.awaitTerminal();
+      assert.equal(secondTerminal.status, "completed");
+    }),
+  );
+
+  it.effect(
+    "[#1599] rejects unbounded forks when busy or advanced, while keeping idle native head forks",
+    () =>
+      Effect.gen(function* () {
+        const FORK = "ses_f1484db83ffeLGtrRCFimo1H0e";
+        const { harness, thread } = yield* openResumed([
+          ...promptSeq("first"),
+          execStart(),
+          textEnded("msg_reply_1", "FIRST_DONE"),
+          execOk(),
+          ...reqData("session.fork", { sessionID: SESSION }, sessionInfo({ id: FORK })),
+          ...req("session.update", "<any>"),
+        ]);
+        const first = yield* thread.turn("first");
+        assert.equal(first.terminal.status, "completed");
+        const firstTurn = harness
+          .eventsOf("provider_turn.updated")
+          .findLast((e) => e.providerTurn.ordinal === 1)!.providerTurn;
+
+        // Busy without a later cutoff is refused so turn start can fall back safely.
+        const busyFailure = yield* harness.session
+          .forkThread({
+            sourceBusy: true,
+            sourceProviderThread: thread.currentProviderThread(),
+            sourceProviderTurns: [firstTurn],
+            providerTurnId: first.terminal.providerTurnId,
+            targetThreadId: ThreadId.make("thread:opencode2-adapter:busy-unbounded"),
+          })
+          .pipe(Effect.flip);
+        assert.equal(busyFailure._tag, "ProviderAdapterProtocolError");
+        assert.equal(
+          busyFailure._tag === "ProviderAdapterProtocolError" ? busyFailure.reason : undefined,
+          "fork_boundary_unavailable",
+        );
+
+        // Unbounded fork when sourceAdvanced reports a newer started run is refused without calling fork.
+        const advancedFailure = yield* harness.session
+          .forkThread({
+            sourceBusy: false,
+            sourceAdvanced: Effect.succeed(true),
+            sourceProviderThread: thread.currentProviderThread(),
+            sourceProviderTurns: [firstTurn],
+            providerTurnId: first.terminal.providerTurnId,
+            targetThreadId: ThreadId.make("thread:opencode2-adapter:advanced-unbounded"),
+          })
+          .pipe(Effect.flip);
+        assert.equal(advancedFailure._tag, "ProviderAdapterProtocolError");
+        assert.equal(
+          advancedFailure._tag === "ProviderAdapterProtocolError"
+            ? advancedFailure.reason
+            : undefined,
+          "fork_boundary_unavailable",
+        );
+
+        // A loaded, idle thread whose last turn already finished still gets an unbounded native fork.
+        const idleFork = yield* harness.session.forkThread({
+          sourceBusy: false,
+          sourceAdvanced: Effect.succeed(false),
+          sourceProviderThread: thread.currentProviderThread(),
+          sourceProviderTurns: [firstTurn],
+          providerTurnId: first.terminal.providerTurnId,
+          targetThreadId: ThreadId.make("thread:opencode2-adapter:idle-head-fork"),
+        });
+        assert.equal(idleFork.nativeThreadRef?.nativeId, FORK);
       }),
   );
 
