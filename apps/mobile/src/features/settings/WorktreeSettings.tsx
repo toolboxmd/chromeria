@@ -268,7 +268,7 @@ export function WorktreeCleanupSection(props: {
         />
       ) : null}
       {showsRules ? toggle("worktreeOnDelete", gt`With deleted threads`) : null}
-      {showsRules ? toggle("worktreeOnMerge", gt`After merging`) : null}
+      {showsRules ? toggle("worktreeOnMerge", gt`After the PR is merged or closed`) : null}
       {showsRules ? toggle("worktreeUnchanged", gt`Without changes`) : null}
       {showsRules ? age("worktreeAfterDays", gt`Thread inactive`) : null}
       {showsRules && cleanup.offersSettled
